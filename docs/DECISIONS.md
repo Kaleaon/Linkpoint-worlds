@@ -64,3 +64,11 @@
   shallow snapshots, portal technique, optional tangent-plane gateway.
   The blueprint's React/Rust/Tauri Linkpoint audit is React-Linkpoint,
   not this family — recorded so nobody re-derives scope from it.
+- **D11. Local 30–60 Hz prediction + asynchronous remote WASM**
+  ([LOCAL-PREDICTION-ASYNC-WASM.md](LOCAL-PREDICTION-ASYNC-WASM.md)):
+  Interactive UGC items (vehicles, combat HUDs, gear) run deterministic
+  30–60 Hz kinematics and HUD visuals locally from signed behavior
+  descriptors, reconcile shared transforms over unreliable QUIC datagrams
+  (never `LoroDoc`), and keep creator-hosted WASM strictly asynchronous
+  (event-driven + <= 1–2 Hz batched heartbeats) with deterministic rollback,
+  visual smoothing, and safe `OfflineLocal` degradation.
