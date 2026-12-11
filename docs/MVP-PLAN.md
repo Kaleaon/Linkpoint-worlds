@@ -67,8 +67,12 @@ a non-editor peer's edit is refused.
 
 ### B2. Viewer joins a hosted planet
 Ticket/QR join from the picker, two avatars, chat in existing UI, synced
-prop placement, identity keypair + backup/export.
-Done when: two phones on different networks share one planet by ticket.
+prop placement, Root DID encrypted recovery vault (`worlds-identity/`),
+delegated QR/`iroh` device pairing, key-state log revocation, and backup
+verification gate ([IDENTITY-RECOVERY.md](IDENTITY-RECOVERY.md)).
+Done when: two phones on different networks share one planet by ticket, a
+player restores their Root DID and receipts after a local wipe, and revoking
+a device rejects its `EndpointId` within one sync cycle.
 
 ### B3. Swarm + assets
 iroh-gossip tier (8+), saved worlds in the picker, glTF props via

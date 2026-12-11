@@ -64,6 +64,10 @@ yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.m
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system design: manifolds,
   generation, CRDT schema, networking tiers, identity, assets, security
   fixes relative to the source guide.
+- [docs/IDENTITY-RECOVERY.md](docs/IDENTITY-RECOVERY.md) — Root DID,
+  24-word recovery phrase, encrypted vault (`lpvault/v1`), QR/`iroh`
+  delegated device pairing, and append-only key-state log (implemented in
+  [worlds-identity/](worlds-identity/README.md)).
 - [docs/VIEWER-COMPATIBILITY.md](docs/VIEWER-COMPATIBILITY.md) — the
   rendering contract: Track A protocol-native host, Track B native
   manifold session, module layout.

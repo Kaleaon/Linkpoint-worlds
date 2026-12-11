@@ -180,29 +180,46 @@ worlds don't need them; pretending otherwise would bloat the MVP.
 
 ## 5. Identity
 
-- One Ed25519 keypair per person (per device, with export/backup), stored
-  in the platform keystore (Android Keystore, etc.). The public key is the
-  iroh endpoint ID, the asset-signing key and the CRDT author identity —
-  `did:key`-shaped, no registry.
+- Each person holds a recoverable **Root DID** (`did:key:z6Mk...`, Ed25519)
+  derived deterministically from a 24-word BIP-39 recovery phrase, separated
+  from scoped **delegated device subkeys** (stored in the platform keystore:
+  Android Keystore, etc.) and **creator signing subkeys**. See
+  [IDENTITY-RECOVERY.md](IDENTITY-RECOVERY.md) and the `worlds-identity/`
+  crate for the full specification.
+- Each device subkey's public key is its `iroh` `EndpointId` and CRDT session
+  identity; a lost device subkey cannot sign key-state rotations or revoke
+  other paired devices.
+- Second devices (such as `Linkpoint-Android`) pair via a short-lived QR code
+  + `iroh` ticket (`lpworld-pair://v1/...`) in <= 4 user actions without
+  exporting the Root DID private key.
+- A Root-signed, append-only BLAKE3 hash-chained `KeyStateLog` records active
+  devices, revoked `EndpointId`s, and creator signing rotations, and
+  replicates over `iroh-blobs` so federated worlds reject stolen devices
+  within one sync cycle.
+- Backup/recovery uses a client-side encrypted vault (`lpvault/v1`: Argon2id
+  or platform Passkey PRF + XChaCha20-Poly1305 AEAD), gated before a player's
+  first paid marketplace purchase or first creator asset upload. (The TeleFlip
+  SD-backup lesson applies: restore must not depend on another device being
+  alive.)
 - Display name and avatar choice live in the `profile` map, self-signed.
 - **Not linked to Second Life identity by default.** Optionally, later, a
   user may publish a signed claim ("this key is Kaleaon Resident") — their
   choice, revocable, never required. D6.
-- Losing the key loses the worlds it owns; backup/export UX is therefore
-  part of M2, not an afterthought. (The TeleFlip SD-backup lesson applies:
-  restore must not depend on another device being alive.)
 
 ## 6. Assets and the UGC economy
 
 - Assets are **glTF/GLB**, content-addressed by BLAKE3, fetched via
   iroh-blobs on demand, cached locally. A scene node references a hash,
   never a URL.
-- Every asset carries a signed provenance manifest (creator key, hash,
-  license terms). Worlds/marketplaces reject unsigned or tampered assets.
-- Purchases mint a license receipt signed by the creator and bound to the
-  buyer's key; resale/transfer rules are enforced by marketplaces checking
-  receipts, since (guide §1.4) a rendered mesh can always be ripped — the
-  defense is provenance + watermarking + invalidation, not DRM theater.
+- Every asset carries a signed provenance manifest (creator Root DID, active
+  creator signing subkey, hash, license terms). Worlds/marketplaces reject
+  unsigned or tampered assets and verify signing keys against the creator's
+  replicated `KeyStateLog`, preserving validity across key rotations.
+- Purchases mint a license receipt signed by the creator's active signing
+  subkey and bound to the buyer's **Root DID** (surviving device wipes and
+  multi-device pairing); resale/transfer rules are enforced by marketplaces
+  checking receipts, since (guide §1.4) a rendered mesh can always be ripped
+  — the defense is provenance + watermarking + invalidation, not DRM theater.
 - Encrypted streaming, geometric watermarking and split-execution WASM
   scripting are **later layers**, in that order of value. MVP ships hash +
   signature + receipt only, and says so honestly.
