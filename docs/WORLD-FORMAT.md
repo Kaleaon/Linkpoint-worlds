@@ -23,7 +23,7 @@ is shared.
 
 ## Package layout
 
-```
+```text
 <name>.lpworld  (zip)
 ├── world.json          manifest (below)
 ├── terrain/            classic: heightmap + composition; manifold: deltas only

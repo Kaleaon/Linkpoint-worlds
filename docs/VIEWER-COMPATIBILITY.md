@@ -62,7 +62,7 @@ and Filament primitives; it does not reuse `ViewerSession` or
 
 ## Module layout (this repo)
 
-```
+```text
 world-format/     KMP: manifest, .lpworld reader/writer, .oar importer,
                   glTF→LLMesh/GltfMaterial converter, validator
 world-host/       KMP/JVM+Native: classic world server (Track A)
