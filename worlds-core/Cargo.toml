@@ -1,0 +1,17 @@
+[package]
+name = "worlds-core"
+version = "0.1.0"
+edition = "2021"
+description = "Linkpoint Worlds core: host-gated signed intents, Loro CRDT schema, permissions, undo, and dual-channel networking"
+license = "MIT"
+
+[dependencies]
+bincode = "1"
+bs58 = "0.5"
+bytes = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+loro = "1"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "io-util", "time"] }
