@@ -30,11 +30,39 @@ another Linden grid.
 
 ## Status
 
-Design phase (Dec 11, 2026). This repo currently holds the design, adapted
-from Joe's *Federated Non-Euclidean Metaverse: Architecture & MVP Guide* to
-the realities of the Linkpoint family (Kotlin core, Filament shells on
-Android/Windows/iOS/macOS/Linux, Quest/Oculus, flip-phone client). No code
-yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.md)).
+**Playable Bevy vertical slice available (v0.1).** Run `cargo run` from the
+repository root to launch a native 3D spherical planetoid client built with
+`Bevy`, `Rapier` (`bevy_rapier3d`), `Loro`, and `iroh` (see
+[docs/adr/0001-bevy-playable-vertical-slice.md](docs/adr/0001-bevy-playable-vertical-slice.md)
+and [docs/PLAYTEST-AND-ROADMAP.md](docs/PLAYTEST-AND-ROADMAP.md)).
+
+### Quickstart (Playable Vertical Slice)
+
+```bash
+# Host a private spherical planetoid (2–8 peers) and print a shareable EndpointTicket
+cargo run -- host --seed 42 --radius 32
+
+# Join a friend's planetoid using their EndpointTicket
+cargo run -- join <ENDPOINT_TICKET>
+
+# Solo offline exploration & building
+cargo run -- offline --seed 42 --radius 32
+
+# Run unit & end-to-end iroh P2P + Loro CRDT tests
+cargo test
+```
+
+### Controls
+
+- **Move:** `WASD` or Arrow keys, `Space` to jump (local tangent-space gravity + parallel-transport pole traversal)
+- **Orbit Camera:** Hold Right Mouse Button + drag (or `Q`/`E`/`R`/`F`)
+- **Select Shape:** `1` Cube, `2` Sphere, `3` Pillar
+- **Build:** `Left Click` or `B` to place prop, `Tab`/`N` to select nearest prop, `M`/`G` to move selected prop, `X`/`Delete` to delete selected prop
+
+The broader Linkpoint viewer-integration design docs remain in `docs/` and
+deferred subsystems (portals/rings/hyperbolic manifolds, SFU/server meshing/
+`Quilkin`/AoI impostors, DIDs, and the 5-layer UGC economy) are gated behind
+playtest validation in [docs/PLAYTEST-AND-ROADMAP.md](docs/PLAYTEST-AND-ROADMAP.md).
 
 ## The short version
 
