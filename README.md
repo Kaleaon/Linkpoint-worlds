@@ -76,6 +76,10 @@ yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.m
   acceptance criteria, in dependency order.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — decisions taken, alternatives
   rejected, and the open questions that are Joe's to call.
+- [docs/DEEP-LINK-INVITES-AND-BACKUP.md](docs/DEEP-LINK-INVITES-AND-BACKUP.md) —
+  deep-link world invites (`linkpoint://join` + HTTPS `#fragment` redirect),
+  silent first-launch DIDs, and passkey PRF / local recovery kit backup
+  (`worlds-core/` + `web/invite-client/`).
 
 ## Family rules this design follows
 
