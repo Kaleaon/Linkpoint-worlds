@@ -76,6 +76,10 @@ yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.m
   acceptance criteria, in dependency order.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — decisions taken, alternatives
   rejected, and the open questions that are Joe's to call.
+- [docs/LOCAL-PREDICTION-ASYNC-WASM.md](docs/LOCAL-PREDICTION-ASYNC-WASM.md)
+  — split contract for interactive UGC items: 30–60 Hz local deterministic
+  prediction, unreliable QUIC datagram reconciliation, and asynchronous
+  rate-limited remote WASM RPCs.
 
 ## Family rules this design follows
 

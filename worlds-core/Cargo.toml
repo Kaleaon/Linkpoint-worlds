@@ -1,0 +1,13 @@
+[package]
+name = "worlds-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Linkpoint Worlds core: deterministic 30-60 Hz local prediction, manifold math, QUIC datagram reconciliation, and async remote WASM RPC scheduling"
+
+[lib]
+name = "worlds_core"
+path = "src/lib.rs"
+
+[dependencies]
+# Zero external dependencies: builds and verifies offline in any CI or sandbox.

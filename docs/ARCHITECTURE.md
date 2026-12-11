@@ -149,6 +149,12 @@ Over gossip, relayed frames must be **signed or sender-checked**: the
 guide's self-asserted `origin` field lets any peer impersonate any avatar.
 Worlds binds frame origin to the gossip sender key and drops mismatches. D5.
 
+Interactive scripted UGC items (vehicles, combat HUDs, gear) follow the same
+channel separation: 30–60 Hz local prediction reconciles shared transforms
+over unreliable QUIC datagrams (`ItemTransformDatagram`) and is **prohibited
+from writing into `LoroDoc`**. See
+[LOCAL-PREDICTION-ASYNC-WASM.md](LOCAL-PREDICTION-ASYNC-WASM.md).
+
 Chat is ephemeral-but-reliable: small messages on a bidirectional stream
 (or gossip topic at swarm tier), rendered in the viewer's existing chat UI.
 Voice reuses the viewer's WebRTC stack at first; Media-over-QUIC is a later
@@ -205,7 +211,11 @@ worlds don't need them; pretending otherwise would bloat the MVP.
   defense is provenance + watermarking + invalidation, not DRM theater.
 - Encrypted streaming, geometric watermarking and split-execution WASM
   scripting are **later layers**, in that order of value. MVP ships hash +
-  signature + receipt only, and says so honestly.
+  signature + receipt only, and says so honestly. When split-execution WASM
+  scripting arrives, high-frequency 30–60 Hz vehicle/HUD simulation runs
+  locally from signed behavior descriptors while remote WASM stays strictly
+  asynchronous and rate-limited — see
+  [LOCAL-PREDICTION-ASYNC-WASM.md](LOCAL-PREDICTION-ASYNC-WASM.md).
 - **No Second Life assets.** SL inventory, textures and meshes stay in SL.
   Importing them would breach SL ToS and creators' rights and would poison
   the provenance chain on day one. D7.
