@@ -205,7 +205,11 @@ worlds don't need them; pretending otherwise would bloat the MVP.
   defense is provenance + watermarking + invalidation, not DRM theater.
 - Encrypted streaming, geometric watermarking and split-execution WASM
   scripting are **later layers**, in that order of value. MVP ships hash +
-  signature + receipt only, and says so honestly.
+  signature + receipt only, and says so honestly. The baseline hybrid remote
+  WASM + DID-signed local fallback protocol (`MSG_SCRIPT_RPC`, RTT/timeout
+  budgets, `wasmi` sandbox, `LoroDoc` checkpoints, and retirement escrow) is
+  specified in [SCRIPT-RUNTIME.md](SCRIPT-RUNTIME.md) and implemented in
+  `worlds-core/`.
 - **No Second Life assets.** SL inventory, textures and meshes stay in SL.
   Importing them would breach SL ToS and creators' rights and would poison
   the provenance chain on day one. D7.
