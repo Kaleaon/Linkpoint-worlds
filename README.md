@@ -74,6 +74,10 @@ yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.m
   and the exact seams in the current Android viewer.
 - [docs/MVP-PLAN.md](docs/MVP-PLAN.md) — build slices M0–M4 with
   acceptance criteria, in dependency order.
+- [docs/HYBRID-WASM-RESILIENCE.md](docs/HYBRID-WASM-RESILIENCE.md) —
+  hybrid client prediction, remote WASM latency/fallback state machine,
+  encrypted streaming placeholder loader, bounded ciphertext cache, and
+  proactive session key rotation (reference core in `worlds-core/`).
 - [docs/DECISIONS.md](docs/DECISIONS.md) — decisions taken, alternatives
   rejected, and the open questions that are Joe's to call.
 
