@@ -1,0 +1,8 @@
+[package]
+name = "worlds-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Core manifold world parameters, Ed25519 invite links, serverless P2P session, single-instance IPC, and local world history for Linkpoint Worlds."
+
+[dependencies]

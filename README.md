@@ -76,6 +76,9 @@ yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.m
   acceptance criteria, in dependency order.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — decisions taken, alternatives
   rejected, and the open questions that are Joe's to call.
+- [docs/INVITE-LINKS.md](docs/INVITE-LINKS.md) — custom `linkpoint://join`
+  URI deep links, fragment-only HTTPS fallback (`web/invite/`), single-instance
+  IPC, and the built-in Starter Lobby (`worlds-core` + `worlds-lobby`).
 
 ## Family rules this design follows
 

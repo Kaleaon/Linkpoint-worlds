@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Join World — Linkpoint Worlds</title>
+  <style>
+    :root {
+      --bg: #080d1a;
+      --card: #121a2f;
+      --card-alt: #18233f;
+      --border: #28375c;
+      --text: #eaf0ff;
+      --muted: #96a8cc;
+      --accent: #4f8cff;
+      --teal: #2dd4bf;
+      --danger: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at 20% 0%, #1c2c58 0%, var(--bg) 58%);
+      color: var(--text);
+    }
+    .card {
+      width: 100%;
+      max-width: 540px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 28px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .logo {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--accent), var(--teal));
+      color: #061024;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 19px;
+    }
+    h1 { margin: 0; font-size: 21px; }
+    .sub { margin: 3px 0 0; color: var(--muted); font-size: 13px; }
+    .world-preview {
+      background: var(--card-alt);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin: 18px 0;
+    }
+    .world-title {
+      font-size: 19px;
+      font-weight: 700;
+      margin: 0 0 8px;
+    }
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .pill {
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(79, 140, 255, 0.14);
+      border: 1px solid rgba(79, 140, 255, 0.35);
+      color: #cfe0ff;
+    }
+    .pill.privacy {
+      background: rgba(45, 212, 191, 0.12);
+      border-color: rgba(45, 212, 191, 0.4);
+      color: #99f6e4;
+    }
+    .actions {
+      display: grid;
+      gap: 10px;
+      margin-top: 16px;
+    }
+    a.btn, button.btn {
+      display: block;
+      width: 100%;
+      text-align: center;
+      text-decoration: none;
+      padding: 12px 16px;
+      border-radius: 11px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      border: 1px solid transparent;
+      font-family: inherit;
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: #061024;
+    }
+    .btn-secondary {
+      background: var(--card-alt);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .fallback-panel {
+      margin-top: 20px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+    }
+    .fallback-panel h2 {
+      margin: 0 0 6px;
+      font-size: 15px;
+    }
+    .fallback-panel p {
+      margin: 0 0 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .downloads {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .dl-link {
+      display: block;
+      text-align: center;
+      padding: 9px 8px;
+      border-radius: 9px;
+      background: #0d1428;
+      border: 1px solid var(--border);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .dl-link:hover { border-color: var(--accent); }
+    .status-note {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 12px;
+      text-align: center;
+    }
+    .error-box {
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+      border-radius: 12px;
+      padding: 14px;
+      font-size: 13px;
+      margin-top: 14px;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="header">
+      <div class="logo">LW</div>
+      <div>
+        <h1>Linkpoint Worlds Invite</h1>
+        <p class="sub">Serverless peer-to-peer world deep link</p>
+      </div>
+    </div>
+
+    <div id="valid-content" class="hidden">
+      <div class="world-preview">
+        <div class="world-title" id="world-name">Loading world…</div>
+        <div class="pills" id="world-pills"></div>
+      </div>
+
+      <div class="actions">
+        <a id="open-client-btn" class="btn btn-primary" href="#">Open in Linkpoint Worlds</a>
+        <button id="copy-link-btn" class="btn btn-secondary" type="button">Copy Invite Link for Paste-to-Join</button>
+      </div>
+
+      <div class="fallback-panel" id="fallback-panel">
+        <h2>Don't have Linkpoint Worlds installed yet?</h2>
+        <p id="fallback-status">
+          We tried launching <code>linkpoint://join</code>. If the client did not open automatically,
+          download it below and paste your copied invite link into the Starter Lobby.
+        </p>
+        <div class="downloads">
+          <a class="dl-link" href="https://github.com/Kaleaon/Linkpoint-worlds/releases" target="_blank" rel="noopener">Windows</a>
+          <a class="dl-link" href="https://github.com/Kaleaon/Linkpoint-worlds/releases" target="_blank" rel="noopener">macOS</a>
+          <a class="dl-link" href="https://github.com/Kaleaon/Linkpoint-worlds/releases" target="_blank" rel="noopener">Linux</a>
+        </div>
+        <ol style="margin:0;padding-left:18px;font-size:12px;color:var(--muted);line-height:1.6;">
+          <li>Click <strong>Copy Invite Link for Paste-to-Join</strong> above (preserves the full signed payload).</li>
+          <li>Install Linkpoint Worlds for your platform (registers the <code>linkpoint://</code> handler).</li>
+          <li>Open the Starter Lobby and paste into <strong>Join by Link</strong> — or click this link again.</li>
+        </ol>
+      </div>
+
+      <p class="status-note">
+        Privacy: Invite payload is read strictly from the URL fragment (<code>#</code>) in your browser and is never sent to any web server.
+      </p>
+    </div>
+
+    <div id="error-box" class="error-box hidden"></div>
+  </main>
+
+  <script>
+    (function () {
+      const MAX_PAYLOAD_BYTES = 4096;
+      const errorBox = document.getElementById('error-box');
+      const validContent = document.getElementById('valid-content');
+
+      function showError(msg) {
+        errorBox.textContent = msg;
+        errorBox.classList.remove('hidden');
+        validContent.classList.add('hidden');
+      }
+
+      function decodeBase64Url(str) {
+        let s = str.replace(/-/g, '+').replace(/_/g, '/');
+        while (s.length % 4 !== 0) s += '=';
+        const bin = atob(s);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new TextDecoder().decode(bytes);
+      }
+
+      // Strictly read from URL fragment (#) so sensitive EndpointTicket never hits server logs.
+      const rawHash = (window.location.hash || '').replace(/^#/, '').trim();
+      const payloadToken = rawHash.replace(/^(invite|p)=/, '').trim();
+
+      if (!payloadToken) {
+        showError('Missing invite payload fragment (#...). Ask the world host to copy the full invite link from the Starter Lobby.');
+        return;
+      }
+      if (payloadToken.length > MAX_PAYLOAD_BYTES) {
+        showError('This invite link exceeds the maximum allowed payload size (4096 bytes).');
+        return;
+      }
+
+      let data;
+      try {
+        data = JSON.parse(decodeBase64Url(payloadToken));
+      } catch (e) {
+        showError('This invite link is malformed or corrupted. Ask the host for a fresh link.');
+        return;
+      }
+
+      if (!data || data.v !== 1 || !data.n || !data.m || !data.t || !data.tp || !data.sig) {
+        showError('Unsupported or incomplete invite link payload (expected protocol v1).');
+        return;
+      }
+
+      const customUri = 'linkpoint://join#' + payloadToken;
+      document.getElementById('world-name').textContent = String(data.n);
+
+      const pillsEl = document.getElementById('world-pills');
+      const pills = [
+        { text: String(data.m) === 'ring' ? 'Ring World' : String(data.m) === 'sphere' ? 'Sphere Planetoid' : String(data.m), cls: 'pill' },
+        { text: 'Radius ' + Number(data.r || 64) + ' m', cls: 'pill' },
+        { text: 'Protocol v' + data.v, cls: 'pill' },
+        { text: 'Fragment-Only Privacy', cls: 'pill privacy' }
+      ];
+      pills.forEach(p => {
+        const span = document.createElement('span');
+        span.className = p.cls;
+        span.textContent = p.text;
+        pillsEl.appendChild(span);
+      });
+
+      const openBtn = document.getElementById('open-client-btn');
+      openBtn.href = customUri;
+
+      const copyBtn = document.getElementById('copy-link-btn');
+      copyBtn.addEventListener('click', async () => {
+        const fullUrl = window.location.href;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(fullUrl);
+          }
+        } catch (_) {}
+        copyBtn.textContent = 'Copied! Ready to paste into Linkpoint Worlds';
+        setTimeout(() => {
+          copyBtn.textContent = 'Copy Invite Link for Paste-to-Join';
+        }, 2600);
+      });
+
+      validContent.classList.remove('hidden');
+
+      // Attempt custom URI launch & detect if client did not take focus.
+      let clientOpened = false;
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) clientOpened = true;
+      });
+      window.addEventListener('blur', () => {
+        clientOpened = true;
+      });
+
+      setTimeout(() => {
+        try {
+          const iframe = document.createElement('iframe');
+          iframe.style.display = 'none';
+          iframe.src = customUri;
+          document.body.appendChild(iframe);
+          setTimeout(() => iframe.remove(), 1200);
+        } catch (_) {}
+      }, 150);
+
+      setTimeout(() => {
+        if (!clientOpened) {
+          document.getElementById('fallback-status').innerHTML =
+            'Linkpoint Worlds was not detected on this device. Download the client below and click <strong>Copy Invite Link for Paste-to-Join</strong> to enter this world after install.';
+        }
+      }, 1400);
+    })();
+  </script>
+</body>
+</html>

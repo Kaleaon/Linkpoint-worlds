@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "worlds-core",
+    "worlds-lobby",
+]
+resolver = "2"
