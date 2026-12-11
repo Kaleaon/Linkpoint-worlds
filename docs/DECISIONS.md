@@ -1,0 +1,61 @@
+# Decisions and open questions
+
+## Joe's calls (Dec 11, 2026)
+
+- **Form factor: both.** Shared library + local world host embedded in
+  Linkpoint viewers, *and* a standalone world explorer app.
+- **World sources: all three.** OpenSim `.oar` archives, native `.lpworld`
+  bundles, and live SL/OpenSim grid directory entries.
+- **Sharing/hosting: both.** Local + LAN invite-code sharing, and
+  federated/internet-hosted directories. Refinable as time goes on.
+- Worlds should load **as an option in the viewer's grids** — the picker is
+  the front door (VIEWER-INTEGRATION.md).
+
+## Design decisions
+
+- **D1. No Godot/Bevy/PlayCanvas.** The guide's engine options would each
+  be a second viewer on every platform. Linkpoint already has a Filament
+  renderer, materials, sky/water, layout/accessibility systems in every
+  shell; Worlds reuses them.
+- **D2. Rust `worlds-core` for Track B; KMP for format/host/directory.**
+  iroh/loro/gossip/blobs are Rust, and iroh's official Kotlin/Swift
+  bindings cover only the core endpoint surface — gossip/blobs sit outside
+  it. Everything that must share `linkpoint-base` types stays KMP.
+- **D3. No physics engine in the MVP.** Analytic manifold heightfields are
+  the collision model. Rapier is the named candidate when dynamic bodies
+  arrive.
+- **D4. Coordinate split is explicit.** Classic worlds: Z-up meters,
+  region-shaped, exactly as shells render today. Manifold core math:
+  right-handed Y-up. Conversion only at import boundaries.
+- **D5. Guide security holes are fixed, not inherited.** CRDT admission
+  control (owner/editor writes only), snapshots served only to members,
+  gossip avatar frames bound to sender key (no self-asserted origin),
+  import caps on diffs/entities.
+- **D6. Identity is a keypair, unlinked from SL by default.** Optional
+  signed claim later, user's choice.
+- **D7. No Second Life assets in Worlds.** ToS and creator rights;
+  provenance chain starts clean. `.oar` content carries its own terms.
+- **D8. Two tracks, merged from both source designs.** The Stitch
+  compatibility proposal (protocol-native classic host) and the federated
+  guide (native manifold worlds) are not alternatives; they are Track A
+  and Track B of one product with one package format and one picker.
+  Track A first for rendering proof, Track B for the non-Euclidean vision.
+  A manifold world faked through the Linden protocol was considered and
+  rejected: largest cost, inherits every flat-region assumption.
+- **D9. `MockGrid` is the Track A seed** (not "LocalGridServer"): 610
+  lines of working login/caps/UDP in the Android repo's test fixtures,
+  promoted and hardened into `world-host`, fixture kept for tests.
+
+## Open questions for Joe
+
+- **Q1. Build order:** A2/A3 first (open an `.oar` world in the viewer
+  soonest), B0 first (walk your own planet soonest), or both tracks in
+  parallel loops?
+- **Q2. Picker naming:** "Worlds" section in the grid list, or worlds
+  interleaved with grids? Explorer app name?
+- **Q3. Default planet:** radius ~64 m working assumption — smaller and
+  cozier, or bigger? One starter biome or varied?
+- **Q4. Relays:** iroh public relays to start, or run a Linkpoint relay
+  from day one (cost/privacy/reliability)?
+- **Q5. Directory trust:** curated-only listings at first, or open
+  federated listings with reporting/moderation from the start?
