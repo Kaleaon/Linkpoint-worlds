@@ -61,6 +61,15 @@ yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.m
 
 ## Documents
 
+- [docs/adr/ADR-0001-shared-rust-core-godot4-jolt.md](docs/adr/ADR-0001-shared-rust-core-godot4-jolt.md) —
+  approved ADR locking the shared Rust core (`linkpoint-core`), Godot 4 (GDExtension),
+  Jolt Physics (double-precision), and UniFFI Kotlin bindings for `Linkpoint-Android`.
+- [docs/LINKPOINT-COMPATIBILITY-CONTRACT.md](docs/LINKPOINT-COMPATIBILITY-CONTRACT.md) —
+  versioned (`schema_version: 1`) interoperability contract mapping DIDs, portable avatars,
+  inventory receipts, and `EndpointTicket` deep links to `Linkpoint-Android`.
+- [docs/DESIGN-DOC.md](docs/DESIGN-DOC.md) — updated architecture & MVP blueprint
+  (Sections 1.2, 2.1, 2.2 locked to Godot 4, Jolt Physics, and `Linkpoint-Android` compatibility,
+  plus touch/mobile/desktop/XR controls and Android performance budgets).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system design: manifolds,
   generation, CRDT schema, networking tiers, identity, assets, security
   fixes relative to the source guide.

@@ -1,0 +1,16 @@
+[configuration]
+
+entry_symbol = "gdext_rust_init"
+compatibility_minimum = "4.4"
+reloadable = true
+
+[libraries]
+
+linux.debug.x86_64 = "res://../target/debug/liblinkpoint_gdext.so"
+linux.release.x86_64 = "res://../target/release/liblinkpoint_gdext.so"
+windows.debug.x86_64 = "res://../target/debug/linkpoint_gdext.dll"
+windows.release.x86_64 = "res://../target/release/linkpoint_gdext.dll"
+macos.debug = "res://../target/debug/liblinkpoint_gdext.dylib"
+macos.release = "res://../target/release/liblinkpoint_gdext.dylib"
+android.debug.arm64 = "res://../target/aarch64-linux-android/debug/liblinkpoint_gdext.so"
+android.release.arm64 = "res://../target/aarch64-linux-android/release/liblinkpoint_gdext.so"

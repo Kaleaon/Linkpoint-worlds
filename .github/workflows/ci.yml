@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test-cross-platform:
+    name: Test Workspace (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit and P2P integration tests
+        run: cargo test --workspace
+      - name: Build Godot 4 GDExtension
+        run: cargo build -p linkpoint-gdext
+
+  uniffi-kotlin-and-android:
+    name: UniFFI Kotlin Bindings & Android ARM64 Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Build linkpoint-uniffi host library & bindgen CLI
+        run: cargo build -p linkpoint-uniffi --features bindgen-cli
+      - name: Generate Kotlin bindings for Linkpoint-Android
+        run: |
+          cargo run -p linkpoint-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library target/debug/liblinkpoint_uniffi.so \
+            --language kotlin --out-dir target/uniffi-kotlin
+          test -f target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
+      - name: Build Android ARM64 shared library (linkpoint-core & linkpoint-uniffi)
+        run: |
+          NDK_TOOLCHAIN="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="${NDK_TOOLCHAIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+          cargo build -p linkpoint-core -p linkpoint-uniffi --target aarch64-linux-android
+          test -f target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
