@@ -12,7 +12,7 @@ and the viewer's destination picker.
 
 ## 1. Shape of the system
 
-```
+```text
 ┌──────────────────────── Linkpoint viewer (each shell) ───────────────────────┐
 │  Grid picker ──► Linden session (SL/OpenSim) ──► WorldScreen (existing)      │
 │              └─► Worlds session ───────────────► PlanetScreen (new)          │
@@ -137,7 +137,7 @@ the full snapshot to anyone who asks. Worlds rules:
 Unreliable datagrams, 20–30 Hz, dropped if late, interpolated on receipt.
 Packet v1 (48 bytes, little-endian):
 
-```
+```text
 pos [f32;3] · rot quat [f32;4] · vel [f32;3] · tick u32 · flags u32
 flags: grounded | flying | typing | voice-active
 ```

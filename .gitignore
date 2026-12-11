@@ -1,2 +1,28 @@
+# Rust / Cargo
+/target/
+target/
+**/*.rs.bk
+*.pdb
+
+# Gradle / Kotlin
 build/
 .gradle/
+
+# OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Local editors and IDEs
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.settings/
