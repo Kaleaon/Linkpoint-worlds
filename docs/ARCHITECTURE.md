@@ -1,266 +1,260 @@
 # Linkpoint Worlds — Architecture
 
-Adapted Dec 11, 2026 from Joe's *Federated Non-Euclidean Metaverse:
-Architecture & MVP Guide*. Where the guide and the Linkpoint family disagree,
-this document says so and picks the family-consistent option; the reasoning
-is recorded in [DECISIONS.md](DECISIONS.md).
+> **Status note**: This document defines the foundational architecture of `Kaleaon/Linkpoint-worlds` across both **Track A (Classic protocol-native worlds)** and **Track B (Manifold federated worlds)**. Throughout this document, **confirmed Linkpoint Viewer contracts** (existing behavior in `Kaleaon/linkpoint-base`, `Linkpoint-Android`, and desktop/iOS/XR shells) and the **implemented A2 `world-format` scaffold** are explicitly distinguished from **planned Linkpoint Worlds phases**.
 
-This document designs **Track B (manifold worlds)**. Track A (classic,
-protocol-native worlds) is designed in VIEWER-COMPATIBILITY.md and
-WORLD-FORMAT.md; both tracks share the `.lpworld` package, the directory
-and the viewer's destination picker.
+---
 
-## 1. Shape of the system
+## 1. Confirmed Product Scope
+
+Linkpoint Worlds is the world-explorer and world-hosting sibling of the Linkpoint Viewer family, built around three confirmed product decisions (Dec 11, 2026; refinable over time; see [DECISIONS.md](DECISIONS.md)):
+
+1. **Form factor — Both**:
+   - **Embedded shared library + local world host** inside every Linkpoint Viewer shell (Android, Linux, macOS, Windows, iOS, Quest), surfaced directly in the viewer's destination/grid picker ([VIEWER-INTEGRATION.md](VIEWER-INTEGRATION.md)).
+   - **Standalone world explorer application** for browsing, validating, previewing, managing, and sharing worlds — aligned with `Kaleaon/linkpoint-design` (Ktheme + layout packs) and Filament 1.81.0 preview rendering, with deep-link handoff to the full Linkpoint Viewer.
+2. **Primary world sources for v1 — All three**:
+   - **OpenSimulator `.oar` archives** (first-class import into the unified world model, with explicit loss reporting on export).
+   - **Native `.lpworld` bundles** (glTF 2.0 + heightmap + PBR materials + EEP/Windlight environment, or manifold seed + CRDT snapshot).
+   - **Live Second Life / OpenSimulator grid directory** (grid bookmarks, discovery metadata, map tiles, and SLURL/deep-link handoff).
+3. **Sharing & hosting scope — Both**:
+   - **Local + LAN invite-code sharing**, evolving the existing `MockGrid` / `LocalGridServer` pattern from `Linkpoint-Android` into a hardened `world-host` service.
+   - **Federated / internet-hosted world directories**, using signed, verifiable manifests and clean HTTP/JSON discovery APIs.
+
+---
+
+## 2. Two-Tier Linkpoint Viewer Compatibility Strategy
+
+Linkpoint Worlds guarantees rendering and protocol parity with Linkpoint Viewer through a **two-tier compatibility strategy** for classic worlds, complemented by a native session track for non-Euclidean manifold worlds.
 
 ```
-┌──────────────────────── Linkpoint viewer (each shell) ───────────────────────┐
-│  Grid picker ──► Linden session (SL/OpenSim) ──► WorldScreen (existing)      │
-│              └─► Worlds session ───────────────► PlanetScreen (new)          │
-│                        │                                ▲                    │
-│                        ▼                                │ shared: Filament   │
-│                 worlds-core (Rust, this repo)           │ surface, materials,│
-│                 manifold math · generation · CRDT       │ sky/water, chat,   │
-│                 iroh transport · asset blobs            │ movement input     │
-└────────────────────────┬─────────────────────────────────────────────────────┘
-                         │ QUIC (iroh): streams = CRDT, datagrams = avatars
-              ┌──────────┴──────────┐
-              ▼                     ▼
-        peer viewers        linkpoint-worlds-host
-        (personal worlds)   (community/dedicated node, later tier)
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                         Linkpoint Viewer Shells                              │
+│           (Android · Linux · macOS · Windows · iOS · Quest)                  │
+│                                                                              │
+│  Destination / Grid Picker                                                   │
+│   ├──► Tier 1: Classic World (Protocol-Native)                               │
+│   │      └── Existing Linkpoint ViewerSession + WorldRenderer (0 new render  │
+│   │          code) connecting to embedded/LAN/remote `world-host`            │
+│   ├──► Tier 2: Direct Scene & Filament Parity (Standalone / Embedded Preview)│
+│   │      └── `world-render` using shared `linkpoint-base` models +           │
+│   │          Filament 1.81.0 `WorldRenderEngine` contract                    │
+│   └──► Track B: Manifold World (Native Non-Euclidean Session)                │
+│          └── `PlanetScreen` + `worlds-core` (Rust: iroh + Loro CRDT)         │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**`worlds-core` is a Rust crate in this repo**, exposed to shells through a
-thin C ABI (Windows/macOS/Linux/Quest/Oculus, mirroring how `linkpoint-base`
-ships a native library with a C ABI) and JNI/UniFFI bindings for Android/iOS.
-It owns everything that must agree bit-for-bit between peers:
+### 2.1 Tier 1 — Protocol-Native Compatibility (Track A)
 
-- manifold definitions and gravity/up-vector math,
-- deterministic terrain generation from seed,
-- the Loro CRDT schema and diff admission rules,
-- iroh endpoint, gossip, blobs, ticket encode/decode,
-- avatar packet codec and interpolation buffers.
+*Goal*: Any Linkpoint Viewer shell — including shells that never add custom Worlds UI or manifold support — can connect to and render a classic `.lpworld` or imported `.oar` world **out of the box with zero divergent rendering code**.
 
-Shells own presentation only: Filament rendering, Compose/SwiftUI/WinUI/Qt
-chrome, input, audio. This is the same split the family already uses, and it
-is why the guide's Godot/Bevy/PlayCanvas options are **not** adopted: any of
-them would be a second viewer to maintain on every platform, abandoning the
-Filament renderer, materials, sky/water work and accessibility/layout system
-Linkpoint already has. See DECISIONS.md D1.
+`world-host` evolves the existing `MockGrid` test fixture (`core/src/testFixtures/.../mock/MockGrid.kt`, 610 lines — referred to as the `LocalGridServer` pattern in early proposals) into a hardened, production KMP/JVM+Native server speaking the exact SL/OpenSim wire contract already implemented in `linkpoint-base`:
 
-Why Rust rather than putting this in `linkpoint-base` (Kotlin Multiplatform):
-the three load-bearing libraries — **iroh** (QUIC P2P), **loro** (CRDT) and
-iroh's gossip/blobs protocols — are Rust. Iroh 1.x ships official Kotlin and
-Swift bindings, but only for the core endpoint/connection surface; gossip,
-blobs and docs sit outside that stabilized FFI surface. A Kotlin-first design
-would therefore still need a Rust shim for exactly the parts Worlds depends
-on, while reimplementing manifold/CRDT logic in a second language. One Rust
-core with a thin FFI is less total code and one source of truth. D2.
+| Layer | Confirmed Linkpoint Viewer Protocol Surface | `world-host` Responsibility (Planned — Phase 2 / A3) |
+|---|---|---|
+| **HTTP XML-RPC** | `/login` (`login_to_simulator`), `/get_grid_info` | Authenticate local/LAN/remote sessions, return simulator IP/port, `seed_capability`, circuit code, agent/session UUIDs, spawn look-at, and grid metadata. |
+| **HTTP Map Tiles** | `/map/` tiles (`map-1-<x>-<y>-objects.jpg` / PNG) | Serve `map.png` from the `.lpworld` bundle (or generated fallback) for world map and directory previews. |
+| **LLSD Capabilities** | `EventQueueGet`, `ViewerAsset`, `GetTexture`, `GetMesh` / `GetMesh2`, `ObjectMedia`, `ExtEnvironment` | Stream asynchronous server events (`EventQueueGet`); serve UUID-addressed textures, LLMesh, and `GltfMaterial` assets (`ViewerAsset`, `GetTexture`, `GetMesh2`); serve prim media (`ObjectMedia`) and EEP/Windlight presets (`ExtEnvironment`). |
+| **UDP Region & Terrain** | `RegionHandshake`, `RegionHandshakeReply`, `LayerData` | Advertise region size (256×256 m or varregion), water height, 4-layer `TerrainComposition` texture UUIDs, and stream 16×16 DCT-compressed `LayerData` heightmap patches. |
+| **UDP Scene & PBR** | `ObjectUpdate`, `ObjectUpdateCompressed`, `ObjectUpdateCached`, `GenericStreamingMessage` (`0x4175`) | Stream prims, sculpts, LLMesh objects, linksets (`parentId`), `TextureEntry`, `ExtraParams` (including `PARAMS_RENDER_MATERIAL` `0x80`), and per-face `0x4175` `MaterialOverride` updates. |
+| **UDP Avatar & Map** | `AgentUpdate` (movement, physics, sit), `MapBlockRequest` / `MapBlockReply` | Track avatar position/rotation/sit state, defer interest-list culling until the first post-spawn `AgentUpdate` (viewers send an initial `AgentUpdate` with bogus coordinates before spawn `ObjectUpdate`), and reply to map-block queries. |
 
-Physics engines (Jolt/Rapier in the guide) are **deferred**: on an analytic
-manifold, ground collision is a height function, not a rigid-body problem.
-Rapier (Rust, WASM-friendly) is the named candidate if/when dynamic bodies,
-vehicles or stacking arrive; it would live inside `worlds-core`. D3.
+*Wire-evolution rule*: Any protocol extension negotiated between `world-host` and Linkpoint Viewer is explicitly versioned at `/login` / `seed_capability`. Older viewers receive standard SL/OpenSim semantics or a clear refusal — never a silently half-rendered world.
 
-## 2. Worlds are manifolds
+### 2.2 Tier 2 — Direct Scene & Filament Rendering Parity
 
-A world document names a manifold; the viewer and core compute local up,
-gravity and tangent-plane movement from it every tick.
+*Goal*: Enable fast, offline world previews inside the **standalone World Explorer app** and **embedded picker cards** without spinning up a full UDP simulator circuit, while guaranteeing visual fidelity identical to Linkpoint Viewer.
+
+Tier 2 reuses the **confirmed `linkpoint-base` domain models** directly in memory and feeds them into a shared **Filament 1.81.0 `WorldRenderEngine`** contract (`world-render` module):
+
+- **Shared `linkpoint-base` scene & asset models** (confirmed in `linkpoint-base`):
+  - `SceneStore` — authoritative in-memory scene graph container.
+  - `SimObject` — object transforms, linkset hierarchy (`parentId`), `PrimParams`, `SculptInfo`, `TextureEntry`, lights, particles, audio, and PBR overrides.
+  - `GltfMaterial` — glTF 2.0 metallic-roughness PBR material model and `ResolvedPbr` texture/factor bindings.
+  - `LlMesh` — decoded LOD geometry (`high_lod`..`lowest_lod`), face submeshes, and optional skinning weights.
+  - `TerrainDecoder` — heightmap / 16×16 DCT patch decoder and 4-layer splat composition.
+  - `Environment` — Windlight / EEP sky, sun/moon, water, and atmospheric parameters.
+- **Filament 1.81.0 `WorldRenderEngine` contract** (see [VIEWER-COMPATIBILITY.md](VIEWER-COMPATIBILITY.md)):
+  - Identical Z-up right-handed meter coordinate system, reversed-Z depth (`1.0` near, `0.0` far), render-priority shell hierarchy (`0` Sky → `7` God Rays), precompiled `.filamat` materials (`matc 1.81.0`), and custom Z-up atmospheric fog (no Filament Y-up `View.FogOptions`).
+  - `world-format` maps `.lpworld` `WorldScene` + terrain + assets directly into `SceneStore` for Tier 2 preview, and serves the exact same data over SL/OpenSim wire packets in Tier 1 `world-host`.
+
+---
+
+## 3. Module Layout & Linkpoint Ecosystem Fit
+
+Linkpoint Worlds lives in its own repository (`Kaleaon/Linkpoint-worlds`) per the Linkpoint family rule ("each model gets its own repo; viewer shells consume published artifacts, never copy sources").
+
+### 3.1 Proposed Module Layout
+
+```
+Kaleaon/Linkpoint-worlds
+├── world-format/      [KMP — A2 scaffold landed (JVM+KMP layout)]
+│                      Manifest (`world.json`), `.lpworld` zip reader/writer,
+│                      compatibility validator (`WorldValidator` / `ViewerLimits`),
+│                      OpenSim `.oar` importer/exporter with explicit loss reports,
+│                      glTF 2.0 (.glb) → LLMesh + GltfMaterial converter (planned).
+├── world-host/        [KMP / JVM+Native — Planned (Phase 2 / A3)]
+│                      Tier 1 classic world server (evolved from `MockGrid`):
+│                      XML-RPC `/login` & `/get_grid_info`, LLSD capabilities,
+│                      UDP region/terrain/scene/avatar loop, LAN invite-code auth,
+│                      edit persistence back to `.lpworld`.
+├── world-directory/   [KMP — Planned (Phase 2–3 / A4)]
+│                      Unified catalog for local `.lpworld` packages, LAN-hosted
+│                      invite sessions, live SL/OpenSim grid bookmarks, and
+│                      federated directory feeds; manifest signature verification;
+│                      SLURL / deep-link handoff (`secondlife://`, `hop://`, `linkpoint://`).
+├── world-render/      [KMP + Filament 1.81.0 bindings — Planned (Phase 2–3)]
+│                      Tier 2 direct `WorldRenderEngine` adapter binding
+│                      `world-format` + `linkpoint-base` (`SceneStore`, `SimObject`,
+│                      `GltfMaterial`, `LlMesh`, `TerrainDecoder`, `Environment`)
+│                      to precompiled Filament 1.81.0 `.filamat` pipelines for
+│                      standalone and embedded preview.
+├── worlds-core/       [Rust crate + C ABI / JNI / UniFFI — Planned (Track B / B1)]
+│                      Track B manifold math (sphere/ring/flat), deterministic seed
+│                      terrain generation, Loro CRDT schema + admission control,
+│                      iroh QUIC transport (streams, gossip, blobs, tickets),
+│                      48-byte avatar datagram codec and interpolation buffers.
+└── explorer/          [Standalone World Explorer App — Planned (Phase 3 / A4)]
+                       Browse, search, validate, preview (Filament 1.81.0), import
+                       `.oar`/`.glb`, host locally/LAN, and launch into Linkpoint
+                       Viewer; UI built with `Kaleaon/linkpoint-design` Ktheme +
+                       layout packs.
+```
+
+### 3.2 Dependency Flow Alongside `linkpoint-base` and `linkpoint-design`
+
+```
+Kaleaon/linkpoint-base (KMP core)          Kaleaon/linkpoint-design (Ktheme + layout packs)
+  │ SceneStore, SimObject, GltfMaterial,     │ Tokens, Compose/multiplatform themes,
+  │ LlMesh, TerrainDecoder, Environment,     │ adaptive layout packs, accessibility
+  │ LLSD, UDP/Caps codecs, J2K               │
+  ├───────────────────────┬──────────────────┴──────────────────────┐
+  ▼                       ▼                                         ▼
+world-format          world-host / world-directory / world-render   explorer/
+(zero-dep core;       (consume linkpoint-base models & wire codecs) (consumes design
+ optional adapters)                                                  system + world-*)
+  │                       │                                         │
+  └───────────────────────┴──► Consumed by Linkpoint Viewer shells ◄┘
+                               (Android, Linux, macOS, Windows, iOS, Quest)
+```
+
+*Why KMP for `world-format` / `world-host` / `world-directory` / `world-render` and Rust for `worlds-core`?*
+- Modules that share `linkpoint-base` types or embed directly into Kotlin/Compose/JVM/Native viewer shells stay KMP so there is zero serialization friction and one model definition.
+- Track B's three load-bearing networking/CRDT libraries (**iroh** QUIC P2P, **loro** CRDT, and iroh's gossip/blobs protocols) are Rust, and iroh's official Kotlin/Swift bindings cover only the core endpoint surface (gossip/blobs sit outside it). Isolating Track B in `worlds-core` (Rust with thin C ABI + JNI/UniFFI bindings) keeps one source of truth for bit-for-bit peer determinism (see [DECISIONS.md](DECISIONS.md) D2).
+- Godot/Bevy/PlayCanvas are **not** adopted: every Linkpoint shell already ships Filament 1.81.0, materials, sky/water, and `linkpoint-design` accessibility/layout systems (D1).
+
+---
+
+## 4. Sharing & Federation Architecture
+
+Linkpoint Worlds supports both immediate **local/LAN sharing** and **federated internet-hosted directories** under strict security and TPV isolation boundaries.
+
+### 4.1 Local & LAN Invite-Code Mode
+
+- **Loopback (Solo / Local)**: Embedded `world-host` binds `127.0.0.1` on a fixed/configured port. The viewer adds a local destination entry and logs in with a one-time session token.
+- **LAN Invite-Code Sharing**:
+  - Host binds the LAN interface and generates a short-lived **invite code** encoding the host address, port, TLS/session fingerprint, and a scoped join token (displayed as copyable text and QR code).
+  - Optional mDNS/DNS-SD discovery (`_linkpoint-world._tcp`) advertises LAN-hosted worlds inside `world-directory` without requiring manual IP entry.
+  - Unlike the unauthenticated `MockGrid` test fixture, `world-host` in LAN mode **requires** the invite token at `/login`, enforces read-only vs. editor roles per session, and caps concurrent connections and asset upload sizes.
+- **Track B P2P Tickets**: For manifold worlds, sharing uses an iroh `EndpointTicket` + world metadata (name, manifold, world key, optional invite capability) encoded as a copyable string and QR code.
+
+### 4.2 Federated / Internet-Hosted World Directories
+
+- **Directory Catalog Protocol (Planned — Phase 3–4)**:
+  - Any community or individual can host a static or dynamic JSON directory feed (`GET /v1/worlds/index.json` + paginated search/filter endpoints) listing:
+    - Downloadable `.lpworld` bundles (classic or manifold),
+    - Live hosted `world-host` endpoints (classic login URI + grid info),
+    - Live Second Life / OpenSimulator grid directory bookmarks (`remoteGrid` / SLURL),
+    - Track B manifold tickets / community host nodes.
+  - Clients subscribe to one or more directory URLs; curated default directories are opt-in and user-editable, with no central monopoly.
+- **Signed & Verifiable Manifests**:
+  - Every published `.lpworld` manifest (`world.json`) and directory listing entry may carry an **Ed25519 author signature** over the canonical manifest + BLAKE3/SHA-256 package digest.
+  - `world-directory` verifies signatures and package hashes before import or launch, surfacing verification state honestly (`Verified`, `Unsigned`, `Invalid Signature` — never silently trusting tampered bundles).
+  - License and author attribution are displayed before download; validation warnings/errors from `WorldValidator` are shown transparently.
+
+### 4.3 Security, Trust Boundaries & TPV Isolation
+
+- **Second Life TPV Isolation (Hard Constraint)**:
+  - Second Life credentials are transmitted **only** to official Linden Lab endpoints — never to `world-host`, third-party directories, or Track B peers.
+  - Federated/Worlds Ed25519 keys live in a segregated platform keystore vault, completely unlinked from Second Life identity by default (optional, revocable signed claim only if the user explicitly opts in; D6).
+  - Asset caches are strictly partitioned on disk (`cache/sl/` vs. `cache/federated/` vs. `cache/local-worlds/`).
+  - Package exporters, `.oar` tools, and asset watermarkers **never** access Second Life asset handles. Second Life inventory, textures, and meshes stay in Second Life (ToS and creator-rights compliance; D7).
+  - Second Life splash screens and ToS prompts appear **only** on Second Life logins; viewer statistics remain accurate.
+- **Resource & Host Hardening**:
+  - Strict caps enforced on package import, `world-host` asset serving, and CRDT diff admission (entity counts, asset sizes `< 50 MiB`, linkset `< 256` parts, diff byte limits) to prevent memory exhaustion from untrusted worlds or peers.
+  - All external URLs (directory feeds, `remoteGrid`, `ObjectMedia`) are validated against scheme/host allowlists and never execute arbitrary scripts on browse/preview.
+
+---
+
+## 5. Track B — Manifold Worlds Architecture (Non-Euclidean)
+
+Track B extends Linkpoint Worlds beyond flat regions into deterministic, peer-to-peer non-Euclidean worlds (adapted Dec 11, 2026 from Joe's *Federated Non-Euclidean Metaverse: Architecture & MVP Guide*). Both tracks share the `.lpworld` package, `world-directory`, and the viewer's destination picker.
+
+### 5.1 Manifolds & Movement
+
+A manifold world names its geometry in the manifest and CRDT `world` map; `worlds-core` and the viewer compute local up, gravity, and tangent-plane movement every tick:
 
 | Manifold | Up vector | Status |
 |---|---|---|
-| `sphere` | normalize(pos − center) | MVP (M0) |
-| `ring` | inward radial on the ring plane: normalize(−(x, 0, z)) | M4 |
-| `flat` | constant +Y (a familiar starter/home world) | M2, trivial |
-| `torus`, hyperbolic, portal-linked | — | design only |
+| `sphere` | `normalize(pos - center)` | Planned MVP (B0) |
+| `ring` | Inward radial on the ring plane: `normalize(-(x, 0, z))` | Planned (B4) |
+| `flat` | Constant `+Y` (starter/home world) | Planned (B2) |
+| `torus`, hyperbolic, portal-linked | — | Design only |
 
-Movement uses **parallel transport** (guide §4): the character quaternion is
-rotated by the shortest arc from its current up to the new surface normal,
-then yawed around the new up. No gimbal lock, no pole flips. The camera is a
-clamped-pitch orbit boom in the character's transported frame.
+- **Parallel transport**: Character orientation is rotated by the shortest arc from its current up vector to the new surface normal, then yawed around the new up — eliminating gimbal lock and pole flips. The camera is a clamped-pitch orbit boom in the transported frame.
+- **Coordinate boundary**: Manifold core math uses **right-handed Y-up** (`glam`/Filament native) with **`f64` world-space positions** and camera-relative `f32` rendering (preventing `f32` ~1 mm precision loss beyond ~8.4 km from origin). Classic worlds remain **Z-up meters**; conversion happens only at explicit import boundaries (D4).
+- **Default planet**: Radius ~64 m working assumption (~400 m equator walk; parameter per world, not hardcoded; see [DECISIONS.md](DECISIONS.md) Q3).
+- **Deterministic generation**: `world_seed: u64`, `gen_version: u32`, `manifold`, and `radius` live in the CRDT `world` map. Cubesphere subdivision displaced by seeded 3D simplex noise provides both the render mesh and the analytic collision heightfield so rendering and walking never disagree.
+- **Physics**: Deferred in MVP (analytic heightfields first). **Jolt** (double precision + cross-platform determinism) is the leading candidate when dynamic bodies/vehicles arrive (D3, D10).
 
-Coordinate convention: **right-handed, Y-up** inside Worlds (glam/Filament
-native). Second Life is Z-up and region-local; conversion happens only at an
-import boundary if SL-shaped content is ever imported, never inside Worlds
-math. D4.
+### 5.2 Two Data Channels (Persistent CRDT vs. Ephemeral Datagrams)
 
-Default planet: radius ~64 m is the working assumption (a ~400 m walk around
-the equator — big enough to explore, small enough that the whole world is
-one draw and curvature is visible). Joe to confirm; radius is a world
-parameter, not a constant. See DECISIONS.md Q3.
+Persistent world edits and ephemeral avatar motion are never mixed:
 
-### Deterministic generation
+1. **Persistent — Loro CRDT** (reliable QUIC streams):
+   - `world` (map): `seed`, `gen_version`, `manifold`, `radius`, `name`, `owner_key`.
+   - `scene` (tree): placed objects with per-node atomic LWW binary blobs for `pos` (12 B / `f64` 24 B in core), `rot` (16 B), `scale` (12 B), asset hash, owner, permissions.
+   - `terrain` (map): sparse voxel/height deltas keyed by `"cx,cy,cz"`.
+   - `profile` (map): per-identity display name and avatar asset hash (self-writable only).
+   - *Loro practice*: shallow snapshots for compaction/archival, `disableFractionalIndex` where sibling order is unneeded, avoid high-churn ordered lists.
+   - *Admission control (mandatory)*: Every diff is authenticated by iroh endpoint key (or signed in gossip). Only the world owner and explicitly granted editors may mutate `scene`/`terrain`; guests are read-only in MVP. Snapshots/diffs are served only to admitted members, with hard import caps on entity count and diff size (D5).
+2. **Ephemeral — Avatar Datagrams** (unreliable QUIC datagrams, 20–30 Hz):
+   - Packet v1 (48 bytes, little-endian): `pos [f32;3] · rot quat [f32;4] · vel [f32;3] · tick u32 · flags u32` (`grounded | flying | typing | voice-active`).
+   - Velocity supports dead reckoning across curved surfaces. Over gossip, frame origin is bound to the authenticated gossip sender key (mismatches dropped; D5).
+   - Chat uses ephemeral-but-reliable streams rendered in the viewer's existing chat UI; voice reuses WebRTC initially (Media-over-QUIC is a later option).
 
-- `world_seed: u64`, `gen_version: u32`, `manifold`, `radius` live in the
-  CRDT `world` map. `gen_version` is pinned per world so improving the
-  noise later never reshapes somebody's existing home.
-- Sphere terrain: cubesphere subdivision, vertices displaced along radial
-  normals by seeded 3D simplex noise; the *same* height function is the
-  collision surface, so rendering and walking can never disagree.
-- Generation is pure: same seed + version ⇒ identical terrain on every
-  peer, phone or host. Only deltas travel.
+### 5.3 Networking Tiers, Identity & UGC Assets
 
-## 3. Two data channels, never mixed
-
-The guide's core rule is adopted verbatim: **persistent state and ephemeral
-state are different systems.**
-
-### 3.1 Persistent: Loro CRDT
-
-| Root | Type | Contents |
-|---|---|---|
-| `world` | map | seed, gen_version, manifold, radius, name, owner key |
-| `scene` | tree | placed objects; per-node map: asset hash, pos/rot/scale as atomic LWW binary blobs (12/16/12 B), owner, permissions |
-| `terrain` | map | sparse voxel/height deltas, chunk key `"cx,cy,cz"`, 12-bit local index → material+density |
-| `profile` | map | per-identity display name, avatar asset hash (self-writable only) |
-
-Transforms are stored as separate binary blobs per component, never lists,
-so concurrent move/rotate merge cleanly (guide §5).
-
-**Admission control is not optional** — this is the guide's biggest gap. A
-CRDT merges whatever it is given; in the guide's swarm sketch any peer can
-edit or delete the whole world, and a sync request makes any peer broadcast
-the full snapshot to anyone who asks. Worlds rules:
-
-- Every diff is attributable: it arrives over an authenticated iroh
-  connection (or signed, in gossip) from a known endpoint key.
-- The **owner** (world key) and explicitly granted editors may write
-  `scene`/`terrain`. Guests are read-only in the MVP; "place request"
-  proposals are a later, explicit feature.
-- A peer only serves snapshots/diffs to admitted members. Joining requires
-  the ticket (which carries the host key) *and*, for private worlds, owner
-  approval or an invite capability in the ticket.
-- Caps enforced on import: entity count, diff size, asset-hash allowlist
-  shape — a hostile or buggy peer cannot balloon memory with one diff.
-
-### 3.2 Ephemeral: avatar datagrams
-
-Unreliable datagrams, 20–30 Hz, dropped if late, interpolated on receipt.
-Packet v1 (48 bytes, little-endian):
-
-```
-pos [f32;3] · rot quat [f32;4] · vel [f32;3] · tick u32 · flags u32
-flags: grounded | flying | typing | voice-active
-```
-
-Velocity is included (the guide's 32 B packet lacks it) because dead
-reckoning across a curved surface needs it; 48 B is still trivial. Over a
-direct iroh connection the sender is authenticated by the connection itself.
-Over gossip, relayed frames must be **signed or sender-checked**: the
-guide's self-asserted `origin` field lets any peer impersonate any avatar.
-Worlds binds frame origin to the gossip sender key and drops mismatches. D5.
-
-Chat is ephemeral-but-reliable: small messages on a bidirectional stream
-(or gossip topic at swarm tier), rendered in the viewer's existing chat UI.
-Voice reuses the viewer's WebRTC stack at first; Media-over-QUIC is a later
-option, not an MVP dependency.
-
-## 4. Networking tiers
-
-| Tier | Who | Transport | When |
+| Tier | Population | Transport | Status |
 |---|---|---|---|
-| Solo | just you, offline | none; local snapshot file | M0 |
-| Personal | 1–16 invited | direct iroh connections, host = owner's viewer | M1–M2 |
-| Swarm | ~8–32 | iroh-gossip topic for diffs/chat/avatar frames | M3 |
-| Hosted | community world, always-on | `linkpoint-worlds-host` headless node (this repo) | M4 |
-| Mesh | hundreds–thousands | spatial cells + AoI tiers (guide §1.3) | future, design only |
+| **Solo** | 1 (offline) | Local `.lpworld` snapshot file | Planned (B0) |
+| **Personal** | 1–16 invited | Direct iroh QUIC connections, host = owner's viewer | Planned (B1–B2) |
+| **Hybrid / Swarm** | 17–64 | iroh-gossip 1.0 (per-sender trees + authorized topics, slow-peer backpressure) or hosted anchor (`linkpoint-worlds-host`) | Planned (B3–B4) |
+| **Mesh** | 65+ / hundreds–thousands | Spatial cells + AoI tiers (full IK → simplified → impostors) | Design only |
 
-Tickets: an iroh `EndpointTicket` plus world metadata (name, manifold,
-world key, optional invite capability), encoded as a copyable string and a
-QR code. A ticket is how a World appears in the grid picker as a saved
-destination — see VIEWER-INTEGRATION.md.
+- *Gossip cliff mitigation*: Pre-1.0 `iroh-gossip` shares a single PlumTree across publishers, which fractures under concurrent senders. Track B targets per-sender trees + authorized topics (gossip 1.0), slow-peer backpressure, and hosted handoff well before ~64 avatars.
+- *Relays*: Relay endpoints are configurable (never hardcoded); iroh public relays vs. a Linkpoint-operated relay is an open operational decision (Q4).
+- *Identity*: One Ed25519 keypair per user/device (`did:key`-shaped) stored in platform keystore with offline-capable backup/export UX (part of B2).
+- *UGC Assets*: glTF/GLB content-addressed by **BLAKE3**, fetched via `iroh-blobs`, accompanied by a signed provenance manifest (creator key, hash, license terms) and buyer-bound license receipts. Encrypted streaming, geometric watermarking, and split-execution WASM scripting are explicitly later layers.
+- *Portals (later)*: Stencil masking + Lengyel oblique near-plane clipping, recursion cap 2–4 with cubemap fallback, ghost collider on exit side, pre-warmed destination connection on approach.
+- *Tangent-plane gateway (optional, later)*: Protocol gateway projecting a manifold neighborhood onto a flat 256 m chart for unmodified viewers — documented compatibility bridge with known fidelity loss, never the primary manifold path (D8).
 
-Relays: iroh's public relays make NAT traversal work out of the box, but
-they see connection metadata. Running a Linkpoint relay is a Joe decision
-(cost vs. privacy vs. reliability), Q4. The design must keep relay choice a
-configuration, never baked in.
+### 5.4 Platform Considerations
 
-Area-of-interest tiers from the guide (full IK nearby, simplified mid,
-impostors far) are adopted as the *hosted/mesh* design target. Personal
-worlds don't need them; pretending otherwise would bloat the MVP.
+- **Android first**, followed by desktop (Linux, macOS, Windows), iOS, and Quest as each shell adopts `world-format` / `world-host` / `worlds-core`.
+- **Flip-phone / text tier**: Directory entries and chat/presence protocols never require a GPU; worlds that cannot render on constrained devices still list honestly with platform-tier metadata.
+- **XR (Quest)**: Parallel transport plus an optional "comfort horizon" reference for curved manifolds (must be validated on headset before shipping claims).
+- **Performance budget**: Inherits Linkpoint Viewer's sustained frame budget on mid-tier phones; no extra full-screen passes for Worlds features; terrain generation and CRDT import run off the render thread.
 
-## 5. Identity
+---
 
-- One Ed25519 keypair per person (per device, with export/backup), stored
-  in the platform keystore (Android Keystore, etc.). The public key is the
-  iroh endpoint ID, the asset-signing key and the CRDT author identity —
-  `did:key`-shaped, no registry.
-- Display name and avatar choice live in the `profile` map, self-signed.
-- **Not linked to Second Life identity by default.** Optionally, later, a
-  user may publish a signed claim ("this key is Kaleaon Resident") — their
-  choice, revocable, never required. D6.
-- Losing the key loses the worlds it owns; backup/export UX is therefore
-  part of M2, not an afterthought. (The TeleFlip SD-backup lesson applies:
-  restore must not depend on another device being alive.)
+## 6. Phased Implementation Roadmap (Phases 1–4)
 
-## 6. Assets and the UGC economy
+The roadmap below aligns with the detailed acceptance criteria in [MVP-PLAN.md](MVP-PLAN.md) and clearly separates completed work from planned milestones.
 
-- Assets are **glTF/GLB**, content-addressed by BLAKE3, fetched via
-  iroh-blobs on demand, cached locally. A scene node references a hash,
-  never a URL.
-- Every asset carries a signed provenance manifest (creator key, hash,
-  license terms). Worlds/marketplaces reject unsigned or tampered assets.
-- Purchases mint a license receipt signed by the creator and bound to the
-  buyer's key; resale/transfer rules are enforced by marketplaces checking
-  receipts, since (guide §1.4) a rendered mesh can always be ripped — the
-  defense is provenance + watermarking + invalidation, not DRM theater.
-- Encrypted streaming, geometric watermarking and split-execution WASM
-  scripting are **later layers**, in that order of value. MVP ships hash +
-  signature + receipt only, and says so honestly.
-- **No Second Life assets.** SL inventory, textures and meshes stay in SL.
-  Importing them would breach SL ToS and creators' rights and would poison
-  the provenance chain on day one. D7.
+| Phase | Scope | Track Mapping | Status |
+|---|---|---|---|
+| **Phase 1 — Foundational Design & Format Contract** | Author architecture, `.lpworld` specification, Filament 1.81.0 viewer compatibility contract, integration seams, and `world-format` KMP-shaped scaffold (`Manifest`, `WorldValidator`, `LpWorldPackage`, synthetic `.oar` import/export). | Track A: A1 (Design lock), A2 (`world-format` scaffold) | **In progress / A2 scaffold landed** (real OpenSim `.oar` CI fixture & `.glb` transcoder pending) |
+| **Phase 2 — Local Hosting & Tier 1 Viewer Compatibility** | Build `world-host` (evolving `MockGrid` to production XML-RPC, LLSD caps, UDP `RegionHandshake`/`LayerData`/`ObjectUpdate`/`0x4175`/`AgentUpdate`), real `.oar` round-trip in CI, glTF 2.0 `.glb` → `LLMesh` + `GltfMaterial` converter, and embedded localhost launch in Linkpoint Viewer (`Android` first, verified on a second shell). Begin Track B offline planet spike (`B0`). | Track A: A2 remainder + A3 (`world-host`); Track B: B0 | **Planned** |
+| **Phase 3 — Standalone Explorer, LAN Sharing & Tier 2 Preview** | Deliver `world-directory` (local bundles, LAN invite-code sessions, live SL/OpenSim grid bookmarks + SLURL handoff), `world-render` (Tier 2 Filament 1.81.0 preview via `linkpoint-base` models), and standalone `explorer/` app using `Kaleaon/linkpoint-design` Ktheme + layout packs. Build `worlds-core` Rust crate + 2-peer ticket join (`B1`–`B2`). | Track A: A4 (Explorer + LAN); Track B: B1–B2 | **Planned** |
+| **Phase 4 — Federated Directories, Hosted Nodes & Manifold Expansion** | Launch federated internet-hosted world directory protocol with Ed25519 signed manifests, community always-on hosts (`world-host` remote + `linkpoint-worlds-host`), moderation (kick/ban by key, editor grants), swarm sync (`B3`), and ring manifold (`B4`). | Track A: Federated directory; Track B: B3–B4 | **Planned** |
 
-## 7. Persistence
-
-A world on disk is one file: `<name>.lpworld` = CRDT snapshot + asset hash
-manifest (+ optional pinned asset cache). Export/import/share as a file;
-hosting pins it; peers cache what they have seen. Snapshot + seed means a
-world can be re-hosted by anyone the owner trusts — federation in practice,
-not just in the title.
-
-## 8. Platform notes
-
-- **Android first** (Joe's daily viewer), then the mirror carries the seam
-  to Windows/iOS/macOS/Linux/Quest/Oculus as each shell adopts the library.
-- **Flip phone**: a text client later — chat, who's nearby, world list —
-  over the same protocol, no 3D. The protocol must never *require* a GPU.
-- **XR**: up-vector is the comfort problem; parallel transport plus a
-  "comfort horizon" option (artificial level reference) is the design
-  answer, to be validated on a headset before claims are made.
-- Performance budget inherits Linkpoint's: sustained frame budget on a
-  mid phone, no extra full-screen passes for Worlds features, generation
-  and CRDT import off the render thread.
-
-## 9. Blueprint amendments (Dec 11, 2026)
-
-From Joe's *Federated Metaverse & Linkpoint Integration* blueprint (full
-text kept with the source guide). Adopted into this design; its
-"Linkpoint Next = React/Vite + Rust/Tauri" audit describes React-Linkpoint,
-not the current Kotlin/Filament family, and is not followed.
-
-- **TPV isolation is a hard constraint** (TPV Directory application pending):
-  SL credentials go only to Linden Lab; federated keys live in a segregated
-  vault; caches are partitioned (`cache/sl/` vs `cache/federated/`); the
-  watermarker/exporter must never touch SL asset handles; SL splash/ToS
-  appear only on SL logins; viewer statistics stay accurate.
-- **Precision:** world-space positions are f64 in core/session interfaces;
-  rendering is camera-relative f32. f32 loses ~1 mm by ~8.4 km from origin.
-- **Gossip cliff:** pre-1.0 iroh-gossip shares one PlumTree across
-  publishers — concurrent senders fracture it (5 senders ≈ 10% eager reach
-  in iroh's 100-node sim). Design targets per-sender trees + authorized
-  topics (gossip 1.0), slow-peer backpressure, and hosted handoff well
-  before ~64 avatars. Tiers: 1–16 P2P, 17–64 hybrid anchor, 65+ mesh.
-- **Physics candidate revised:** Jolt with double precision +
-  cross-platform determinism is the leading candidate when dynamic bodies
-  arrive (Rapier lacks comparable large-world evidence); still deferred
-  until then — analytic heightfields first (D3).
-- **Loro practice:** shallow snapshots for compaction/archival,
-  `disableFractionalIndex` where sibling order is unneeded, avoid
-  high-churn ordered lists (shard or use maps/tree).
-- **Portals:** stencil masking + Lengyel oblique near-plane clipping,
-  recursion cap 2–4 with cubemap fallback, ghost collider on exit side,
-  pre-warm destination connection on approach.
-- **Tangent-plane gateway (optional, later):** a protocol gateway may
-  project a manifold neighborhood onto a flat 256 m chart so unmodified
-  viewers/Firestorm can visit — a compatibility bridge with known fidelity
-  loss, never the primary manifold path (D8).
+> **Explicitly deferred beyond Phase 4**: Server meshing for thousands of avatars, AoI impostors, portals, hyperbolic worlds, encrypted asset streaming + geometric watermarking, WASM scripting, marketplace payments, and Media-over-QUIC voice.

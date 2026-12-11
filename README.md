@@ -1,87 +1,38 @@
 # Linkpoint-worlds
 
-World explorer, compatible with Linkpoint.
+World explorer and local/federated world host, engineered for rendering and protocol compatibility with **Linkpoint Viewer** (`Kaleaon/linkpoint-base`, `Linkpoint-Android`, desktop, iOS, and Quest shells).
 
-Linkpoint Worlds is the world-explorer sibling of the Linkpoint viewer
-family, in two tracks under one package format and one picker:
+Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format and one destination picker:
 
-- **Classic worlds** — flat, region-shaped worlds (OpenSim `.oar` archives,
-  native `.lpworld` bundles, live grid bookmarks) served by a local/
-  federated host speaking the exact protocol Linkpoint already renders.
-  Any shell loads them with zero new rendering code.
-- **Manifold worlds** — your own small non-Euclidean world: a spherical
-  planetoid you can walk all the way around, later a Halo-style ring or
-  portal-linked spaces, generated deterministically from a seed, edited
-  collaboratively through a CRDT, and shared peer-to-peer by ticket. No
-  account server, no central inventory database: your identity is a
-  keypair you hold.
+- **Classic worlds (Track A)** — flat, region-shaped worlds (`256×256 m` and varregions, Z-up meters) sourced from **OpenSimulator `.oar` archives**, **native `.lpworld` bundles** (glTF 2.0 + heightmap + PBR + EEP/Windlight), and **live Second Life / OpenSimulator grid directory bookmarks**. Served by `world-host` over the exact SL/OpenSim wire contract Linkpoint Viewer already renders (Tier 1), and previewable directly via shared `linkpoint-base` models + **Filament 1.81.0** (Tier 2).
+- **Manifold worlds (Track B)** — peer-to-peer non-Euclidean worlds (spherical planetoids, later rings and portal-linked spaces) generated deterministically from a `u64` seed, edited collaboratively through a Loro CRDT, and shared over iroh QUIC by ticket with Ed25519 keypair identity.
 
-Form factor is **both** a shared library + local host embedded in the
-viewers and a standalone explorer app; sources are **all three**; sharing
-is **both** local/LAN invite codes and federated directories (Joe,
-Dec 11, 2026; refinable).
+## Confirmed Product Decisions
 
-It is designed to load **inside the existing Linkpoint viewer as one more
-destination in the grid picker**, next to Second Life, OSgrid and Kitely —
-same app, same Filament renderer, same chat and movement controls, different
-protocol underneath. See [docs/VIEWER-INTEGRATION.md](docs/VIEWER-INTEGRATION.md)
-for exactly how that seam works and why a World cannot simply pretend to be
-another Linden grid.
+- **Form factor (Both)**: Shared Kotlin Multiplatform (KMP) library + local world host embeddable inside Linkpoint Viewer shells (Android, Linux, macOS, Windows, iOS, Quest) **and** a standalone world explorer app aligned with `Kaleaon/linkpoint-design` (Ktheme + layout packs) and Filament 1.81.0 preview.
+- **Primary world sources for v1 (All three)**: OpenSimulator `.oar` archives, native `.lpworld` bundles, and live Second Life / OpenSimulator grid directory entries (with map tiles and SLURL/deep-link handoff).
+- **Sharing & hosting scope (Both)**: Local + LAN invite-code sharing (evolving the `MockGrid` / `LocalGridServer` pattern) **and** federated / internet-hosted world directories with signed, verifiable manifests.
 
-## Status
+## Current Status
 
-Design phase (Dec 11, 2026). This repo currently holds the design, adapted
-from Joe's *Federated Non-Euclidean Metaverse: Architecture & MVP Guide* to
-the realities of the Linkpoint family (Kotlin core, Filament shells on
-Android/Windows/iOS/macOS/Linux, Quest/Oculus, flip-phone client). No code
-yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.md)).
+- **Phase 1 (Design & Format Contract)**: Foundational architecture, `.lpworld` format specification, Filament 1.81.0 compatibility contract, and viewer integration seams are documented under `docs/`.
+- **A2 `world-format` scaffold**: Pure-Kotlin manifest models (`world.json`, `scene.json`), `.lpworld` zip reader/writer, `WorldValidator` / `ViewerLimits`, and synthetic `.oar` import/export with explicit loss reports are landed in [`world-format/`](world-format/README.md) (verify via `bash world-format/verify.sh`).
+- **Phases 2–4**: `world-host`, real `.oar` CI fixture, `.glb` → `LLMesh`/`GltfMaterial` converter, `world-directory`, `world-render`, standalone `explorer/`, and Track B `worlds-core` are planned (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-phased-implementation-roadmap-phases-14) and [docs/MVP-PLAN.md](docs/MVP-PLAN.md)).
 
-## The short version
+## Design Documentation
 
-- **Worlds are manifolds, not regions.** Sphere first, ring second. Gravity
-  and "up" are computed per-avatar from the surface; the camera is
-  parallel-transported so walking over a pole never flips.
-- **Seed + CRDT deltas.** Terrain is generated from a `u64` seed; everything
-  players change (placed objects, terrain edits) is a Loro CRDT document.
-  World files stay tiny and sync peer-to-peer.
-- **Persistent state ≠ avatar state.** Edits go over reliable streams and
-  merge conflict-free. Movement is ephemeral datagrams at 20–30 Hz and is
-  never written into the CRDT.
-- **Serverless first, dedicated when it grows.** 1–16 friends connect
-  directly over iroh (QUIC, NAT traversal, relay fallback). Larger crowds
-  promote to a community host node; server meshing for thousands is a
-  documented later tier, not an MVP promise.
-- **Identity is a key.** An Ed25519 keypair is your account, your iroh
-  endpoint and your asset-signing identity. It is *not* linked to your
-  Second Life identity by default.
-- **UGC with provenance.** Assets are content-addressed (BLAKE3), signed by
-  their creator, and licensed by verifiable receipt. Second Life inventory
-  does not come with you — that would violate SL's ToS and creators' rights,
-  so Worlds has its own asset economy from day one.
+### Core Phase 1 Specifications
+- [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) — Two-tier Linkpoint Viewer compatibility strategy (Tier 1 protocol-native + Tier 2 direct scene/Filament 1.81.0 parity), KMP + Rust module layout alongside `linkpoint-base` and `linkpoint-design`, local/LAN + federated directory sharing & TPV isolation, Track B manifold architecture, and Phases 1–4 roadmap.
+- [**`docs/WORLD-FORMAT.md`**](docs/WORLD-FORMAT.md) — Concrete `.lpworld` bundle layout, `world.json` / LLSD manifest schema, terrain heightmap + 4-layer `TerrainComposition` (16×16 DCT `LayerData` mapping), Z-up scene graph (`PrimParams`, `SculptInfo`/`LlMesh`, `TextureEntry`, `0x80` PBR & `0x4175` overrides, lights, particles, audio), UUID asset store & `.glb` → `LLMesh` + `GltfMaterial` pipeline, `.oar` import mapping, and live grid directory entry schema.
+- [**`docs/VIEWER-COMPATIBILITY.md`**](docs/VIEWER-COMPATIBILITY.md) — Authoritative Linkpoint Viewer rendering & protocol contract grounded in Filament 1.81.0: Z-up coordinates, reversed-Z depth (`1.0` near, `0.0` far), render-priority shells (`0` Sky → `7` God Rays), `matc 1.81.0` `.filamat` + `GltfMaterial`/`ResolvedPbr` slots, Z-up fog/bloom/god-ray guards, OpenGL ES 3.0/2.0 fallbacks, wire/asset limits (`MAX_TES = 45`, `ViewerLimits`), validator checklist, and shell verification matrix.
 
-## Documents
+### Companion Design Notes
+- [**`docs/VIEWER-INTEGRATION.md`**](docs/VIEWER-INTEGRATION.md) — How classic and manifold worlds appear in Linkpoint Viewer's grid picker, what code is reused, and exact UI/session seams.
+- [**`docs/MVP-PLAN.md`**](docs/MVP-PLAN.md) — Sequenced Track A (`A1`–`A4`) and Track B (`B0`–`B4`) build slices with checkable acceptance criteria.
+- [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D10`), and open questions.
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system design: manifolds,
-  generation, CRDT schema, networking tiers, identity, assets, security
-  fixes relative to the source guide.
-- [docs/VIEWER-COMPATIBILITY.md](docs/VIEWER-COMPATIBILITY.md) — the
-  rendering contract: Track A protocol-native host, Track B native
-  manifold session, module layout.
-- [docs/WORLD-FORMAT.md](docs/WORLD-FORMAT.md) — the `.lpworld` package,
-  manifest, `.oar` import, compatibility validator.
-- [docs/VIEWER-INTEGRATION.md](docs/VIEWER-INTEGRATION.md) — how a World
-  appears in the viewer's grid picker, what code is reused, what is new,
-  and the exact seams in the current Android viewer.
-- [docs/MVP-PLAN.md](docs/MVP-PLAN.md) — build slices M0–M4 with
-  acceptance criteria, in dependency order.
-- [docs/DECISIONS.md](docs/DECISIONS.md) — decisions taken, alternatives
-  rejected, and the open questions that are Joe's to call.
+## Family Rules Followed
 
-## Family rules this design follows
-
-- Each model gets its own repo: this repo owns the Worlds protocol and core;
-  viewer shells consume it as a library, the same way they consume
-  `linkpoint-base`.
-- Open source (MIT, like the rest of Linkpoint).
-- No fake data: unknown values are shown as unknown; nothing here claims a
-  capability exists before it is built and verified.
+- **Single-responsibility repo**: `Linkpoint-worlds` owns the world format, host, directory, preview renderer, and manifold core; viewer shells consume published artifacts rather than copying sources.
+- **TPV isolation & clean provenance**: Second Life credentials and assets stay strictly isolated in Second Life; Worlds uses segregated keys and caches.
+- **Open source & honest status**: MIT licensed; every document clearly distinguishes confirmed Linkpoint Viewer contracts and implemented code from planned phases.
