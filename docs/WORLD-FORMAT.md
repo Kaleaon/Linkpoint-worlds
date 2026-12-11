@@ -1,91 +1,309 @@
-# The `.lpworld` package
+# The `.lpworld` Bundle Format & World Sources Specification
 
-One package format for every kind of world, so the explorer, the viewer and
-the host all speak about the same thing. Joe's calls (Dec 11, 2026): form
-factor **both** (shared library + local host embedded in viewers, and a
-standalone explorer app), sources **all three** (OpenSim `.oar`, native
-`.lpworld`, live SL/OpenSim grid directory), sharing **both** (local/LAN
-invite codes and federated/internet directories), refinable as time goes on.
+> **Status note**: Core manifest models (`world.json`, `scene.json`), zip packaging (`LpWorldPackage`), baseline validation (`WorldValidator` / `ViewerLimits`), and synthetic `.oar` import/export are **implemented** in `world-format/` (A2 scaffold). Extended scene components, binary terrain DCT encoding, glTF 2.0 `.glb` transcoding, and live directory feeds specified below are **target v1 contracts** for Phases 2–3 and are clearly marked where not yet implemented.
 
-## Two world kinds, one manifest
+---
 
-| | Classic world | Manifold world |
+## 1. Unified Package Model
+
+One portable bundle format (`.lpworld`) represents both world tracks so the standalone explorer, Linkpoint Viewer shells, and `world-host` operate on a single container:
+
+| Dimension | Classic World (`kind: "classic"`) | Manifold World (`kind: "manifold"`) |
 |---|---|---|
-| Shape | Flat region(s), 256×256 m or varregion, **Z-up meters** | Sphere / ring / portal-linked, **Y-up** in core math |
-| Contents | Prims, LLMesh, sculpts, PBR materials, terrain heightmap + 4-layer composition, EEP/Windlight, lights, particles, spatial audio | Seed-generated terrain + CRDT scene of glTF props |
-| Served by | `world-host`: SL/OpenSim-compatible login/caps/UDP (evolved from the viewer's `MockGrid`) | `worlds-core`: iroh P2P, CRDT sync, avatar datagrams |
-| Viewer sees | An ordinary grid entry pointing at the host (localhost/LAN/remote) — **zero new rendering code** | A native destination kind with its own session + planet renderer |
-| Sources | `.oar` import, saved regions, hand-built bundles | Created in-viewer from a seed, shared by ticket |
+| **Geometry & Coordinates** | Flat region(s), `256×256 m` or varregion (`N×16 m`), **Z-up right-handed meters** | Sphere / ring / flat manifold, **Y-up** in `worlds-core` math (`f64` world-space) |
+| **Contents** | Prims, `LLMesh`, sculpts, glTF 2.0 PBR (`GltfMaterial`), heightmap + 4-layer `TerrainComposition`, EEP/Windlight, lights, particles, spatial audio | Seed-generated terrain + Loro CRDT scene of glTF props |
+| **Served by** | `world-host` (Tier 1 SL/OpenSim protocol) or `world-render` (Tier 2 Filament preview) | `worlds-core` (iroh QUIC, CRDT sync, avatar datagrams) |
+| **Sources** | OpenSim `.oar` import, native `.lpworld` builds, live SL/OpenSim grid pointer (`remoteGrid`) | Created in-viewer from a `u64` seed, shared by ticket |
 
-The manifest's `kind` field decides which track loads it. Everything else —
-identity, directory listing, map tile, spawn, description, tags, license —
-is shared.
+---
 
-## Package layout
+## 2. Directory & Archive Layout
+
+A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compressed assets like `.j2k`, `.ogg`, `.png`, `.glb`, and `DEFLATED` for JSON/XML/raw heightmaps) or an unpacked directory with the identical layout during authoring:
 
 ```
-<name>.lpworld  (zip)
-├── world.json          manifest (below)
-├── terrain/            classic: heightmap + composition; manifold: deltas only
-├── scene.json          classic: object/linkset graph; manifold: CRDT snapshot
-├── assets/<uuid|hash>  LLMesh / glTF / textures / audio, content-addressed
-└── map.png             map tile for directory + picker
+<world-name>.lpworld  (ZIP archive or directory)
+├── world.json                  # Required: versioned manifest (Section 3)
+├── map.png                     # Recommended: 256×256 (or 512×512) top-down map tile
+├── terrain/
+│   ├── heightmap.r32           # Classic: little-endian IEEE-754 float32 heights (regionX * regionY)
+│   ├── composition.json        # Classic: 4-layer TerrainComposition texture UUIDs & elevation bands
+│   └── deltas.bin              # Manifold: sparse CRDT terrain deltas (optional)
+├── scene.json                  # Classic: Z-up object/linkset graph & parcels (Section 5)
+├── crdt.loro                   # Manifold: Loro CRDT shallow snapshot (optional)
+├── environment/
+│   └── default.llsd            # Optional: EEP/Windlight preset asset (LLSD XML/binary)
+├── assets/
+│   ├── <uuid>                  # Classic: UUID-addressed raw asset payloads (LLMesh, GltfMaterial,
+│   │                           #          J2K/PNG/KTX2 textures, Ogg Vorbis audio)
+│   ├── <uuid>.meta.json        # Optional: asset MIME/type, original format, source provenance
+│   └── <blake3-hex>.glb        # Manifold: BLAKE3 content-addressed glTF/GLB + provenance manifest
+└── signatures/
+    └── manifest.sig.json       # Optional: Ed25519 signature over canonical world.json + digest table
 ```
 
-## Manifest (`world.json`, versioned)
+### Versioning & Forward Compatibility
+- `format` is an integer schema version (currently `1`). It increments **only** on breaking changes.
+- Readers **must ignore unknown JSON fields** (`ignoreUnknownKeys` semantics, already enforced in `world-format/src/commonMain/.../Manifest.kt`).
+- Optional subdirectories (`terrain/`, `environment/`, `assets/`, `signatures/`) may be omitted when empty — for example, a pointer-only live grid bookmark bundle contains only `world.json` and optionally `map.png`.
+
+---
+
+## 3. Manifest Schema (`world.json` & LLSD Equivalence)
+
+### 3.1 JSON Schema (Aligned with `Manifest.kt`)
 
 ```json
 {
   "format": 1,
-  "id": "uuid",
-  "kind": "classic | manifold",
-  "title": "…", "description": "…", "tags": ["…"],
-  "author": { "name": "…", "key": "ed25519:…" },
-  "license": "…",
-  "spawn": { "position": [x, y, z], "lookAt": [x, y, z] },
-  "classic": {
-    "regionSize": [256, 256], "waterHeight": 20.0,
-    "environment": "eep-preset-or-asset-id",
-    "remoteGrid": "optional login URI / SLURL pointer"
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "kind": "classic",
+  "title": "Harbor Sanctuary",
+  "description": "Coastal harbor imported from OpenSim OAR with PBR materials.",
+  "tags": ["coastal", "pbr", "oar-import"],
+  "author": {
+    "name": "Creator Name",
+    "key": "ed25519:base64url-public-key"
   },
-  "manifold": {
-    "shape": "sphere | ring | flat", "seed": 0, "genVersion": 1,
-    "radius": 64.0, "ownerKey": "ed25519:…"
+  "license": "CC-BY-4.0",
+  "spawn": {
+    "position": [128.0, 128.0, 25.0],
+    "lookAt": [129.0, 128.0, 25.0]
+  },
+  "classic": {
+    "regionSize": [256, 256],
+    "waterHeight": 20.0,
+    "environment": "eep:midday-default-or-asset-uuid",
+    "remoteGrid": ""
+  },
+  "manifold": null,
+  "externalAssets": [
+    "89556747-24cb-43ed-920b-47caed15465f"
+  ]
+}
+```
+
+### 3.2 Field Reference
+
+| Field | Required | Status in A2 | Description |
+|---|---|---|---|
+| `format` | Yes | Implemented | Schema version integer (`1`). |
+| `id` | Yes | Implemented | Stable UUIDv4 (or content ID) identifying the world. |
+| `kind` | Yes | Implemented | `"classic"` or `"manifold"`. |
+| `title` | Yes | Implemented | Human-readable world name. |
+| `description` | No | Implemented | Plain-text summary for explorer/directory cards. |
+| `tags` | No | Implemented | Discovery tags (lowercase kebab-case recommended). |
+| `author` | No | Implemented | `{ "name": "...", "key": "ed25519:..." }`. |
+| `license` | Recommended | Implemented | SPDX identifier or license string; blank triggers a validator warning (`license unknown`). |
+| `spawn` | Yes | Implemented | `{ "position": [x, y, z], "lookAt": [x, y, z] }` in world coordinates (Z-up meters for classic; Y-up for manifold). |
+| `classic.regionSize` | Classic | Implemented | `[widthMeters, heightMeters]`: standard `[256, 256]` or varregion multiples of `16 m` (e.g., `[512, 512]`, `[1024, 1024]`). |
+| `classic.waterHeight` | Classic | Implemented | Water plane Z elevation in meters (valid range `[-10.0, 1000.0]`, default `20.0`). |
+| `classic.environment` | Classic | Implemented | EEP/Windlight preset identifier or UUID of an asset in `assets/` / `environment/`. Empty string uses the viewer default. |
+| `classic.remoteGrid` | Classic | Implemented | Optional live SL/OpenSim login URI or SLURL (`secondlife://`, `hop://`, `linkpoint://`). A classic bundle may be pointer-only. |
+| `manifold` | Manifold | Implemented | `{ "shape": "sphere|ring|flat", "seed": "<u64 decimal string>", "genVersion": 1, "radius": 64.0, "ownerKey": "ed25519:..." }`. `seed` is stored as a decimal string so JSON IEEE-754 doubles cannot round 64-bit integers. |
+| `externalAssets` | No | Implemented | List of asset UUIDs/hashes intentionally resolved externally (e.g., default library textures) so `WorldValidator` does not flag them as dangling. |
+
+### 3.3 LLSD Equivalence
+
+When `world-host` exposes world metadata over SL/OpenSim LLSD capabilities (or when `environment/*.llsd` is embedded), `world.json` maps deterministically to an LLSD `map`:
+- JSON strings → LLSD `string` (or `uuid` when matching canonical UUID format for `id` and asset UUID fields).
+- JSON numbers → LLSD `integer` (`format`, `regionSize[]`, `genVersion`) or `real` (`waterHeight`, `radius`, `spawn` vectors).
+- JSON arrays/objects → LLSD `array` / `map`.
+
+---
+
+## 4. Terrain Representation
+
+### 4.1 Classic Terrain (`terrain/heightmap.r32` + `terrain/composition.json`)
+
+- **Heightmap**: Packed little-endian 32-bit IEEE-754 floats (`Float32`) in row-major order (`y` from `0` to `regionY - 1`, `x` from `0` to `regionX - 1`), at **1 sample per meter** (`256 × 256 = 65,536` samples = 256 KiB for a standard region; `W × H` samples for a varregion).
+- **4-Layer `TerrainComposition`** (`terrain/composition.json`, planned for Phase 2):
+
+```json
+{
+  "detailTextures": [
+    "b8d3965a-ad78-bf43-699b-bff8eca6c975",
+    "abb783e6-3e93-26c0-248a-247666855da3",
+    "179cdbda-3f6e-5d47-5e1e-9d16e54b58f2",
+    "beb169c7-11ea-fff2-efe5-0f24dc881df2"
+  ],
+  "startHeights": [10.0, 10.0, 10.0, 10.0],
+  "heightRanges": [60.0, 60.0, 60.0, 60.0]
+}
+```
+
+- **Mapping to Wire `LayerData` Patches (Tier 1 `world-host`)**:
+  - `world-host` slices the heightmap into **16×16-meter patches** (`16 × 16 = 256` patches for a `256×256 m` region; `(regionX/16) × (regionY/16)` for varregions).
+  - Each 16×16 patch is quantized and 2D-DCT encoded into SL/OpenSim `LayerData` (`LayerType = Land` / `0x4C` for 256×256 m, `LandExtended` / `0x4D` for varregions) and streamed over UDP after `RegionHandshake`.
+  - `detailTextures[0..3]`, `startHeights[0..3]`, and `heightRanges[0..3]` populate the `RegionHandshake` packet verbatim so `linkpoint-base`'s `TerrainDecoder` renders identical 4-layer splat blending.
+- **Tier 2 Preview**: `world-render` loads `heightmap.r32` and `composition.json` directly into `TerrainDecoder` without DCT encode/decode overhead.
+
+### 4.2 Manifold Terrain
+
+- Base terrain is regenerated deterministically from `manifold.seed`, `manifold.genVersion`, `manifold.shape`, and `manifold.radius`.
+- Only sparse player edits are persisted in `crdt.loro` / `terrain/deltas.bin`.
+
+---
+
+## 5. Scene Graph Representation (`scene.json`)
+
+Classic scenes use **Z-up right-handed meters** matching Linkpoint Viewer and OpenSim.
+
+### 5.1 Implemented A2 Core Object Schema (`WorldObject` in `Manifest.kt`)
+
+```json
+{
+  "objects": [
+    {
+      "id": "11111111-2222-3333-4444-555555555555",
+      "name": "Dock Pillar",
+      "position": [128.0, 132.5, 21.2],
+      "rotation": [0.0, 0.0, 0.0, 1.0],
+      "scale": [0.5, 0.5, 4.0],
+      "linkNum": 1,
+      "parentId": "",
+      "profileCurve": 1,
+      "pathCurve": 16,
+      "faces": 6,
+      "materials": 1,
+      "maxVerticesPerFace": 24,
+      "sculptTexture": "",
+      "sculptType": 0,
+      "textureEntry": "<base64-sl-texture-entry>",
+      "extraParams": "<base64-sl-extra-params>",
+      "particleSystem": "<base64-sl-particle-block>",
+      "text": "",
+      "soundId": "",
+      "assetRefs": [
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+      ]
+    }
+  ],
+  "parcels": [
+    {
+      "id": "99999999-8888-7777-6666-555555555555",
+      "name": "Harbor Plaza",
+      "description": "Public landing area"
+    }
+  ]
+}
+```
+
+### 5.2 Complete Classic Scene Component Mapping (A2 + Planned Phase 2 Typed Extensions)
+
+| Concept | Representation in `.lpworld` | Wire / `linkpoint-base` Target |
+|---|---|---|
+| **Linksets** | Root prim has `parentId: ""` (`linkNum: 1` or `0`) and region-space `position`/`rotation`; child prims reference root via `parentId` with parent-relative `position`/`rotation`. Max `< 256` parts per linkset (`ViewerLimits.MAX_LINKED_PARTS = 255`). | `SimObject.parentId` / `ObjectUpdate` `ParentID` |
+| **`PrimParams`** | `profileCurve`, `pathCurve` (implemented in A2) + optional typed `primParams` object (planned: `pathBegin/End`, `pathScaleX/Y`, `pathShearX/Y`, `pathTwist/Begin`, `pathTaperX/Y`, `pathRevolutions`, `pathSkew`, `profileBegin/End`, `profileHollow`). | `SimObject` parametric prim generator |
+| **`SculptInfo` / `LlMesh`** | `sculptTexture` (UUID of sculpt map or `LLMesh` asset) + `sculptType` (bits `0..2`: `1` sphere, `2` torus, `3` plane, `4` cylinder, `5` **mesh**; flags `0x40` invert, `0x80` mirror). | `SculptInfo` / `LlMesh` (`ExtraParams` `0x30` Sculpt / `0x60` Mesh) |
+| **`TextureEntry`** | Base64-encoded SL binary `TextureEntry` (`textureEntry`, preserved verbatim in A2) + optional structured per-face JSON overrides (planned: texture UUID, RGBA color, repeats U/V, offsets U/V, rotation, fullbright, glow, bump/shiny, `mediaFlags`). | `ObjectUpdate.TextureEntry` / `SimObject.textureEntry` |
+| **`PARAMS_RENDER_MATERIAL` (`0x80`)** | Carried inside `extraParams` (`0x80` block) and optionally mirrored in typed `renderMaterials: [{ "face": 0, "materialId": "<uuid>" }]` (planned) pointing to `GltfMaterial` assets in `assets/<uuid>`. | `ExtraParams` type `0x80` base PBR material UUID per face |
+| **`0x4175` Per-Face `MaterialOverride`** | Optional `materialOverrides: [{ "face": 0, "gltfOverride": { ... } }]` (planned) capturing runtime per-face `KHR_texture_transform`, factor, or texture overrides. | UDP `GenericStreamingMessage` (`0x4175`) → `SimObject` `ResolvedPbr` |
+| **`LightParams` / `LightImageParams`** | Carried inside `extraParams` (`0x20` Light / `0x40` LightImage) and optionally mirrored in typed `light` (`color`, `intensity`, `radius`, `falloff`, `projectorTexture`, `fov`, `focus`, `ambiance`). | Filament punctual/spot light + projector map |
+| **`ParticleParams`** | Base64-encoded SL `ParticleSystem` block (`particleSystem`, preserved in A2) + optional typed JSON mirror (planned). | `SimObject.particleSystem` |
+| **`ObjectSound`** | `soundId` (UUID of `.ogg` Vorbis asset in `assets/`) + optional `soundGain`, `soundFlags` (looping/spatial). | `ObjectUpdate.Sound` / spatial audio engine |
+
+---
+
+## 6. UUID-Addressed Asset Store & glTF 2.0 Conversion Pipeline
+
+### 6.1 Classic Asset Types (`assets/<uuid>`)
+
+Every classic asset referenced by `scene.json`, `terrain/composition.json`, or `world.json` is stored under `assets/<uuid>` (lowercase canonical UUID) unless declared in `externalAssets`:
+
+| Asset Type | Format inside `.lpworld` | Wire Delivery (`world-host`) | Viewer Contract |
+|---|---|---|---|
+| **Mesh (`LLMesh`)** | Standard SL `LLMesh` binary: LLSD header (map of `high_lod`, `medium_lod`, `low_lod`, `lowest_lod`, `physics_shape`, `skin` byte offsets/sizes) followed by zlib-compressed LLSD blocks. | `GetMesh2` / `ViewerAsset` | Max `45` faces (`MAX_TES`), `65,534` verts/face, `4` joint weights/vertex, `< 50 MiB`. |
+| **PBR Material (`GltfMaterial`)** | LLSD envelope matching SL/Linkpoint PBR material asset format: `{ "version": "1.1", "type": "GLTF 2.0", "data": "<glTF 2.0 JSON string>" }` referencing texture UUIDs in `images[].uri`. | `ViewerAsset` (`type=material`) | Mapped to Filament 1.81.0 `ResolvedPbr` (`BASE_COLOR`, `NORMAL`, `METALLIC_ROUGHNESS`, `EMISSIVE`, `KHR_texture_transform`, `OPAQUE`/`BLEND`/`MASK`, `doubleSided`). |
+| **Textures** | `.j2k` (JPEG2000 codestream, native SL parity) **or** lossless PNG / KTX2 source (transcoded to `.j2k` on demand by `world-host` for Tier 1, or uploaded directly to GPU in Tier 2). | `GetTexture` / `ViewerAsset` (HTTP Range progressive J2K) | Max `2048×2048` px (`ViewerLimits.MAX_TEXTURE_DIMENSION`), power-of-two recommended; sRGB for baseColor/emissive, linear for normal/metallicRoughness/alpha. |
+| **Audio** | `.ogg` (Ogg Vorbis, mono for 3D spatialization, 44.1 kHz recommended). | `ViewerAsset` (`type=sound`) | Decoded by Linkpoint Viewer audio pipeline (`ObjectSound`). |
+| **Environment** | LLSD EEP/Windlight preset (`sky`, `water`, `daycycle`). | `ExtEnvironment` capability | Consumed by `linkpoint-base` `Environment`. |
+
+### 6.2 glTF 2.0 (`.glb`) → `LLMesh` + `GltfMaterial` Conversion Pipeline (Planned — Phase 2)
+
+To let creators author modern PBR assets in Blender/glTF tools and import them into classic `.lpworld` bundles:
+
+1. **Coordinate & Transform Normalization**:
+   - Convert glTF right-handed **Y-up** geometry to classic **Z-up** right-handed meters (`(x, y, z) -> (x, -z, y)`).
+   - Validate bounding-box scale against `ViewerLimits` (`0.01 m` min, `64 m` SL / `256 m` OpenSim max).
+2. **Material Splitting & Caps**:
+   - Split meshes exceeding `8` materials per part (`ViewerLimits.MAX_MATERIALS_PER_PART`) or `65,534` vertices per face (`ViewerLimits.MAX_VERTICES_PER_FACE`) into linked child parts (`parentId` pointing to root, `< 256` total parts).
+3. **UV, Normal & Alpha Parity**:
+   - Handle glTF V-axis UV convention vs. legacy Blinn-Phong (`TextureEntry`) UV orientation.
+   - Preserve OpenGL **Y+ normal maps** (matching Filament and SL glTF PBR).
+   - Keep alpha and metallic-roughness channels in **linear** space; base color and emissive in **sRGB**.
+4. **LOD & Skinning Generation**:
+   - Emit `high_lod` from source geometry and auto-decimate `medium_lod`, `low_lod`, and `lowest_lod` blocks (plus simplified `physics_shape`) when not explicitly supplied.
+   - Clamp/renormalize skeletal skinning to **4 joint influences per vertex** (`ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX = 4`).
+5. **Asset Emission**:
+   - Assign deterministic UUIDv5 (or fresh UUIDv4) to each emitted texture, `GltfMaterial` LLSD envelope (`{version: "1.1", type: "GLTF 2.0", data: ...}`), and `LLMesh` binary.
+   - Bind `GltfMaterial` UUIDs onto the object's `ExtraParams` (`PARAMS_RENDER_MATERIAL` `0x80`) and register all emitted UUIDs in `assetRefs`.
+
+### 6.3 Manifold Assets (Track B)
+
+Manifold worlds store glTF/GLB assets content-addressed by **BLAKE3** hash (`assets/<blake3-hex>.glb`) accompanied by a signed Ed25519 provenance manifest (`creatorKey`, `hash`, `license`). No Second Life assets are ever imported into either track ([ARCHITECTURE.md](ARCHITECTURE.md) §4.3, §5.3).
+
+---
+
+## 7. OpenSim `.oar` Import & Export Mapping
+
+OpenSimulator `.oar` files (`.tar.gz` archives) are a first-class v1 world source:
+
+| OpenSim `.oar` Entry | `.lpworld` Target | A2 Implementation Status |
+|---|---|---|
+| `archive.xml` | `world.json` (`format`, `title`, `classic.regionSize`) | Implemented (`Oar.kt`) |
+| `terrains/*.r32` / `*.raw` | `terrain/heightmap.r32` | Implemented (`Oar.kt` reads sample count & bytes) |
+| `objects/*.xml` (`SceneObjectGroup` / `SceneObjectPart`) | `scene.json` `objects[]` (root + children via `parentId`, `position`, `rotation`, `scale`, `profileCurve`, `pathCurve`, `sculptTexture`, `sculptType`, `textureEntry`, `extraParams`, `particleSystem`, `text`, `soundId`) | Implemented (`Oar.kt` XML parser/writer) |
+| `assets/<uuid>_<type>.<ext>` | `assets/<uuid>` (normalized UUID key) | Implemented (`Oar.kt`; type suffix normalization noted in loss report) |
+| `landdata/*.xml` | `scene.json` `parcels[]` (`id`, `name`, `description`) | Implemented (`Oar.kt`; parcel media/music/bitmap noted in loss report) |
+| `settings/*.xml` | `world.json` `classic.waterHeight`, `terrain/composition.json`, `environment/` | Planned (Phase 2; currently reported as dropped in A2 loss report) |
+| Task inventory / LSL scripts | Not executed in `.lpworld` v1 | Explicitly named in loss report (never silently dropped) |
+
+**Lossless-or-Explicit Export Rule**: Exporting a classic `.lpworld` back to `.oar` preserves all representable terrain, objects, parcels, and assets. Anything that cannot be round-tripped losslessly (e.g., normalized asset suffixes, unmapped settings, parcel media, scripts, or manifold worlds) is recorded in a structured **loss report** returned to the caller — never silently discarded.
+
+---
+
+## 8. Live Grid Directory Entry Schema
+
+Live Second Life and OpenSimulator grids are represented in `world-directory` using the same catalog model as local `.lpworld` bundles (and may also be saved as pointer-only `.lpworld` files via `classic.remoteGrid`):
+
+```json
+{
+  "schemaVersion": 1,
+  "entryId": "grid:osgrid:wright-plaza",
+  "entryKind": "live_grid | lpworld_package | lan_invite | manifold_ticket",
+  "title": "Wright Plaza (OSgrid)",
+  "description": "Public welcome hub on OSgrid.",
+  "tags": ["opensim", "hub", "public"],
+  "mapTileUrl": "https://map.osgrid.org/map-1-10000-10000-objects.jpg",
+  "grid": {
+    "gridKey": "osgrid",
+    "gridName": "OSgrid",
+    "loginUri": "http://login.osgrid.org/",
+    "gridInfoUri": "http://login.osgrid.org/get_grid_info",
+    "regionName": "Wright Plaza",
+    "spawn": [128, 128, 25],
+    "slurl": "hop://login.osgrid.org:80/Wright%20Plaza/128/128/25"
+  },
+  "package": null,
+  "verification": {
+    "signed": false,
+    "authorKey": "",
+    "validationStatus": "not_applicable"
+  },
+  "platformSupport": {
+    "classicViewer": true,
+    "manifoldViewer": false,
+    "textClient": true
   }
 }
 ```
 
-Unknown fields are ignored by older readers; `format` bumps only on breaking
-change. A classic world may be *only* a pointer (`remoteGrid`) — that is how
-live SL/OpenSim destinations appear in the same directory as local packages.
+- **Deep-Link / SLURL Handoff**: Selecting a live grid entry in the standalone explorer or directory invokes the platform URI handler (`secondlife://`, `hop://`, or `linkpoint://open?uri=...`) to launch Linkpoint Viewer directly to the grid and region without storing or proxying user credentials.
+- **Listing Honesty**: Every directory entry carries `verification` and `platformSupport` metadata. Worlds that fail `WorldValidator` or exceed a device tier's capabilities can still be *listed* with their issues shown, never silently stripped or misrepresented.
 
-## Assets
+---
 
-- **Classic:** UUID-addressed LLMesh (LODs, optional skin), JPEG2000
-  textures (PNG/KTX2 transcoded on demand), Ogg Vorbis audio, glTF 2.0 PBR
-  via `GltfMaterial` (per-face `0x80` materials, `0x4175` overrides).
-  A `.glb` → LLMesh + `GltfMaterial` import pipeline lets creators bring
-  modern assets into classic worlds.
-- **Manifold:** BLAKE3-addressed glTF/GLB with signed provenance manifests
-  (ARCHITECTURE §6).
-- **`.oar` import** is first-class: an OpenSim archive becomes a classic
-  `.lpworld` with terrain, objects and assets mapped into the layout above.
-  Export back to `.oar` where the mapping is lossless; where it is not, the
-  exporter says what it dropped — never silently.
+## 9. Compatibility Validator Summary
 
-## Compatibility validator
-
-`world-format` ships a validator run on import, on save and in CI for
-curated worlds. It enforces the viewer's real limits, e.g.:
-
-- max faces per object, valid LOD chain, Z-up orientation (classic),
-- Filament material compatibility for the shells' pinned Filament version,
-- asset reference integrity (every UUID/hash resolves inside the package
-  or is declared external),
-- manifest completeness (spawn inside the world, water height sane,
-  environment preset exists),
-- size budgets per platform tier (flip-phone directory entry must stay
-  text-sized; a world that cannot load on a phone still lists honestly).
-
-A world that fails validation can still be *listed* with its failures shown;
-it cannot be silently "fixed" by dropping content.
+`world-format` ships `WorldValidator` (run on import, on save, and in CI). It enforces the authoritative Linkpoint Viewer limits detailed in [VIEWER-COMPATIBILITY.md](VIEWER-COMPATIBILITY.md) (manifest completeness, spawn bounds, region size & heightmap sample count, `MAX_FACES_PER_OBJECT = 45`, `ViewerLimits` scale/vertex/material/linkset/asset-size caps, normalized quaternions, parent integrity, and asset reference integrity). See [VIEWER-COMPATIBILITY.md §6](VIEWER-COMPATIBILITY.md#6-automated-compatibility-validator-checklist) for the full enforced-vs-planned checklist.
