@@ -29,37 +29,30 @@ and the viewer's destination picker.
         (personal worlds)   (community/dedicated node, later tier)
 ```
 
-**`worlds-core` is a Rust crate in this repo**, exposed to shells through a
-thin C ABI (Windows/macOS/Linux/Quest/Oculus, mirroring how `linkpoint-base`
-ships a native library with a C ABI) and JNI/UniFFI bindings for Android/iOS.
+**`linkpoint-core` is the shared Rust crate in this repo** (`crates/linkpoint-core`),
+connected to **Godot 4** via **GDExtension** (`crates/linkpoint-gdext`) for desktop,
+Android, and XR builds, and exported to Kotlin via **UniFFI** (`crates/linkpoint-uniffi`)
+so [Linkpoint-Android](https://github.com/Kaleaon/Linkpoint-Android) reuses the exact
+same identity, deep-link ticket, CRDT, and packet logic. See
+[ADR-0001](adr/ADR-0001-shared-rust-core-godot4-jolt.md) and
+[LINKPOINT-COMPATIBILITY-CONTRACT.md](LINKPOINT-COMPATIBILITY-CONTRACT.md).
 It owns everything that must agree bit-for-bit between peers:
 
-- manifold definitions and gravity/up-vector math,
+- manifold definitions and `glam` parallel-transport gravity/up-vector math,
 - deterministic terrain generation from seed,
-- the Loro CRDT schema and diff admission rules,
-- iroh endpoint, gossip, blobs, ticket encode/decode,
-- avatar packet codec and interpolation buffers.
+- the `loro` CRDT schema (`LoroDoc`) and diff admission rules,
+- `iroh` endpoint, `EndpointTicket` deep-link encode/decode, and P2P sync,
+- versioned `Linkpoint-Android` compatibility schemas (`schema_version: 1`),
+- 32-byte ephemeral `AvatarPacket` codec and tick filtering.
 
-Shells own presentation only: Filament rendering, Compose/SwiftUI/WinUI/Qt
-chrome, input, audio. This is the same split the family already uses, and it
-is why the guide's Godot/Bevy/PlayCanvas options are **not** adopted: any of
-them would be a second viewer to maintain on every platform, abandoning the
-Filament renderer, materials, sky/water work and accessibility/layout system
-Linkpoint already has. See DECISIONS.md D1.
-
-Why Rust rather than putting this in `linkpoint-base` (Kotlin Multiplatform):
-the three load-bearing libraries — **iroh** (QUIC P2P), **loro** (CRDT) and
-iroh's gossip/blobs protocols — are Rust. Iroh 1.x ships official Kotlin and
-Swift bindings, but only for the core endpoint/connection surface; gossip,
-blobs and docs sit outside that stabilized FFI surface. A Kotlin-first design
-would therefore still need a Rust shim for exactly the parts Worlds depends
-on, while reimplementing manifold/CRDT logic in a second language. One Rust
-core with a thin FFI is less total code and one source of truth. D2.
-
-Physics engines (Jolt/Rapier in the guide) are **deferred**: on an analytic
-manifold, ground collision is a height function, not a rigid-body problem.
-Rapier (Rust, WASM-friendly) is the named candidate if/when dynamic bodies,
-vehicles or stacking arrive; it would live inside `worlds-core`. D3.
+**3D Engine & Physics (locked in ADR-0001):**
+- **Godot 4** (MIT) is the selected 3D engine for native desktop (Linux/Windows/macOS),
+  Android, and XR clients, communicating with `linkpoint-core` over GDExtension.
+  Unselected engine candidates (Bevy, PlayCanvas) are removed; browser-first WebGPU
+  deployment via PlayCanvas is out of scope for the initial native MVP.
+- **Jolt Physics** (C++, MIT) with double-precision support is the selected Godot 4
+  physics backend for planetary and ring-world manifolds (Rapier removed). Global
+  gravity is zeroed so `linkpoint-core` drives per-body tangent-space gravity.
 
 ## 2. Worlds are manifolds
 
@@ -218,18 +211,28 @@ hosting pins it; peers cache what they have seen. Snapshot + seed means a
 world can be re-hosted by anyone the owner trusts — federation in practice,
 not just in the title.
 
-## 8. Platform notes
+## 8. Platform controls, touch input & Android performance budgets
 
-- **Android first** (Joe's daily viewer), then the mirror carries the seam
-  to Windows/iOS/macOS/Linux/Quest/Oculus as each shell adopts the library.
+- **Android touch & mobile camera controls** (`Linkpoint-Android` & Godot 4 Android):
+  - Left-thumb floating virtual thumbstick (deadzone `0.12`, outer sprint ring at `0.85`)
+    with dedicated Jump and Fly buttons on the lower-right.
+  - Right-half single-finger drag orbits the parallel-transport camera (pitch clamped
+    `[-80°, +80°]`); two-finger pinch adjusts boom distance (`2.0 m–12.0 m`); double-tap
+    recenters behind the avatar.
+  - Tap-to-select + surface-normal-aligned transform gizmo ring for collaborative editing.
+- **Desktop controls** (Linux, Windows, macOS): `WASD`/arrows for tangent-plane movement,
+  `Space` jump, `F` fly, right-mouse drag / pointer-lock orbit look, scroll wheel boom zoom.
+- **XR controls** (OpenXR / Quest): left-stick tangent locomotion or manifold teleport arc,
+  head-tracked 6DoF with right-stick snap-turn (`30°`) and optional comfort horizon lock.
+- **Android performance budgets** (mid-range ARM64 target, Godot Mobile renderer + ETC2/ASTC):
+  - Frame time `<= 16.6 ms` (60 FPS target, 30 FPS thermal fallback), with CRDT import,
+    `iroh` I/O, and terrain meshing off the render thread.
+  - Draw calls `<= 120` per frame; visible scene `<= 250k` triangles; avatar LOD0
+    `<= 20k` triangles (automatic `capsule_fallback` above budget).
+  - Memory `<= 512 MB` total RSS (`<= 180 MB` GPU textures); cellular avatar datagrams
+    capped at 20 Hz (`640 B/s` per remote avatar at 32 B/packet).
 - **Flip phone**: a text client later — chat, who's nearby, world list —
   over the same protocol, no 3D. The protocol must never *require* a GPU.
-- **XR**: up-vector is the comfort problem; parallel transport plus a
-  "comfort horizon" option (artificial level reference) is the design
-  answer, to be validated on a headset before claims are made.
-- Performance budget inherits Linkpoint's: sustained frame budget on a
-  mid phone, no extra full-screen passes for Worlds features, generation
-  and CRDT import off the render thread.
 
 ## 9. Blueprint amendments (Dec 11, 2026)
 

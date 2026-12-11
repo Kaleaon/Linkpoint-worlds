@@ -1,0 +1,26 @@
+[package]
+name = "linkpoint-uniffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "UniFFI Kotlin bindings for linkpoint-core so Linkpoint-Android reuses exact identity, ticket, CRDT, and packet logic."
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+glam.workspace = true
+linkpoint-core.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uniffi.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "linkpoint-gdext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Godot 4 GDExtension bindings for linkpoint-core (desktop, Android, and XR with Jolt Physics)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Double-precision Godot 4 + Jolt builds require generating bindings against a double-precision Godot binary (`api-custom`).
+double-precision = ["godot/double-precision", "godot/api-custom"]
+
+[dependencies]
+glam.workspace = true
+godot.workspace = true
+linkpoint-core.workspace = true
