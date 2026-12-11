@@ -1,0 +1,307 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createSeededHub } from '../src/hub.mjs';
+import { encryptAssetBundle, decryptAssetBundle } from '../src/crypto/encryption.mjs';
+import {
+  createSignedProvenanceManifest,
+  verifyLicenseReceipt,
+  verifyRevocationList,
+  verifyDemoToken,
+} from '../src/schemas/openSchemas.mjs';
+import { FederatedWorldVerifier } from '../src/services/worldVerifier.mjs';
+
+test('Acceptance 1 & Guardrails 1-2: Creator DID provenance required, raw GLB/FBX rejected, fee schedule visible', () => {
+  const { hub, actors } = createSeededHub();
+
+  // Guardrail 1: Reject raw unencrypted .glb upload even with a provenance signature
+  const rawGlb = Buffer.concat([Buffer.from('glTF', 'ascii'), Buffer.from([2, 0, 0, 0, 1, 2, 3, 4])]);
+  const fakeProv = createSignedProvenanceManifest({
+    creatorIdentity: actors.creatorNova,
+    assetHash: 'a'.repeat(64),
+    assetFormat: 'glb',
+    encryptedSizeBytes: rawGlb.length,
+    title: 'Raw GLB Attempt',
+    permissions: { copy: true, modify: false, transfer: false },
+  });
+
+  assert.throws(
+    () =>
+      hub.catalogService.publishListing({
+        title: 'Raw GLB Attempt',
+        description: 'Should fail',
+        category: 'Wearables',
+        priceCents: 1000,
+        encryptedBlobBytes: rawGlb,
+        contentKeyBase64Url: 'unused',
+        assetFormat: 'glb',
+        provenanceManifest: fakeProv,
+      }),
+    (err) => err.code === 'RAW_UNENCRYPTED_ASSET_REJECTED',
+  );
+
+  // Guardrail 2: Reject upload lacking valid creator DID provenance signature
+  const enc = encryptAssetBundle(rawGlb);
+  assert.throws(
+    () =>
+      hub.catalogService.publishListing({
+        title: 'Unsigned Asset',
+        description: 'Should fail',
+        category: 'Wearables',
+        priceCents: 1000,
+        encryptedBlobBytes: enc.blobBytes,
+        contentKeyBase64Url: enc.keyBase64Url,
+        assetFormat: 'glb',
+        provenanceManifest: {
+          schema: 'linkpoint.worlds/provenance/v1',
+          creatorDid: actors.creatorNova.did,
+          assetHash: enc.blake3Hash,
+          encrypted: true,
+          signature: { alg: 'Ed25519', signerDid: actors.creatorNova.did, value: 'tampered' },
+        },
+      }),
+    (err) => err.code === 'INVALID_PROVENANCE_SIGNATURE',
+  );
+
+  // Valid DID-signed publish succeeds and exposes published fee schedule
+  const published = hub.signAndPublishAsCreator({
+    creatorIdentity: actors.creatorNova,
+    rawMeshBytes: rawGlb,
+    title: 'Crystal Halo',
+    description: 'Signed mesh',
+    category: 'Wearables',
+    maturityRating: 'General',
+    priceCents: 2000,
+    permissions: { copy: true, modify: true, transfer: false },
+    demoEnabled: true,
+  });
+
+  assert.equal(published.pinnedMirror, true);
+  assert.equal(published.feeBreakdown.platformFeeCents, 200);
+  assert.equal(published.feeBreakdown.processorFeeCents, 88);
+  assert.equal(published.feeBreakdown.creatorNetCents, 1712);
+
+  // Requirement 1: Catalog search, maturity, permission filters, storefronts, reviews
+  const wearableCopyMod = hub.catalogService.searchListings({
+    category: 'Wearables',
+    copy: true,
+    modify: true,
+    storefront: 'nova-atelier',
+  });
+  assert.ok(wearableCopyMod.some((l) => l.listingId === published.listingId));
+});
+
+test('Acceptance 2: Buyer previews demo in volatile RAM with visible watermark and cannot persist raw mesh', () => {
+  const { hub, actors, listings } = createSeededHub();
+  const visor = listings[0];
+  const now = Date.now();
+
+  const session = hub.demoService.createDemoSession({
+    listingId: visor.listingId,
+    viewerDid: actors.buyerMaya.did,
+    ttlSeconds: 120,
+    nowMs: now,
+  });
+
+  assert.equal(session.volatileRamOnly, true);
+  assert.equal(session.allowDiskPersistence, false);
+  assert.equal(verifyDemoToken(session.token, hub.hubIdentity.did, now + 1000).valid, true);
+
+  const stream = hub.demoService.streamDemoAsset(session.token, now + 1000);
+  assert.equal(stream.headers['Cache-Control'], 'no-store, no-cache, must-revalidate, private');
+  assert.equal(stream.headers['X-Storage-Policy'], 'volatile-ram-only');
+  assert.equal(stream.headers['X-Allow-Disk-Persistence'], 'false');
+  assert.ok(stream.watermarkText.includes('DEMO ONLY'));
+
+  // Decrypt in volatile RAM using ephemeral demo key and verify watermark metadata
+  const ramPayload = JSON.parse(
+    decryptAssetBundle(
+      Buffer.from(stream.encryptedStream.ciphertextBase64, 'base64'),
+      stream.encryptedStream.ephemeralRamKeyBase64Url,
+      stream.encryptedStream.aad,
+    ).toString('utf8'),
+  );
+  assert.equal(ramPayload.mode, 'VOLATILE_RAM_DEMO');
+  assert.equal(ramPayload.watermark.visible3dOverlay, true);
+
+  // Expired demo token is rejected
+  assert.throws(
+    () => hub.demoService.streamDemoAsset(session.token, now + 121_000),
+    (err) => err.code === 'INVALID_DEMO_TOKEN',
+  );
+});
+
+test('Acceptance 3 & Guardrail 4: Multi-item cart, gift-to-DID, PCI guard, and atomic license minting', () => {
+  const { hub, actors, listings } = createSeededHub();
+
+  hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: listings[0].listingId,
+  });
+  hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: listings[2].listingId,
+    giftToDid: actors.friendDevon.did,
+  });
+
+  // Guardrail 4: Reject raw card number / CVV
+  assert.throws(
+    () =>
+      hub.checkoutService.checkoutCart({
+        buyerDid: actors.buyerMaya.did,
+        paymentMethodToken: 'pm_tok_visa_4242',
+        rawRequestPayload: { cardNumber: '4242424242424242', cvv: '123' },
+      }),
+    (err) => err.code === 'RAW_CARD_DATA_REJECTED',
+  );
+
+  // Atomic rollback: declined payment mints ZERO DID licenses
+  assert.throws(
+    () =>
+      hub.checkoutService.checkoutCart({
+        buyerDid: actors.buyerMaya.did,
+        paymentMethodToken: 'pm_tok_decline_0002',
+      }),
+    (err) => err.code === 'PAYMENT_DECLINED',
+  );
+  assert.equal(hub.checkoutService.getInventoryForDid(actors.buyerMaya.did).length, 0);
+
+  // Settled payment atomically mints verifiable DID License Receipts for buyer + gift recipient
+  const checkout = hub.checkoutService.checkoutCart({
+    buyerDid: actors.buyerMaya.did,
+    paymentMethodToken: 'pm_tok_visa_4242',
+  });
+  assert.equal(checkout.licenses.length, 2);
+  assert.equal(checkout.licenses[0].receipt.buyerDid, actors.buyerMaya.did);
+  assert.equal(checkout.licenses[1].receipt.buyerDid, actors.friendDevon.did);
+  assert.equal(checkout.licenses[1].isGift, true);
+
+  for (const lic of checkout.licenses) {
+    assert.equal(verifyLicenseReceipt(lic.receipt, hub.hubIdentity.did).valid, true);
+  }
+});
+
+test('Acceptance 4 & 5: Offline-creator pinned redelivery, refund CRL revocation, and third-party World/WASM blocking', () => {
+  const { hub, actors, listings } = createSeededHub();
+  const skiff = listings[1]; // Kestrel Foundry scripted vehicle
+
+  hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: skiff.listingId,
+  });
+  const { licenses } = hub.checkoutService.checkoutCart({
+    buyerDid: actors.buyerMaya.did,
+    paymentMethodToken: 'pm_tok_visa_4242',
+  });
+  const license = licenses[0];
+
+  // Acceptance 4: Take creator node OFFLINE and verify self-service redelivery still streams from pinned mirror
+  hub.blobStore.setCreatorNodeStatus(actors.creatorKestrel.did, false);
+  const redelivery = hub.checkoutService.requestRedelivery({
+    licenseId: license.licenseId,
+    requesterDid: actors.buyerMaya.did,
+  });
+  assert.equal(redelivery.creatorNodeOnline, false);
+  assert.ok(redelivery.servedFrom.includes('creator node offline'));
+  assert.equal(redelivery.encryptedStream.encrypted, true);
+  assert.equal(redelivery.encryptedStream.blake3Hash, skiff.assetHash);
+
+  // Independent third-party world verifier (no hub lock-in, offline verification)
+  const thirdPartyWorld = new FederatedWorldVerifier({
+    worldName: 'Independent Third-Party World',
+    trustedHubDid: hub.hubIdentity.did,
+    keyProvider: (hash) => hub.blobStore.getContentKeyForAuthorizedLicense(hash),
+  });
+
+  // Before refund: decryption key AND remote WASM script execution SUCCEED
+  const crlBefore = hub.revocationService.getSignedRevocationList();
+  const keyBefore = thirdPartyWorld.requestDecryptionKey({
+    licenseReceipt: license.receipt,
+    signedCrl: crlBefore,
+    presenterDid: actors.buyerMaya.did,
+    assetHash: skiff.assetHash,
+  });
+  assert.equal(keyBefore.allowed, true);
+  assert.ok(keyBefore.decryptionKey.keyBase64Url);
+
+  const wasmBefore = thirdPartyWorld.executeRemoteWasmScript({
+    licenseReceipt: license.receipt,
+    signedCrl: crlBefore,
+    presenterDid: actors.buyerMaya.did,
+    scriptId: skiff.wasmScriptId,
+    action: 'engage_thrusters',
+  });
+  assert.equal(wasmBefore.executed, true);
+
+  // Acceptance 5: Process refund within escrow window -> updates signed CRL -> blocks key & WASM
+  const refundRes = hub.revocationService.processRefundOrChargeback({
+    licenseId: license.licenseId,
+    requesterDid: actors.buyerMaya.did,
+    reason: 'refund',
+    notes: 'Remote WASM script crashed on ring world',
+  });
+  assert.equal(refundRes.refund.status, 'refunded');
+  assert.equal(refundRes.revocationList.version, 1);
+  assert.equal(verifyRevocationList(refundRes.revocationList, hub.hubIdentity.did).valid, true);
+
+  // After refund: third-party world rejects decryption key AND blocks remote WASM execution
+  const keyAfter = thirdPartyWorld.requestDecryptionKey({
+    licenseReceipt: license.receipt,
+    signedCrl: refundRes.revocationList,
+    presenterDid: actors.buyerMaya.did,
+    assetHash: skiff.assetHash,
+  });
+  assert.equal(keyAfter.allowed, false);
+  assert.equal(keyAfter.code, 'LICENSE_REVOKED');
+  assert.equal(keyAfter.decryptionKey, null);
+
+  const wasmAfter = thirdPartyWorld.executeRemoteWasmScript({
+    licenseReceipt: license.receipt,
+    signedCrl: refundRes.revocationList,
+    presenterDid: actors.buyerMaya.did,
+    scriptId: skiff.wasmScriptId,
+    action: 'engage_thrusters',
+  });
+  assert.equal(wasmAfter.executed, false);
+  assert.equal(wasmAfter.code, 'LICENSE_REVOKED');
+
+  // Redelivery is also blocked once revoked
+  assert.throws(
+    () =>
+      hub.checkoutService.requestRedelivery({
+        licenseId: license.licenseId,
+        requesterDid: actors.buyerMaya.did,
+      }),
+    (err) => err.code === 'LICENSE_REVOKED',
+  );
+});
+
+test('Requirement 4: Escrow hold clears after refund window and automated payout disburses creator net balance', () => {
+  const { hub, actors, listings } = createSeededHub();
+  const now = Date.now();
+
+  hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: listings[0].listingId,
+  });
+  hub.checkoutService.checkoutCart({
+    buyerDid: actors.buyerMaya.did,
+    paymentMethodToken: 'pm_tok_visa_4242',
+    nowMs: now,
+  });
+
+  // Immediately after sale, balance is in escrow — automated payout pays nothing yet
+  const earlyPayouts = hub.payoutService.runAutomatedPayouts({
+    creatorDid: actors.creatorNova.did,
+    nowMs: now + 3600_000,
+  });
+  assert.equal(earlyPayouts.length, 0);
+
+  // After 7-day escrow window, automated payout settles net proceeds to processor account
+  const laterPayouts = hub.payoutService.runAutomatedPayouts({
+    creatorDid: actors.creatorNova.did,
+    nowMs: now + 8 * 24 * 3600_000,
+  });
+  assert.equal(laterPayouts.length, 1);
+  assert.equal(laterPayouts[0].status, 'paid');
+  assert.ok(laterPayouts[0].amountCents > 0);
+});

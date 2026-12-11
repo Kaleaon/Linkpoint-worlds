@@ -76,6 +76,8 @@ yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.m
   acceptance criteria, in dependency order.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — decisions taken, alternatives
   rejected, and the open questions that are Joe's to call.
+- [docs/MARKETPLACE-HUB.md](docs/MARKETPLACE-HUB.md) — managed reference
+  marketplace hub with federated revocable DID licenses (`marketplace-hub/`).
 
 ## Family rules this design follows
 
