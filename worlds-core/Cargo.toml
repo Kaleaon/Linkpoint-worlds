@@ -1,0 +1,8 @@
+[package]
+name = "worlds-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Engine-agnostic manifold math, spherical/ring-world locomotion, and camera controller for Linkpoint Worlds"
+
+[dependencies]

@@ -73,10 +73,27 @@ gravity and tangent-plane movement from it every tick.
 | `flat` | constant +Y (a familiar starter/home world) | M2, trivial |
 | `torus`, hyperbolic, portal-linked | — | design only |
 
-Movement uses **parallel transport** (guide §4): the character quaternion is
-rotated by the shortest arc from its current up to the new surface normal,
-then yawed around the new up. No gimbal lock, no pole flips. The camera is a
-clamped-pitch orbit boom in the character's transported frame.
+Movement uses **parallel transport** (guide §4, implemented in
+`worlds-core/src/controller.rs` as `SphericalController`): the character
+quaternion is rotated by the shortest arc from its current up to the new
+surface normal (`ManifoldUp::Sphere` or `ManifoldUp::RingWorld`), then yawed
+around the new up. No gimbal lock, no pole flips.
+
+`SphericalController` stays engine-agnostic via a `PhysicsQuery` trait
+(`sphere_cast` for camera collision and `ground_cast` for surface contact,
+ignoring self-colliders) and a structured `ControllerInput`:
+
+- **Collision-aware camera & view modes:** adjustable boom zoom clamped to
+  configurable bounds, immediate inward pull-in on `sphere_cast` hits (clamped
+  to `0.0` within `skin_margin` for tight corners) with smooth exponential
+  recovery, automatic (`< 0.4 m`) and manual first-person (mouselook) toggle,
+  and free-orbit look (`free_orbit_held`) that smoothly resets on release.
+- **Grounded locomotion, jump, stances & flight:** pre-integration
+  `ground_cast` along `-target_up` zeroes downward radial velocity on walkable
+  slopes, projects movement onto steep slopes so avatars slide rather than
+  launch, applies `jump_speed` along `target_up` when grounded, clamps fall
+  velocity to `max_fall_speed`, and supports `Walk`, `Run`, `Crouch`, and
+  `Flying` modes.
 
 Coordinate convention: **right-handed, Y-up** inside Worlds (glam/Filament
 native). Second Life is Z-up and region-local; conversion happens only at an
