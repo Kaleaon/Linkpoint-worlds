@@ -12,17 +12,32 @@ do not drop any.
 Docs in this repo: architecture, world format, viewer compatibility,
 integration, decisions. Done when: landed on `main` and read back.
 
-### A2. `world-format` scaffold
-KMP module: manifest model, `.lpworld` reader/writer, validator, tests.
-`.oar` importer for terrain + objects + assets.
-Done when: a real OpenSim `.oar` round-trips import → validate → export
-with a written loss report, in CI.
+### A2. `world-format` scaffold — landed Dec 11, 2026 (synthetic proof)
+Kotlin module (JVM today, KMP-shaped source sets, zero dependencies):
+manifest model for both kinds, `.lpworld` reader/writer, compatibility
+validator (incl. blueprint limits: 64 m SL / 256 m OpenSim extents,
+0.01 m min part, 65,534 verts/face, 8 materials/part, <256 linked parts,
+<52,428,800-byte assets), `.oar` importer + exporter with explicit loss
+reports, dependency-free test harness (`bash world-format/verify.sh`).
+Proven: manifest/package round-trips, seeded-defect validation, synthetic
+`.oar` import → validate → export → re-import.
+Not yet: a **real** OpenSim `.oar` round-trip in CI (the original
+done-when), glTF→llMesh transcoder, texture-dimension/joint-weight checks
+(constants recorded in `ViewerLimits`, enforced when data exists).
 
 ### A3. `world-host` from MockGrid
 Promote the MockGrid wire behavior into production `world-host` serving a
 classic `.lpworld`: login, caps, handshake, terrain, objects, assets.
 Embedded mode in Android viewer: "Open world file…" adds a localhost grid
 destination and logs in.
+Implementation note (blueprint): viewers send an initial AgentUpdate with
+bogus coordinates before the spawn ObjectUpdate — defer interest-list
+culling until the first post-spawn AgentUpdate, or the world renders empty.
+TPV isolation is a hard constraint throughout (TPV Directory application
+#29 pending): SL credentials only ever to Linden, federated keys in a
+segregated vault, partitioned caches (`cache/sl` vs `cache/federated`),
+watermarker/exporter never touch SL asset handles, SL splash/ToS only on
+SL logins.
 Done when: Joe opens an `.oar`-derived world on his phone in Linkpoint,
 walks around it, and the same world renders in a second shell unchanged.
 

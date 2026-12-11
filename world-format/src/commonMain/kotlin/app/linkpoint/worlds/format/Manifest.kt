@@ -1,0 +1,254 @@
+package app.linkpoint.worlds.format
+
+/** The two world kinds from docs/WORLD-FORMAT.md. */
+enum class WorldKind { CLASSIC, MANIFOLD }
+
+enum class ManifoldShape { SPHERE, RING, FLAT }
+
+data class Author(val name: String = "", val key: String = "")
+
+data class Spawn(val position: List<Double>, val lookAt: List<Double>)
+
+data class ClassicSpec(
+    val regionSize: List<Int> = listOf(256, 256),
+    val waterHeight: Double = 20.0,
+    /** EEP preset name or asset id; empty = viewer default. */
+    val environment: String = "",
+    /** Live-grid pointer: a classic world may be only this. */
+    val remoteGrid: String = "",
+)
+
+data class ManifoldSpec(
+    val shape: ManifoldShape = ManifoldShape.SPHERE,
+    /** u64 seed, stored as a decimal string so JSON doubles cannot round it. */
+    val seed: String = "0",
+    val genVersion: Int = 1,
+    val radius: Double = 64.0,
+    val ownerKey: String = "",
+)
+
+/**
+ * world.json. Unknown fields are ignored on read (forward compatibility);
+ * `format` bumps only on breaking change.
+ */
+data class WorldManifest(
+    val format: Int = 1,
+    val id: String,
+    val kind: WorldKind,
+    val title: String,
+    val description: String = "",
+    val tags: List<String> = emptyList(),
+    val author: Author = Author(),
+    val license: String = "",
+    val spawn: Spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
+    val classic: ClassicSpec? = null,
+    val manifold: ManifoldSpec? = null,
+    /** Asset ids intentionally not inside the package (resolved by host/grid). */
+    val externalAssets: List<String> = emptyList(),
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "format" to format.json(),
+        "id" to id.json(),
+        "kind" to kind.name.lowercase().json(),
+        "title" to title.json(),
+        "description" to description.takeIf { it.isNotEmpty() }.json(),
+        "tags" to tags.takeIf { it.isNotEmpty() }?.jsonArr(),
+        "author" to jsonObj(
+            "name" to author.name.takeIf { it.isNotEmpty() }.json(),
+            "key" to author.key.takeIf { it.isNotEmpty() }.json(),
+        ).takeIf { it.fields.isNotEmpty() },
+        "license" to license.takeIf { it.isNotEmpty() }.json(),
+        "spawn" to jsonObj(
+            "position" to spawn.position.jsonVec(),
+            "lookAt" to spawn.lookAt.jsonVec(),
+        ),
+        "classic" to classic?.let {
+            jsonObj(
+                "regionSize" to Json.Arr(it.regionSize.map { n -> n.json() }),
+                "waterHeight" to it.waterHeight.json(),
+                "environment" to it.environment.takeIf { e -> e.isNotEmpty() }.json(),
+                "remoteGrid" to it.remoteGrid.takeIf { e -> e.isNotEmpty() }.json(),
+            )
+        },
+        "manifold" to manifold?.let {
+            jsonObj(
+                "shape" to it.shape.name.lowercase().json(),
+                "seed" to it.seed.json(),
+                "genVersion" to it.genVersion.json(),
+                "radius" to it.radius.json(),
+                "ownerKey" to it.ownerKey.takeIf { e -> e.isNotEmpty() }.json(),
+            )
+        },
+        "externalAssets" to externalAssets.takeIf { it.isNotEmpty() }?.jsonArr(),
+    )
+
+    companion object {
+        fun fromJson(root: Json): WorldManifest {
+            val o = root as? Json.Obj ?: throw IllegalArgumentException("world.json root must be an object")
+            val kind = when (o.str("kind")?.lowercase()) {
+                "classic" -> WorldKind.CLASSIC
+                "manifold" -> WorldKind.MANIFOLD
+                else -> throw IllegalArgumentException("world.json kind must be classic|manifold, was '${o.str("kind")}'")
+            }
+            fun vec(obj: Json.Obj?, key: String, fallback: List<Double>): List<Double> {
+                val items = obj?.arr(key).orEmpty()
+                val nums = items.mapNotNull { (it as? Json.Num)?.value }
+                return if (nums.size == 3) nums else fallback
+            }
+            val spawnObj = o.obj("spawn")
+            val classicObj = o.obj("classic")
+            val manifoldObj = o.obj("manifold")
+            return WorldManifest(
+                format = o.num("format")?.toInt() ?: 1,
+                id = o.str("id") ?: "",
+                kind = kind,
+                title = o.str("title") ?: "",
+                description = o.str("description") ?: "",
+                tags = o.arr("tags").mapNotNull { (it as? Json.Str)?.value },
+                author = Author(o.obj("author")?.str("name") ?: "", o.obj("author")?.str("key") ?: ""),
+                license = o.str("license") ?: "",
+                spawn = Spawn(
+                    vec(spawnObj, "position", listOf(128.0, 128.0, 25.0)),
+                    vec(spawnObj, "lookAt", listOf(129.0, 128.0, 25.0)),
+                ),
+                classic = classicObj?.let {
+                    val size = it.arr("regionSize").mapNotNull { n -> (n as? Json.Num)?.value?.toInt() }
+                    ClassicSpec(
+                        regionSize = if (size.size == 2) size else listOf(256, 256),
+                        waterHeight = it.num("waterHeight") ?: 20.0,
+                        environment = it.str("environment") ?: "",
+                        remoteGrid = it.str("remoteGrid") ?: "",
+                    )
+                },
+                manifold = manifoldObj?.let {
+                    ManifoldSpec(
+                        shape = when (it.str("shape")?.lowercase()) {
+                            "ring" -> ManifoldShape.RING
+                            "flat" -> ManifoldShape.FLAT
+                            else -> ManifoldShape.SPHERE
+                        },
+                        // Accept a numeric seed from hand-written manifests too.
+                        seed = it.str("seed") ?: it.num("seed")?.toLong()?.toString() ?: "0",
+                        genVersion = it.num("genVersion")?.toInt() ?: 1,
+                        radius = it.num("radius") ?: 64.0,
+                        ownerKey = it.str("ownerKey") ?: "",
+                    )
+                },
+                externalAssets = o.arr("externalAssets").mapNotNull { (it as? Json.Str)?.value },
+            )
+        }
+    }
+}
+
+/** One placed object/part in a classic scene graph (Z-up meters). */
+data class WorldObject(
+    val id: String,
+    val name: String,
+    val position: List<Double>,
+    val rotation: List<Double> = listOf(0.0, 0.0, 0.0, 1.0), // xyzw
+    val scale: List<Double> = listOf(1.0, 1.0, 1.0),
+    val linkNum: Int = 0,
+    val parentId: String = "",
+    val profileCurve: Int = 1,
+    val pathCurve: Int = 16,
+    /** Face count when known (validator enforces the viewer's 45-face cap). */
+    val faces: Int? = null,
+    /** Material count when known (glTF import); viewer cap is 8 per part. */
+    val materials: Int? = null,
+    /** Largest vertex count of any face when known; cap 65,534. */
+    val maxVerticesPerFace: Int? = null,
+    val sculptTexture: String = "",
+    val sculptType: Int = 0,
+    /** Base64 TextureEntry / ExtraParams / ParticleSystem, preserved verbatim. */
+    val textureEntry: String = "",
+    val extraParams: String = "",
+    val particleSystem: String = "",
+    val text: String = "",
+    val soundId: String = "",
+    val assetRefs: List<String> = emptyList(),
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "id" to id.json(),
+        "name" to name.json(),
+        "position" to position.jsonVec(),
+        "rotation" to rotation.jsonVec(),
+        "scale" to scale.jsonVec(),
+        "linkNum" to linkNum.json(),
+        "parentId" to parentId.takeIf { it.isNotEmpty() }.json(),
+        "profileCurve" to profileCurve.json(),
+        "pathCurve" to pathCurve.json(),
+        "faces" to faces?.json(),
+        "materials" to materials?.json(),
+        "maxVerticesPerFace" to maxVerticesPerFace?.json(),
+        "sculptTexture" to sculptTexture.takeIf { it.isNotEmpty() }.json(),
+        "sculptType" to sculptType.takeIf { it != 0 }?.json(),
+        "textureEntry" to textureEntry.takeIf { it.isNotEmpty() }.json(),
+        "extraParams" to extraParams.takeIf { it.isNotEmpty() }.json(),
+        "particleSystem" to particleSystem.takeIf { it.isNotEmpty() }.json(),
+        "text" to text.takeIf { it.isNotEmpty() }.json(),
+        "soundId" to soundId.takeIf { it.isNotEmpty() }.json(),
+        "assetRefs" to assetRefs.takeIf { it.isNotEmpty() }?.jsonArr(),
+    )
+
+    companion object {
+        fun fromJson(o: Json.Obj): WorldObject {
+            fun vec(key: String, fallback: List<Double>): List<Double> {
+                val nums = o.arr(key).mapNotNull { (it as? Json.Num)?.value }
+                return if (nums.size == fallback.size) nums else fallback
+            }
+            return WorldObject(
+                id = o.str("id") ?: "",
+                name = o.str("name") ?: "",
+                position = vec("position", listOf(0.0, 0.0, 0.0)),
+                rotation = vec("rotation", listOf(0.0, 0.0, 0.0, 1.0)),
+                scale = vec("scale", listOf(1.0, 1.0, 1.0)),
+                linkNum = o.num("linkNum")?.toInt() ?: 0,
+                parentId = o.str("parentId") ?: "",
+                profileCurve = o.num("profileCurve")?.toInt() ?: 1,
+                pathCurve = o.num("pathCurve")?.toInt() ?: 16,
+                faces = o.num("faces")?.toInt(),
+                materials = o.num("materials")?.toInt(),
+                maxVerticesPerFace = o.num("maxVerticesPerFace")?.toInt(),
+                sculptTexture = o.str("sculptTexture") ?: "",
+                sculptType = o.num("sculptType")?.toInt() ?: 0,
+                textureEntry = o.str("textureEntry") ?: "",
+                extraParams = o.str("extraParams") ?: "",
+                particleSystem = o.str("particleSystem") ?: "",
+                text = o.str("text") ?: "",
+                soundId = o.str("soundId") ?: "",
+                assetRefs = o.arr("assetRefs").mapNotNull { (it as? Json.Str)?.value },
+            )
+        }
+    }
+}
+
+/** scene.json: classic object graph, or manifold CRDT snapshot reference. */
+data class WorldScene(
+    val objects: List<WorldObject> = emptyList(),
+    val parcels: List<Parcel> = emptyList(),
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "objects" to Json.Arr(objects.map { it.toJson() }),
+        "parcels" to parcels.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { p -> p.toJson() }) },
+    )
+
+    companion object {
+        fun fromJson(root: Json): WorldScene {
+            val o = root as? Json.Obj ?: return WorldScene()
+            return WorldScene(
+                objects = o.arr("objects").mapNotNull { (it as? Json.Obj)?.let(WorldObject::fromJson) },
+                parcels = o.arr("parcels").mapNotNull { (it as? Json.Obj)?.let(Parcel::fromJson) },
+            )
+        }
+    }
+}
+
+data class Parcel(val id: String, val name: String, val description: String = "") {
+    fun toJson(): Json.Obj = jsonObj(
+        "id" to id.json(), "name" to name.json(),
+        "description" to description.takeIf { it.isNotEmpty() }.json(),
+    )
+    companion object {
+        fun fromJson(o: Json.Obj) = Parcel(o.str("id") ?: "", o.str("name") ?: "", o.str("description") ?: "")
+    }
+}
