@@ -230,3 +230,37 @@ not just in the title.
 - Performance budget inherits Linkpoint's: sustained frame budget on a
   mid phone, no extra full-screen passes for Worlds features, generation
   and CRDT import off the render thread.
+
+## 9. Blueprint amendments (Dec 11, 2026)
+
+From Joe's *Federated Metaverse & Linkpoint Integration* blueprint (full
+text kept with the source guide). Adopted into this design; its
+"Linkpoint Next = React/Vite + Rust/Tauri" audit describes React-Linkpoint,
+not the current Kotlin/Filament family, and is not followed.
+
+- **TPV isolation is a hard constraint** (TPV Directory application pending):
+  SL credentials go only to Linden Lab; federated keys live in a segregated
+  vault; caches are partitioned (`cache/sl/` vs `cache/federated/`); the
+  watermarker/exporter must never touch SL asset handles; SL splash/ToS
+  appear only on SL logins; viewer statistics stay accurate.
+- **Precision:** world-space positions are f64 in core/session interfaces;
+  rendering is camera-relative f32. f32 loses ~1 mm by ~8.4 km from origin.
+- **Gossip cliff:** pre-1.0 iroh-gossip shares one PlumTree across
+  publishers — concurrent senders fracture it (5 senders ≈ 10% eager reach
+  in iroh's 100-node sim). Design targets per-sender trees + authorized
+  topics (gossip 1.0), slow-peer backpressure, and hosted handoff well
+  before ~64 avatars. Tiers: 1–16 P2P, 17–64 hybrid anchor, 65+ mesh.
+- **Physics candidate revised:** Jolt with double precision +
+  cross-platform determinism is the leading candidate when dynamic bodies
+  arrive (Rapier lacks comparable large-world evidence); still deferred
+  until then — analytic heightfields first (D3).
+- **Loro practice:** shallow snapshots for compaction/archival,
+  `disableFractionalIndex` where sibling order is unneeded, avoid
+  high-churn ordered lists (shard or use maps/tree).
+- **Portals:** stencil masking + Lengyel oblique near-plane clipping,
+  recursion cap 2–4 with cubemap fallback, ghost collider on exit side,
+  pre-warm destination connection on approach.
+- **Tangent-plane gateway (optional, later):** a protocol gateway may
+  project a manifold neighborhood onto a flat 256 m chart so unmodified
+  viewers/Firestorm can visit — a compatibility bridge with known fidelity
+  loss, never the primary manifold path (D8).

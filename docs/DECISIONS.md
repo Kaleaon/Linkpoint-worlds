@@ -59,3 +59,8 @@
   from day one (cost/privacy/reliability)?
 - **Q5. Directory trust:** curated-only listings at first, or open
   federated listings with reporting/moderation from the start?
+- **D10. Blueprint amendments adopted** (ARCHITECTURE §9): TPV isolation,
+  f64 positions, gossip-cliff tiering, Jolt as physics candidate,
+  shallow snapshots, portal technique, optional tangent-plane gateway.
+  The blueprint's React/Rust/Tauri Linkpoint audit is React-Linkpoint,
+  not this family — recorded so nobody re-derives scope from it.
