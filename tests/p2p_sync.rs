@@ -1,0 +1,217 @@
+//! End-to-end `iroh` P2P integration tests verifying:
+//! 1. Host + joiner connect via `EndpointTicket`, stream 32-byte `AvatarPacket`
+//!    updates over unreliable datagrams, and sync >= 10 `WorldCrdt` prop edits
+//!    (spawn, move, delete) over a reliable QUIC stream without state corruption.
+//! 2. A reconnecting peer joins via `EndpointTicket` and receives the latest
+//!    `LoroDoc` snapshot containing all previously placed props in the exact
+//!    transforms.
+
+use std::time::{Duration, Instant};
+
+use linkpoint_worlds::crdt::PropKind;
+use linkpoint_worlds::net::{NetEvent, NetHandle, NetMode};
+use linkpoint_worlds::protocol::AvatarPacket;
+
+fn wait_for_ticket(host: &NetHandle, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for ev in host.drain_events() {
+            if let NetEvent::Hosting { ticket } = ev {
+                return ticket;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for host EndpointTicket");
+}
+
+fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    false
+}
+
+#[test]
+fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
+    let mut host = NetHandle::start(NetMode::Host {
+        seed: 2026,
+        radius: 36.0,
+    });
+    let ticket = wait_for_ticket(&host, Duration::from_secs(10));
+    assert!(!ticket.is_empty());
+
+    // Peer 1 joins via EndpointTicket.
+    let mut peer1 = NetHandle::start(NetMode::Join {
+        ticket: ticket.clone(),
+    });
+
+    // Wait for initial world params to arrive via reliable LoroDoc snapshot.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = peer1.drain_events();
+            let _ = host.drain_events();
+            peer1.crdt.world_params() == Some((2026, 36.0))
+        }),
+        "peer1 did not receive initial WorldCrdt snapshot from host"
+    );
+
+    // Sync >= 10 prop edits (6 spawned by host, 5 spawned by peer1, 1 moved, 1 deleted -> 13 edits, 10 final props).
+    let mut host_ids = Vec::new();
+    for i in 0..6 {
+        let kind = match i % 3 {
+            0 => PropKind::Cube,
+            1 => PropKind::Sphere,
+            _ => PropKind::Cylinder,
+        };
+        let id = host
+            .crdt
+            .spawn_prop(
+                kind,
+                [i as f32 * 2.0, 36.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                kind.default_color(),
+            )
+            .expect("host spawn prop");
+        host_ids.push(id);
+    }
+
+    let mut peer1_ids = Vec::new();
+    for i in 0..5 {
+        let id = peer1
+            .crdt
+            .spawn_prop(
+                PropKind::Sphere,
+                [0.0, 36.0, (i + 1) as f32 * 3.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                PropKind::Sphere.default_color(),
+            )
+            .expect("peer1 spawn prop");
+        peer1_ids.push(id);
+    }
+
+    // Move one host prop and delete one peer1 prop.
+    let moved_pos = [12.5, 34.0, -4.25];
+    let moved_rot = [0.0, 0.70710677, 0.0, 0.70710677];
+    host.crdt
+        .move_prop(host_ids[0], moved_pos, moved_rot)
+        .expect("move prop");
+    peer1
+        .crdt
+        .delete_prop(peer1_ids[0])
+        .expect("delete prop");
+
+    // Verify both peers converge to the exact same 10 props including the moved transform.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = host.drain_events();
+            let _ = peer1.drain_events();
+            let host_props = host.crdt.list_props();
+            let peer1_props = peer1.crdt.list_props();
+            host_props.len() == 10
+                && peer1_props.len() == 10
+                && peer1_props
+                    .iter()
+                    .any(|p| p.id == host_ids[0] && p.pos == moved_pos && p.rot == moved_rot)
+        }),
+        "host ({}) and peer1 ({}) did not converge on 10 props with moved transform",
+        host.crdt.list_props().len(),
+        peer1.crdt.list_props().len()
+    );
+
+    let p1_moved = peer1
+        .crdt
+        .list_props()
+        .into_iter()
+        .find(|p| p.id == host_ids[0])
+        .expect("moved prop present on peer1");
+    assert_eq!(p1_moved.pos, moved_pos);
+    assert_eq!(p1_moved.rot, moved_rot);
+
+    // Exchange 32-byte AvatarPacket updates over unreliable QUIC datagrams.
+    let host_pkt = AvatarPacket {
+        pos: [1.0, 37.5, 2.0],
+        rot: [0.0, 0.0, 0.0, 1.0],
+        tick: 42,
+    };
+    let peer1_pkt = AvatarPacket {
+        pos: [-3.0, 37.5, 4.0],
+        rot: [0.0, 1.0, 0.0, 0.0],
+        tick: 99,
+    };
+    host.publish_local_avatar(host_pkt);
+    peer1.publish_local_avatar(peer1_pkt);
+
+    let mut host_saw_peer1 = false;
+    let mut peer1_saw_host = false;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            for ev in host.drain_events() {
+                if let NetEvent::RemoteAvatar { packet, .. } = ev {
+                    if packet == peer1_pkt {
+                        host_saw_peer1 = true;
+                    }
+                }
+            }
+            for ev in peer1.drain_events() {
+                if let NetEvent::RemoteAvatar { packet, .. } = ev {
+                    if packet == host_pkt {
+                        peer1_saw_host = true;
+                    }
+                }
+            }
+            host_saw_peer1 && peer1_saw_host
+        }),
+        "avatar datagrams did not arrive (host_saw_peer1={host_saw_peer1}, peer1_saw_host={peer1_saw_host})"
+    );
+
+    // Disconnect peer1, make another prop edit on host, then reconnect as peer2.
+    peer1.shutdown();
+    drop(peer1);
+
+    let extra_id = host
+        .crdt
+        .spawn_prop(
+            PropKind::Cylinder,
+            [0.0, -36.5, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            PropKind::Cylinder.default_color(),
+        )
+        .expect("spawn prop after peer1 disconnect");
+
+    let mut reconnecting_peer = NetHandle::start(NetMode::Join { ticket });
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = host.drain_events();
+            let _ = reconnecting_peer.drain_events();
+            reconnecting_peer.crdt.list_props().len() == 11
+        }),
+        "reconnecting peer did not receive all 11 props from latest LoroDoc snapshot (got {})",
+        reconnecting_peer.crdt.list_props().len()
+    );
+
+    let props = reconnecting_peer.crdt.list_props();
+    let restored_moved = props
+        .iter()
+        .find(|p| p.id == host_ids[0])
+        .expect("moved prop restored on reconnect");
+    assert_eq!(restored_moved.pos, moved_pos);
+    assert_eq!(restored_moved.rot, moved_rot);
+
+    let restored_extra = props
+        .iter()
+        .find(|p| p.id == extra_id)
+        .expect("post-disconnect prop restored on reconnect");
+    assert_eq!(restored_extra.pos, [0.0, -36.5, 0.0]);
+    assert!(props.iter().all(|p| p.id != peer1_ids[0]));
+
+    reconnecting_peer.shutdown();
+    host.shutdown();
+}
