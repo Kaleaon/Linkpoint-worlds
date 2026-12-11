@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Linkpoint Worlds
+Comment=Serverless manifold world explorer and starter lobby
+Exec=worlds-lobby %u
+Terminal=false
+Type=Application
+Categories=Game;Network;
+MimeType=x-scheme-handler/linkpoint;
+NoDisplay=false
+StartupNotify=true
