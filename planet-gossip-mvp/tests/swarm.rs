@@ -1,0 +1,518 @@
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::address_lookup::MemoryLookup;
+use iroh::endpoint::presets;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
+use loro::{ExportMode, LoroDoc, LoroValue};
+use planet_gossip_mvp::{
+    init_host_doc, run_planet_swarm, spawn_gossip_and_router, sync_with_peer, write_sync_frame,
+    AvatarFrame, SwarmConfig, SwarmMetrics, MAX_SYNC_FRAME_BYTES, PLANET_SYNC_ALPN,
+};
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
+
+struct TestPeer {
+    endpoint: Endpoint,
+    lookup: MemoryLookup,
+    doc: Arc<LoroDoc>,
+    metrics: Arc<SwarmMetrics>,
+    router: Router,
+    gossip: iroh_gossip::Gossip,
+}
+
+async fn create_test_peer(doc: Arc<LoroDoc>, config: &SwarmConfig) -> TestPeer {
+    let lookup = MemoryLookup::new();
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(lookup.clone())
+        .bind()
+        .await
+        .expect("bind local endpoint");
+    let metrics = Arc::new(SwarmMetrics::default());
+    let (gossip, router) = spawn_gossip_and_router(
+        endpoint.clone(),
+        Arc::clone(&doc),
+        config,
+        Arc::clone(&metrics),
+    );
+    TestPeer {
+        endpoint,
+        lookup,
+        doc,
+        metrics,
+        router,
+        gossip,
+    }
+}
+
+fn wire_all_lookups(peers: &[TestPeer]) {
+    let addrs: Vec<EndpointAddr> = peers.iter().map(|p| p.endpoint.addr()).collect();
+    for p in peers {
+        for addr in &addrs {
+            if addr.id != p.endpoint.id() {
+                p.lookup.add_endpoint_info(addr.clone());
+            }
+        }
+    }
+}
+
+async fn wait_for_prop(doc: &LoroDoc, key: &str, expected: i64, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if let LoroValue::Map(map) = doc.get_map("props").get_deep_value() {
+            if map.get(key) == Some(&LoroValue::I64(expected)) {
+                return true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    false
+}
+
+#[test]
+fn avatar_frame_roundtrip() {
+    let origin = SecretKey::from_bytes(&[7u8; 32]).public();
+    let frame = AvatarFrame {
+        origin,
+        pos: [1.0, 2.0, 3.0],
+        rot: [0.0, 0.0, 0.0, 1.0],
+        tick: 99,
+    };
+    let encoded = frame.encode();
+    assert_eq!(encoded.len(), 65);
+    let decoded = AvatarFrame::decode(&encoded[1..]).expect("valid 64B payload");
+    assert_eq!(decoded, frame);
+    assert!(AvatarFrame::decode(&encoded[1..60]).is_none());
+}
+
+#[tokio::test]
+async fn eight_peer_swarm_joins_and_converges_via_unicast_sync() {
+    let config = SwarmConfig {
+        anti_entropy_interval: Duration::from_secs(2),
+        sync_retry_backoff: Duration::from_millis(150),
+        enable_avatar_sim: false,
+        enable_edit_sim: false,
+        ..Default::default()
+    };
+
+    let host_doc = init_host_doc().unwrap();
+    host_doc
+        .get_map("props")
+        .insert("host_initial", 777_i64)
+        .unwrap();
+    host_doc.commit();
+
+    let mut peers = Vec::with_capacity(8);
+    peers.push(create_test_peer(host_doc, &config).await);
+    for _ in 1..8 {
+        peers.push(create_test_peer(Arc::new(LoroDoc::new()), &config).await);
+    }
+    wire_all_lookups(&peers);
+
+    let host_id = peers[0].endpoint.id();
+    let shutdown = CancellationToken::new();
+    let mut tasks = Vec::new();
+
+    // Start host first.
+    {
+        let (sender, receiver) = peers[0]
+            .gossip
+            .subscribe(config.topic, vec![])
+            .await
+            .unwrap()
+            .split();
+        tasks.push(tokio::spawn(run_planet_swarm(
+            "host",
+            peers[0].endpoint.clone(),
+            vec![],
+            Arc::clone(&peers[0].doc),
+            sender,
+            receiver,
+            config.clone(),
+            Arc::clone(&peers[0].metrics),
+            shutdown.clone(),
+        )));
+    }
+
+    // Join 7 peers using unicast QUIC sync to bootstrap peer (host).
+    for peer in peers.iter().skip(1) {
+        let bootstrap = vec![host_id];
+        let (sender, receiver) = peer
+            .gossip
+            .subscribe(config.topic, bootstrap.clone())
+            .await
+            .unwrap()
+            .split();
+        tasks.push(tokio::spawn(run_planet_swarm(
+            "joiner",
+            peer.endpoint.clone(),
+            bootstrap,
+            Arc::clone(&peer.doc),
+            sender,
+            receiver,
+            config.clone(),
+            Arc::clone(&peer.metrics),
+            shutdown.clone(),
+        )));
+    }
+
+    // All 7 joiners should receive host_initial via unicast QUIC sync.
+    for (idx, peer) in peers.iter().enumerate().skip(1) {
+        assert!(
+            wait_for_prop(&peer.doc, "host_initial", 777, Duration::from_secs(10)).await,
+            "peer {idx} should receive host_initial via unicast sync"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while peer.metrics.unicast_syncs_initiated.load(Ordering::Relaxed) == 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            peer.metrics.unicast_syncs_initiated.load(Ordering::Relaxed) >= 1,
+            "peer {idx} should have initiated unicast QUIC sync"
+        );
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while peers[0]
+        .metrics
+        .unicast_syncs_served
+        .load(Ordering::Relaxed)
+        < 7
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        peers[0]
+            .metrics
+            .unicast_syncs_served
+            .load(Ordering::Relaxed)
+            >= 7,
+        "host should have served unicast syncs to all 7 joiners"
+    );
+
+    // Every peer makes a unique edit; all 8 peers should converge.
+    for (idx, peer) in peers.iter().enumerate() {
+        peer.doc
+            .get_map("props")
+            .insert(&format!("peer_{idx}"), idx as i64)
+            .unwrap();
+        peer.doc.commit();
+    }
+
+    for (receiver_idx, peer) in peers.iter().enumerate() {
+        for author_idx in 0..8 {
+            assert!(
+                wait_for_prop(
+                    &peer.doc,
+                    &format!("peer_{author_idx}"),
+                    author_idx as i64,
+                    Duration::from_secs(10),
+                )
+                .await,
+                "peer {receiver_idx} missing edit from peer {author_idx}"
+            );
+        }
+    }
+
+    shutdown.cancel();
+    for task in tasks {
+        let _ = task.await;
+    }
+    for peer in peers {
+        let _ = peer.router.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn dropped_gossip_diffs_recovered_by_anti_entropy_vv_sync() {
+    let config = SwarmConfig {
+        anti_entropy_interval: Duration::from_millis(200),
+        sync_retry_backoff: Duration::from_millis(100),
+        enable_avatar_sim: false,
+        enable_edit_sim: false,
+        ..Default::default()
+    };
+
+    let peer_a = create_test_peer(init_host_doc().unwrap(), &config).await;
+    let peer_b = create_test_peer(Arc::new(LoroDoc::new()), &config).await;
+    peer_a.lookup.add_endpoint_info(peer_b.endpoint.addr());
+    peer_b.lookup.add_endpoint_info(peer_a.endpoint.addr());
+
+    let shutdown = CancellationToken::new();
+
+    let (sender_a, receiver_a) = peer_a
+        .gossip
+        .subscribe(config.topic, vec![])
+        .await
+        .unwrap()
+        .split();
+    let task_a = tokio::spawn(run_planet_swarm(
+        "host",
+        peer_a.endpoint.clone(),
+        vec![],
+        Arc::clone(&peer_a.doc),
+        sender_a,
+        receiver_a,
+        config.clone(),
+        Arc::clone(&peer_a.metrics),
+        shutdown.clone(),
+    ));
+
+    let a_id = peer_a.endpoint.id();
+    let (sender_b, receiver_b) = peer_b
+        .gossip
+        .subscribe(config.topic, vec![a_id])
+        .await
+        .unwrap()
+        .split();
+    let task_b = tokio::spawn(run_planet_swarm(
+        "joiner",
+        peer_b.endpoint.clone(),
+        vec![a_id],
+        Arc::clone(&peer_b.doc),
+        sender_b,
+        receiver_b,
+        config.clone(),
+        Arc::clone(&peer_b.metrics),
+        shutdown.clone(),
+    ));
+
+    // Wait for initial sync.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while peer_b
+        .metrics
+        .unicast_syncs_initiated
+        .load(Ordering::Relaxed)
+        == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Simulate a dropped gossip diff: import an update into peer_a without firing
+    // subscribe_local_update (so it is never broadcast over gossip).
+    let detached = LoroDoc::new();
+    detached
+        .get_map("props")
+        .insert("dropped_diff_prop", 1234_i64)
+        .unwrap();
+    detached.commit();
+    let raw_update = detached.export(ExportMode::all_updates()).unwrap();
+    peer_a.doc.import(&raw_update).unwrap();
+
+    // Anti-entropy version-vector sync must reconcile peer_b with peer_a.
+    assert!(
+        wait_for_prop(
+            &peer_b.doc,
+            "dropped_diff_prop",
+            1234,
+            Duration::from_secs(5)
+        )
+        .await,
+        "peer B should recover dropped gossip diff via anti-entropy unicast sync"
+    );
+    assert!(
+        peer_b.metrics.anti_entropy_syncs.load(Ordering::Relaxed) >= 1
+            || peer_a.metrics.anti_entropy_syncs.load(Ordering::Relaxed) >= 1,
+        "anti-entropy counter should increment"
+    );
+
+    shutdown.cancel();
+    let _ = task_a.await;
+    let _ = task_b.await;
+    let _ = peer_a.router.shutdown().await;
+    let _ = peer_b.router.shutdown().await;
+}
+
+#[tokio::test]
+async fn bootstrap_disconnect_falls_back_to_neighbor_up_peer() {
+    let config = SwarmConfig {
+        anti_entropy_interval: Duration::from_secs(30),
+        sync_retry_backoff: Duration::from_millis(100),
+        sync_timeout: Duration::from_millis(400),
+        enable_avatar_sim: false,
+        enable_edit_sim: false,
+        ..Default::default()
+    };
+
+    // Peer 0 is the dead bootstrap peer; Peer 1 is a live swarm member holding world state.
+    let dead_bootstrap = create_test_peer(Arc::new(LoroDoc::new()), &config).await;
+    let dead_id = dead_bootstrap.endpoint.id();
+    let dead_addr = dead_bootstrap.endpoint.addr();
+    // Shut down dead_bootstrap immediately so unicast sync to it fails.
+    dead_bootstrap.router.shutdown().await.unwrap();
+
+    let live_doc = init_host_doc().unwrap();
+    live_doc
+        .get_map("props")
+        .insert("from_fallback_neighbor", 555_i64)
+        .unwrap();
+    live_doc.commit();
+    let live_peer = create_test_peer(live_doc, &config).await;
+    let joiner = create_test_peer(Arc::new(LoroDoc::new()), &config).await;
+
+    live_peer.lookup.add_endpoint_info(joiner.endpoint.addr());
+    joiner.lookup.add_endpoint_info(dead_addr);
+    joiner.lookup.add_endpoint_info(live_peer.endpoint.addr());
+
+    let shutdown = CancellationToken::new();
+
+    let (sender_live, receiver_live) = live_peer
+        .gossip
+        .subscribe(config.topic, vec![])
+        .await
+        .unwrap()
+        .split();
+    let live_task = tokio::spawn(run_planet_swarm(
+        "host",
+        live_peer.endpoint.clone(),
+        vec![],
+        Arc::clone(&live_peer.doc),
+        sender_live,
+        receiver_live,
+        config.clone(),
+        Arc::clone(&live_peer.metrics),
+        shutdown.clone(),
+    ));
+
+    // Joiner has dead_id first in bootstrap_peers, and live_peer second so gossip connects
+    // to live_peer and emits NeighborUp(live_peer).
+    let bootstrap = vec![dead_id, live_peer.endpoint.id()];
+    let (sender_j, receiver_j) = joiner
+        .gossip
+        .subscribe(config.topic, bootstrap.clone())
+        .await
+        .unwrap()
+        .split();
+    let joiner_task = tokio::spawn(run_planet_swarm(
+        "joiner",
+        joiner.endpoint.clone(),
+        bootstrap,
+        Arc::clone(&joiner.doc),
+        sender_j,
+        receiver_j,
+        config.clone(),
+        Arc::clone(&joiner.metrics),
+        shutdown.clone(),
+    ));
+
+    assert!(
+        wait_for_prop(
+            &joiner.doc,
+            "from_fallback_neighbor",
+            555,
+            Duration::from_secs(10),
+        )
+        .await,
+        "joiner should fall back to NeighborUp peer when bootstrap peer is disconnected"
+    );
+    assert!(
+        joiner.metrics.unicast_sync_failures.load(Ordering::Relaxed) >= 1,
+        "initial bootstrap sync failure should be recorded"
+    );
+    assert!(
+        joiner
+            .metrics
+            .unicast_syncs_initiated
+            .load(Ordering::Relaxed)
+            >= 1,
+        "fallback unicast sync should succeed"
+    );
+
+    shutdown.cancel();
+    let _ = joiner_task.await;
+    let _ = live_task.await;
+    let _ = joiner.router.shutdown().await;
+    let _ = live_peer.router.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_and_malformed_sync_frames_rejected_without_panicking() {
+    let config = SwarmConfig {
+        enable_avatar_sim: false,
+        enable_edit_sim: false,
+        ..Default::default()
+    };
+
+    let host_doc = init_host_doc().unwrap();
+    host_doc
+        .get_map("props")
+        .insert("still_healthy", 42_i64)
+        .unwrap();
+    host_doc.commit();
+    let host = create_test_peer(host_doc, &config).await;
+    let host_addr = host.endpoint.addr();
+
+    // 1. Send oversized u32::MAX frame on PLANET_SYNC_ALPN.
+    let bad_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let conn1 = bad_ep
+        .connect(host_addr.clone(), PLANET_SYNC_ALPN)
+        .await
+        .unwrap();
+    let (mut send1, _recv1) = conn1.open_bi().await.unwrap();
+    send1.write_u32(u32::MAX).await.unwrap();
+    let _ = send1.flush().await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while host.metrics.sync_oversized_rejected.load(Ordering::Relaxed) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        host.metrics.sync_oversized_rejected.load(Ordering::Relaxed) >= 1,
+        "oversized sync frame should be rejected before allocation"
+    );
+    conn1.close(0u32.into(), b"done");
+
+    // 2. Send malformed VersionVector bytes on PLANET_SYNC_ALPN.
+    let conn2 = bad_ep
+        .connect(host_addr.clone(), PLANET_SYNC_ALPN)
+        .await
+        .unwrap();
+    let (mut send2, _recv2) = conn2.open_bi().await.unwrap();
+    write_sync_frame(&mut send2, &[0xDE, 0xAD, 0xBE, 0xEF], MAX_SYNC_FRAME_BYTES)
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while host.metrics.sync_import_errors.load(Ordering::Relaxed) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        host.metrics.sync_import_errors.load(Ordering::Relaxed) >= 1,
+        "malformed sync payload should be rejected without panicking"
+    );
+    conn2.close(0u32.into(), b"done");
+
+    // 3. Legitimate unicast sync still succeeds cleanly.
+    let good_doc = LoroDoc::new();
+    let good_metrics = SwarmMetrics::default();
+    sync_with_peer(
+        &bad_ep,
+        host_addr,
+        &good_doc,
+        MAX_SYNC_FRAME_BYTES,
+        &good_metrics,
+    )
+    .await
+    .expect("legitimate unicast sync should succeed");
+    assert!(
+        wait_for_prop(&good_doc, "still_healthy", 42, Duration::from_secs(2)).await,
+        "legitimate peer should receive host state after bad peers"
+    );
+
+    bad_ep.close().await;
+    let _ = host.router.shutdown().await;
+}

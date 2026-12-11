@@ -1,0 +1,3 @@
+[workspace]
+members = ["planet-mvp", "planet-gossip-mvp"]
+resolver = "2"

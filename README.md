@@ -30,11 +30,13 @@ another Linden grid.
 
 ## Status
 
-Design phase (Dec 11, 2026). This repo currently holds the design, adapted
-from Joe's *Federated Non-Euclidean Metaverse: Architecture & MVP Guide* to
-the realities of the Linkpoint family (Kotlin core, Filament shells on
-Android/Windows/iOS/macOS/Linux, Quest/Oculus, flip-phone client). No code
-yet; the first build slice is Joe's call (see [docs/MVP-PLAN.md](docs/MVP-PLAN.md)).
+Design and early prototype phase (Dec 11, 2026). This repo holds the design,
+adapted from Joe's *Federated Non-Euclidean Metaverse: Architecture & MVP Guide*
+to the realities of the Linkpoint family (Kotlin core, Filament shells on
+Android/Windows/iOS/macOS/Linux, Quest/Oculus, flip-phone client), along with
+the `world-format/` Kotlin scaffold and the `planet-mvp/` and
+`planet-gossip-mvp/` Rust networking prototypes (see
+[docs/MVP-PLAN.md](docs/MVP-PLAN.md)).
 
 ## The short version
 
