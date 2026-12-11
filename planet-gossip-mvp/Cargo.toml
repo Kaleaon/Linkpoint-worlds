@@ -1,0 +1,16 @@
+[package]
+name = "planet-gossip-mvp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+iroh.workspace = true
+iroh-gossip.workspace = true
+iroh-tickets.workspace = true
+loro.workspace = true
+n0-future.workspace = true
+tokio.workspace = true
+worlds-core.workspace = true
