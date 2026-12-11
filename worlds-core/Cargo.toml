@@ -1,0 +1,15 @@
+[package]
+name = "worlds-core"
+version = "0.1.0"
+edition = "2021"
+description = "Linkpoint Worlds core: CRDT world state, batched voxel edits, and bounded iroh/gossip sync"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+iroh = "1"
+iroh-gossip = "0.103"
+loro = "1"
+n0-future = "0.1"
+tokio = { version = "1", features = ["full"] }
