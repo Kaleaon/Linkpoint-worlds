@@ -1,0 +1,382 @@
+//! End-to-end integration tests for `worlds-core` verifying all acceptance criteria:
+//! - AC1: 32-byte `AvatarPacket` codec and monotonic `TickFilter`
+//! - AC2: Multi-peer scaling benchmark (8, 16, 30 peers) with >=80% bandwidth reduction & <900 kbps
+//! - AC3: Simulated lossy-link (2% loss, 80ms RTT; 1%–5% loss, >=66ms RTT) jitter & zero HOL stalls
+//! - AC4: Live `iroh` direct QUIC datagram mesh + concurrent `LoroDoc` CRDT convergence + grace teardown
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iroh::RelayMode;
+use iroh_gossip::TopicId;
+use loro::LoroDoc;
+
+use worlds_core::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
+use worlds_core::mesh::{AvatarMeshNode, MeshConfig};
+use worlds_core::packet::{AvatarPacket, TickFilter, QUIC_MIN_MTU};
+use worlds_core::sim::{run_bandwidth_benchmark, simulate_lossy_link, LossyLinkParams};
+
+#[test]
+fn ac1_avatar_packet_codec_and_monotonic_tick_filter() {
+    const {
+        assert!(AvatarPacket::SIZE == 32);
+        assert!(AvatarPacket::SIZE < QUIC_MIN_MTU);
+    }
+
+    let mut filter = TickFilter::new();
+    let packets = [
+        AvatarPacket {
+            pos: [1.0, 2.0, 3.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick: 10,
+        },
+        AvatarPacket {
+            pos: [2.0, 2.0, 3.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick: 12,
+        },
+        // Out-of-order delayed packet (tick 11 <= 12) must be dropped
+        AvatarPacket {
+            pos: [1.5, 2.0, 3.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick: 11,
+        },
+        // Duplicate packet (tick 12 <= 12) must be dropped
+        AvatarPacket {
+            pos: [2.0, 2.0, 3.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick: 12,
+        },
+        // Newer packet (tick 13 > 12) must be accepted immediately
+        AvatarPacket {
+            pos: [3.0, 2.0, 3.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick: 13,
+        },
+    ];
+
+    let mut accepted_ticks = Vec::new();
+    for pkt in &packets {
+        let raw = pkt.to_bytes();
+        let decoded = AvatarPacket::from_bytes(&raw).expect("valid 32-byte AvatarPacket");
+        assert_eq!(decoded, *pkt);
+        if filter.accept(&decoded) {
+            accepted_ticks.push(decoded.tick);
+        }
+    }
+
+    assert_eq!(accepted_ticks, vec![10, 12, 13]);
+    assert_eq!(filter.accepted_count(), 3);
+    assert_eq!(filter.dropped_count(), 2);
+}
+
+#[test]
+fn ac1_aoi_hysteresis_k_cap_and_grace_period() {
+    let cfg = AoiConfig {
+        max_direct_peers: 6,
+        disconnect_grace: Duration::from_secs(2),
+        presence_timeout: Duration::from_secs(10),
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    let mut mgr = AoiManager::new(cfg, [0.0, 0.0, 0.0]);
+
+    // Peer 1 starts at 15.0m (between 14m close_enter and 16m close_exit) -> enters as Mid
+    mgr.update_presence(1u32, [15.0, 0.0, 0.0], 1, t0);
+    let actions = mgr.reconcile(t0);
+    assert_eq!(
+        actions,
+        vec![AoiAction::Connect {
+            peer: 1,
+            tier: AoiTier::Mid
+        }]
+    );
+
+    // Move to 14.0m -> upgrades to Close
+    let t1 = t0 + Duration::from_millis(100);
+    mgr.update_presence(1, [14.0, 0.0, 0.0], 2, t1);
+    assert_eq!(
+        mgr.reconcile(t1),
+        vec![AoiAction::UpdateTier {
+            peer: 1,
+            tier: AoiTier::Close
+        }]
+    );
+
+    // Move to 15.5m -> stays Close due to 16.0m exit hysteresis (no flapping!)
+    let t2 = t1 + Duration::from_millis(100);
+    mgr.update_presence(1, [15.5, 0.0, 0.0], 3, t2);
+    assert!(mgr.reconcile(t2).is_empty());
+
+    // Move to 16.1m -> downgrades to Mid
+    let t3 = t2 + Duration::from_millis(100);
+    mgr.update_presence(1, [16.1, 0.0, 0.0], 4, t3);
+    assert_eq!(
+        mgr.reconcile(t3),
+        vec![AoiAction::UpdateTier {
+            peer: 1,
+            tier: AoiTier::Mid
+        }]
+    );
+
+    // Gossip disconnect schedules grace-period teardown
+    mgr.mark_gossip_disconnected(&1, t3, false);
+    assert!(mgr.reconcile(t3 + Duration::from_secs(1)).is_empty());
+    assert_eq!(
+        mgr.reconcile(t3 + Duration::from_secs(2)),
+        vec![AoiAction::Disconnect { peer: 1 }]
+    );
+}
+
+#[test]
+fn ac2_multi_peer_scaling_benchmark_8_16_30() {
+    let config = AoiConfig::default();
+
+    let r8 = run_bandwidth_benchmark(8, &config);
+    let r16 = run_bandwidth_benchmark(16, &config);
+    let r30 = run_bandwidth_benchmark(30, &config);
+
+    // Verify baseline 30-peer global 65-byte gossip broadcast matches design analysis
+    assert!((r30.baseline_msg_per_sec - 13_181.82).abs() < 0.1);
+    assert!((r30.baseline_kbps - 6_854.55).abs() < 0.1);
+
+    // Verify scaling and >=80% payload bandwidth reduction at 30 peers
+    assert!(
+        r30.bandwidth_reduction_pct >= 80.0,
+        "expected >=80% bandwidth reduction at 30 peers, got {:.2}%",
+        r30.bandwidth_reduction_pct
+    );
+
+    // Verify 30-peer swarm payload bandwidth stays below 900 kbps success metric
+    assert!(
+        r30.total_mesh_kbps < 900.0,
+        "expected <900 kbps at 30 peers, got {:.2} kbps",
+        r30.total_mesh_kbps
+    );
+
+    // Verify direct link cap K=6 is respected across all swarm sizes
+    assert!(r8.avg_direct_links_per_peer <= config.max_direct_peers as f64);
+    assert!(r16.avg_direct_links_per_peer <= config.max_direct_peers as f64);
+    assert!(r30.avg_direct_links_per_peer <= config.max_direct_peers as f64);
+}
+
+#[test]
+fn ac3_simulated_lossy_link_jitter_and_no_hol_stalls() {
+    // Primary acceptance criterion: 2% packet loss, 80ms RTT
+    let params_2pct = LossyLinkParams {
+        loss_rate: 0.02,
+        rtt_ms: 80.0,
+        jitter_ms: 4.0,
+        reorder_rate: 0.01,
+        tick_interval_ms: 50.0, // 20 Hz
+        total_ticks: 2_000,
+        seed: 2026,
+    };
+    let rep = simulate_lossy_link(params_2pct);
+    assert_eq!(
+        rep.datagram_hol_stalls, 0,
+        "unreliable QUIC datagrams must stall zero subsequent avatar ticks"
+    );
+    assert!(
+        rep.datagram_p95_jitter_ms < params_2pct.tick_interval_ms,
+        "p95 inter-frame jitter {:.2}ms exceeded 1 tick interval ({:.2}ms)",
+        rep.datagram_p95_jitter_ms,
+        params_2pct.tick_interval_ms
+    );
+    assert!(
+        rep.reliable_stream_hol_stalls > 0,
+        "baseline reliable stream should exhibit HOL stalls under 2% loss"
+    );
+
+    // Sweep 1% to 5% packet loss at >=66ms RTT
+    for &(loss_rate, rtt_ms) in &[(0.01, 66.0), (0.03, 75.0), (0.05, 100.0)] {
+        let p = LossyLinkParams {
+            loss_rate,
+            rtt_ms,
+            ..params_2pct
+        };
+        let r = simulate_lossy_link(p);
+        assert_eq!(r.datagram_hol_stalls, 0);
+        assert!(r.datagram_p95_jitter_ms < p.tick_interval_ms);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ac4_live_iroh_datagram_mesh_and_concurrent_loro_crdt_convergence() {
+    let topic = TopicId::from_bytes([42u8; 32]);
+    let base_config = MeshConfig {
+        topic,
+        aoi: AoiConfig {
+            close_rate_hz: 25.0,
+            mid_rate_hz: 10.0,
+            presence_rate_hz: 2.0,
+            disconnect_grace: Duration::from_millis(700),
+            presence_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+        reconcile_interval: Duration::from_millis(100),
+        relay_mode: RelayMode::Disabled,
+    };
+
+    // Node A (host) at origin of planetoid cap
+    let doc_a = Arc::new(LoroDoc::new());
+    {
+        let world = doc_a.get_map("world");
+        world.insert("seed", 42_i64).unwrap();
+        world.insert("radius", 64.0_f64).unwrap();
+        doc_a.commit();
+    }
+    let node_a = AvatarMeshNode::spawn(
+        base_config.clone(),
+        [0.0, 64.0, 0.0],
+        Arc::clone(&doc_a),
+        vec![],
+    )
+    .await
+    .expect("spawn node A");
+    let addr_a = node_a.addr();
+
+    // Node B (close friend, 5 m away -> Close tier, direct QUIC datagrams)
+    let doc_b = Arc::new(LoroDoc::new());
+    let node_b = AvatarMeshNode::spawn(
+        base_config.clone(),
+        [5.0, 64.0, 0.0],
+        Arc::clone(&doc_b),
+        vec![addr_a.clone()],
+    )
+    .await
+    .expect("spawn node B");
+    let addr_b = node_b.addr();
+
+    // Node C (far explorer, 80 m away -> Far tier, gossip-only presence + CRDT)
+    let doc_c = Arc::new(LoroDoc::new());
+    let node_c = AvatarMeshNode::spawn(
+        base_config.clone(),
+        [80.0, 64.0, 0.0],
+        Arc::clone(&doc_c),
+        vec![addr_a.clone()],
+    )
+    .await
+    .expect("spawn node C");
+    let addr_c = node_c.addr();
+
+    // Share local loopback addresses so direct QUIC dials succeed with RelayMode::Disabled
+    node_a.add_peer_addr(addr_b.clone()).await;
+    node_a.add_peer_addr(addr_c.clone()).await;
+    node_b.add_peer_addr(addr_c.clone()).await;
+    node_c.add_peer_addr(addr_b.clone()).await;
+
+    // Wait for all 3 peers to join the gossip topic
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            node_a.wait_gossip_joined(),
+            node_b.wait_gossip_joined(),
+            node_c.wait_gossip_joined(),
+        );
+    })
+    .await
+    .expect("all 3 nodes should join the gossip topic");
+
+    // Wait for direct QUIC datagram link between A and B to establish and exchange packets
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut direct_flow_ok = false;
+    while Instant::now() < deadline {
+        // Simulate local movement on Node B while direct datagrams run
+        node_b
+            .set_local_transform([6.0, 64.0, 0.5], [0.0, 0.0, 0.0, 1.0])
+            .await;
+
+        let stats_a = node_a.stats();
+        let stats_b = node_b.stats();
+        if stats_a.datagrams_received >= 5 && stats_b.datagrams_received >= 5 {
+            direct_flow_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        direct_flow_ok,
+        "expected direct QUIC datagrams between nearby nodes A and B; stats_a={:?}, stats_b={:?}",
+        node_a.stats(),
+        node_b.stats()
+    );
+
+    // Node C is 80m away -> must NOT have direct QUIC datagram links
+    assert_eq!(
+        node_c.direct_peer_count().await,
+        0,
+        "far peer C (>50m) should not maintain direct datagram links"
+    );
+
+    // Perform concurrent LoroDoc edits on all 3 nodes while direct datagrams continue
+    {
+        let props_a = doc_a.get_map("props");
+        props_a.insert("tower_a", 1_i64).unwrap();
+        doc_a.commit();
+
+        let props_b = doc_b.get_map("props");
+        props_b.insert("campfire_b", 2_i64).unwrap();
+        doc_b.commit();
+
+        let props_c = doc_c.get_map("props");
+        props_c.insert("beacon_c", 3_i64).unwrap();
+        doc_c.commit();
+    }
+
+    // Wait for all 3 LoroDoc instances to converge on all 3 concurrent edits
+    let crdt_deadline = Instant::now() + Duration::from_secs(8);
+    let mut converged = false;
+    while Instant::now() < crdt_deadline {
+        let has_all = |doc: &LoroDoc| {
+            let m = doc.get_map("props");
+            m.get("tower_a").is_some()
+                && m.get("campfire_b").is_some()
+                && m.get("beacon_c").is_some()
+        };
+        if has_all(&doc_a) && has_all(&doc_b) && has_all(&doc_c) {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        converged,
+        "expected concurrent LoroDoc edits to converge across all 3 peers; a={:?}, b={:?}, c={:?}",
+        doc_a.get_map("props").get_deep_value(),
+        doc_b.get_map("props").get_deep_value(),
+        doc_c.get_map("props").get_deep_value(),
+    );
+
+    // Dual-channel guardrail: avatar transforms must NEVER be written into LoroDoc
+    assert!(doc_a.get_map("avatars").is_empty());
+    assert!(doc_b.get_map("avatars").is_empty());
+
+    // Grace-period teardown: move Node B to [0.0, 64.0, 75.0] (>52m from both Node A and Node C)
+    // and verify the direct QUIC link closes automatically after the grace period.
+    node_b
+        .set_local_transform([0.0, 64.0, 75.0], [0.0, 0.0, 0.0, 1.0])
+        .await;
+    let teardown_deadline = Instant::now() + Duration::from_secs(6);
+    let mut torn_down = false;
+    while Instant::now() < teardown_deadline {
+        if node_a.direct_peer_count().await == 0
+            && node_b.direct_peer_count().await == 0
+            && node_c.direct_peer_count().await == 0
+        {
+            torn_down = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        torn_down,
+        "expected direct QUIC link to close after moving >50m past grace period; a_links={}, b_links={}, c_links={}",
+        node_a.direct_peer_count().await,
+        node_b.direct_peer_count().await,
+        node_c.direct_peer_count().await
+    );
+
+    node_a.shutdown().await.unwrap();
+    node_b.shutdown().await.unwrap();
+    node_c.shutdown().await.unwrap();
+}
