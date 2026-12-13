@@ -181,12 +181,31 @@ object OarImporter {
                 loss += "object '$name': task inventory (scripts/contents) not carried into .lpworld v1"
             }
             val sculptTex = guid(part, "SculptTexture") ?: ""
+            val sculptType = tag(part, "SculptType")?.toIntOrNull() ?: 0
             val sound = guid(part, "SoundID") ?: ""
-            val refs = mutableListOf<String>()
+            val profileCurve = tag(part, "ProfileCurve")?.toIntOrNull() ?: 1
+            val pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16
+            val textureEntry = tag(part, "TextureEntry") ?: ""
+            val refs = LinkedHashSet<String>()
             if (sculptTex.isNotEmpty() && sculptTex != WorldValidator.ZERO_UUID) refs += sculptTex
             if (sound.isNotEmpty() && sound != WorldValidator.ZERO_UUID) refs += sound
-            // TextureEntry asset UUIDs are inside the opaque blob; the blob
-            // is preserved verbatim and the host resolves them at serve time.
+            if (textureEntry.isNotEmpty()) {
+                when (val decoded = TextureEntryDecoder.decode(textureEntry)) {
+                    is TextureEntryDecodeResult.Decoded -> refs += decoded.allAssetIds
+                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator warns
+                }
+            }
+            val faces = PrimGeometry.estimateFaces(
+                profileCurve = profileCurve,
+                pathCurve = pathCurve,
+                sculptType = sculptType,
+                sculptTexture = sculptTex,
+                profileHollow = tag(part, "ProfileHollow")?.toIntOrNull() ?: 0,
+                pathBegin = tag(part, "PathBegin")?.toIntOrNull() ?: 0,
+                pathEnd = tag(part, "PathEnd")?.toIntOrNull() ?: 0,
+                profileBegin = tag(part, "ProfileBegin")?.toIntOrNull() ?: 0,
+                profileEnd = tag(part, "ProfileEnd")?.toIntOrNull() ?: 0,
+            )
             WorldObject(
                 id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
                 name = name,
@@ -195,16 +214,17 @@ object OarImporter {
                 scale = vec(part, "Scale", listOf(1.0, 1.0, 1.0)),
                 linkNum = tag(part, "LinkNum")?.toIntOrNull() ?: 0,
                 parentId = if (isRoot) "" else rootId,
-                profileCurve = tag(part, "ProfileCurve")?.toIntOrNull() ?: 1,
-                pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16,
+                profileCurve = profileCurve,
+                pathCurve = pathCurve,
+                faces = faces,
                 sculptTexture = sculptTex,
-                sculptType = tag(part, "SculptType")?.toIntOrNull() ?: 0,
-                textureEntry = tag(part, "TextureEntry") ?: "",
+                sculptType = sculptType,
+                textureEntry = textureEntry,
                 extraParams = tag(part, "ExtraParams") ?: "",
                 particleSystem = tag(part, "ParticleSystem") ?: "",
                 text = unescape(tag(part, "Text") ?: ""),
                 soundId = sound,
-                assetRefs = refs,
+                assetRefs = refs.toList(),
             )
         }
     }
