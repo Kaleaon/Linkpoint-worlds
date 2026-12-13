@@ -563,7 +563,6 @@ impl WorldCrdt {
         LoroValue::Binary(bytes.into())
     }
 }
-
 fn extract_string(val: Option<LoroValue>) -> Option<String> {
     match val? {
         LoroValue::String(s) => Some(s.to_string()),

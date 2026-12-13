@@ -4,6 +4,8 @@ pub mod identity;
 pub mod permissions;
 pub mod protocol;
 pub mod session;
+pub mod swarm;
+pub mod sync;
 pub mod undo;
 
 pub use authority::{DiffVerifier, HostAuthority, ObjectReturnOutcome, VerifyError, SFU_ESCALATION_THRESHOLD};
@@ -22,5 +24,13 @@ pub use protocol::{
 pub use session::{
     read_frame, run_planet_swarm, run_session, write_frame, DatagramChannel, InMemorySwarmHub,
     PeerRole, SessionStats, SwarmMessage,
+};
+pub use swarm::{
+    start_planet_swarm, AvatarFrame as SwarmAvatarFrame, SwarmHandle, SwarmMetrics, SwarmRole,
+    DEPRECATED_MSG_SYNC_REQ, PLANET_TOPIC,
+};
+pub use sync::{
+    fetch_sync_from_peer, read_framed, sync_with_fallback, write_framed, SyncConfig, SyncMetrics,
+    SyncProtocolHandler, SyncResult, SYNC_ALPN,
 };
 pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
