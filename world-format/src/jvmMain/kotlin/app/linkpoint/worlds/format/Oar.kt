@@ -29,9 +29,14 @@ data class OarImportResult(val pkg: LpWorldPackage, val loss: LossReport)
  */
 object OarImporter {
 
-    fun importOar(bytes: ByteArray, title: String, id: String = UUID.randomUUID().toString()): OarImportResult {
+    fun importOar(
+        bytes: ByteArray,
+        title: String,
+        id: String = UUID.randomUUID().toString(),
+        limits: ArchiveLimits = ArchiveLimits(),
+    ): OarImportResult {
         val loss = mutableListOf<String>()
-        val files = readTarGz(bytes)
+        val files = readTarGz(bytes, limits)
         val objects = mutableListOf<WorldObject>()
         val parcels = mutableListOf<Parcel>()
         val entries = LinkedHashMap<String, ByteArray>()
@@ -53,7 +58,22 @@ object OarImporter {
                 path.startsWith("assets/") -> {
                     val file = path.removePrefix("assets/")
                     val assetId = file.substringBefore('_')
-                    entries["assets/$assetId"] = data
+                    require(
+                        assetId.isNotEmpty() &&
+                            assetId != "." &&
+                            assetId != ".." &&
+                            !assetId.contains('/') &&
+                            !assetId.contains('\\') &&
+                            !assetId.contains('\u0000') &&
+                            !assetId.contains(':'),
+                    ) {
+                        "unsafe asset id '$assetId' from '$path'"
+                    }
+                    val entryPath = sanitizeArchivePath("assets/$assetId")
+                    if (entries.containsKey(entryPath)) {
+                        throw IllegalArgumentException("duplicate asset entry path: $entryPath")
+                    }
+                    entries[entryPath] = data
                     if (!file.contains('_')) loss += "asset '$file' has no <uuid>_<type> name; stored under '$assetId'"
                 }
                 path.startsWith("terrains/") && path.endsWith(".r32") -> {
@@ -266,24 +286,58 @@ object OarImporter {
 
     // --- tar.gz ---
 
-    internal fun readTarGz(bytes: ByteArray): List<Pair<String, ByteArray>> {
-        val tar = GZIPInputStream(ByteArrayInputStream(bytes)).readBytes()
+    internal fun readTarGz(
+        bytes: ByteArray,
+        limits: ArchiveLimits = ArchiveLimits(),
+    ): List<Pair<String, ByteArray>> {
         val out = mutableListOf<Pair<String, ByteArray>>()
-        var off = 0
-        while (off + 512 <= tar.size) {
-            val header = tar.copyOfRange(off, off + 512)
-            if (header.all { it == 0.toByte() }) break
-            val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
-            val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
-            val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000').trim()
-            val size = sizeText.toLongOrNull(8)?.toInt() ?: 0
-            val type = header[156].toInt().toChar()
-            val dataStart = off + 512
-            if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
-                val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
-                out += full to tar.copyOfRange(dataStart, minOf(dataStart + size, tar.size))
+        val seen = HashSet<String>()
+        val counting = CountingInputStream(ByteArrayInputStream(bytes))
+        val budget = ArchiveBudget(limits) { counting.bytesRead }
+        val header = ByteArray(512)
+        GZIPInputStream(counting).use { gz ->
+            while (true) {
+                val read = readFullyOrEof(gz, header, budget)
+                if (read == 0) break
+                if (read < 512) {
+                    throw IllegalArgumentException("truncated tar header ($read bytes)")
+                }
+                if (header.all { it == 0.toByte() }) break
+                val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
+                val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
+                val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000', ' ').trimStart(' ')
+                if (sizeText.isEmpty() || !sizeText.all { it in '0'..'7' }) {
+                    throw IllegalArgumentException("invalid tar octal size '$sizeText' for '$name'")
+                }
+                val size = sizeText.toLongOrNull(8)
+                    ?: throw IllegalArgumentException("overflowing tar octal size '$sizeText' for '$name'")
+                if (size < 0L) {
+                    throw IllegalArgumentException("negative tar entry size ($size) for '$name'")
+                }
+                val type = header[156].toInt().toChar()
+                val remainder = size % 512L
+                val padding = if (remainder == 0L) 0L else 512L - remainder
+                budget.recordEntry(name)
+                if (type == '0' || type == '\u0000') {
+                    val rawPath = if (prefix.isNotEmpty()) "$prefix/$name" else name
+                    val full = sanitizeArchivePath(rawPath)
+                    if (!seen.add(full)) {
+                        throw IllegalArgumentException("duplicate archive entry path: $full")
+                    }
+                    val payload = readExactBounded(gz, size, budget, full)
+                    out += full to payload
+                    if (padding > 0L) {
+                        discardExactBounded(gz, padding, budget, "padding for '$full'")
+                    }
+                } else {
+                    if (size > 0L) {
+                        discardExactBounded(gz, size, budget, "non-file entry '$name'")
+                    }
+                    if (padding > 0L) {
+                        discardExactBounded(gz, padding, budget, "padding for '$name'")
+                    }
+                }
             }
-            off = dataStart + ((size + 511) / 512) * 512
         }
         return out
     }
