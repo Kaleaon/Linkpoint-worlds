@@ -1,11 +1,12 @@
 # worlds-core
 
-Pure-Rust, zero-dependency core runtime modules for Linkpoint Worlds.
-Specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md).
+Core Rust runtime modules for Linkpoint Worlds: Loro CRDT schema & direct QUIC stream sync with `iroh-gossip`, plus zero-external-dependency hybrid client prediction and resilient remote WASM fallback modules.
+Hybrid prediction & resilience specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md).
 
 ## Modules
 
-- `blake3` — spec-compliant BLAKE3 hashing, keyed MAC, and XOF stream
+- `crdt`, `swarm`, `sync` — Loro CRDT world schema, `iroh-gossip` planet swarm messaging, and direct QUIC stream CRDT snapshot sync with version vectors.
+- `blake3` — spec-compliant pure-Rust BLAKE3 hashing, keyed MAC, and XOF stream
   generation for content-addressed encrypted blobs and integrity checks.
 - `manifold` — double-precision (`f64`) parallel-transport math for
   `Sphere`, `Ring`, and `Flat` manifolds (shortest-arc alignment, tangent-
@@ -34,5 +35,4 @@ Specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENC
 bash worlds-core/verify.sh
 ```
 
-Runs `cargo test --all-targets` and `cargo test --doc` with zero network
-downloads.
+Runs `cargo test --all-targets` and `cargo test --doc`.
