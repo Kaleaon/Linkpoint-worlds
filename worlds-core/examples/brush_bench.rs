@@ -80,10 +80,9 @@ fn legacy_set_voxel(world: &WorldCrdt, edit: VoxelEdit) {
     let chunk_map = terrain
         .get_or_create_container(&chunk_key, LoroMap::new())
         .unwrap();
-    let voxel_idx = ((edit.local[0] as u16)
-        | ((edit.local[1] as u16) << 4)
-        | ((edit.local[2] as u16) << 8))
-        .to_string();
+    let voxel_idx =
+        ((edit.local[0] as u16) | ((edit.local[1] as u16) << 4) | ((edit.local[2] as u16) << 8))
+            .to_string();
     let packed_val = (((edit.material as u32) << 16) | (edit.density as u32)) as i64;
     chunk_map.insert(&voxel_idx, packed_val).unwrap();
     world.doc.commit();
@@ -116,11 +115,13 @@ fn main() {
         let bc = Arc::clone(&base_commits);
         let bf = Arc::clone(&base_frames);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let _base_sub = base_world.doc.subscribe_local_update(Box::new(move |bytes| {
-            bc.fetch_add(1, Ordering::Relaxed);
-            let _ = tx.send(bytes.to_vec());
-            true
-        }));
+        let _base_sub = base_world
+            .doc
+            .subscribe_local_update(Box::new(move |bytes| {
+                bc.fetch_add(1, Ordering::Relaxed);
+                let _ = tx.send(bytes.to_vec());
+                true
+            }));
 
         reset_alloc_counters();
         let t0 = Instant::now();

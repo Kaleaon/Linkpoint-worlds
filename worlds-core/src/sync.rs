@@ -336,7 +336,9 @@ mod tests {
         );
 
         let remote = LoroDoc::new();
-        remote.import(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
+        remote
+            .import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
 
         let props = doc.get_map("props");
         for i in 0..10 {
@@ -345,7 +347,11 @@ mod tests {
         }
 
         let payloads = coalescer.flush_now().unwrap();
-        assert_eq!(payloads.len(), 1, "10 queued commits should coalesce into 1 frame");
+        assert_eq!(
+            payloads.len(),
+            1,
+            "10 queued commits should coalesce into 1 frame"
+        );
 
         remote.import(&payloads[0]).unwrap();
         assert_eq!(doc.get_deep_value(), remote.get_deep_value());
@@ -365,7 +371,9 @@ mod tests {
         );
 
         let remote = LoroDoc::new();
-        remote.import(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
+        remote
+            .import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
 
         let props = doc.get_map("props");
         for i in 0..25 {
@@ -374,7 +382,11 @@ mod tests {
         }
 
         let payloads = coalescer.flush_now().unwrap();
-        assert_eq!(payloads.len(), 1, "overflowed bounded queue must coalesce into 1 catch-up frame");
+        assert_eq!(
+            payloads.len(),
+            1,
+            "overflowed bounded queue must coalesce into 1 catch-up frame"
+        );
 
         remote.import(&payloads[0]).unwrap();
         assert_eq!(doc.get_deep_value(), remote.get_deep_value());
@@ -385,7 +397,9 @@ mod tests {
         let world = WorldCrdt::new(3, 64.0);
         let doc = Arc::new(world.doc);
         let remote = LoroDoc::new();
-        remote.import(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
+        remote
+            .import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
 
         let limit = 1024;
         let mut coalescer = OutboundDiffCoalescer::attach(
@@ -407,7 +421,10 @@ mod tests {
         WorldCrdt::set_voxels_batch_on_doc(&doc, &edits);
 
         let payloads = coalescer.flush_now().unwrap();
-        assert!(payloads.len() > 1, "large payload should be split into multiple gossip frames");
+        assert!(
+            payloads.len() > 1,
+            "large payload should be split into multiple gossip frames"
+        );
         for chunk in &payloads {
             assert!(
                 chunk.len() <= limit,
@@ -596,10 +613,18 @@ impl SyncProtocolHandler {
                 .await
                 .map_err(|_| anyhow!("timed out accepting sync bi-stream"))??;
 
-        let vv_bytes = match read_framed(&mut recv, self.config.max_vv_bytes, self.config.stream_timeout).await {
+        let vv_bytes = match read_framed(
+            &mut recv,
+            self.config.max_vv_bytes,
+            self.config.stream_timeout,
+        )
+        .await
+        {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.metrics.rejected_invalid.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rejected_invalid
+                    .fetch_add(1, Ordering::Relaxed);
                 connection.close(CLOSE_PROTOCOL_ERROR.into(), b"invalid-vv-frame");
                 return Err(err);
             }
@@ -616,7 +641,9 @@ impl SyncProtocolHandler {
             let vv = match VersionVector::decode(&vv_bytes) {
                 Ok(vv) => vv,
                 Err(err) => {
-                    self.metrics.rejected_invalid.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .rejected_invalid
+                        .fetch_add(1, Ordering::Relaxed);
                     connection.close(CLOSE_PROTOCOL_ERROR.into(), b"invalid-vv");
                     bail!("failed to decode peer VersionVector: {err}");
                 }
@@ -650,7 +677,9 @@ impl SyncProtocolHandler {
         )
         .await
         {
-            self.metrics.rejected_invalid.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .rejected_invalid
+                .fetch_add(1, Ordering::Relaxed);
             connection.close(CLOSE_PROTOCOL_ERROR.into(), b"payload-write-failed");
             return Err(err);
         }
@@ -658,7 +687,9 @@ impl SyncProtocolHandler {
         send.finish()?;
 
         if is_snapshot {
-            self.metrics.snapshots_served.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .snapshots_served
+                .fetch_add(1, Ordering::Relaxed);
         } else {
             self.metrics.deltas_served.fetch_add(1, Ordering::Relaxed);
         }
@@ -712,7 +743,13 @@ pub async fn fetch_sync_from_peer(
         local_vv.encode()
     };
 
-    write_framed(&mut send, &vv_bytes, config.max_vv_bytes, config.stream_timeout).await?;
+    write_framed(
+        &mut send,
+        &vv_bytes,
+        config.max_vv_bytes,
+        config.stream_timeout,
+    )
+    .await?;
     send.finish()?;
 
     let payload = read_framed(&mut recv, config.max_payload_bytes, config.stream_timeout).await?;

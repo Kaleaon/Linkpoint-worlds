@@ -46,7 +46,9 @@ const fn build_voxel_key_storage() -> VoxelKeyStorage {
     VoxelKeyStorage { buf, offsets }
 }
 
-const fn build_voxel_key_refs(storage: &'static VoxelKeyStorage) -> [&'static str; CHUNK_VOXEL_COUNT] {
+const fn build_voxel_key_refs(
+    storage: &'static VoxelKeyStorage,
+) -> [&'static str; CHUNK_VOXEL_COUNT] {
     let mut keys = [""; CHUNK_VOXEL_COUNT];
     let mut i = 0usize;
     while i < CHUNK_VOXEL_COUNT {
@@ -66,8 +68,7 @@ const fn build_voxel_key_refs(storage: &'static VoxelKeyStorage) -> [&'static st
 static VOXEL_KEY_STORAGE: VoxelKeyStorage = build_voxel_key_storage();
 
 /// Precomputed static table of all 4,096 decimal voxel keys (`"0"`..`"4095"`).
-pub static VOXEL_KEYS: [&str; CHUNK_VOXEL_COUNT] =
-    build_voxel_key_refs(&VOXEL_KEY_STORAGE);
+pub static VOXEL_KEYS: [&str; CHUNK_VOXEL_COUNT] = build_voxel_key_refs(&VOXEL_KEY_STORAGE);
 
 /// Stack-allocated buffer for formatting chunk coordinates `"cx,cy,cz"` without
 /// heap allocation. Maximum length for three `i32` values plus two commas is
@@ -263,7 +264,10 @@ impl WorldCrdt {
                 .get_or_create_container(chunk_key.as_str(), LoroMap::new())
                 .unwrap();
             chunk_map
-                .insert(voxel_key(voxel_idx), pack_voxel_value(edit.material, edit.density))
+                .insert(
+                    voxel_key(voxel_idx),
+                    pack_voxel_value(edit.material, edit.density),
+                )
                 .unwrap();
             doc.commit();
             return;

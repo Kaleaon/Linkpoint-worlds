@@ -4,13 +4,16 @@ use std::time::Duration;
 
 use loro::{ExportMode, LoroDoc};
 use worlds_core::crdt::{VoxelEdit, WorldCrdt};
-use worlds_core::sync::{
-    CoalescerConfig, OutboundDiffCoalescer, DEFAULT_GOSSIP_MAX_PAYLOAD_BYTES,
-};
+use worlds_core::sync::{CoalescerConfig, OutboundDiffCoalescer, DEFAULT_GOSSIP_MAX_PAYLOAD_BYTES};
 
 /// Generate a spherical brush centered at `(cx, cy, cz)` in world voxel coordinates.
 /// Choosing `(15, 15, 15)` ensures every radius >= 1 crosses chunk boundaries into up to 8 chunks.
-fn spherical_brush_edits(center: [i32; 3], radius: i32, material: u16, density: u16) -> Vec<VoxelEdit> {
+fn spherical_brush_edits(
+    center: [i32; 3],
+    radius: i32,
+    material: u16,
+    density: u16,
+) -> Vec<VoxelEdit> {
     let r2 = radius * radius;
     let mut edits = Vec::new();
     for dx in -radius..=radius {
@@ -159,7 +162,11 @@ async fn async_next_batch_coalesces_bursty_commits_within_flush_tick() {
 
     producer.await.unwrap();
     let payloads = coalescer.next_batch().await.unwrap().unwrap();
-    assert_eq!(payloads.len(), 1, "burst of 33 commits should coalesce into 1 QUIC frame");
+    assert_eq!(
+        payloads.len(),
+        1,
+        "burst of 33 commits should coalesce into 1 QUIC frame"
+    );
 
     remote.import(&payloads[0]).unwrap();
     assert_eq!(doc.get_deep_value(), remote.get_deep_value());

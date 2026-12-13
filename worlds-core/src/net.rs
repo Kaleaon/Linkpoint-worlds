@@ -102,10 +102,8 @@ pub async fn run_session(
     mut send: SendStream,
     mut recv: RecvStream,
 ) -> Result<()> {
-    let mut coalescer = OutboundDiffCoalescer::attach(
-        Arc::clone(&doc),
-        CoalescerConfig::quic_stream(),
-    );
+    let mut coalescer =
+        OutboundDiffCoalescer::attach(Arc::clone(&doc), CoalescerConfig::quic_stream());
     let shared_vv = coalescer.shared_last_sent_vv();
 
     let snapshot = doc.export(ExportMode::Snapshot)?;
@@ -211,10 +209,7 @@ pub async fn run_planet_swarm(
     sender: GossipSender,
     mut receiver: GossipReceiver,
 ) -> Result<()> {
-    let mut coalescer = OutboundDiffCoalescer::attach(
-        Arc::clone(&doc),
-        CoalescerConfig::gossip(),
-    );
+    let mut coalescer = OutboundDiffCoalescer::attach(Arc::clone(&doc), CoalescerConfig::gossip());
     let shared_vv = coalescer.shared_last_sent_vv();
 
     println!("Waiting to join gossip swarm...");
@@ -222,7 +217,9 @@ pub async fn run_planet_swarm(
     println!("Joined swarm as {my_id}!");
 
     if role == "joiner" {
-        sender.broadcast(Bytes::from_static(&[MSG_SYNC_REQ])).await?;
+        sender
+            .broadcast(Bytes::from_static(&[MSG_SYNC_REQ]))
+            .await?;
     }
 
     let diff_sender = sender.clone();

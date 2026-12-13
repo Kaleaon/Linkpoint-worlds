@@ -2,8 +2,8 @@
 name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
-description = "Linkpoint Worlds core: Loro CRDT schema, batched voxel edits, direct QUIC stream sync, and bounded iroh-gossip coalescing"
 license = "MIT"
+description = "Linkpoint Worlds core: Loro CRDT schema, batched voxel edits, direct QUIC stream sync with bounded iroh-gossip coalescing, and engine-agnostic manifold locomotion/camera controller"
 
 [dependencies]
 anyhow = "1"
