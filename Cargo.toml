@@ -1,9 +1,21 @@
+[package]
+name = "linkpoint-worlds"
+version = "0.1.0"
+edition = "2021"
+description = "Curved-manifold avatar controller and world primitives for Linkpoint Worlds"
+
+[dependencies]
+glam = "0.29"
+
 [workspace]
 resolver = "2"
 members = [
     "crates/linkpoint-core",
     "crates/linkpoint-gdext",
     "crates/linkpoint-uniffi",
+]
+exclude = [
+    "worlds-core",
 ]
 
 [workspace.package]

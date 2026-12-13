@@ -1146,6 +1146,12 @@ dependencies = [
 
 [[package]]
 name = "glam"
+version = "0.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8babf46d4c1c9d92deac9f7be466f76dfc4482b6452fc5024b5e8daf6ffeb3ee"
+
+[[package]]
+name = "glam"
 version = "0.32.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f70749695b063ecbf6b62949ccccde2e733ec3ecbbd71d467dca4e5c6c97cca0"
@@ -2059,6 +2065,13 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "uniffi",
+]
+
+[[package]]
+name = "linkpoint-worlds"
+version = "0.1.0"
+dependencies = [
+ "glam 0.29.3",
 ]
 
 [[package]]
