@@ -327,6 +327,144 @@ fun main() {
     }
     check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
 
+    // 6. Hardened validator limits & finite JSON number parsing.
+    // 6a. MANIFOLD asset >= MAX_ASSET_BYTES fails validation.
+    val oversizedManifoldReport = WorldValidator.validate(
+        PackageContents(
+            manifest = manifold,
+            entrySizes = mapOf("assets/huge-asset" to ViewerLimits.MAX_ASSET_BYTES),
+            hasMapTile = true,
+        ),
+    )
+    check(
+        "validator: MANIFOLD oversized asset rejected",
+        !oversizedManifoldReport.ok && oversizedManifoldReport.errors.any { it.code == "asset-size" },
+        oversizedManifoldReport.render(),
+    )
+
+    // 6b. CLASSIC regionSize [65536, 65536] with 0-byte terrain fails (no 32-bit Int overflow).
+    val overflowPkg = LpWorldPackage(
+        classic.copy(classic = ClassicSpec(regionSize = listOf(65536, 65536), waterHeight = 20.0)),
+        WorldScene(),
+        mapOf("terrain/heightmap.r32" to ByteArray(0), "map.png" to byteArrayOf(1)),
+    )
+    val overflowReport = overflowPkg.validate()
+    val overflowCodes = overflowReport.errors.map { it.code }.toSet()
+    check(
+        "validator: regionSize [65536, 65536] rejected without Int overflow",
+        !overflowReport.ok && "region-size" in overflowCodes && "terrain" in overflowCodes,
+        overflowReport.render(),
+    )
+
+    // Non-positive regionSize emits region-size error without misleading terrain mismatch.
+    val zeroRegionReport = LpWorldPackage(
+        classic.copy(classic = ClassicSpec(regionSize = listOf(0, 256), waterHeight = 20.0)),
+        WorldScene(),
+        mapOf("terrain/heightmap.r32" to ByteArray(0), "map.png" to byteArrayOf(1)),
+    ).validate()
+    val zeroRegionCodes = zeroRegionReport.errors.map { it.code }.toSet()
+    check(
+        "validator: non-positive regionSize skips misleading terrain error",
+        !zeroRegionReport.ok && "region-size" in zeroRegionCodes && "terrain" !in zeroRegionCodes,
+        zeroRegionReport.render(),
+    )
+
+    // 6c. Cyclic linksets (self-parent and A <-> B) and 2-level 403-part linkset rejected.
+    val selfCyclePkg = LpWorldPackage(
+        classic,
+        WorldScene(listOf(WorldObject("a", "Self", listOf(10.0, 10.0, 25.0), parentId = "a"))),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val selfCycleReport = selfCyclePkg.validate()
+    check(
+        "validator: self-parent cycle rejected",
+        !selfCycleReport.ok && selfCycleReport.errors.any { it.code == "parent-cycle" },
+        selfCycleReport.render(),
+    )
+
+    val cyclePkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject("a", "A", listOf(10.0, 10.0, 25.0), parentId = "b"),
+                WorldObject("b", "B", listOf(10.0, 10.0, 25.0), parentId = "a"),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val cycleReport = cyclePkg.validate()
+    check(
+        "validator: A <-> B parent cycle rejected",
+        !cycleReport.ok && cycleReport.errors.any { it.code == "parent-cycle" },
+        cycleReport.render(),
+    )
+
+    val multiLevelObjects = mutableListOf(WorldObject("root", "Root", listOf(128.0, 128.0, 25.0), linkNum = 1))
+    for (i in 1..20) {
+        val midId = "mid-$i"
+        multiLevelObjects += WorldObject(midId, "Mid$i", listOf(1.0, 0.0, 0.0), parentId = "root")
+        val leaves = if (i <= 2) 20 else 19 // 1 + 20 + (2*20 + 18*19) = 403 parts
+        for (j in 1..leaves) {
+            multiLevelObjects += WorldObject("leaf-$i-$j", "Leaf$i-$j", listOf(0.0, 1.0, 0.0), parentId = midId)
+        }
+    }
+    val multiLevelPkg = LpWorldPackage(classic, WorldScene(multiLevelObjects), mapOf("map.png" to byteArrayOf(1)))
+    val multiLevelReport = multiLevelPkg.validate()
+    val multiLevelCodes = multiLevelReport.errors.map { it.code }.toSet()
+    check(
+        "validator: 2-level 403-part linkset rejected",
+        !multiLevelReport.ok && "parent-depth" in multiLevelCodes && "linkset" in multiLevelCodes,
+        multiLevelReport.render(),
+    )
+
+    // 6d. Non-finite JSON numbers rejected on parse and render.
+    checkThrows("json: 1e999 rejected on parse") { Json.parse("""{"radius":1e999}""") }
+    checkThrows("json: -1e999 rejected on parse") { Json.parse("-1e999") }
+    checkThrows("json: Num(NaN) rejected on render") { Json.Num(Double.NaN).render() }
+    checkThrows("json: Num(+Infinity) rejected on render") { Json.Num(Double.POSITIVE_INFINITY).render() }
+
+    // 6e. Non-finite numeric fields rejected by WorldValidator even when constructed directly.
+    val nonFiniteClassicReport = LpWorldPackage(
+        classic.copy(
+            spawn = Spawn(listOf(128.0, 128.0, Double.POSITIVE_INFINITY), listOf(Double.NaN, 0.0, 0.0)),
+            classic = ClassicSpec(regionSize = listOf(256, 256), waterHeight = Double.NaN),
+        ),
+        WorldScene(
+            listOf(
+                WorldObject(
+                    "nf", "NonFinite",
+                    position = listOf(Double.NaN, 10.0, 25.0),
+                    rotation = listOf(Double.NaN, 0.0, 0.0, 1.0),
+                    scale = listOf(Double.NaN, 1.0, 1.0),
+                ),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    ).validate()
+    val nonFiniteClassicCodes = nonFiniteClassicReport.errors.map { it.code }.toSet()
+    check(
+        "validator: non-finite classic fields rejected",
+        !nonFiniteClassicReport.ok &&
+            setOf("water", "spawn", "position", "rotation", "scale").all { it in nonFiniteClassicCodes },
+        nonFiniteClassicReport.render(),
+    )
+
+    val nonFiniteManifoldReport = WorldValidator.validate(
+        PackageContents(
+            manifest = manifold.copy(
+                spawn = Spawn(listOf(Double.POSITIVE_INFINITY, 0.0, 0.0), listOf(1.0, 0.0, 0.0)),
+                manifold = manifold.manifold!!.copy(radius = Double.POSITIVE_INFINITY),
+            ),
+            hasMapTile = true,
+        ),
+    )
+    val nonFiniteManifoldCodes = nonFiniteManifoldReport.errors.map { it.code }.toSet()
+    check(
+        "validator: non-finite manifold fields rejected",
+        !nonFiniteManifoldReport.ok && "radius" in nonFiniteManifoldCodes && "spawn" in nonFiniteManifoldCodes,
+        nonFiniteManifoldReport.render(),
+    )
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
