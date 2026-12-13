@@ -90,7 +90,11 @@ data class WorldManifest(
                 "manifold" -> WorldKind.MANIFOLD
                 else -> throw IllegalArgumentException("world.json kind must be classic|manifold, was '${o.str("kind")}'")
             }
-            val spawnObj = o.obj("spawn")
+            val spawnObj = when (val rawSpawn = o["spawn"]) {
+                null -> null
+                is Json.Obj -> rawSpawn
+                else -> throw IllegalArgumentException("world.json spawn must be an object, was $rawSpawn")
+            }
             val classicObj = o.obj("classic")
             val manifoldObj = o.obj("manifold")
             return WorldManifest(
@@ -103,8 +107,8 @@ data class WorldManifest(
                 author = Author(o.obj("author")?.str("name") ?: "", o.obj("author")?.str("key") ?: ""),
                 license = o.str("license") ?: "",
                 spawn = Spawn(
-                    spawnObj.vec("position", listOf(128.0, 128.0, 25.0)),
-                    spawnObj.vec("lookAt", listOf(129.0, 128.0, 25.0)),
+                    spawnObj.strictVec("world.json spawn", "position", listOf(128.0, 128.0, 25.0)),
+                    spawnObj.strictVec("world.json spawn", "lookAt", listOf(129.0, 128.0, 25.0)),
                 ),
                 classic = classicObj?.let {
                     val size = it.arr("regionSize").mapNotNull { n -> (n as? Json.Num)?.value?.toInt() }
@@ -116,12 +120,22 @@ data class WorldManifest(
                     )
                 },
                 manifold = manifoldObj?.let {
-                    ManifoldSpec(
-                        shape = when (it.str("shape")?.lowercase()) {
+                    val shape = when (val rawShape = it["shape"]) {
+                        null -> ManifoldShape.SPHERE
+                        is Json.Str -> when (rawShape.value.lowercase()) {
+                            "sphere" -> ManifoldShape.SPHERE
                             "ring" -> ManifoldShape.RING
                             "flat" -> ManifoldShape.FLAT
-                            else -> ManifoldShape.SPHERE
-                        },
+                            else -> throw IllegalArgumentException(
+                                "world.json manifold.shape must be sphere|ring|flat, was '${rawShape.value}'"
+                            )
+                        }
+                        else -> throw IllegalArgumentException(
+                            "world.json manifold.shape must be sphere|ring|flat, was $rawShape"
+                        )
+                    }
+                    ManifoldSpec(
+                        shape = shape,
                         // Accept a numeric seed from hand-written manifests too.
                         seed = it.str("seed") ?: it.num("seed")?.toLong()?.toString() ?: "0",
                         genVersion = it.num("genVersion")?.toInt() ?: 1,
@@ -244,8 +258,19 @@ data class Parcel(val id: String, val name: String, val description: String = ""
     }
 }
 
-private fun Json.Obj?.vec(key: String, fallback: List<Double>): List<Double> {
-    val nums = this?.arr(key).orEmpty().mapNotNull { (it as? Json.Num)?.value }
+private fun Json.Obj?.strictVec(fieldPrefix: String, key: String, fallback: List<Double>): List<Double> {
+    if (this == null) return fallback
+    val raw = this[key] ?: return fallback
+    val arr = raw as? Json.Arr
+        ?: throw IllegalArgumentException("$fieldPrefix.$key must be a ${fallback.size}-number array, was $raw")
+    if (arr.items.size != fallback.size || arr.items.any { it !is Json.Num || !it.value.isFinite() }) {
+        throw IllegalArgumentException("$fieldPrefix.$key must be a ${fallback.size}-number array, was $raw")
+    }
+    return arr.items.map { (it as Json.Num).value }
+}
+
+private fun Json.Obj.vec(key: String, fallback: List<Double>): List<Double> {
+    val nums = arr(key).mapNotNull { (it as? Json.Num)?.value }
     return if (nums.size == fallback.size) nums else fallback
 }
 
