@@ -9,9 +9,12 @@ loss report. Spec: [../docs/WORLD-FORMAT.md](../docs/WORLD-FORMAT.md).
 - `src/commonMain/` — pure Kotlin, zero dependencies: `Json` (minimal
   parser/writer), `Manifest` (`world.json` + `scene.json` models),
   `Validator` (manifest completeness, spawn bounds, asset-reference
-  integrity, face cap, rotation/scale/terrain checks).
-- `src/jvmMain/` — JVM IO: `LpWorldPackage` (zip), `OarImporter`
-  (tar.gz + SceneObjectGroup XML, import and export, loss reports).
+  integrity including `TextureEntry` face UUIDs, texture dimension
+  bounds, face/material/vertex/joint-weight caps, rotation/scale/terrain
+  checks).
+- `src/jvmMain/` — JVM IO: `LpWorldPackage` (zip + PNG/JP2/J2C/KTX2
+  texture header inspection), `OarImporter` (tar.gz + SceneObjectGroup
+  XML, import and export, loss reports).
 - `src/jvmTest/` — dependency-free test harness (manifest round-trips,
   package write→read→validate, seeded-defect validator checks, synthetic
   `.oar` import→validate→export→re-import with loss assertions).
@@ -32,9 +35,10 @@ verdict. No network, no downloads.
 
 - `.oar` round-trip is proven on a synthetic archive built in-test, not yet
   on a real OpenSim export (that is the A2 done-when remainder / A3 input).
-- TextureEntry asset UUIDs live inside the preserved opaque blob; the
-  validator checks sculpt/sound/environment references, and the host
-  resolves texture references at serve time.
+- `TextureEntry` face texture UUIDs are decoded and validated (and
+  extracted into `assetRefs` on `.oar` import while preserving the binary
+  blob verbatim for export); non-UUID face fields (repeats, offsets,
+  color, glow, media) remain inside the preserved blob for the host.
 - Asset type suffixes (`_texture.jp2` etc.) are normalized away on import;
   export names them `_asset.bin` and says so in the loss report.
 - Parcel media/music/bitmap, task inventory/scripts, and region settings

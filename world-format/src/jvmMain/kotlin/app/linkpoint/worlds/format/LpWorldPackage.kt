@@ -28,6 +28,10 @@ class LpWorldPackage(
         entrySizes = entries.mapValues { it.value.size.toLong() },
         hasMapTile = entries.containsKey("map.png"),
         terrainSamples = entries["terrain/heightmap.r32"]?.let { it.size / 4 },
+        textureDimensions = entries
+            .filterKeys { it.startsWith("assets/") }
+            .mapNotNull { (path, data) -> TextureHeaderReader.readDimensions(data)?.let { path to it } }
+            .toMap(),
     )
 
     fun validate(): ValidationReport = WorldValidator.validate(contents())

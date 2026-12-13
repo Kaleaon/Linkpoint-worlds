@@ -182,11 +182,14 @@ object OarImporter {
             }
             val sculptTex = guid(part, "SculptTexture") ?: ""
             val sound = guid(part, "SoundID") ?: ""
-            val refs = mutableListOf<String>()
+            val textureEntry = tag(part, "TextureEntry") ?: ""
+            val refs = LinkedHashSet<String>()
             if (sculptTex.isNotEmpty() && sculptTex != WorldValidator.ZERO_UUID) refs += sculptTex
             if (sound.isNotEmpty() && sound != WorldValidator.ZERO_UUID) refs += sound
-            // TextureEntry asset UUIDs are inside the opaque blob; the blob
-            // is preserved verbatim and the host resolves them at serve time.
+            val decodedTextures = TextureEntryDecoder.extractTextureIds(textureEntry)
+            if (decodedTextures is TextureEntryResult.Ok) {
+                refs += decodedTextures.textureIds
+            }
             WorldObject(
                 id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
                 name = name,
@@ -199,12 +202,12 @@ object OarImporter {
                 pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16,
                 sculptTexture = sculptTex,
                 sculptType = tag(part, "SculptType")?.toIntOrNull() ?: 0,
-                textureEntry = tag(part, "TextureEntry") ?: "",
+                textureEntry = textureEntry,
                 extraParams = tag(part, "ExtraParams") ?: "",
                 particleSystem = tag(part, "ParticleSystem") ?: "",
                 text = unescape(tag(part, "Text") ?: ""),
                 soundId = sound,
-                assetRefs = refs,
+                assetRefs = refs.toList(),
             )
         }
     }
