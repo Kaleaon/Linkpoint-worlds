@@ -173,6 +173,8 @@ pub fn pack_voxel_value(material: u16, density: u16) -> i64 {
     (((material as u32) << 16) | (density as u32)) as i64
 }
 
+/// Section 5 Loro CRDT schema wrapper preserving the `world`, `scene`, and `terrain`
+/// root containers unchanged.
 pub struct WorldCrdt {
     pub doc: LoroDoc,
 }
@@ -324,7 +326,6 @@ impl WorldCrdt {
         LoroValue::Binary(bytes.into())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
