@@ -81,8 +81,14 @@ object WorldValidator {
             refs += o.assetRefs
             if (o.sculptTexture.isNotEmpty() && o.sculptTexture != ZERO_UUID) refs += o.sculptTexture
             if (o.soundId.isNotEmpty() && o.soundId != ZERO_UUID) refs += o.soundId
+            for (item in o.taskInventory) {
+                if (item.assetId.isNotEmpty() && item.assetId != ZERO_UUID) refs += item.assetId
+            }
         }
-        m.classic?.environment?.takeIf { UUID_RE.matches(it) }?.let { refs += it }
+        m.classic?.environment?.takeIf { UUID_RE.matches(it) && it != ZERO_UUID }?.let { refs += it }
+        m.classic?.terrainTextures?.textures?.forEach { tex ->
+            if (tex.isNotEmpty() && tex != ZERO_UUID) refs += tex
+        }
         for (ref in refs.sorted()) {
             if (ref !in known) err("asset-ref", "asset $ref is referenced but neither in the package nor declared external")
         }

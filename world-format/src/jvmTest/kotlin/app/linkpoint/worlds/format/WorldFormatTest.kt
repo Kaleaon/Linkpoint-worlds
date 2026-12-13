@@ -45,6 +45,35 @@ fun main() {
     val future = Json.parse("""{"format":1,"id":"x","kind":"classic","title":"T","futureField":{"a":1},"classic":{"regionSize":[256,256]}}""")
     check("unknown manifest fields ignored", WorldManifest.fromJson(future).title == "T")
 
+    // Older v1 world.json and scene.json without new optional fields deserialize cleanly with defaults.
+    val legacyManifest = WorldManifest.fromJson(
+        Json.parse("""{"format":1,"id":"legacy-1","kind":"classic","title":"Legacy","classic":{"regionSize":[256,256],"waterHeight":20}}"""),
+    )
+    check(
+        "legacy v1 manifest defaults",
+        legacyManifest.format == 1 &&
+            legacyManifest.assetSuffixes.isEmpty() &&
+            legacyManifest.classic?.terrainTextures == null &&
+            legacyManifest.classic?.regionSettings == null &&
+            legacyManifest.classic?.estateSettings == null,
+    )
+    val legacyScene = WorldScene.fromJson(
+        Json.parse("""{"objects":[{"id":"o1","name":"Box","position":[1,2,3]}],"parcels":[{"id":"p1","name":"Main"}]}"""),
+    )
+    check(
+        "legacy v1 scene defaults",
+        legacyScene.objects.single().taskInventory.isEmpty() &&
+            legacyScene.parcels.single().let { it.ownerId.isEmpty() && it.mediaUrl.isEmpty() && it.musicUrl.isEmpty() && it.bitmap.isEmpty() },
+    )
+    val minimalJson = classic.toJson().render()
+    check(
+        "minimal manifest omits empty optional fields",
+        !minimalJson.contains("terrainTextures") &&
+            !minimalJson.contains("regionSettings") &&
+            !minimalJson.contains("estateSettings") &&
+            !minimalJson.contains("assetSuffixes"),
+    )
+
     // 2. .lpworld write -> read -> validate.
     val texId = UUID.randomUUID().toString()
     val scene = WorldScene(
@@ -104,39 +133,212 @@ fun main() {
     )
     check("declared external asset resolves", ext.validate().errors.none { it.code == "asset-ref" })
 
-    // 4. Synthetic .oar import -> validate -> export -> re-import.
-    val oarBytes = syntheticOar(texId)
+    // Validator checks terrainTextures and taskInventory asset references.
+    val missingTerrainTex = UUID.randomUUID().toString()
+    val missingScriptAsset = UUID.randomUUID().toString()
+    val missingRefsPkg = LpWorldPackage(
+        classic.copy(
+            classic = classic.classic!!.copy(
+                terrainTextures = TerrainTextures(textures = listOf(missingTerrainTex, WorldValidator.ZERO_UUID)),
+            ),
+        ),
+        WorldScene(
+            listOf(
+                WorldObject(
+                    "scripted",
+                    "Scripted Box",
+                    listOf(128.0, 128.0, 25.0),
+                    taskInventory = listOf(
+                        TaskInventoryItem(
+                            itemId = UUID.randomUUID().toString(),
+                            assetId = missingScriptAsset,
+                            name = "door.lsl",
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val missingRefsReport = missingRefsPkg.validate()
+    check(
+        "validator: missing terrain texture flagged",
+        missingRefsReport.errors.any { it.code == "asset-ref" && it.message.contains(missingTerrainTex) },
+        missingRefsReport.render(),
+    )
+    check(
+        "validator: missing task inventory asset flagged",
+        missingRefsReport.errors.any { it.code == "asset-ref" && it.message.contains(missingScriptAsset) },
+        missingRefsReport.render(),
+    )
+    val externalizedRefsPkg = LpWorldPackage(
+        missingRefsPkg.manifest.copy(externalAssets = listOf(missingTerrainTex, missingScriptAsset)),
+        missingRefsPkg.scene,
+        missingRefsPkg.entries,
+    )
+    check(
+        "validator: externalAssets resolves terrain texture and task inventory refs",
+        externalizedRefsPkg.validate().errors.none { it.code == "asset-ref" },
+        externalizedRefsPkg.validate().render(),
+    )
+
+    // 4. Expanded synthetic .oar import -> .lpworld round-trip -> validate -> export -> re-import.
+    val terrainTexIds = List(4) { UUID.randomUUID().toString() }
+    val scriptAssetId = UUID.randomUUID().toString()
+    val meshAssetId = UUID.randomUUID().toString()
+    val ownerUuid = UUID.randomUUID().toString()
+    val managerUuid = UUID.randomUUID().toString()
+    val oarBytes = syntheticOar(texId, terrainTexIds, scriptAssetId, meshAssetId, ownerUuid, managerUuid)
     val imported = OarImporter.importOar(oarBytes, title = "Synthetic OAR", id = "oar-1")
     check("oar import: 3 objects (root+child+sign)", imported.pkg.scene.objects.size == 3, "${imported.pkg.scene.objects.map { it.name }}")
     check("oar import: child parented to root", imported.pkg.scene.objects.any { it.name == "Child" && it.parentId.isNotEmpty() })
-    check("oar import: parcel carried", imported.pkg.scene.parcels.singleOrNull()?.name == "Media parcel")
     check("oar import: terrain carried", imported.pkg.entries.containsKey("terrain/heightmap.r32"))
-    check("oar import: asset carried", imported.pkg.assetIds().contains(texId))
+    check("oar import: asset carried under assets/<uuid>", imported.pkg.assetIds().containsAll(listOf(texId, scriptAssetId, meshAssetId) + terrainTexIds))
     check(
-        "oar import: loss report names parcel media + settings",
-        imported.loss.entries.any { it.contains("MediaURL") } && imported.loss.entries.any { it.contains("settings/") },
+        "oar import: asset suffixes preserved",
+        imported.pkg.manifest.assetSuffixes[texId] == "_texture.jp2" &&
+            imported.pkg.manifest.assetSuffixes[scriptAssetId] == "_lsltext.lsl" &&
+            imported.pkg.manifest.assetSuffixes[meshAssetId] == "_mesh.llmesh",
+        "${imported.pkg.manifest.assetSuffixes}",
+    )
+    val impClassic = imported.pkg.manifest.classic!!
+    check("oar import: waterHeight populated", impClassic.waterHeight == 23.5, "${impClassic.waterHeight}")
+    check("oar import: environment populated", impClassic.environment == "eep:coastal-sunset", impClassic.environment)
+    check(
+        "oar import: terrainTextures populated",
+        impClassic.terrainTextures?.textures == terrainTexIds &&
+            impClassic.terrainTextures?.elevationLow == listOf(11.0, 12.0, 13.0, 14.0) &&
+            impClassic.terrainTextures?.elevationHigh == listOf(61.0, 62.0, 63.0, 64.0),
+        "${impClassic.terrainTextures}",
+    )
+    check(
+        "oar import: regionSettings populated",
+        impClassic.regionSettings?.allowDamage == true &&
+            impClassic.regionSettings?.blockFly == true &&
+            impClassic.regionSettings?.agentLimit == 50 &&
+            impClassic.regionSettings?.terrainRaiseLimit == 80.0 &&
+            impClassic.regionSettings?.sunPosition == 14.5,
+        "${impClassic.regionSettings}",
+    )
+    check(
+        "oar import: estateSettings populated",
+        impClassic.estateSettings?.estateName == "Harbor Estate" &&
+            impClassic.estateSettings?.estateOwner == ownerUuid &&
+            impClassic.estateSettings?.allowVoice == false &&
+            impClassic.estateSettings?.estateManagers == listOf(managerUuid),
+        "${impClassic.estateSettings}",
+    )
+    val impParcel = imported.pkg.scene.parcels.singleOrNull()
+    check(
+        "oar import: parcel metadata carried",
+        impParcel != null &&
+            impParcel.name == "Media parcel" &&
+            impParcel.ownerId == ownerUuid &&
+            impParcel.mediaUrl == "http://example.invalid/clip.mp4" &&
+            impParcel.musicUrl == "http://example.invalid/stream.ogg" &&
+            impParcel.bitmap == "AAAA////",
+        "$impParcel",
+    )
+    val impSign = imported.pkg.scene.objects.first { it.name == "Sign" }
+    val impScript = impSign.taskInventory.singleOrNull()
+    check(
+        "oar import: taskInventory carried",
+        impScript != null &&
+            impScript.assetId == scriptAssetId &&
+            impScript.name == "greet.lsl" &&
+            impScript.type == 10 &&
+            impScript.invType == 10 &&
+            impScript.basePermissions == 2147483647L,
+        "$impScript",
+    )
+    check(
+        "oar import: loss report names only genuinely unmapped tags",
+        imported.loss.entries.size == 3 &&
+            imported.loss.entries.any { it.contains("CustomModule") } &&
+            imported.loss.entries.any { it.contains("EstateBans") } &&
+            imported.loss.entries.any { it.contains("SalePrice") } &&
+            imported.loss.entries.none { it.contains("MediaURL") || it.contains("TaskInventory") },
         imported.loss.render(),
     )
     val importReport = imported.pkg.validate()
     check("oar import validates (errors)", importReport.ok, importReport.render())
 
-    val (exported, exportLoss) = OarImporter.exportOar(imported.pkg)
-    check("oar export: loss report non-empty and explicit", exportLoss.entries.isNotEmpty(), exportLoss.render())
+    // .lpworld binary round-trip preserves all new metadata fields.
+    val lpRoundTrip = LpWorldPackage.fromBytes(imported.pkg.toBytes())
+    check("lpworld round-trip preserves extended manifest", lpRoundTrip.manifest == imported.pkg.manifest)
+    check("lpworld round-trip preserves extended scene", lpRoundTrip.scene == imported.pkg.scene)
+
+    // Export back to .oar and inspect tar entries + zero loss.
+    val (exported, exportLoss) = OarImporter.exportOar(lpRoundTrip)
+    check("oar export: zero loss when all suffixes present", exportLoss.entries.isEmpty(), exportLoss.render())
+    val exportedPaths = OarImporter.readTarGz(exported).map { it.first }.toSet()
+    check("oar export: includes settings/region.xml", "settings/region.xml" in exportedPaths, "$exportedPaths")
+    check("oar export: includes estates/estate_settings.xml", "estates/estate_settings.xml" in exportedPaths, "$exportedPaths")
+    check(
+        "oar export: restores original asset suffixes",
+        "assets/${texId}_texture.jp2" in exportedPaths &&
+            "assets/${scriptAssetId}_lsltext.lsl" in exportedPaths &&
+            "assets/${meshAssetId}_mesh.llmesh" in exportedPaths,
+        "$exportedPaths",
+    )
+
     val reimported = OarImporter.importOar(exported, title = "Synthetic OAR", id = "oar-1")
+    check("oar round-trip: zero loss on re-import", reimported.loss.entries.isEmpty(), reimported.loss.render())
     check("oar round-trip: object count preserved", reimported.pkg.scene.objects.size == 3)
     check(
-        "oar round-trip: names/positions preserved",
+        "oar round-trip: names/positions/taskInventory preserved",
         reimported.pkg.scene.objects.map { it.name }.toSet() == setOf("Root Box", "Child", "Sign") &&
-            reimported.pkg.scene.objects.first { it.name == "Sign" }.text == "hello",
+            reimported.pkg.scene.objects.first { it.name == "Sign" }.text == "hello" &&
+            reimported.pkg.scene.objects.first { it.name == "Sign" }.taskInventory == impSign.taskInventory,
     )
+    check("oar round-trip: classic spec preserved", reimported.pkg.manifest.classic == imported.pkg.manifest.classic, "${reimported.pkg.manifest.classic}")
+    check("oar round-trip: parcels preserved", reimported.pkg.scene.parcels == imported.pkg.scene.parcels, "${reimported.pkg.scene.parcels}")
+    check("oar round-trip: assetSuffixes preserved", reimported.pkg.manifest.assetSuffixes == imported.pkg.manifest.assetSuffixes)
     check("oar round-trip validates", reimported.pkg.validate().ok, reimported.pkg.validate().render())
+
+    // Export falls back to _asset.bin with explicit loss only when suffix is missing.
+    val unsuffixedId = UUID.randomUUID().toString()
+    val unsuffixedPkg = LpWorldPackage(
+        classic,
+        WorldScene(),
+        mapOf("assets/$unsuffixedId" to byteArrayOf(4, 5, 6)),
+    )
+    val (unsuffixedOar, unsuffixedLoss) = OarImporter.exportOar(unsuffixedPkg)
+    val unsuffixedPaths = OarImporter.readTarGz(unsuffixedOar).map { it.first }.toSet()
+    check(
+        "oar export: missing suffix falls back to _asset.bin with loss entry",
+        "assets/${unsuffixedId}_asset.bin" in unsuffixedPaths &&
+            unsuffixedLoss.entries.any { it.contains("${unsuffixedId}_asset.bin") },
+        unsuffixedLoss.render(),
+    )
+
+    // 5. Realistic OpenSim 0.8 multi-parcel .oar fixture round-trip with zero unexpected loss.
+    val realOar = openSim08Fixture()
+    val realImported = OarImporter.importOar(realOar, title = "Harbor Sanctuary", id = "harbor-1")
+    check("opensim 0.8 fixture: zero unexpected loss on import", realImported.loss.entries.isEmpty(), realImported.loss.render())
+    check("opensim 0.8 fixture: 2 parcels imported", realImported.pkg.scene.parcels.size == 2)
+    check("opensim 0.8 fixture: validates cleanly", realImported.pkg.validate().ok, realImported.pkg.validate().render())
+    val (realExported, realExportLoss) = OarImporter.exportOar(realImported.pkg)
+    check("opensim 0.8 fixture: zero loss on export", realExportLoss.entries.isEmpty(), realExportLoss.render())
+    val realReimported = OarImporter.importOar(realExported, title = "Harbor Sanctuary", id = "harbor-1")
+    check("opensim 0.8 fixture: zero loss on re-import", realReimported.loss.entries.isEmpty(), realReimported.loss.render())
+    check("opensim 0.8 fixture: full metadata round-trip", realReimported.pkg.manifest.classic == realImported.pkg.manifest.classic)
+    check("opensim 0.8 fixture: full parcel round-trip", realReimported.pkg.scene.parcels == realImported.pkg.scene.parcels)
+    check("opensim 0.8 fixture: full scene round-trip", realReimported.pkg.scene.objects == realImported.pkg.scene.objects)
 
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
 
 /** A small but structurally real .oar, built in-test (no downloads). */
-private fun syntheticOar(texId: String): ByteArray {
+private fun syntheticOar(
+    texId: String,
+    terrainTexIds: List<String>,
+    scriptAssetId: String,
+    meshAssetId: String,
+    ownerUuid: String,
+    managerUuid: String,
+): ByteArray {
     val tar = OarImporter.TarWriter()
     tar.add(
         "archive.xml",
@@ -154,6 +356,24 @@ private fun syntheticOar(texId: String): ByteArray {
     val rootId = UUID.randomUUID().toString()
     val childId = UUID.randomUUID().toString()
     val signId = UUID.randomUUID().toString()
+    val scriptItemId = UUID.randomUUID().toString()
+    val taskInvXml = "<TaskInventory><TaskInventoryItem>" +
+        "<AssetID><Guid>$scriptAssetId</Guid></AssetID>" +
+        "<BasePermissions>2147483647</BasePermissions>" +
+        "<CreationDate>1700000000</CreationDate>" +
+        "<CreatorID><Guid>$ownerUuid</Guid></CreatorID>" +
+        "<Description>Greets visitors</Description>" +
+        "<EveryonePermissions>0</EveryonePermissions>" +
+        "<Flags>0</Flags>" +
+        "<GroupPermissions>0</GroupPermissions>" +
+        "<InvType>10</InvType>" +
+        "<ItemID><Guid>$scriptItemId</Guid></ItemID>" +
+        "<Name>greet.lsl</Name>" +
+        "<NextPermissions>532480</NextPermissions>" +
+        "<OwnerID><Guid>$ownerUuid</Guid></OwnerID>" +
+        "<CurrentPermissions>2147483647</CurrentPermissions>" +
+        "<Type>10</Type>" +
+        "</TaskInventoryItem></TaskInventory>"
     tar.add(
         "objects/Root_Box_128-128-25__$rootId.xml",
         ("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart>" + part("Root Box", rootId, 128.0, 128.0, 25.0, 1) +
@@ -162,17 +382,122 @@ private fun syntheticOar(texId: String): ByteArray {
     tar.add(
         "objects/Sign_130-128-25__$signId.xml",
         ("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart>" +
-            part("Sign", signId, 130.0, 128.0, 25.0, 0, "<Text>hello</Text>") +
+            part("Sign", signId, 130.0, 128.0, 25.0, 0, "<Text>hello</Text>$taskInvXml") +
             "</RootPart><OtherParts /></SceneObjectGroup>").toByteArray(),
     )
     tar.add("assets/${texId}_texture.jp2", byteArrayOf(7, 7, 7))
+    tar.add("assets/${scriptAssetId}_lsltext.lsl", "default { state_entry() { llSay(0, \"Hi\"); } }".toByteArray())
+    tar.add("assets/${meshAssetId}_mesh.llmesh", byteArrayOf(1, 2, 3, 4))
+    for (tId in terrainTexIds) {
+        tar.add("assets/${tId}_texture.jp2", byteArrayOf(8, 8, 8))
+    }
     tar.add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
     tar.add(
         "landdata/${UUID.randomUUID()}.xml",
         ("<?xml version=\"1.0\"?><LandData><GlobalID>${UUID.randomUUID()}</GlobalID><Name>Media parcel</Name>" +
-            "<Description>d</Description><MediaURL>http://example.invalid/clip.mp4</MediaURL></LandData>").toByteArray(),
+            "<Description>d</Description><OwnerID><Guid>$ownerUuid</Guid></OwnerID>" +
+            "<MediaURL>http://example.invalid/clip.mp4</MediaURL>" +
+            "<MusicURL>http://example.invalid/stream.ogg</MusicURL>" +
+            "<Bitmap>AAAA////</Bitmap><SalePrice>500</SalePrice></LandData>").toByteArray(),
     )
-    tar.add("settings/region.xml", "<RegionSettings/>".toByteArray())
+    tar.add(
+        "settings/region.xml",
+        ("<?xml version=\"1.0\" encoding=\"utf-8\"?><RegionSettings>" +
+            "<General><AllowDamage>True</AllowDamage><BlockFly>True</BlockFly><AgentLimit>50</AgentLimit></General>" +
+            "<GroundTextures>" +
+            "<Texture1>${terrainTexIds[0]}</Texture1><Texture2>${terrainTexIds[1]}</Texture2>" +
+            "<Texture3>${terrainTexIds[2]}</Texture3><Texture4>${terrainTexIds[3]}</Texture4>" +
+            "<ElevationLowSW>11</ElevationLowSW><ElevationLowNW>12</ElevationLowNW><ElevationLowSE>13</ElevationLowSE><ElevationLowNE>14</ElevationLowNE>" +
+            "<ElevationHighSW>61</ElevationHighSW><ElevationHighNW>62</ElevationHighNW><ElevationHighSE>63</ElevationHighSE><ElevationHighNE>64</ElevationHighNE>" +
+            "</GroundTextures>" +
+            "<Terrain><WaterHeight>23.5</WaterHeight><TerrainRaiseLimit>80</TerrainRaiseLimit><SunPosition>14.5</SunPosition></Terrain>" +
+            "<Environment>eep:coastal-sunset</Environment>" +
+            "<CustomModule>experimental</CustomModule>" +
+            "</RegionSettings>").toByteArray(),
+    )
+    tar.add(
+        "estates/estate_settings.xml",
+        ("<?xml version=\"1.0\" encoding=\"utf-8\"?><EstateSettings>" +
+            "<EstateName>Harbor Estate</EstateName><EstateOwner>$ownerUuid</EstateOwner>" +
+            "<AllowVoice>False</AllowVoice>" +
+            "<EstateManagers><Guid>$managerUuid</Guid></EstateManagers>" +
+            "<EstateBans><Guid>${UUID.randomUUID()}</Guid></EstateBans>" +
+            "</EstateSettings>").toByteArray(),
+    )
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.finish()) }
+    return out.toByteArray()
+}
+
+/** Realistic OpenSim 0.8 multi-parcel archive fixture with no unmapped extensions. */
+private fun openSim08Fixture(): ByteArray {
+    val tar = OarImporter.TarWriter()
+    val ownerId = "aaaaaaaa-1111-4111-8111-111111111111"
+    val terrainTex = listOf(
+        "b8d3965a-ad78-bf43-699b-bff8eca6c975",
+        "abb783e6-3e93-26c0-248a-247666855da3",
+        "179cdbda-3f6e-5d47-5e1e-9d16e54b58f2",
+        "beb169c7-11ea-fff2-efe5-0f24dc881df2",
+    )
+    val meshId = "cccccccc-2222-4222-8222-222222222222"
+    val scriptId = "dddddddd-3333-4333-8333-333333333333"
+    val envAssetId = "eeeeeeee-4444-4444-8444-444444444444"
+    val pierRootId = "10000000-0000-4000-8000-000000000001"
+    val lampItemId = "20000000-0000-4000-8000-000000000002"
+
+    tar.add(
+        "archive.xml",
+        "<archive major_version=\"0\" minor_version=\"8\"><creation_info><datetime>1730000000</datetime><id>harbor-1</id></creation_info><region_info><is_megaregion>false</is_megaregion><size_x>256</size_x><size_y>256</size_y></region_info></archive>".toByteArray(),
+    )
+    tar.add(
+        "settings/Harbor_Sanctuary.xml",
+        ("<?xml version=\"1.0\" encoding=\"utf-8\"?><RegionSettings>" +
+            "<General><AllowDamage>False</AllowDamage><AllowLandResell>True</AllowLandResell><AllowLandJoinDivide>True</AllowLandJoinDivide>" +
+            "<BlockFly>False</BlockFly><BlockLandShowInSearch>False</BlockLandShowInSearch><BlockTerraform>True</BlockTerraform>" +
+            "<DisableCollisions>False</DisableCollisions><DisablePhysics>False</DisablePhysics><DisableScripts>False</DisableScripts>" +
+            "<MaturityRating>0</MaturityRating><RestrictPushing>True</RestrictPushing><AgentLimit>64</AgentLimit><ObjectBonus>1.5</ObjectBonus></General>" +
+            "<GroundTextures><Texture1>${terrainTex[0]}</Texture1><Texture2>${terrainTex[1]}</Texture2><Texture3>${terrainTex[2]}</Texture3><Texture4>${terrainTex[3]}</Texture4>" +
+            "<ElevationLowSW>10</ElevationLowSW><ElevationLowNW>10</ElevationLowNW><ElevationLowSE>10</ElevationLowSE><ElevationLowNE>10</ElevationLowNE>" +
+            "<ElevationHighSW>60</ElevationHighSW><ElevationHighNW>60</ElevationHighNW><ElevationHighSE>60</ElevationHighSE><ElevationHighNE>60</ElevationHighNE></GroundTextures>" +
+            "<Terrain><WaterHeight>20.5</WaterHeight><TerrainRaiseLimit>100</TerrainRaiseLimit><TerrainLowerLimit>-100</TerrainLowerLimit>" +
+            "<UseEstateSun>True</UseEstateSun><FixedSun>False</FixedSun><SunPosition>0</SunPosition></Terrain>" +
+            "<Environment>$envAssetId</Environment></RegionSettings>").toByteArray(),
+    )
+    tar.add(
+        "estates/estate_settings.xml",
+        ("<?xml version=\"1.0\" encoding=\"utf-8\"?><EstateSettings>" +
+            "<EstateName>Sanctuary Estate</EstateName><EstateOwner>$ownerId</EstateOwner><ParentEstateID>1</ParentEstateID>" +
+            "<PublicAccess>True</PublicAccess><AllowVoice>True</AllowVoice><AllowDirectTeleport>True</AllowDirectTeleport>" +
+            "<AllowLandmark>True</AllowLandmark><AllowParcelChanges>False</AllowParcelChanges><AllowSetHome>True</AllowSetHome>" +
+            "<AllowEnvironmentOverride>True</AllowEnvironmentOverride><EstateManagers /><EstateBans /></EstateSettings>").toByteArray(),
+    )
+    tar.add(
+        "objects/Harbor_Lamp_128-128-24__$pierRootId.xml",
+        ("<?xml version=\"1.0\" encoding=\"utf-8\"?><SceneObjectGroup><RootPart>" +
+            "<SceneObjectPart xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">" +
+            "<UUID><Guid>$pierRootId</Guid></UUID><Name>Harbor Lamp</Name>" +
+            "<GroupPosition><X>128</X><Y>128</Y><Z>24</Z></GroupPosition>" +
+            "<OffsetPosition><X>128</X><Y>128</Y><Z>24</Z></OffsetPosition>" +
+            "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+            "<LinkNum>1</LinkNum><Shape><ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>" +
+            "<SculptTexture><Guid>$meshId</Guid></SculptTexture><SculptType>5</SculptType></Shape>" +
+            "<Scale><X>0.8</X><Y>0.8</Y><Z>3.2</Z></Scale>" +
+            "<TaskInventory><TaskInventoryItem>" +
+            "<AssetID><Guid>$scriptId</Guid></AssetID><ItemID><Guid>$lampItemId</Guid></ItemID>" +
+            "<Name>lamp_flicker.lsl</Name><Description>Harbor lantern</Description>" +
+            "<Type>10</Type><InvType>10</InvType><CreatorID><Guid>$ownerId</Guid></CreatorID>" +
+            "<OwnerID><Guid>$ownerId</Guid></OwnerID><BasePermissions>2147483647</BasePermissions>" +
+            "<CurrentPermissions>2147483647</CurrentPermissions><NextPermissions>532480</NextPermissions>" +
+            "<CreationDate>1730000000</CreationDate></TaskInventoryItem></TaskInventory>" +
+            "</SceneObjectPart></RootPart><OtherParts /></SceneObjectGroup>").toByteArray(),
+    )
+    tar.add("landdata/p-north.xml", ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>p-north</GlobalID><Name>North Pier</Name><Description>Public docks</Description><OwnerID><Guid>$ownerId</Guid></OwnerID><MediaURL>https://harbor.invalid/info</MediaURL><MusicURL>https://harbor.invalid/waves.ogg</MusicURL><Bitmap>////AAAA</Bitmap></LandData>").toByteArray())
+    tar.add("landdata/p-south.xml", ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>p-south</GlobalID><Name>South Cove</Name><Description>Quiet bay</Description><OwnerID><Guid>$ownerId</Guid></OwnerID><Bitmap>AAAA////</Bitmap></LandData>").toByteArray())
+    for (t in terrainTex) tar.add("assets/${t}_texture.jp2", byteArrayOf(1, 2))
+    tar.add("assets/${meshId}_mesh.llmesh", byteArrayOf(3, 4))
+    tar.add("assets/${scriptId}_lsltext.lsl", "default { state_entry() {} }".toByteArray())
+    tar.add("assets/${envAssetId}_settings.llsd", "<llsd><map /></llsd>".toByteArray())
+    tar.add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 22f }))
     val out = ByteArrayOutputStream()
     GZIPOutputStream(out).use { it.write(tar.finish()) }
     return out.toByteArray()

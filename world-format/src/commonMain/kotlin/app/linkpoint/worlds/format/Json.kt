@@ -17,6 +17,7 @@ sealed class Json {
         operator fun get(key: String): Json? = fields[key]
         fun str(key: String): String? = (fields[key] as? Str)?.value
         fun num(key: String): Double? = (fields[key] as? Num)?.value
+        fun bool(key: String): Boolean? = (fields[key] as? Bool)?.value
         fun obj(key: String): Obj? = fields[key] as? Obj
         fun arr(key: String): List<Json> = (fields[key] as? Arr)?.items ?: emptyList()
     }
@@ -215,6 +216,7 @@ fun jsonObj(vararg pairs: Pair<String, Json?>): Json.Obj {
 fun String?.json(): Json? = this?.let { Json.Str(it) }
 fun Double.json(): Json = Json.Num(this)
 fun Int.json(): Json = Json.Num(toDouble())
+fun Long.json(): Json = Json.Num(toDouble())
 fun Boolean.json(): Json = Json.Bool(this)
 fun List<Double>.jsonVec(): Json = Json.Arr(map { Json.Num(it) })
 fun List<String>.jsonArr(): Json = Json.Arr(map { Json.Str(it) })
