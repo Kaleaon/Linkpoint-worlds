@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Fixed verification entry point for worlds-core: zero external dependencies,
+# Fixed verification entry point for worlds-core:
 # builds and runs unit tests, integration tests, latency benchmarks, and
-# 1,000-buyer fan-in load tests offline.
+# 1,000-buyer fan-in load tests.
 set -euo pipefail
 cd "$(dirname "$0")"
 cargo test --release -- --nocapture

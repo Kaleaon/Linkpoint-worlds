@@ -1,14 +1,18 @@
 # worlds-core
 
-Zero-dependency Rust core for Linkpoint Worlds interactive UGC split
-execution: local 30–60 Hz deterministic prediction, spherical manifold
-kinematics, unreliable QUIC datagram transform reconciliation, and
-rate-limited/batched asynchronous remote WASM RPCs.
+Rust core for Linkpoint Worlds: Loro CRDT schema and direct QUIC stream sync
+with `iroh-gossip`, plus interactive UGC split execution (local 30–60 Hz
+deterministic prediction, spherical manifold kinematics, unreliable QUIC
+datagram transform reconciliation, and rate-limited/batched asynchronous
+remote WASM RPCs).
 
 Spec: [../docs/LOCAL-PREDICTION-ASYNC-WASM.md](../docs/LOCAL-PREDICTION-ASYNC-WASM.md)
 
 ## Modules
 
+- `src/crdt.rs`, `src/sync.rs`, `src/swarm.rs`, `src/main.rs` — Loro CRDT
+  schema, direct QUIC stream snapshot sync with version vectors, and
+  `iroh-gossip` planet swarm.
 - `src/abi.rs` — Exact `#[repr(C)]` ABI boundary between local 30–60 Hz
   simulation loops and asynchronous remote WASM RPCs.
 - `src/manifest.rs` — Two-layer item manifest separating signed local
@@ -26,11 +30,11 @@ Spec: [../docs/LOCAL-PREDICTION-ASYNC-WASM.md](../docs/LOCAL-PREDICTION-ASYNC-WA
 - `tests/acceptance_tests.rs` — Automated ABI, provenance, 40/120/220 ms RTT
   latency benchmarks, 1,000-buyer load test, rollback reconciliation, and
   offline degradation verification.
+- `tests/sync_integration.rs` — Direct QUIC stream CRDT snapshot sync
+  integration tests.
 
 ## Verify
 
 ```sh
 bash worlds-core/verify.sh
 ```
-
-Zero external dependencies, no network access required.
