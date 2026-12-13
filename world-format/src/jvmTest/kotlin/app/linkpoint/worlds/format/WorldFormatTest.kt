@@ -3,6 +3,8 @@ package app.linkpoint.worlds.format
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Dependency-free test harness (no JUnit download): run via world-format/verify.sh.
@@ -68,6 +70,59 @@ fun main() {
     check("lpworld round-trip assets", reread.entries["assets/$texId"]?.contentEquals(byteArrayOf(1, 2, 3)) == true)
     val goodReport = reread.validate()
     check("valid package validates clean", goodReport.ok && goodReport.warnings.isEmpty(), goodReport.render())
+
+    // 2b. Reject unsafe ZIP entry paths in fromBytes and toBytes.
+    val unsafePaths = listOf(
+        "C:\\canary.txt",
+        "C:/canary.txt",
+        "C:canary.txt",
+        "c:/a",
+        "c:a",
+        "/abs.txt",
+        "\\\\server\\share",
+        "../escape.txt",
+        "assets\\..\\evil",
+        "./dot.txt",
+        "a/./b",
+        "a//b",
+        "assets/foo:stream",
+        "a\u0000b",
+        "a\nb",
+        "assets/",
+        "",
+    )
+    for (badPath in unsafePaths) {
+        val label = badPath.replace("\u0000", "\\u0000").replace("\n", "\\n")
+        val toBytesRejected = try {
+            LpWorldPackage(classic, entries = mapOf(badPath to byteArrayOf(1))).toBytes()
+            false
+        } catch (_: IllegalArgumentException) {
+            true
+        }
+        check("toBytes rejects unsafe path '$label'", toBytesRejected)
+
+        // ZipEntry treats entries ending in '/' as directories (skipped by fromBytes),
+        // so test all non-directory unsafe entries through fromBytes as well.
+        if (!badPath.endsWith("/")) {
+            val zipBytes = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("world.json"))
+                    zos.write(classic.toJson().render().toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry(badPath))
+                    zos.write("canary".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val fromBytesRejected = try {
+                LpWorldPackage.fromBytes(zipBytes)
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            check("fromBytes rejects unsafe path '$label'", fromBytesRejected)
+        }
+    }
 
     // 3. Validator catches seeded defects.
     val bad = LpWorldPackage(
