@@ -36,7 +36,8 @@ class LpWorldPackage(
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
             fun add(path: String, data: ByteArray) {
-                zip.putNextEntry(ZipEntry(path))
+                val normalized = validateEntryPath(path)
+                zip.putNextEntry(ZipEntry(normalized))
                 zip.write(data)
                 zip.closeEntry()
             }
@@ -48,6 +49,19 @@ class LpWorldPackage(
     }
 
     companion object {
+        internal fun validateEntryPath(rawPath: String): String {
+            val normalized = rawPath.replace('\\', '/')
+            val segments = normalized.split('/')
+            val valid = normalized.isNotEmpty() &&
+                !normalized.startsWith("/") &&
+                !normalized.endsWith("/") &&
+                ':' !in normalized &&
+                normalized.none { it.isISOControl() } &&
+                segments.none { it.isEmpty() || it == "." || it == ".." }
+            require(valid) { "unsafe package entry path: $rawPath" }
+            return normalized
+        }
+
         fun fromBytes(bytes: ByteArray, limits: ArchiveLimits = ArchiveLimits()): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
             val counting = CountingInputStream(ByteArrayInputStream(bytes))
@@ -57,7 +71,7 @@ class LpWorldPackage(
                 while (e != null) {
                     budget.recordEntry(e.name)
                     if (!e.isDirectory) {
-                        val name = sanitizeArchivePath(e.name)
+                        val name = validateEntryPath(e.name)
                         if (raw.containsKey(name)) {
                             throw IllegalArgumentException("duplicate archive entry path: $name")
                         }
