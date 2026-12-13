@@ -269,20 +269,37 @@ object OarImporter {
         val tar = GZIPInputStream(ByteArrayInputStream(bytes)).readBytes()
         val out = mutableListOf<Pair<String, ByteArray>>()
         var off = 0
-        while (off + 512 <= tar.size) {
+        while (off <= tar.size - 512) {
             val header = tar.copyOfRange(off, off + 512)
             if (header.all { it == 0.toByte() }) break
             val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
             val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
-            val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000').trim()
-            val size = sizeText.toLongOrNull(8)?.toInt() ?: 0
+            val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000', ' ').trimStart(' ')
+            require(sizeText.all { it in '0'..'7' }) {
+                "Invalid octal tar entry size for '$name': '$sizeText'"
+            }
+            val sizeLong = if (sizeText.isEmpty()) 0L else sizeText.toLong(8)
+            require(sizeLong >= 0L && sizeLong <= Int.MAX_VALUE.toLong()) {
+                "Tar entry size out of range for '$name': $sizeLong"
+            }
             val type = header[156].toInt().toChar()
             val dataStart = off + 512
+            val remaining = (tar.size - dataStart).toLong()
+            require(sizeLong <= remaining) {
+                "Tar entry '$name' size $sizeLong exceeds remaining archive bytes ($remaining)"
+            }
+            val size = sizeLong.toInt()
             if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
                 val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
-                out += full to tar.copyOfRange(dataStart, minOf(dataStart + size, tar.size))
+                out += full to tar.copyOfRange(dataStart, dataStart + size)
             }
-            off = dataStart + ((size + 511) / 512) * 512
+            val padded = ((sizeLong + 511L) / 512L) * 512L
+            val nextOff = dataStart.toLong() + padded
+            require(nextOff > off.toLong()) {
+                "Tar parser failed to advance offset at $off for '$name'"
+            }
+            if (nextOff > tar.size.toLong()) break
+            off = nextOff.toInt()
         }
         return out
     }
