@@ -53,7 +53,8 @@ object OarImporter {
                 path.startsWith("assets/") -> {
                     val file = path.removePrefix("assets/")
                     val assetId = file.substringBefore('_')
-                    entries["assets/$assetId"] = data
+                    val assetKey = validateArchiveEntryPath("assets/$assetId")
+                    entries[assetKey] = data
                     if (!file.contains('_')) loss += "asset '$file' has no <uuid>_<type> name; stored under '$assetId'"
                 }
                 path.startsWith("terrains/") && path.endsWith(".r32") -> {
@@ -130,17 +131,18 @@ object OarImporter {
             tar.add("objects/${safe}_${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}__${root.id}.xml", group.toByteArray())
         }
         for ((path, data) in pkg.entries) {
+            val safePath = validateArchiveEntryPath(path)
             when {
-                path.startsWith("assets/") -> {
-                    val assetId = path.removePrefix("assets/")
+                safePath.startsWith("assets/") -> {
+                    val assetId = safePath.removePrefix("assets/")
                     // Type/extension were normalized away on import; OpenSim
                     // keys assets by UUID, the suffix is advisory.
                     tar.add("assets/${assetId}_asset.bin", data)
                     loss += "asset $assetId exported as ${assetId}_asset.bin (original type suffix not preserved in .lpworld v1)"
                 }
-                path == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
-                path == "map.png" -> loss += "map.png has no .oar equivalent; not exported"
-                else -> loss += "$path not exported to .oar"
+                safePath == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
+                safePath == "map.png" -> loss += "map.png has no .oar equivalent; not exported"
+                else -> loss += "$safePath not exported to .oar"
             }
         }
         for (p in pkg.scene.parcels) {
@@ -279,7 +281,7 @@ object OarImporter {
             val type = header[156].toInt().toChar()
             val dataStart = off + 512
             if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
-                val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
+                val full = validateArchiveEntryPath(if (prefix.isNotEmpty()) "$prefix/$name" else name)
                 out += full to tar.copyOfRange(dataStart, minOf(dataStart + size, tar.size))
             }
             off = dataStart + ((size + 511) / 512) * 512
@@ -290,9 +292,10 @@ object OarImporter {
     internal class TarWriter {
         private val out = ByteArrayOutputStream()
         fun add(name: String, data: ByteArray) {
+            val safeName = validateArchiveEntryPath(name)
             val h = ByteArray(512)
             fun put(off: Int, s: String) { s.toByteArray().copyInto(h, off) }
-            put(0, name); put(100, "0000644\u0000"); put(108, "0000000\u0000"); put(116, "0000000\u0000")
+            put(0, safeName); put(100, "0000644\u0000"); put(108, "0000000\u0000"); put(116, "0000000\u0000")
             put(124, "%011o\u0000".format(data.size)); put(136, "%011o\u0000".format(System.currentTimeMillis() / 1000))
             h[156] = '0'.code.toByte(); put(257, "ustar\u000000")
             for (i in 148 until 156) h[i] = ' '.code.toByte()

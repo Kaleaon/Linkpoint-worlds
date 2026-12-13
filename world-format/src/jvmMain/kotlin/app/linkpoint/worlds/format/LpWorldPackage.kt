@@ -36,7 +36,8 @@ class LpWorldPackage(
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
             fun add(path: String, data: ByteArray) {
-                zip.putNextEntry(ZipEntry(path))
+                val safePath = validateArchiveEntryPath(path)
+                zip.putNextEntry(ZipEntry(safePath))
                 zip.write(data)
                 zip.closeEntry()
             }
@@ -54,10 +55,7 @@ class LpWorldPackage(
                 var e = zip.nextEntry
                 while (e != null) {
                     if (!e.isDirectory) {
-                        val name = e.name.replace('\\', '/')
-                        require(!name.startsWith("/") && !name.split('/').contains("..")) {
-                            "unsafe package entry path: ${e.name}"
-                        }
+                        val name = validateArchiveEntryPath(e.name)
                         raw[name] = zip.readBytes()
                     }
                     e = zip.nextEntry

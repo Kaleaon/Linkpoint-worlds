@@ -88,6 +88,13 @@ object WorldValidator {
         }
 
         val total = pkg.entrySizes.values.sum()
+        for (path in pkg.entrySizes.keys.sorted()) {
+            try {
+                validateArchiveEntryPath(path)
+            } catch (e: IllegalArgumentException) {
+                err("entry-path", e.message ?: "unsafe package entry path: $path")
+            }
+        }
         if (total > MAX_PACKAGE_BYTES_WARNING) {
             warn("size", "package is ${total / (1024 * 1024)} MiB; over the ${MAX_PACKAGE_BYTES_WARNING / (1024 * 1024)} MiB listing budget")
         }
@@ -194,4 +201,25 @@ object WorldValidator {
 
     const val ZERO_UUID = "00000000-0000-0000-0000-000000000000"
     private val UUID_RE = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+}
+
+/**
+ * Normalizes `\` to `/` and validates that an archive/package entry path is a
+ * safe relative path (non-blank, no NUL bytes, no leading `/`, no Windows
+ * drive-letter prefix, and no empty, `.`, or `..` segments).
+ */
+internal fun validateArchiveEntryPath(path: String): String {
+    require('\u0000' !in path) { "unsafe package entry path: $path" }
+    val normalized = path.replace('\\', '/')
+    require(normalized.isNotBlank()) { "unsafe package entry path: $path" }
+    require(!normalized.startsWith("/")) { "unsafe package entry path: $path" }
+    val hasDrivePrefix = normalized.length >= 2 &&
+        (normalized[0] in 'A'..'Z' || normalized[0] in 'a'..'z') &&
+        normalized[1] == ':'
+    require(!hasDrivePrefix) { "unsafe package entry path: $path" }
+    val segments = normalized.split('/')
+    require(segments.none { it.isEmpty() || it == "." || it == ".." }) {
+        "unsafe package entry path: $path"
+    }
+    return normalized
 }

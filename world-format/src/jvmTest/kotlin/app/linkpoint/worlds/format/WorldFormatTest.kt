@@ -3,6 +3,8 @@ package app.linkpoint.worlds.format
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Dependency-free test harness (no JUnit download): run via world-format/verify.sh.
@@ -131,8 +133,166 @@ fun main() {
     )
     check("oar round-trip validates", reimported.pkg.validate().ok, reimported.pkg.validate().render())
 
+    // 5. Archive entry path validation across OAR, LpWorldPackage, and WorldValidator.
+    fun throwsIllegalArg(block: () -> Unit): Boolean = try {
+        block()
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+
+    val canary = "canary".toByteArray(Charsets.UTF_8)
+    val unsafePaths = listOf(
+        "traversal" to "assets/../../canary.txt",
+        "backslash traversal" to """assets\..\..\canary.txt""",
+        "leading slash" to "/etc/passwd",
+        "leading backslash" to """\etc\passwd""",
+        "dot segment" to "assets/./canary.txt",
+        "leading dot segment" to "./archive.xml",
+        "windows drive slash" to "C:/canary.txt",
+        "windows drive backslash" to """C:\canary.txt""",
+        "windows drive relative" to "c:canary.txt",
+        "nul byte" to "assets/foo\u0000bar.txt",
+        "trailing slash" to "assets/",
+        "empty segment" to "assets//canary.txt",
+    )
+    for ((label, unsafePath) in unsafePaths) {
+        val oar = rawTarGz(Triple("", unsafePath, canary))
+        check(
+            "oar import rejects $label",
+            throwsIllegalArg {
+                OarImporter.importOar(oar, "Traversal Check", "00000000-0000-0000-0000-000000000001")
+            },
+        )
+        val unsafePkg = LpWorldPackage(classic, entries = mapOf(unsafePath to canary))
+        check("lpworld toBytes rejects $label", throwsIllegalArg { unsafePkg.toBytes() })
+        check(
+            "validator flags $label",
+            unsafePkg.validate().errors.any { it.code == "entry-path" },
+            unsafePkg.validate().render(),
+        )
+    }
+
+    // Blank path rejected in LpWorldPackage.toBytes and WorldValidator.
+    for ((label, blankPath) in listOf("empty path" to "", "whitespace path" to "   ")) {
+        val blankPkg = LpWorldPackage(classic, entries = mapOf(blankPath to canary))
+        check("lpworld toBytes rejects $label", throwsIllegalArg { blankPkg.toBytes() })
+        check(
+            "validator flags $label",
+            blankPkg.validate().errors.any { it.code == "entry-path" },
+            blankPkg.validate().render(),
+        )
+    }
+
+    // Tar ustar prefix + name combinations that form traversal, leading slash, or drive prefix.
+    val unsafePrefixPairs = listOf(
+        "prefix+name traversal" to Pair("assets", "../../canary.txt"),
+        "prefix+name leading slash" to Pair("/etc", "passwd"),
+        "prefix+name dot segment" to Pair(".", "archive.xml"),
+        "prefix+name drive letter" to Pair("C:", "canary.txt"),
+    )
+    for ((label, pair) in unsafePrefixPairs) {
+        val oar = rawTarGz(Triple(pair.first, pair.second, canary))
+        check(
+            "oar import rejects $label",
+            throwsIllegalArg { OarImporter.importOar(oar, "Prefix Check", "00000000-0000-0000-0000-000000000001") },
+        )
+    }
+
+    // OAR assetId extraction cannot produce unsafe assets/$assetId keys.
+    for ((label, assetPath) in listOf(
+        "dotdot assetId before underscore" to "assets/.._texture.jp2",
+        "dot assetId before underscore" to "assets/._texture.jp2",
+        "empty assetId before underscore" to "assets/_texture.jp2",
+    )) {
+        val oar = rawTarGz(Triple("", assetPath, canary))
+        check(
+            "oar import rejects $label",
+            throwsIllegalArg { OarImporter.importOar(oar, "Asset Key Check", "00000000-0000-0000-0000-000000000001") },
+        )
+    }
+
+    // LpWorldPackage.fromBytes rejects unsafe zip entries.
+    for ((label, unsafePath) in listOf(
+        "zip traversal" to "assets/../../canary.txt",
+        "zip backslash traversal" to """assets\..\..\canary.txt""",
+        "zip leading slash" to "/etc/passwd",
+        "zip dot segment" to "./world.json",
+        "zip windows drive" to "C:/canary.txt",
+    )) {
+        val zipBytes = rawZip(
+            "world.json" to classic.toJson().render().toByteArray(Charsets.UTF_8),
+            unsafePath to canary,
+        )
+        check("lpworld fromBytes rejects $label", throwsIllegalArg { LpWorldPackage.fromBytes(zipBytes) })
+    }
+
+    // OarImporter.exportOar rejects unsafe entry keys, object ids, and parcel ids.
+    check(
+        "oar export rejects unsafe entry key",
+        throwsIllegalArg {
+            OarImporter.exportOar(LpWorldPackage(classic, entries = mapOf("assets/../../canary.txt" to canary)))
+        },
+    )
+    check(
+        "oar export rejects unsafe object id",
+        throwsIllegalArg {
+            OarImporter.exportOar(
+                LpWorldPackage(classic, WorldScene(objects = listOf(WorldObject("../../evil", "Obj", listOf(10.0, 10.0, 25.0))))),
+            )
+        },
+    )
+    check(
+        "oar export rejects unsafe parcel id",
+        throwsIllegalArg {
+            OarImporter.exportOar(
+                LpWorldPackage(classic, WorldScene(parcels = listOf(Parcel("../../evil", "Bad")))),
+            )
+        },
+    )
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+/** Raw tar.gz builder (bypasses TarWriter validation) for negative path-safety tests. */
+private fun rawTarGz(vararg entries: Triple<String, String, ByteArray>): ByteArray {
+    val tar = ByteArrayOutputStream()
+    for ((prefix, name, data) in entries) {
+        val h = ByteArray(512)
+        fun put(off: Int, s: String) { s.toByteArray(Charsets.UTF_8).copyInto(h, off) }
+        put(0, name)
+        if (prefix.isNotEmpty()) put(345, prefix)
+        put(100, "0000644\u0000")
+        put(108, "0000000\u0000")
+        put(116, "0000000\u0000")
+        put(124, "%011o\u0000".format(data.size))
+        put(136, "%011o\u0000".format(1700000000L))
+        h[156] = '0'.code.toByte()
+        put(257, "ustar\u000000")
+        for (i in 148 until 156) h[i] = ' '.code.toByte()
+        put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+        tar.write(h)
+        tar.write(data)
+        tar.write(ByteArray((512 - data.size % 512) % 512))
+    }
+    tar.write(ByteArray(1024))
+    val gz = ByteArrayOutputStream()
+    GZIPOutputStream(gz).use { it.write(tar.toByteArray()) }
+    return gz.toByteArray()
+}
+
+/** Raw zip builder (bypasses LpWorldPackage.toBytes validation) for negative path-safety tests. */
+private fun rawZip(vararg entries: Pair<String, ByteArray>): ByteArray {
+    val out = ByteArrayOutputStream()
+    ZipOutputStream(out).use { zip ->
+        for ((name, data) in entries) {
+            zip.putNextEntry(ZipEntry(name))
+            zip.write(data)
+            zip.closeEntry()
+        }
+    }
+    return out.toByteArray()
 }
 
 /** A small but structurally real .oar, built in-test (no downloads). */
