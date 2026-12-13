@@ -11,58 +11,15 @@ use n0_future::StreamExt;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+pub use crate::avatar::AvatarFrame;
+pub use crate::envelope::{MSG_AVATAR_POS, MSG_CRDT_DIFF};
 use crate::sync::{sync_with_fallback, SyncConfig, SyncResult};
 
 /// Default gossip topic for personal planet swarms.
 pub const PLANET_TOPIC: TopicId = TopicId::from_bytes([7u8; 32]);
 
-/// Gossip frame tag for live incremental CRDT diffs.
-pub const MSG_CRDT_DIFF: u8 = 0x01;
-/// Gossip frame tag for ephemeral avatar transform frames.
-pub const MSG_AVATAR_POS: u8 = 0x02;
 /// Deprecated sync request tag (0x03). Never broadcast and explicitly ignored on receipt.
 pub const DEPRECATED_MSG_SYNC_REQ: u8 = 0x03;
-
-/// 64-byte avatar frame: `[32B origin EndpointId][12B pos][16B rot][4B tick]`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AvatarFrame {
-    pub origin: EndpointId,
-    pub pos: [f32; 3],
-    pub rot: [f32; 4],
-    pub tick: u32,
-}
-
-impl AvatarFrame {
-    pub fn encode(&self) -> Bytes {
-        let mut buf = Vec::with_capacity(1 + 64);
-        buf.push(MSG_AVATAR_POS);
-        buf.extend_from_slice(self.origin.as_bytes());
-        for v in self.pos {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in self.rot {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.extend_from_slice(&self.tick.to_le_bytes());
-        Bytes::from(buf)
-    }
-
-    pub fn decode(payload: &[u8]) -> Option<Self> {
-        if payload.len() != 64 {
-            return None;
-        }
-        let origin_bytes: [u8; 32] = payload[0..32].try_into().ok()?;
-        let origin = EndpointId::from_bytes(&origin_bytes).ok()?;
-        let f = |o: usize| f32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
-        let tick = u32::from_le_bytes(payload[60..64].try_into().unwrap());
-        Some(Self {
-            origin,
-            pos: [f(32), f(36), f(40)],
-            rot: [f(44), f(48), f(52), f(56)],
-            tick,
-        })
-    }
-}
 
 /// Atomic counters for observing gossip swarm traffic and CRDT import counts.
 #[derive(Debug, Default)]
@@ -184,7 +141,9 @@ pub async fn start_planet_swarm(
             framed.push(MSG_CRDT_DIFF);
             framed.extend_from_slice(&diff);
             if diff_sender.broadcast(Bytes::from(framed)).await.is_ok() {
-                out_metrics.gossip_broadcasts.fetch_add(1, Ordering::Relaxed);
+                out_metrics
+                    .gossip_broadcasts
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     });

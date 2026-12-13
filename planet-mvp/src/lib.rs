@@ -13,6 +13,12 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+pub mod authorized;
+pub use authorized::{
+    run_datagram_loop as run_authorized_datagram_loop, run_session as run_authorized_session,
+    SessionCommand, SessionEvent,
+};
+
 pub const ALPN: &[u8] = b"planet-mvp/1";
 
 /// Maximum allowed CRDT frame payload size (4 MiB) enforced before allocation.
