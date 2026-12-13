@@ -191,6 +191,9 @@ data class WorldObject(
     )
 
     companion object {
+        internal fun extractFieldAssetRefs(sculptTexture: String, soundId: String): List<String> =
+            listOf(sculptTexture, soundId).filter { it.isNotEmpty() && it != WorldValidator.ZERO_UUID }
+
         fun fromJson(o: Json.Obj): WorldObject {
             fun vec(key: String, fallback: List<Double>): List<Double> {
                 val nums = o.arr(key).mapNotNull { (it as? Json.Num)?.value }

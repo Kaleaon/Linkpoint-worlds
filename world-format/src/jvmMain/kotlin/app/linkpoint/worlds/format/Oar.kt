@@ -182,9 +182,6 @@ object OarImporter {
             }
             val sculptTex = guid(part, "SculptTexture") ?: ""
             val sound = guid(part, "SoundID") ?: ""
-            val refs = mutableListOf<String>()
-            if (sculptTex.isNotEmpty() && sculptTex != WorldValidator.ZERO_UUID) refs += sculptTex
-            if (sound.isNotEmpty() && sound != WorldValidator.ZERO_UUID) refs += sound
             // TextureEntry asset UUIDs are inside the opaque blob; the blob
             // is preserved verbatim and the host resolves them at serve time.
             WorldObject(
@@ -204,7 +201,7 @@ object OarImporter {
                 particleSystem = tag(part, "ParticleSystem") ?: "",
                 text = unescape(tag(part, "Text") ?: ""),
                 soundId = sound,
-                assetRefs = refs,
+                assetRefs = WorldObject.extractFieldAssetRefs(sculptTex, sound),
             )
         }
     }
