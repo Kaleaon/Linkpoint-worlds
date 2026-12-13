@@ -185,7 +185,7 @@ sealed class Json {
                             't' -> sb.append('\t')
                             'u' -> {
                                 if (pos + 4 > s.length) fail("bad \\u escape")
-                                sb.append(s.substring(pos, pos + 4).toInt(16).toChar())
+                                sb.append(Char(s.substring(pos, pos + 4).toInt(16)))
                                 pos += 4
                             }
                             else -> fail("bad escape \\$e")

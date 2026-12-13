@@ -276,7 +276,7 @@ object OarImporter {
             val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
             val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000').trim()
             val size = sizeText.toLongOrNull(8)?.toInt() ?: 0
-            val type = header[156].toInt().toChar()
+            val type = Char(header[156].toInt() and 0xFF)
             val dataStart = off + 512
             if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
                 val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
