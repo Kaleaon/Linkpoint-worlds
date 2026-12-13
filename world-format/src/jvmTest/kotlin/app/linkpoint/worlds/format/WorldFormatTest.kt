@@ -327,8 +327,254 @@ fun main() {
     }
     check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
 
+    // 6. Unsigned 64-bit seed helper + sealed Destination round-trips.
+    check("seed helper accepts 0", WorldSeeds.isValid("0") && WorldSeeds.parseOrNull("0") == 0UL)
+    check(
+        "seed helper accepts values above signed Long max",
+        WorldSeeds.isValid("9223372036854775808") && WorldSeeds.isValid("18446744073709551615"),
+    )
+    check("seed helper rejects negative seed", !WorldSeeds.isValid("-1"))
+    check("seed helper rejects u64 overflow", !WorldSeeds.isValid("18446744073709551616"))
+    check("seed helper rejects non-numeric seed", !WorldSeeds.isValid("abc") && !WorldSeeds.isValid("") && !WorldSeeds.isValid("+42"))
+
+    val lindenDest = Destination.LindenGrid(
+        key = "osgrid",
+        label = "OSgrid",
+        loginUrl = "http://login.osgrid.org/",
+        gridInfoUrl = "http://login.osgrid.org/get_grid_info",
+        regionName = "Wright Plaza",
+        slurl = "hop://login.osgrid.org:80/Wright%20Plaza/128/128/25",
+        mapTileUri = "https://map.osgrid.org/tile.jpg",
+        description = "Public OpenSim grid",
+    )
+    check(
+        "destination round-trip: LindenGrid",
+        Destination.fromJson(Json.parse(lindenDest.toJson().render())) == lindenDest,
+    )
+
+    // Legacy stored grid JSON without a kind field defaults to LindenGrid.
+    val legacyGrid = Destination.fromJson(Json.parse("""{"key":"agni","label":"Second Life","loginUrl":"https://login.agni.lindenlab.com/cgi-bin/login.cgi","extraLegacyField":true}"""))
+    check(
+        "legacy grid JSON defaults to LindenGrid and ignores unknown keys",
+        legacyGrid is Destination.LindenGrid && legacyGrid.key == "agni",
+    )
+
+    val classicDest = Destination.ClassicPackage.fromManifest(
+        key = "classic:harbor",
+        packageUri = "/worlds/harbor.oar",
+        manifest = imported.pkg.manifest.copy(
+            classic = imported.pkg.manifest.classic?.copy(remoteGrid = "hop://login.osgrid.org:80/Harbor/128/128/25"),
+        ),
+        report = importReport,
+        sourceFormat = ClassicSourceFormat.OAR,
+        mapTileUri = "file:///worlds/harbor-map.png",
+        importLossSummaries = imported.loss.userSummaries(),
+    )
+    check(
+        "destination round-trip: ClassicPackage with metadata and loss summaries",
+        Destination.fromJson(Json.parse(classicDest.toJson().render())) == classicDest &&
+            classicDest.remoteGrid.startsWith("hop://") &&
+            classicDest.importLossSummaries.isNotEmpty(),
+    )
+
+    val failingClassicDest = Destination.ClassicPackage.fromManifest(
+        key = "classic:broken",
+        packageUri = "/worlds/broken.lpworld",
+        manifest = bad.manifest,
+        report = badReport,
+    )
+    check(
+        "failing ClassicPackage still lists visibly with NEEDS_FIXES badge and summary",
+        failingClassicDest.tierBadge == PlatformTierBadge.NEEDS_FIXES &&
+            failingClassicDest.validationSummary?.ok == false &&
+            (failingClassicDest.validationSummary?.errorCount ?: 0) > 0 &&
+            Destination.fromJson(Json.parse(failingClassicDest.toJson().render())) == failingClassicDest,
+    )
+
+    val manifoldZero = Destination.ManifoldWorld(
+        key = "world:origin",
+        label = "Origin Planet",
+        seed = "0",
+        ticket = "iroh:ticket-example",
+        shape = ManifoldShape.SPHERE,
+        radius = 64.0,
+        ownerKey = "ed25519:owner",
+    )
+    val manifoldMax = Destination.ManifoldWorld(
+        key = "world:max-u64",
+        label = "Max Seed Planet",
+        seed = "18446744073709551615",
+        shape = ManifoldShape.RING,
+        radius = 128.0,
+    )
+    check(
+        "destination round-trip: ManifoldWorld (seed 0 + ticket)",
+        Destination.fromJson(Json.parse(manifoldZero.toJson().render())) == manifoldZero,
+    )
+    check(
+        "destination round-trip: ManifoldWorld (max u64 seed)",
+        Destination.fromJson(Json.parse(manifoldMax.toJson().render())) == manifoldMax,
+    )
+
+    fun rejectsManifoldSeed(badSeed: String): Boolean = try {
+        Destination.ManifoldWorld(key = "world:bad", label = "Bad", seed = badSeed)
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("ManifoldWorld rejects negative seed", rejectsManifoldSeed("-5"))
+    check("ManifoldWorld rejects non-numeric seed", rejectsManifoldSeed("seed-xyz"))
+    check("ManifoldWorld rejects overflowing u64 seed", rejectsManifoldSeed("18446744073709551616"))
+    val rejectsNumericJsonSeed = try {
+        Destination.fromJson(Json.parse("""{"kind":"manifold_world","key":"world:num","label":"Num","seed":42}"""))
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("ManifoldWorld JSON rejects numeric seed (requires string)", rejectsNumericJsonSeed)
+
+    // 7. Platform-tier classification (FLIP_PHONE, PHONE, DESKTOP) + plain-language validator feedback.
+    fun reportForSize(bytes: Long): ValidationReport {
+        val chunkSize = 32L * 1024 * 1024
+        val sizes = LinkedHashMap<String, Long>()
+        var remaining = bytes
+        var idx = 0
+        while (remaining > 0L) {
+            val part = minOf(remaining, chunkSize)
+            sizes["assets/blob-${idx++}"] = part
+            remaining -= part
+        }
+        return WorldValidator.validate(
+            PackageContents(
+                manifest = classic,
+                scene = WorldScene(listOf(WorldObject("o1", "Box", listOf(128.0, 128.0, 25.0)))),
+                entrySizes = sizes,
+                hasMapTile = true,
+            ),
+        )
+    }
+    val flipReport = reportForSize(4L * 1024 * 1024)
+    check(
+        "tier classification: <=16 MiB is FLIP_PHONE_READY",
+        flipReport.tierSummary.badge == PlatformTierBadge.FLIP_PHONE_READY &&
+            flipReport.tierSummary.statusFor(PlatformTier.FLIP_PHONE).status == TierStatus.COMPATIBLE &&
+            flipReport.tierSummary.statusFor(PlatformTier.PHONE).status == TierStatus.COMPATIBLE &&
+            flipReport.tierSummary.statusFor(PlatformTier.DESKTOP).status == TierStatus.COMPATIBLE,
+    )
+    val phoneReport = reportForSize(32L * 1024 * 1024)
+    check(
+        "tier classification: 32 MiB is PHONE_READY (flip-phone over budget)",
+        phoneReport.tierSummary.badge == PlatformTierBadge.PHONE_READY &&
+            phoneReport.tierSummary.statusFor(PlatformTier.FLIP_PHONE).status == TierStatus.OVER_BUDGET &&
+            phoneReport.tierSummary.statusFor(PlatformTier.PHONE).status == TierStatus.COMPATIBLE &&
+            phoneReport.tierSummary.statusFor(PlatformTier.DESKTOP).status == TierStatus.COMPATIBLE,
+    )
+    val desktopReport = reportForSize(256L * 1024 * 1024)
+    check(
+        "tier classification: 256 MiB is DESKTOP_ONLY",
+        desktopReport.tierSummary.badge == PlatformTierBadge.DESKTOP_ONLY &&
+            desktopReport.tierSummary.statusFor(PlatformTier.FLIP_PHONE).status == TierStatus.OVER_BUDGET &&
+            desktopReport.tierSummary.statusFor(PlatformTier.PHONE).status == TierStatus.OVER_BUDGET &&
+            desktopReport.tierSummary.statusFor(PlatformTier.DESKTOP).status == TierStatus.COMPATIBLE,
+    )
+    val oversizedReport = reportForSize(600L * 1024 * 1024)
+    check(
+        "tier classification: >512 MiB is EXCEEDS_DESKTOP with size warning",
+        oversizedReport.tierSummary.badge == PlatformTierBadge.EXCEEDS_DESKTOP &&
+            oversizedReport.warnings.any { it.code == "size" } &&
+            oversizedReport.tierSummary.tiers.all { it.status == TierStatus.OVER_BUDGET },
+    )
+    check(
+        "tier classification: validation errors block all tiers",
+        badReport.tierSummary.badge == PlatformTierBadge.NEEDS_FIXES &&
+            badReport.tierSummary.tiers.all { it.status == TierStatus.BLOCKED },
+    )
+
+    check(
+        "validator plain-language: every issue has userMessage and actionHint",
+        badReport.issues.all { it.userMessage.isNotBlank() && it.actionHint.isNotBlank() },
+    )
+    val rotationIssue = badReport.errors.first { it.code == "rotation" }
+    check(
+        "validator plain-language: rotation userMessage avoids raw quaternion math",
+        !rotationIssue.userMessage.contains("|q|=") && rotationIssue.actionHint.isNotBlank(),
+        rotationIssue.userMessage,
+    )
+    val userRendered = badReport.renderUserFacing()
+    check(
+        "validator renderUserFacing includes readiness and next steps",
+        userRendered.contains("Platform readiness: Needs fixes") && userRendered.contains("Next step:"),
+        userRendered,
+    )
+
+    // 8. Structured OAR LossReport covering parcel fields, settings, missing terrain, and task inventory.
+    val lossyOar = syntheticLossyOar()
+    val lossyImported = OarImporter.importOar(lossyOar, title = "Lossy OAR", id = "oar-lossy")
+    val lossCategories = lossyImported.loss.items.map { it.category }.toSet()
+    check(
+        "oar structured loss: covers parcel, settings, missing terrain, and task inventory",
+        LossCategory.PARCEL_FIELD in lossCategories &&
+            LossCategory.REGION_SETTINGS in lossCategories &&
+            LossCategory.MISSING_TERRAIN in lossCategories &&
+            LossCategory.TASK_INVENTORY in lossCategories,
+        lossyImported.loss.render(),
+    )
+    check(
+        "oar structured loss: every LossEntry has subject, userMessage, guidance, technicalDetail",
+        lossyImported.loss.items.all {
+            it.subject.isNotBlank() &&
+                it.userMessage.isNotBlank() &&
+                it.guidance.isNotBlank() &&
+                it.technicalDetail.isNotBlank()
+        },
+    )
+    val lossUserRendered = lossyImported.loss.renderUserFacing()
+    check(
+        "oar structured loss: renderUserFacing shows plain-language copy and guidance",
+        lossUserRendered.contains("Next step:") &&
+            lossUserRendered.contains("terrain heightmap") &&
+            lossUserRendered.contains("Scripts and stored contents"),
+        lossUserRendered,
+    )
+    check(
+        "oar structured loss: compatibility entries list matches diagnostic items",
+        lossyImported.loss.entries.size == lossyImported.loss.items.size &&
+            lossyImported.loss.entries.any { it.contains("MediaURL") } &&
+            lossyImported.loss.entries.any { it.contains("TaskInventory") || it.contains("task inventory") },
+    )
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+/** A synthetic .oar omitting terrain and containing scripts/parcel media/estate settings. */
+private fun syntheticLossyOar(): ByteArray {
+    val tar = OarImporter.TarWriter()
+    tar.add(
+        "archive.xml",
+        "<archive major_version=\"0\" minor_version=\"8\"><region_info><size_x>256</size_x><size_y>256</size_y></region_info></archive>".toByteArray(),
+    )
+    val objId = UUID.randomUUID().toString()
+    tar.add(
+        "objects/Scripted_Box_128-128-25__$objId.xml",
+        ("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart><SceneObjectPart>" +
+            "<UUID><Guid>$objId</Guid></UUID><Name>Scripted Box</Name>" +
+            "<GroupPosition><X>128</X><Y>128</Y><Z>25</Z></GroupPosition>" +
+            "<OffsetPosition><X>128</X><Y>128</Y><Z>25</Z></OffsetPosition>" +
+            "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+            "<Scale><X>1</X><Y>1</Y><Z>1</Z></Scale>" +
+            "<TaskInventory><TaskInventoryItem><Name>greeter.lsl</Name></TaskInventoryItem></TaskInventory>" +
+            "</SceneObjectPart></RootPart><OtherParts /></SceneObjectGroup>").toByteArray(),
+    )
+    tar.add(
+        "landdata/${UUID.randomUUID()}.xml",
+        ("<?xml version=\"1.0\"?><LandData><GlobalID>${UUID.randomUUID()}</GlobalID><Name>Plaza</Name>" +
+            "<MediaURL>https://example.invalid/stream.mp4</MediaURL></LandData>").toByteArray(),
+    )
+    tar.add("estates/estate.xml", "<EstateSettings/>".toByteArray())
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.finish()) }
+    return out.toByteArray()
 }
 
 /** A small but structurally real .oar, built in-test (no downloads). */
