@@ -2,7 +2,7 @@
 name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
-description = "Core P2P networking, CRDT sync, and gossip swarm lifecycle for Linkpoint Worlds"
+description = "Core P2P networking, Loro CRDT schema/sync, and hardened gossip swarm lifecycle for Linkpoint Worlds"
 license = "MIT"
 
 [dependencies]

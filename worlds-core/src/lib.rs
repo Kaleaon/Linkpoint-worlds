@@ -1,11 +1,25 @@
-//! `worlds-core` — Hardened P2P lifecycle and gossip sync for Linkpoint Worlds.
+//! `worlds-core` — Hardened P2P lifecycle, Loro CRDT schema/sync, and gossip swarm for Linkpoint Worlds.
 //!
+//! - [`crdt`]: Section 5 `WorldCrdt` schema (`world`, `scene`, `terrain`).
 //! - [`direct`]: Section 6 1-to-1 P2P networking (`iroh` + `loro` live CRDT diffs + avatar datagrams)
 //!   with reconnecting host accept loop, bounded exponential-backoff joiner, and coordinated
 //!   `CancellationToken` task teardown.
-//! - [`swarm`]: Section 7 multi-peer `iroh-gossip` swarm with multi-peer bootstrap/failover,
-//!   lifecycle event handling (`NeighborUp`, `NeighborDown`, `Lagged`, stream termination),
-//!   and single-responder delta sync using Loro `VersionVector`.
+//! - [`swarm`]: Section 7 multi-peer `iroh-gossip` swarm with both direct QUIC stream initial sync
+//!   (`start_planet_swarm`) and hardened lifecycle/rejoin + single-responder delta sync
+//!   (`run_planet_swarm_with_rejoin`).
+//! - [`sync`]: Direct 1-to-1 QUIC stream CRDT snapshot/delta sync (`planet-sync/1`).
 
+pub mod crdt;
 pub mod direct;
 pub mod swarm;
+pub mod sync;
+
+pub use crdt::WorldCrdt;
+pub use swarm::{
+    start_planet_swarm, AvatarFrame, SwarmHandle, SwarmMetrics, SwarmRole, DEPRECATED_MSG_SYNC_REQ,
+    MSG_AVATAR_POS, MSG_CRDT_DIFF, PLANET_TOPIC,
+};
+pub use sync::{
+    fetch_sync_from_peer, read_framed, sync_with_fallback, write_framed, SyncConfig, SyncMetrics,
+    SyncProtocolHandler, SyncResult, SYNC_ALPN,
+};
