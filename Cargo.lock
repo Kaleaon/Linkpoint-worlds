@@ -4521,6 +4521,7 @@ dependencies = [
  "loro",
  "n0-future 0.1.3",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
