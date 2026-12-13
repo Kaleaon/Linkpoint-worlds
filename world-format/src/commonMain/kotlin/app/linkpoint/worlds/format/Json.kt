@@ -26,7 +26,9 @@ sealed class Json {
     data class Str(val value: String) : Json()
     data class Num(val value: Double) : Json()
     data class Bool(val value: Boolean) : Json()
-    object Null : Json()
+    object Null : Json() {
+        override fun toString(): String = "null"
+    }
 
     @JvmOverloads
     fun render(indent: Int = 0, maxDepth: Int = DEFAULT_MAX_DEPTH): String {
@@ -80,11 +82,11 @@ sealed class Json {
     }
 
     companion object {
-        const val DEFAULT_MAX_DEPTH = 64
+        const val DEFAULT_MAX_DEPTH = 128
 
         @JvmOverloads
         fun parse(text: String, maxDepth: Int = DEFAULT_MAX_DEPTH): Json {
-            require(maxDepth > 0) { "maxDepth must be positive: $maxDepth" }
+            require(maxDepth >= 1) { "maxDepth must be >= 1, was $maxDepth" }
             val p = Parser(text, maxDepth)
             p.ws()
             val v = p.value()
@@ -95,6 +97,7 @@ sealed class Json {
 
         internal fun numText(n: Num): String {
             val v = n.value
+            require(v.isFinite()) { "JSON number must be finite, was $v" }
             return if (v == v.toLong().toDouble() && v in -9.0e15..9.0e15) v.toLong().toString()
             else v.toString()
         }
@@ -113,7 +116,7 @@ sealed class Json {
         }
     }
 
-    private class Parser(private val s: String, private val maxDepth: Int) {
+    private class Parser(private val s: String, private val maxDepth: Int = DEFAULT_MAX_DEPTH) {
         var pos = 0
         private var depth = 0
         fun atEnd() = pos >= s.length
@@ -139,7 +142,7 @@ sealed class Json {
         }
 
         private fun obj(): Obj {
-            if (depth >= maxDepth) fail("JSON nesting depth exceeds maximum of $maxDepth")
+            if (depth >= maxDepth) fail("maximum nesting depth ($maxDepth) exceeded")
             depth++
             try {
                 pos++ // {
@@ -168,7 +171,7 @@ sealed class Json {
         }
 
         private fun arr(): Arr {
-            if (depth >= maxDepth) fail("JSON nesting depth exceeds maximum of $maxDepth")
+            if (depth >= maxDepth) fail("maximum nesting depth ($maxDepth) exceeded")
             depth++
             try {
                 pos++ // [
@@ -191,34 +194,55 @@ sealed class Json {
             }
         }
 
+        private fun hexDigit(c: Char): Int = when (c) {
+            in '0'..'9' -> c - '0'
+            in 'a'..'f' -> c - 'a' + 10
+            in 'A'..'F' -> c - 'A' + 10
+            else -> -1
+        }
+
         private fun string(): String {
             pos++ // opening quote
             val sb = StringBuilder()
             while (true) {
                 if (atEnd()) fail("unterminated string")
-                val c = s[pos++]
-                when (c) {
-                    '"' -> return sb.toString()
-                    '\\' -> {
+                val c = s[pos]
+                when {
+                    c == '"' -> {
+                        pos++
+                        return sb.toString()
+                    }
+                    c == '\\' -> {
+                        pos++
                         if (atEnd()) fail("unterminated escape")
                         when (val e = s[pos++]) {
                             '"' -> sb.append('"')
                             '\\' -> sb.append('\\')
                             '/' -> sb.append('/')
                             'b' -> sb.append('\b')
-                            'f' -> sb.append('')
+                            'f' -> sb.append('\u000C')
                             'n' -> sb.append('\n')
                             'r' -> sb.append('\r')
                             't' -> sb.append('\t')
                             'u' -> {
                                 if (pos + 4 > s.length) fail("bad \\u escape")
-                                sb.append(s.substring(pos, pos + 4).toInt(16).toChar())
+                                var code = 0
+                                for (i in 0 until 4) {
+                                    val d = hexDigit(s[pos + i])
+                                    if (d < 0) fail("bad \\u escape")
+                                    code = (code shl 4) or d
+                                }
+                                sb.append(code.toChar())
                                 pos += 4
                             }
                             else -> fail("bad escape \\$e")
                         }
                     }
-                    else -> sb.append(c)
+                    c.code < 0x20 -> fail("unescaped control character 0x${c.code.toString(16).padStart(2, '0')}")
+                    else -> {
+                        pos++
+                        sb.append(c)
+                    }
                 }
             }
         }
@@ -226,9 +250,29 @@ sealed class Json {
         private fun number(): Num {
             val start = pos
             if (!atEnd() && s[pos] == '-') pos++
-            while (!atEnd() && s[pos] in "0123456789.eE+-") pos++
-            if (start == pos) fail("expected a JSON value")
-            return Num(s.substring(start, pos).toDoubleOrNull() ?: fail("bad number"))
+            if (atEnd()) fail(if (pos == start) "expected a JSON value" else "bad number")
+            when (s[pos]) {
+                '0' -> pos++
+                in '1'..'9' -> {
+                    pos++
+                    while (!atEnd() && s[pos] in '0'..'9') pos++
+                }
+                else -> fail(if (pos == start) "expected a JSON value" else "bad number")
+            }
+            if (!atEnd() && s[pos] == '.') {
+                pos++
+                if (atEnd() || s[pos] !in '0'..'9') fail("bad number")
+                while (!atEnd() && s[pos] in '0'..'9') pos++
+            }
+            if (!atEnd() && (s[pos] == 'e' || s[pos] == 'E')) {
+                pos++
+                if (!atEnd() && (s[pos] == '+' || s[pos] == '-')) pos++
+                if (atEnd() || s[pos] !in '0'..'9') fail("bad number")
+                while (!atEnd() && s[pos] in '0'..'9') pos++
+            }
+            val n = s.substring(start, pos).toDoubleOrNull() ?: fail("bad number")
+            if (!n.isFinite()) fail("number out of range")
+            return Num(n)
         }
     }
 }
