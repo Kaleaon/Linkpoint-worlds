@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Linkpoint Worlds — Managed Hub &amp; Federated DID Licenses</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">LW</div>
+      <div>
+        <h1>Linkpoint Worlds <span class="badge">Managed Hub</span></h1>
+        <p class="subtitle">Federated DID Licenses • Pinned <code>iroh-blobs</code> Mirrors • RAM-Only Demos • Signed CRL</p>
+      </div>
+    </div>
+    <div class="identity-pill" id="identityPill">
+      <span class="dot online"></span>
+      <div>
+        <div class="id-label">Active Buyer DID</div>
+        <code id="activeBuyerDid">Loading...</code>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="catalog">1. Marketplace Catalog</button>
+    <button class="tab" data-tab="cart">2. Cart &amp; Checkout <span class="pill" id="cartCountBadge">0</span></button>
+    <button class="tab" data-tab="orders">3. Inventory, Redelivery &amp; Refunds</button>
+    <button class="tab" data-tab="creator">4. Creator Studio &amp; Payouts</button>
+    <button class="tab" data-tab="verifier">5. Federated World &amp; WASM Verifier</button>
+  </nav>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- TAB 1: CATALOG -->
+    <section id="tab-catalog" class="panel active">
+      <div class="filter-bar card">
+        <input type="text" id="searchQuery" placeholder="Search 3D wearables, vehicles, storefronts..." />
+        <select id="filterCategory">
+          <option value="All">All Categories</option>
+          <option value="Wearables">Wearables</option>
+          <option value="Vehicles">Vehicles</option>
+          <option value="Architecture">Architecture</option>
+        </select>
+        <select id="filterMaturity">
+          <option value="All">All Maturity</option>
+          <option value="General">General</option>
+          <option value="Moderate">Moderate</option>
+          <option value="Adult">Adult</option>
+        </select>
+        <select id="filterStorefront">
+          <option value="">All Storefronts</option>
+        </select>
+        <label class="chk"><input type="checkbox" id="filterCopy" /> Copy</label>
+        <label class="chk"><input type="checkbox" id="filterModify" /> Modify</label>
+        <label class="chk"><input type="checkbox" id="filterTransfer" /> Transfer</label>
+        <label class="chk"><input type="checkbox" id="filterDemo" /> Demo Only</label>
+      </div>
+
+      <div id="catalogGrid" class="grid"></div>
+    </section>
+
+    <!-- TAB 2: CART & CHECKOUT -->
+    <section id="tab-cart" class="panel">
+      <div class="two-col">
+        <div class="card">
+          <h2>Shopping Cart</h2>
+          <p class="muted">Multi-item cart supporting Gift-to-DID recipients and atomic Ed25519 license minting.</p>
+          <div id="cartItemsList"></div>
+        </div>
+        <div class="card">
+          <h2>Delegated Fiat Checkout</h2>
+          <div class="security-banner">
+            <strong>PCI &amp; KYC Delegation:</strong> Card custody, KYC, and tax forms are handled exclusively by the compliant third-party processor. Zero raw card data is accepted or stored by this hub.
+          </div>
+          <label class="field">
+            <span>Processor-Issued Payment Token</span>
+            <select id="paymentTokenSelect">
+              <option value="pm_tok_visa_4242">pm_tok_visa_4242 — Visa ending 4242 (Settles)</option>
+              <option value="pm_tok_applepay_9911">pm_tok_applepay_9911 — Apple Pay Token (Settles)</option>
+              <option value="pm_tok_decline_0002">pm_tok_decline_0002 — Declined Card (Tests Atomic Rollback)</option>
+            </select>
+          </label>
+          <div id="checkoutTotals" class="totals-box"></div>
+          <button id="checkoutBtn" class="btn primary full">Settle Payment &amp; Mint DID Licenses</button>
+          <div id="checkoutResult" class="result-box hidden"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: INVENTORY, REDELIVERY & REFUNDS -->
+    <section id="tab-orders" class="panel">
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <h2>Buyer Inventory &amp; Order History</h2>
+            <p class="muted">Trigger self-service redelivery from pinned <code>iroh-blobs</code> mirrors even when a creator node goes offline, or request an escrow refund to revoke a DID license.</p>
+          </div>
+          <div id="creatorNodeToggles" class="node-toggles"></div>
+        </div>
+      </div>
+      <div id="inventoryList" class="stack"></div>
+      <div id="redeliveryOutput" class="card hidden"></div>
+    </section>
+
+    <!-- TAB 4: CREATOR STUDIO & PAYOUTS -->
+    <section id="tab-creator" class="panel">
+      <div class="two-col">
+        <div class="card">
+          <h2>Sign &amp; Publish DID-Signed Asset</h2>
+          <p class="muted">Client-side AES-256-GCM encryption + Ed25519 provenance signature. Raw unencrypted <code>.glb</code>/<code>.fbx</code> files are rejected by the hub.</p>
+          <form id="publishForm" class="form-stack">
+            <label class="field">
+              <span>Creator Storefront</span>
+              <select id="pubCreatorDid"></select>
+            </label>
+            <label class="field">
+              <span>Listing Title</span>
+              <input type="text" id="pubTitle" value="Nebula Chrono-Wings (Rigged)" required />
+            </label>
+            <label class="field">
+              <span>Description</span>
+              <textarea id="pubDesc" rows="2">Animated holographic wings with remote WASM flight trails.</textarea>
+            </label>
+            <div class="row-grid">
+              <label class="field">
+                <span>Category</span>
+                <select id="pubCategory">
+                  <option>Wearables</option>
+                  <option>Vehicles</option>
+                  <option>Architecture</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Maturity</span>
+                <select id="pubMaturity">
+                  <option>General</option>
+                  <option>Moderate</option>
+                  <option>Adult</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Price (USD)</span>
+                <input type="number" id="pubPrice" step="0.01" min="0.50" value="19.99" required />
+              </label>
+            </div>
+            <div class="perm-row">
+              <label class="chk"><input type="checkbox" id="pubCopy" checked /> Copy</label>
+              <label class="chk"><input type="checkbox" id="pubModify" checked /> Modify</label>
+              <label class="chk"><input type="checkbox" id="pubTransfer" /> Transfer</label>
+              <label class="chk"><input type="checkbox" id="pubDemo" checked /> Enable RAM Demo</label>
+            </div>
+            <div id="liveFeeSplit" class="fee-preview"></div>
+            <button type="submit" class="btn primary">Encrypt, Sign with DID &amp; Publish</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="row-between">
+            <h2>Published Fee Schedule &amp; Payout Ledger</h2>
+            <select id="ledgerCreatorSelect"></select>
+          </div>
+          <div id="feeScheduleBox" class="schedule-box"></div>
+          <div id="creatorBalances" class="kpi-grid"></div>
+          <div class="row-actions">
+            <button id="runPayoutBtn" class="btn secondary">Run Automated Payout (Fast-Forward Escrow 8d)</button>
+          </div>
+          <h3>Sale &amp; Escrow Ledger</h3>
+          <div id="creatorLedgerList" class="stack-sm"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: FEDERATED WORLD & WASM VERIFIER -->
+    <section id="tab-verifier" class="panel">
+      <div class="two-col">
+        <div class="card">
+          <h2>Third-Party World &amp; Remote WASM Host</h2>
+          <p class="muted">Verifies DID License Receipts and the Signed CRL completely offline using the open schemas — zero hub lock-in.</p>
+          <label class="field">
+            <span>Select Minted License to Test</span>
+            <select id="verifyLicenseSelect"></select>
+          </label>
+          <button id="runVerifyBtn" class="btn primary full">Check Decryption Key &amp; Execute Remote WASM Script</button>
+          <div id="verifierResults" class="stack-sm" style="margin-top: 14px;"></div>
+        </div>
+
+        <div class="card">
+          <div class="row-between">
+            <h2>Signed Cryptographic Revocation List (CRL)</h2>
+            <span class="badge" id="crlVersionBadge">v0</span>
+          </div>
+          <p class="muted">Hub DID: <code id="crlHubDid">...</code></p>
+          <div id="crlEntriesList" class="stack-sm"></div>
+          <details style="margin-top: 12px;">
+            <summary>View Raw Signed CRL JSON (<code>linkpoint.worlds/revocation-list/v1</code>)</summary>
+            <pre id="crlRawJson" class="code-block"></pre>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- RAM-ONLY DEMO MODAL -->
+  <div id="demoModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="row-between">
+        <div>
+          <h2 id="demoModalTitle">RAM-Only Try-On Demo</h2>
+          <p class="muted" id="demoModalMeta">Streaming encrypted asset into volatile RAM...</p>
+        </div>
+        <button id="closeDemoBtn" class="btn ghost">Close</button>
+      </div>
+      <div class="demo-viewport">
+        <canvas id="demoCanvas" width="640" height="300"></canvas>
+        <div class="demo-watermark-overlay" id="demoWatermarkOverlay">DEMO ONLY • VOLATILE RAM</div>
+        <div class="demo-ram-badge">RAM-ONLY • NO DISK PERSISTENCE • EPHEMERAL KEY</div>
+      </div>
+      <div class="demo-details" id="demoTokenDetails"></div>
+      <div class="row-between" style="margin-top: 14px;">
+        <span class="muted">Satisfied with fit? Purchase to mint a portable DID license.</span>
+        <button id="demoBuyNowBtn" class="btn primary">Add to Cart</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
