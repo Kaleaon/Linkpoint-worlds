@@ -38,3 +38,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 [features]
 default = []
 wayland = ["bevy/wayland"]
+
+[workspace]
+members = ["planet-mvp", "planet-gossip-mvp", "worlds-core"]
+resolver = "2"

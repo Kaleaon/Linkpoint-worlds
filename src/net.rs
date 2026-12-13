@@ -176,7 +176,10 @@ async fn run_host(
 
     let ticket = EndpointTicket::new(endpoint.addr()).to_string();
     println!("\n=== Linkpoint Worlds Host ===");
-    println!("Share this EndpointTicket with up to {} friends:\n\n{ticket}\n", MAX_PEERS - 1);
+    println!(
+        "Share this EndpointTicket with up to {} friends:\n\n{ticket}\n",
+        MAX_PEERS - 1
+    );
     let _ = event_tx.send(NetEvent::Hosting { ticket });
 
     let peers: PeerTable = Arc::new(Mutex::new(HashMap::new()));
@@ -293,7 +296,10 @@ async fn handle_host_peer(
     peers: PeerTable,
     event_tx: std::sync::mpsc::Sender<NetEvent>,
 ) -> Result<()> {
-    let (mut send, mut recv) = conn.accept_bi().await.context("accept reliable CRDT stream")?;
+    let (mut send, mut recv) = conn
+        .accept_bi()
+        .await
+        .context("accept reliable CRDT stream")?;
 
     // Immediately send the latest LoroDoc snapshot so newly joining or reconnecting peers
     // receive all world parameters and previously placed props in their exact transforms.
@@ -335,9 +341,8 @@ async fn handle_host_peer(
                         peer_slot,
                         packet: pkt,
                     });
-                    let relayed = Bytes::copy_from_slice(&AvatarDatagram::encode_relayed(
-                        peer_slot, &pkt,
-                    ));
+                    let relayed =
+                        Bytes::copy_from_slice(&AvatarDatagram::encode_relayed(peer_slot, &pkt));
                     if let Ok(table) = dgram_peers.lock() {
                         for (&other_slot, other_peer) in table.iter() {
                             if other_slot != peer_slot {
@@ -378,8 +383,7 @@ async fn run_join(
     avatar_rx: watch::Receiver<Option<AvatarPacket>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let ticket = EndpointTicket::from_str(ticket_str.trim())
-        .context("parse EndpointTicket")?;
+    let ticket = EndpointTicket::from_str(ticket_str.trim()).context("parse EndpointTicket")?;
     let endpoint = Endpoint::bind(presets::N0)
         .await
         .context("bind iroh join endpoint")?;

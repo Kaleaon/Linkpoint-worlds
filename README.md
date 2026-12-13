@@ -18,6 +18,7 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 - **Phase 1 (Design & Format Contract)**: Foundational architecture, `.lpworld` format specification, Filament 1.81.0 compatibility contract, and viewer integration seams are documented under `docs/`.
 - **A2 `world-format` scaffold**: Pure-Kotlin manifest models (`world.json`, `scene.json`), `.lpworld` zip reader/writer, `WorldValidator` / `ViewerLimits`, and synthetic `.oar` import/export with explicit loss reports are landed in [`world-format/`](world-format/README.md) (verify via `bash world-format/verify.sh`).
 - **Playable Bevy vertical slice (v0.1)**: Run `cargo run` from the repository root to launch a native 3D spherical planetoid client built with `Bevy`, `Rapier` (`bevy_rapier3d`), `Loro`, and `iroh` (see [docs/adr/0001-bevy-playable-vertical-slice.md](docs/adr/0001-bevy-playable-vertical-slice.md) and [docs/PLAYTEST-AND-ROADMAP.md](docs/PLAYTEST-AND-ROADMAP.md)).
+- **Track B networking prototypes**: Rust prototypes for unicast QUIC CRDT delta sync, bounded framing/channels, anti-entropy reconciliation, and reconnects are in `planet-mvp/` and `planet-gossip-mvp/` (verify via `cargo test --workspace`).
 - **Phases 2–4**: `world-host`, real `.oar` CI fixture, `.glb` → `LLMesh`/`GltfMaterial` converter, `world-directory`, `world-render`, standalone `explorer/`, and Track B `worlds-core` are planned (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-phased-implementation-roadmap-phases-14) and [docs/MVP-PLAN.md](docs/MVP-PLAN.md)), with high-complexity deferred subsystems gated behind playtest validation in [docs/PLAYTEST-AND-ROADMAP.md](docs/PLAYTEST-AND-ROADMAP.md).
 
 ### Quickstart (Playable Vertical Slice)
@@ -33,7 +34,7 @@ cargo run -- join <ENDPOINT_TICKET>
 cargo run -- offline --seed 42 --radius 32
 
 # Run unit & end-to-end iroh P2P + Loro CRDT tests
-cargo test
+cargo test --workspace
 ```
 
 ### Controls
@@ -46,14 +47,17 @@ cargo test
 ## Design Documentation
 
 ### Core Phase 1 Specifications
+
 - [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) — Two-tier Linkpoint Viewer compatibility strategy (Tier 1 protocol-native + Tier 2 direct scene/Filament 1.81.0 parity), KMP + Rust module layout alongside `linkpoint-base` and `linkpoint-design`, local/LAN + federated directory sharing & TPV isolation, Track B manifold architecture, and Phases 1–4 roadmap.
 - [**`docs/WORLD-FORMAT.md`**](docs/WORLD-FORMAT.md) — Concrete `.lpworld` bundle layout, `world.json` / LLSD manifest schema, terrain heightmap + 4-layer `TerrainComposition` (16×16 DCT `LayerData` mapping), Z-up scene graph (`PrimParams`, `SculptInfo`/`LlMesh`, `TextureEntry`, `0x80` PBR & `0x4175` overrides, lights, particles, audio), UUID asset store & `.glb` → `LLMesh` + `GltfMaterial` pipeline, `.oar` import mapping, and live grid directory entry schema.
 - [**`docs/VIEWER-COMPATIBILITY.md`**](docs/VIEWER-COMPATIBILITY.md) — Authoritative Linkpoint Viewer rendering & protocol contract grounded in Filament 1.81.0: Z-up coordinates, reversed-Z depth (`1.0` near, `0.0` far), render-priority shells (`0` Sky → `7` God Rays), `matc 1.81.0` `.filamat` + `GltfMaterial`/`ResolvedPbr` slots, Z-up fog/bloom/god-ray guards, OpenGL ES 3.0/2.0 fallbacks, wire/asset limits (`MAX_TES = 45`, `ViewerLimits`), validator checklist, and shell verification matrix.
 
 ### Companion Design Notes
+
 - [**`docs/VIEWER-INTEGRATION.md`**](docs/VIEWER-INTEGRATION.md) — How classic and manifold worlds appear in Linkpoint Viewer's grid picker, what code is reused, and exact UI/session seams.
 - [**`docs/MVP-PLAN.md`**](docs/MVP-PLAN.md) — Sequenced Track A (`A1`–`A4`) and Track B (`B0`–`B4`) build slices with checkable acceptance criteria.
 - [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D10`), and open questions.
+- [**`docs/MARKETPLACE-HUB.md`**](docs/MARKETPLACE-HUB.md) — Managed reference marketplace hub with federated revocable DID licenses ([`marketplace-hub/`](marketplace-hub/)).
 
 ## Family Rules Followed
 

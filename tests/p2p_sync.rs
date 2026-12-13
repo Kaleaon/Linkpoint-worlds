@@ -102,10 +102,7 @@ fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
     host.crdt
         .move_prop(host_ids[0], moved_pos, moved_rot)
         .expect("move prop");
-    peer1
-        .crdt
-        .delete_prop(peer1_ids[0])
-        .expect("delete prop");
+    peer1.crdt.delete_prop(peer1_ids[0]).expect("delete prop");
 
     // Verify both peers converge to the exact same 10 props including the moved transform.
     assert!(

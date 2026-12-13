@@ -52,7 +52,7 @@ pub fn terrain_height_offset(dir: Vec3, seed: u64, planet_radius: f32) -> f32 {
     }
 
     let normalized = sum / norm; // roughly in [-1, 1]
-    // Gentle ocean floor clamp so low areas form walkable/visible basins.
+                                 // Gentle ocean floor clamp so low areas form walkable/visible basins.
     let shaped = if normalized < -0.15 {
         -0.15 + (normalized + 0.15) * 0.35
     } else {
@@ -261,7 +261,12 @@ fn gradient_noise_3d(p: Vec3, seed: u64) -> f32 {
     let w = fade(zf);
 
     let g = |dx: i32, dy: i32, dz: i32| -> f32 {
-        let grad = hash_gradient(xi.wrapping_add(dx), yi.wrapping_add(dy), zi.wrapping_add(dz), seed);
+        let grad = hash_gradient(
+            xi.wrapping_add(dx),
+            yi.wrapping_add(dy),
+            zi.wrapping_add(dz),
+            seed,
+        );
         grad.dot(Vec3::new(xf - dx as f32, yf - dy as f32, zf - dz as f32))
     };
 

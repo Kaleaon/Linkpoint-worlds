@@ -14,7 +14,9 @@ use loro::TreeID;
 use crate::controller::{SphericalController, StepInput};
 use crate::crdt::{PropKind, SceneProp};
 use crate::net::{NetEvent, NetHandle, NetMode};
-use crate::planet::{build_planet_mesh_and_collider, surface_radius_at, PlanetParams, DEFAULT_SUBDIVISIONS};
+use crate::planet::{
+    build_planet_mesh_and_collider, surface_radius_at, PlanetParams, DEFAULT_SUBDIVISIONS,
+};
 use crate::protocol::{AvatarPacket, MAX_PEERS};
 
 /// Launches the playable Bevy 3D window for the given networking mode.
@@ -66,7 +68,10 @@ pub fn run_app(mode: NetMode) {
             ..default()
         }))
         .add_plugins(RapierPhysicsPlugin::<NoUserData>::default())
-        .add_systems(Startup, (configure_rapier_zero_gravity, setup_scene, setup_hud))
+        .add_systems(
+            Startup,
+            (configure_rapier_zero_gravity, setup_scene, setup_hud),
+        )
         .add_systems(
             Update,
             (
@@ -171,7 +176,11 @@ fn setup_scene(
 
     // Spawn player above the North Pole / equator start point.
     let spawn_dir = Vec3::new(0.0, 0.25, 1.0).normalize();
-    let surface_r = surface_radius_at(spawn_dir, world_state.params.seed, world_state.params.radius);
+    let surface_r = surface_radius_at(
+        spawn_dir,
+        world_state.params.seed,
+        world_state.params.radius,
+    );
     let start_pos = spawn_dir * (surface_r + 2.0);
     let controller = SphericalController::new_for_sphere(start_pos, Vec3::ZERO);
     let initial_rot = controller.orientation;
@@ -332,7 +341,8 @@ fn rebuild_planet_if_needed(
     }
 
     let params = world_state.params;
-    let (mesh, collider) = build_planet_mesh_and_collider(params.seed, params.radius, DEFAULT_SUBDIVISIONS);
+    let (mesh, collider) =
+        build_planet_mesh_and_collider(params.seed, params.radius, DEFAULT_SUBDIVISIONS);
 
     commands.spawn((
         PlanetMarker,
@@ -529,7 +539,12 @@ fn prop_editing_system(
     if keys.just_pressed(KeyCode::KeyM) || keys.just_pressed(KeyCode::KeyG) {
         if let Some(id) = world_state.selected_prop {
             let (pos, rot) = compute_placement_transform(player_tf, world_state.params);
-            if net.0.crdt.move_prop(id, pos.to_array(), rot.to_array()).is_ok() {
+            if net
+                .0
+                .crdt
+                .move_prop(id, pos.to_array(), rot.to_array())
+                .is_ok()
+            {
                 world_state.crdt_dirty = true;
                 world_state.status_line = "Moved selected prop".to_string();
             }
@@ -721,7 +736,11 @@ fn update_hud_system(
     };
 
     let ticket_preview = match &world_state.ticket {
-        Some(t) if t.len() > 38 => format!("{}...{} (full ticket in stdout)", &t[..22], &t[t.len() - 10..]),
+        Some(t) if t.len() > 38 => format!(
+            "{}...{} (full ticket in stdout)",
+            &t[..22],
+            &t[t.len() - 10..]
+        ),
         Some(t) => t.clone(),
         None => "n/a".to_string(),
     };

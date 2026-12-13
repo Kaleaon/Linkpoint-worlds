@@ -82,7 +82,8 @@ impl AvatarDatagram {
             AVATAR_PACKET_BYTES => AvatarPacket::from_bytes(buf).map(Self::Direct),
             len if len == AVATAR_PACKET_BYTES + 1 => {
                 let peer_slot = buf[0];
-                AvatarPacket::from_bytes(&buf[1..]).map(|packet| Self::Relayed { peer_slot, packet })
+                AvatarPacket::from_bytes(&buf[1..])
+                    .map(|packet| Self::Relayed { peer_slot, packet })
             }
             _ => None,
         }

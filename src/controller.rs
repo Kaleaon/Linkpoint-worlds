@@ -460,9 +460,21 @@ impl SphericalController {
 
     /// Creates a `SphericalController` tuned for the playable spherical planetoid vertical slice.
     pub fn new_for_sphere(start_pos: Vec3, planet_center: Vec3) -> Self {
-        let up = compute_target_up(ManifoldKind::Sphere { center: planet_center }, start_pos, Vec3::Y);
+        let up = compute_target_up(
+            ManifoldKind::Sphere {
+                center: planet_center,
+            },
+            start_pos,
+            Vec3::Y,
+        );
         let orientation = safe_rotation_arc(Vec3::Y, up, Vec3::X);
-        let mut ctrl = Self::new(ManifoldKind::Sphere { center: planet_center }, start_pos, orientation);
+        let mut ctrl = Self::new(
+            ManifoldKind::Sphere {
+                center: planet_center,
+            },
+            start_pos,
+            orientation,
+        );
         ctrl.cam_pitch = -0.25;
         ctrl.gravity = 16.0;
         ctrl.move_speed = 8.5;
@@ -479,7 +491,13 @@ impl SphericalController {
         let current_up = (self.orientation * Vec3::Y)
             .try_normalize()
             .unwrap_or(Vec3::Y);
-        compute_target_up(ManifoldKind::Sphere { center: planet_center }, self.position, current_up)
+        compute_target_up(
+            ManifoldKind::Sphere {
+                center: planet_center,
+            },
+            self.position,
+            current_up,
+        )
     }
 
     /// Aligns character orientation to the new local surface normal using
@@ -576,8 +594,9 @@ impl SphericalController {
         self.cam_pitch = (self.cam_pitch - pitch_delta).clamp(MIN_CAM_PITCH, MAX_CAM_PITCH);
         let cam_rot =
             (self.orientation * Quat::from_axis_angle(Vec3::X, self.cam_pitch)).normalize();
-        let cam_pos =
-            self.position + (target_up * self.eye_height) + (cam_rot * Vec3::Z) * self.boom_distance;
+        let cam_pos = self.position
+            + (target_up * self.eye_height)
+            + (cam_rot * Vec3::Z) * self.boom_distance;
         self.last_camera_pose = (cam_pos, cam_rot);
         (cam_pos, cam_rot)
     }

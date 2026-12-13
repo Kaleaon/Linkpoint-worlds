@@ -1,0 +1,58 @@
+default_install_hook_types:
+  - pre-commit
+
+fail_fast: false
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+      - id: check-merge-conflict
+      - id: check-added-large-files
+      - id: check-yaml
+      - id: check-toml
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
+  - repo: https://github.com/DavidAnson/markdownlint-cli2
+    rev: v0.18.1
+    hooks:
+      - id: markdownlint-cli2
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        language: system
+        pass_filenames: false
+        always_run: true
+        entry: >-
+          bash -c 'set -euo pipefail;
+          if [ -f Cargo.toml ]; then
+            cargo fmt --all -- --check;
+          else
+            while IFS= read -r manifest; do
+              cargo fmt --manifest-path "$manifest" --all -- --check;
+            done < <(find . -name Cargo.toml -not -path "*/target/*" -not -path "*/.git/*" | sort);
+          fi'
+      - id: cargo-clippy
+        name: cargo clippy
+        language: system
+        pass_filenames: false
+        always_run: true
+        entry: >-
+          bash -c 'set -euo pipefail;
+          if [ -f Cargo.toml ]; then
+            cargo clippy --workspace --all-targets -- -D warnings;
+          else
+            while IFS= read -r manifest; do
+              cargo clippy --manifest-path "$manifest" --workspace --all-targets -- -D warnings;
+            done < <(find . -name Cargo.toml -not -path "*/target/*" -not -path "*/.git/*" | sort);
+          fi'
