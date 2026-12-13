@@ -90,11 +90,6 @@ data class WorldManifest(
                 "manifold" -> WorldKind.MANIFOLD
                 else -> throw IllegalArgumentException("world.json kind must be classic|manifold, was '${o.str("kind")}'")
             }
-            fun vec(obj: Json.Obj?, key: String, fallback: List<Double>): List<Double> {
-                val items = obj?.arr(key).orEmpty()
-                val nums = items.mapNotNull { (it as? Json.Num)?.value }
-                return if (nums.size == 3) nums else fallback
-            }
             val spawnObj = o.obj("spawn")
             val classicObj = o.obj("classic")
             val manifoldObj = o.obj("manifold")
@@ -104,12 +99,12 @@ data class WorldManifest(
                 kind = kind,
                 title = o.str("title") ?: "",
                 description = o.str("description") ?: "",
-                tags = o.arr("tags").mapNotNull { (it as? Json.Str)?.value },
+                tags = o.strList("tags"),
                 author = Author(o.obj("author")?.str("name") ?: "", o.obj("author")?.str("key") ?: ""),
                 license = o.str("license") ?: "",
                 spawn = Spawn(
-                    vec(spawnObj, "position", listOf(128.0, 128.0, 25.0)),
-                    vec(spawnObj, "lookAt", listOf(129.0, 128.0, 25.0)),
+                    spawnObj.vec("position", listOf(128.0, 128.0, 25.0)),
+                    spawnObj.vec("lookAt", listOf(129.0, 128.0, 25.0)),
                 ),
                 classic = classicObj?.let {
                     val size = it.arr("regionSize").mapNotNull { n -> (n as? Json.Num)?.value?.toInt() }
@@ -134,7 +129,7 @@ data class WorldManifest(
                         ownerKey = it.str("ownerKey") ?: "",
                     )
                 },
-                externalAssets = o.arr("externalAssets").mapNotNull { (it as? Json.Str)?.value },
+                externalAssets = o.strList("externalAssets"),
             )
         }
     }
@@ -192,16 +187,12 @@ data class WorldObject(
 
     companion object {
         fun fromJson(o: Json.Obj): WorldObject {
-            fun vec(key: String, fallback: List<Double>): List<Double> {
-                val nums = o.arr(key).mapNotNull { (it as? Json.Num)?.value }
-                return if (nums.size == fallback.size) nums else fallback
-            }
             return WorldObject(
                 id = o.str("id") ?: "",
                 name = o.str("name") ?: "",
-                position = vec("position", listOf(0.0, 0.0, 0.0)),
-                rotation = vec("rotation", listOf(0.0, 0.0, 0.0, 1.0)),
-                scale = vec("scale", listOf(1.0, 1.0, 1.0)),
+                position = o.vec("position", listOf(0.0, 0.0, 0.0)),
+                rotation = o.vec("rotation", listOf(0.0, 0.0, 0.0, 1.0)),
+                scale = o.vec("scale", listOf(1.0, 1.0, 1.0)),
                 linkNum = o.num("linkNum")?.toInt() ?: 0,
                 parentId = o.str("parentId") ?: "",
                 profileCurve = o.num("profileCurve")?.toInt() ?: 1,
@@ -216,7 +207,7 @@ data class WorldObject(
                 particleSystem = o.str("particleSystem") ?: "",
                 text = o.str("text") ?: "",
                 soundId = o.str("soundId") ?: "",
-                assetRefs = o.arr("assetRefs").mapNotNull { (it as? Json.Str)?.value },
+                assetRefs = o.strList("assetRefs"),
             )
         }
     }
@@ -252,3 +243,11 @@ data class Parcel(val id: String, val name: String, val description: String = ""
         fun fromJson(o: Json.Obj) = Parcel(o.str("id") ?: "", o.str("name") ?: "", o.str("description") ?: "")
     }
 }
+
+private fun Json.Obj?.vec(key: String, fallback: List<Double>): List<Double> {
+    val nums = this?.arr(key).orEmpty().mapNotNull { (it as? Json.Num)?.value }
+    return if (nums.size == fallback.size) nums else fallback
+}
+
+private fun Json.Obj.strList(key: String): List<String> =
+    arr(key).mapNotNull { (it as? Json.Str)?.value }

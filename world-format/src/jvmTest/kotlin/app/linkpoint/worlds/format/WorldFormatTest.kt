@@ -45,6 +45,70 @@ fun main() {
     val future = Json.parse("""{"format":1,"id":"x","kind":"classic","title":"T","futureField":{"a":1},"classic":{"regionSize":[256,256]}}""")
     check("unknown manifest fields ignored", WorldManifest.fromJson(future).title == "T")
 
+    // Missing or non-object spawn falls back to 3-element defaults.
+    val missingSpawn = WorldManifest.fromJson(Json.parse("""{"format":1,"id":"s1","kind":"classic","title":"NoSpawn"}"""))
+    check(
+        "missing spawn uses default vectors",
+        missingSpawn.spawn == Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
+        "${missingSpawn.spawn}",
+    )
+    val nonObjectSpawn = WorldManifest.fromJson(Json.parse("""{"format":1,"id":"s2","kind":"classic","title":"BadSpawn","spawn":"invalid"}"""))
+    check(
+        "non-object spawn uses default vectors",
+        nonObjectSpawn.spawn == Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
+        "${nonObjectSpawn.spawn}",
+    )
+
+    // Wrong-length / non-numeric vectors fall back to defaults; mixed-type string arrays skip non-strings.
+    val malformedManifest = WorldManifest.fromJson(
+        Json.parse(
+            """{
+                "format": 1,
+                "id": "m2",
+                "kind": "classic",
+                "title": "MalformedArrays",
+                "tags": ["alpha", 42, true, null, "beta"],
+                "spawn": {
+                    "position": [1.0, 2.0],
+                    "lookAt": [1.0, "bad", 3.0]
+                },
+                "externalAssets": [123, "ext-a", {"k": "v"}, "ext-b"]
+            }""",
+        ),
+    )
+    check(
+        "manifest wrong-length/non-numeric spawn vectors fall back to defaults",
+        malformedManifest.spawn == Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
+        "${malformedManifest.spawn}",
+    )
+    check("manifest mixed-type tags filtered", malformedManifest.tags == listOf("alpha", "beta"), "${malformedManifest.tags}")
+    check(
+        "manifest mixed-type externalAssets filtered",
+        malformedManifest.externalAssets == listOf("ext-a", "ext-b"),
+        "${malformedManifest.externalAssets}",
+    )
+
+    val malformedObj = WorldObject.fromJson(
+        Json.parse(
+            """{
+                "id": "bad-obj",
+                "name": "BadObj",
+                "position": [1.0, 2.0, 3.0, 4.0],
+                "rotation": [0.0, 0.0, 1.0],
+                "scale": [2.0, "x", 2.0],
+                "assetRefs": ["ref-1", 99, false, null, "ref-2"]
+            }""",
+        ) as Json.Obj,
+    )
+    check(
+        "object wrong-length/non-numeric vectors fall back to defaults",
+        malformedObj.position == listOf(0.0, 0.0, 0.0) &&
+            malformedObj.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+            malformedObj.scale == listOf(1.0, 1.0, 1.0),
+        "$malformedObj",
+    )
+    check("object mixed-type assetRefs filtered", malformedObj.assetRefs == listOf("ref-1", "ref-2"), "${malformedObj.assetRefs}")
+
     // 2. .lpworld write -> read -> validate.
     val texId = UUID.randomUUID().toString()
     val scene = WorldScene(
