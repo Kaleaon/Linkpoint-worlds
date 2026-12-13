@@ -22,15 +22,18 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 ## Design Documentation
 
 ### Core Phase 1 Specifications
+
 - [**`docs/ARCHITECTURE.md`**](docs/ARCHITECTURE.md) — Two-tier Linkpoint Viewer compatibility strategy (Tier 1 protocol-native + Tier 2 direct scene/Filament 1.81.0 parity), KMP + Rust module layout alongside `linkpoint-base` and `linkpoint-design`, local/LAN + federated directory sharing & TPV isolation, Track B manifold architecture, and Phases 1–4 roadmap.
 - [**`docs/WORLD-FORMAT.md`**](docs/WORLD-FORMAT.md) — Concrete `.lpworld` bundle layout, `world.json` / LLSD manifest schema, terrain heightmap + 4-layer `TerrainComposition` (16×16 DCT `LayerData` mapping), Z-up scene graph (`PrimParams`, `SculptInfo`/`LlMesh`, `TextureEntry`, `0x80` PBR & `0x4175` overrides, lights, particles, audio), UUID asset store & `.glb` → `LLMesh` + `GltfMaterial` pipeline, `.oar` import mapping, and live grid directory entry schema.
 - [**`docs/VIEWER-COMPATIBILITY.md`**](docs/VIEWER-COMPATIBILITY.md) — Authoritative Linkpoint Viewer rendering & protocol contract grounded in Filament 1.81.0: Z-up coordinates, reversed-Z depth (`1.0` near, `0.0` far), render-priority shells (`0` Sky → `7` God Rays), `matc 1.81.0` `.filamat` + `GltfMaterial`/`ResolvedPbr` slots, Z-up fog/bloom/god-ray guards, OpenGL ES 3.0/2.0 fallbacks, wire/asset limits (`MAX_TES = 45`, `ViewerLimits`), validator checklist, and shell verification matrix.
 
 ### Companion Design Notes
+
 - [**`docs/VIEWER-INTEGRATION.md`**](docs/VIEWER-INTEGRATION.md) — How classic and manifold worlds appear in Linkpoint Viewer's grid picker, what code is reused, and exact UI/session seams.
 - [**`docs/MVP-PLAN.md`**](docs/MVP-PLAN.md) — Sequenced Track A (`A1`–`A4`) and Track B (`B0`–`B4`) build slices with checkable acceptance criteria.
 - [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D11`), and open questions.
 - [**`docs/LOCAL-PREDICTION-ASYNC-WASM.md`**](docs/LOCAL-PREDICTION-ASYNC-WASM.md) — Split contract for interactive UGC items: 30–60 Hz local deterministic prediction, unreliable QUIC datagram reconciliation, and asynchronous rate-limited remote WASM RPCs.
+- [**`docs/MARKETPLACE-HUB.md`**](docs/MARKETPLACE-HUB.md) — Managed reference marketplace hub with federated revocable DID licenses ([`marketplace-hub/`](marketplace-hub/)).
 
 ## Family Rules Followed
 

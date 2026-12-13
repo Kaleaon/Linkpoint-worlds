@@ -1,13 +1,21 @@
-//! `worlds-core`: Linkpoint Worlds core runtime for Loro CRDT schema, direct
-//! QUIC stream sync with iroh-gossip, local 30–60 Hz deterministic prediction,
-//! spherical manifold kinematics, unreliable QUIC datagram transform
-//! reconciliation, and asynchronous rate-limited remote WASM RPCs.
+//! `worlds-core`: Linkpoint Worlds core runtime for engine-agnostic manifold
+//! locomotion/camera math, Loro CRDT schema, direct QUIC stream sync with
+//! iroh-gossip, local 30–60 Hz deterministic prediction, spherical manifold
+//! kinematics, unreliable QUIC datagram transform reconciliation, and
+//! asynchronous rate-limited remote WASM RPCs.
 
+pub mod controller;
 pub mod crdt;
+pub mod math;
 pub mod swarm;
 pub mod sync;
 
+pub use controller::{
+    CameraMode, CameraPose, CastHit, ControllerConfig, ControllerInput, LocomotionMode, ManifoldUp,
+    MoveStance, NoPhysics, PhysicsQuery, SphericalController,
+};
 pub use crdt::WorldCrdt;
+pub use math::{Quat, Vec2, Vec3};
 pub use swarm::{
     start_planet_swarm, AvatarFrame, SwarmHandle, SwarmMetrics, SwarmRole, DEPRECATED_MSG_SYNC_REQ,
     MSG_AVATAR_POS, MSG_CRDT_DIFF, PLANET_TOPIC,
