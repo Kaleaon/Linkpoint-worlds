@@ -368,7 +368,9 @@ object OarImporter {
             val rawFlags = childText(part, "Flags")?.trim() ?: ""
             val flags = if (rawFlags.equals("None", ignoreCase = true)) "" else rawFlags
 
-            val partScale = vecOrNull(part, "Scale") ?: shape?.let { vecOrNull(it, "Scale") } ?: listOf(1.0, 1.0, 1.0)
+            val partScale = coordsOrNull(part, "Scale", VEC3_AXES)
+                ?: shape?.let { coordsOrNull(it, "Scale", VEC3_AXES) }
+                ?: listOf(1.0, 1.0, 1.0)
             val pathScaleX = shape?.let { childInt(it, "PathScaleX") } ?: 100
             val pathScaleY = shape?.let { childInt(it, "PathScaleY") } ?: 100
             val pathShearX = shape?.let { childInt(it, "PathShearX") } ?: 0
@@ -379,8 +381,8 @@ object OarImporter {
             WorldObject(
                 id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
                 name = name,
-                position = vec(part, if (isRoot) "GroupPosition" else "OffsetPosition"),
-                rotation = quat(part, "RotationOffset"),
+                position = coords(part, if (isRoot) "GroupPosition" else "OffsetPosition", VEC3_AXES, listOf(0.0, 0.0, 0.0)),
+                rotation = coords(part, "RotationOffset", QUAT_AXES, listOf(0.0, 0.0, 0.0, 1.0)),
                 scale = partScale,
                 linkNum = childInt(part, "LinkNum") ?: 0,
                 parentId = if (isRoot) "" else rootId,
@@ -418,9 +420,9 @@ object OarImporter {
         val offsetPos = if (isRoot) listOf(0.0, 0.0, 0.0) else o.position
         append("<SceneObjectPart xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">")
         append("<UUID><Guid>${escape(o.id)}</Guid></UUID><Name>${escape(o.name)}</Name>")
-        append(vecXml("GroupPosition", groupPosition))
-        append(vecXml("OffsetPosition", offsetPos))
-        append("<RotationOffset><X>${o.rotation[0]}</X><Y>${o.rotation[1]}</Y><Z>${o.rotation[2]}</Z><W>${o.rotation[3]}</W></RotationOffset>")
+        append(coordsXml("GroupPosition", VEC3_AXES, groupPosition))
+        append(coordsXml("OffsetPosition", VEC3_AXES, offsetPos))
+        append(coordsXml("RotationOffset", QUAT_AXES, o.rotation))
         append("<LinkNum>${o.linkNum}</LinkNum>")
         if (o.flags.isNotEmpty()) append("<Flags>${escape(o.flags)}</Flags>")
         append("<Shape>")
@@ -449,7 +451,7 @@ object OarImporter {
         append("<SculptTexture><Guid>${escape(o.sculptTexture.ifEmpty { WorldValidator.ZERO_UUID })}</Guid></SculptTexture>")
         append("<SculptType>${o.sculptType}</SculptType>")
         append("</Shape>")
-        append(vecXml("Scale", o.scale))
+        append(coordsXml("Scale", VEC3_AXES, o.scale))
         if (o.text.isNotEmpty()) append("<Text>${escape(o.text)}</Text>")
         if (o.particleSystem.isNotEmpty()) append("<ParticleSystem>${escape(o.particleSystem)}</ParticleSystem>")
         if (o.soundId.isNotEmpty()) append("<SoundID><Guid>${escape(o.soundId)}</Guid></SoundID>")
@@ -477,6 +479,9 @@ object OarImporter {
         return null
     }
 
+    private val VEC3_AXES = listOf("X", "Y", "Z")
+    private val QUAT_AXES = listOf("X", "Y", "Z", "W")
+
     private fun childText(parent: Element, name: String): String? =
         firstChild(parent, name)?.textContent
 
@@ -490,25 +495,13 @@ object OarImporter {
         return raw?.takeIf { it.isNotEmpty() }
     }
 
-    private fun vecOrNull(parent: Element, name: String): List<Double>? {
+    private fun coordsOrNull(parent: Element, name: String, axes: List<String>): List<Double>? {
         val el = firstChild(parent, name) ?: return null
-        val x = childText(el, "X")?.trim()?.toDoubleOrNull()
-        val y = childText(el, "Y")?.trim()?.toDoubleOrNull()
-        val z = childText(el, "Z")?.trim()?.toDoubleOrNull()
-        return if (x != null && y != null && z != null) listOf(x, y, z) else null
+        return axes.map { axis -> childText(el, axis)?.trim()?.toDoubleOrNull() ?: return null }
     }
 
-    private fun vec(parent: Element, name: String, fallback: List<Double> = listOf(0.0, 0.0, 0.0)): List<Double> =
-        vecOrNull(parent, name) ?: fallback
-
-    private fun quat(parent: Element, name: String): List<Double> {
-        val el = firstChild(parent, name) ?: return listOf(0.0, 0.0, 0.0, 1.0)
-        val x = childText(el, "X")?.trim()?.toDoubleOrNull()
-        val y = childText(el, "Y")?.trim()?.toDoubleOrNull()
-        val z = childText(el, "Z")?.trim()?.toDoubleOrNull()
-        val w = childText(el, "W")?.trim()?.toDoubleOrNull()
-        return if (x != null && y != null && z != null && w != null) listOf(x, y, z, w) else listOf(0.0, 0.0, 0.0, 1.0)
-    }
+    private fun coords(parent: Element, name: String, axes: List<String>, fallback: List<Double>): List<Double> =
+        coordsOrNull(parent, name, axes) ?: fallback
 
     /** Returns true when an unmapped XML element holds only an empty or OpenSim default value. */
     private fun isDefaultElement(el: Element): Boolean {
@@ -540,8 +533,14 @@ object OarImporter {
         return kids.all { isDefaultElement(it) }
     }
 
-    private fun vecXml(name: String, v: List<Double>) =
-        "<$name><X>${v[0]}</X><Y>${v[1]}</Y><Z>${v[2]}</Z></$name>"
+    private fun coordsXml(name: String, axes: List<String>, values: List<Double>): String = buildString {
+        append('<').append(name).append('>')
+        for (i in axes.indices) {
+            val axis = axes[i]
+            append('<').append(axis).append('>').append(values[i]).append("</").append(axis).append('>')
+        }
+        append("</").append(name).append('>')
+    }
 
     private fun escape(s: String) = s
         .replace("&", "&amp;")
