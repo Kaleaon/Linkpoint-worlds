@@ -117,11 +117,7 @@ pub fn distance_m(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// Computes the next `AoiTier` from the current tier and distance using
 /// deterministic hysteresis margins so peers near 15 m or 50 m do not flap.
-pub fn classify_tier_with_hysteresis(
-    current: AoiTier,
-    dist_m: f32,
-    cfg: &AoiConfig,
-) -> AoiTier {
+pub fn classify_tier_with_hysteresis(current: AoiTier, dist_m: f32, cfg: &AoiConfig) -> AoiTier {
     match current {
         AoiTier::Close => {
             if dist_m >= cfg.mid_exit_m {
@@ -391,21 +387,54 @@ mod tests {
         let cfg = AoiConfig::default();
 
         // Starting Far: does not enter Mid until <= 48m
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Far, 51.0, &cfg), AoiTier::Far);
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Far, 49.0, &cfg), AoiTier::Far);
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Far, 48.0, &cfg), AoiTier::Mid);
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Far, 51.0, &cfg),
+            AoiTier::Far
+        );
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Far, 49.0, &cfg),
+            AoiTier::Far
+        );
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Far, 48.0, &cfg),
+            AoiTier::Mid
+        );
 
         // Once Mid: stays Mid across 48..52m deadband
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Mid, 49.5, &cfg), AoiTier::Mid);
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Mid, 51.9, &cfg), AoiTier::Mid);
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Mid, 52.0, &cfg), AoiTier::Far);
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Mid, 49.5, &cfg),
+            AoiTier::Mid
+        );
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Mid, 51.9, &cfg),
+            AoiTier::Mid
+        );
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Mid, 52.0, &cfg),
+            AoiTier::Far
+        );
 
         // Mid -> Close requires <= 14m; Close -> Mid requires >= 16m
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Mid, 15.0, &cfg), AoiTier::Mid);
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Mid, 14.0, &cfg), AoiTier::Close);
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Close, 15.0, &cfg), AoiTier::Close);
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Close, 15.9, &cfg), AoiTier::Close);
-        assert_eq!(classify_tier_with_hysteresis(AoiTier::Close, 16.0, &cfg), AoiTier::Mid);
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Mid, 15.0, &cfg),
+            AoiTier::Mid
+        );
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Mid, 14.0, &cfg),
+            AoiTier::Close
+        );
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Close, 15.0, &cfg),
+            AoiTier::Close
+        );
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Close, 15.9, &cfg),
+            AoiTier::Close
+        );
+        assert_eq!(
+            classify_tier_with_hysteresis(AoiTier::Close, 16.0, &cfg),
+            AoiTier::Mid
+        );
     }
 
     #[test]

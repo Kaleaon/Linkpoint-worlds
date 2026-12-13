@@ -2,8 +2,8 @@
 name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
-description = "Core P2P networking, AoI datagram mesh, Loro CRDT schema, and direct QUIC stream sync for Linkpoint Worlds"
 license = "MIT"
+description = "Linkpoint Worlds core: P2P networking, AoI direct QUIC datagram avatar mesh, Loro CRDT schema, direct QUIC stream sync with iroh-gossip, and engine-agnostic manifold locomotion/camera controller"
 
 [dependencies]
 anyhow = "1"

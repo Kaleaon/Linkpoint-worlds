@@ -81,8 +81,7 @@ pub fn run_bandwidth_benchmark(peer_count: usize, config: &AoiConfig) -> SwarmBa
     // Baseline: every peer broadcasts a 65-byte AvatarFrame every 66 ms to all N-1 peers
     let baseline_hz = 1000.0 / BASELINE_GOSSIP_INTERVAL_MS;
     let baseline_msg_per_sec = (peer_count * peer_count.saturating_sub(1)) as f64 * baseline_hz;
-    let baseline_kbps =
-        baseline_msg_per_sec * (BASELINE_GOSSIP_FRAME_BYTES as f64) * 8.0 / 1000.0;
+    let baseline_kbps = baseline_msg_per_sec * (BASELINE_GOSSIP_FRAME_BYTES as f64) * 8.0 / 1000.0;
 
     // Direct P2P QUIC datagram mesh: run AoiManager for every peer
     let mut total_direct_links = 0usize;
@@ -110,8 +109,7 @@ pub fn run_bandwidth_benchmark(peer_count: usize, config: &AoiConfig) -> SwarmBa
         }
     }
 
-    let direct_datagram_kbps =
-        direct_msg_per_sec * (AvatarPacket::SIZE as f64) * 8.0 / 1000.0;
+    let direct_datagram_kbps = direct_msg_per_sec * (AvatarPacket::SIZE as f64) * 8.0 / 1000.0;
 
     // Coarse 1–2 Hz presence heartbeat over iroh-gossip
     let presence_hz = config.presence_rate_hz.clamp(1.0, 2.0) as f64;
@@ -272,8 +270,7 @@ pub fn simulate_lossy_link(params: LossyLinkParams) -> LossyLinkReport {
         let decoded = AvatarPacket::from_bytes(&encoded).expect("valid packet");
         if filter.accept(&decoded) {
             // Verify no packet was delayed by an RTT-scale retransmission stall
-            let expected_arrival =
-                (decoded.tick - 1) as f64 * params.tick_interval_ms + one_way_ms;
+            let expected_arrival = (decoded.tick - 1) as f64 * params.tick_interval_ms + one_way_ms;
             if arrival_ms - expected_arrival >= params.rtt_ms {
                 dgram_hol_stalls += 1;
             }

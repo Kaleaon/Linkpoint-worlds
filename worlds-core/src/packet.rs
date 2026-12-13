@@ -273,7 +273,10 @@ mod tests {
         };
         let encoded = GossipMessage::Presence(hb).encode();
         assert_eq!(encoded.len(), PresenceHeartbeat::FRAMED_SIZE);
-        assert_eq!(GossipMessage::decode(&encoded), Some(GossipMessage::Presence(hb)));
+        assert_eq!(
+            GossipMessage::decode(&encoded),
+            Some(GossipMessage::Presence(hb))
+        );
 
         let diff = GossipMessage::CrdtDiff(vec![1, 2, 3, 4]);
         assert_eq!(GossipMessage::decode(&diff.encode()), Some(diff));

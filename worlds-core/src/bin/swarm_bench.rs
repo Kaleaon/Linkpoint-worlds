@@ -9,20 +9,11 @@ fn main() {
     println!("=== Linkpoint Worlds: Multi-Peer Swarm Bandwidth Benchmark ===");
     println!(
         "Config: K={}, Close(0-15m)={} Hz, Mid(15-50m)={} Hz, Presence(gossip)={} Hz, Packet=32B\n",
-        config.max_direct_peers,
-        config.close_rate_hz,
-        config.mid_rate_hz,
-        config.presence_rate_hz,
+        config.max_direct_peers, config.close_rate_hz, config.mid_rate_hz, config.presence_rate_hz,
     );
     println!(
         "{:<6} | {:>14} | {:>13} | {:>14} | {:>13} | {:>10} | {:>9}",
-        "Peers",
-        "Gossip msg/s",
-        "Gossip kbps",
-        "Mesh msg/s",
-        "Mesh kbps",
-        "Reduction",
-        "Avg Links"
+        "Peers", "Gossip msg/s", "Gossip kbps", "Mesh msg/s", "Mesh kbps", "Reduction", "Avg Links"
     );
     println!("{}", "-".repeat(94));
 

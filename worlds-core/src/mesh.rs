@@ -293,7 +293,11 @@ impl MeshInner {
                 .unwrap_or_else(|| EndpointAddr::new(peer_id))
         };
 
-        if let Ok(conn) = self.endpoint.connect(target_addr, AVATAR_DATAGRAM_ALPN).await {
+        if let Ok(conn) = self
+            .endpoint
+            .connect(target_addr, AVATAR_DATAGRAM_ALPN)
+            .await
+        {
             self.register_connection(peer_id, conn, tier).await;
         }
     }
@@ -331,7 +335,9 @@ impl ProtocolHandler for AvatarMeshProtocol {
                 })
                 .unwrap_or(AoiTier::Mid)
         };
-        self.inner.register_connection(peer_id, connection, tier).await;
+        self.inner
+            .register_connection(peer_id, connection, tier)
+            .await;
         Ok(())
     }
 }
@@ -362,10 +368,8 @@ impl AvatarMeshNode {
 
         let my_id = endpoint.id();
         let stats = Arc::new(MeshStats::default());
-        let known_addrs_map: HashMap<EndpointId, EndpointAddr> = bootstrap_addrs
-            .iter()
-            .map(|a| (a.id, a.clone()))
-            .collect();
+        let known_addrs_map: HashMap<EndpointId, EndpointAddr> =
+            bootstrap_addrs.iter().map(|a| (a.id, a.clone())).collect();
 
         let (gossip_joined_tx, _gossip_joined_rx) = watch::channel(false);
         let inner = Arc::new(MeshInner {
