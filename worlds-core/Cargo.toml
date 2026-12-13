@@ -2,8 +2,8 @@
 name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
-description = "Linkpoint Worlds core: host-gated signed intents, Loro CRDT schema, permissions, undo, dual-channel networking, and direct QUIC stream sync with iroh-gossip"
 license = "MIT"
+description = "Linkpoint Worlds core: host-gated signed intents, Loro CRDT schema, permissions, undo, dual-channel networking, direct QUIC stream sync with iroh-gossip, and engine-agnostic manifold locomotion/camera controller"
 
 [dependencies]
 anyhow = "1"
