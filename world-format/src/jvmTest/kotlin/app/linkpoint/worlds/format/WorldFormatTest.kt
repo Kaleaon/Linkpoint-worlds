@@ -1,8 +1,13 @@
 package app.linkpoint.worlds.format
 
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.file.Files
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Dependency-free test harness (no JUnit download): run via world-format/verify.sh.
@@ -131,8 +136,126 @@ fun main() {
     )
     check("oar round-trip validates", reimported.pkg.validate().ok, reimported.pkg.validate().render())
 
+    // 5. LpWorldArchive (ZipFile-backed) open, lazy validation, openEntry, and writeTo.
+    val tmpDir = Files.createTempDirectory("lpworld-test-").toFile()
+    try {
+        val pkgFile = File(tmpDir, "world.lpworld")
+        pkgFile.outputStream().use { pkg.writeTo(it) }
+        LpWorldArchive.open(pkgFile).use { archive ->
+            check("archive open: manifest matches", archive.manifest == classic)
+            check("archive open: scene matches", archive.scene == scene)
+            check("archive open: contents match in-memory package", archive.contents() == pkg.contents())
+            check("archive open: validates clean", archive.validate().ok && archive.validate().warnings.isEmpty(), archive.validate().render())
+            val assetBytes = archive.openEntry("assets/$texId")?.use { it.readBytes() }
+            check("archive openEntry: reads asset bytes", assetBytes?.contentEquals(byteArrayOf(1, 2, 3)) == true)
+            check("archive openEntry: missing entry returns null", archive.openEntry("assets/does-not-exist") == null)
+        }
+
+        // Lazy validation proof: corrupt compressed deflate stream of assets/<uuid> while keeping
+        // valid zip central directory; open() + validate() must succeed without decompressing assets/*.
+        val lazyAssetId = UUID.randomUUID().toString()
+        val lazyPayload = ByteArray(128 * 1024) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+        val lazyPkg = LpWorldPackage(
+            classic,
+            WorldScene(listOf(WorldObject("o1", "Box", listOf(128.0, 128.0, 25.0), assetRefs = listOf(lazyAssetId)))),
+            mapOf("assets/$lazyAssetId" to lazyPayload, "map.png" to byteArrayOf(1)),
+        )
+        val zipBytes = lazyPkg.toBytes()
+        val marker = "assets/$lazyAssetId".toByteArray(Charsets.UTF_8)
+        val localHeaderNamePos = indexOfBytes(zipBytes, marker)
+        check("lazy test setup: located asset local header", localHeaderNamePos > 0)
+        // Corrupt a byte well inside the compressed asset payload (after local header + name).
+        val corruptPos = localHeaderNamePos + marker.size + 32
+        zipBytes[corruptPos] = (zipBytes[corruptPos].toInt() xor 0xFF).toByte()
+        val corruptAssetFile = File(tmpDir, "lazy-proof.lpworld")
+        corruptAssetFile.writeBytes(zipBytes)
+        LpWorldArchive.open(corruptAssetFile).use { archive ->
+            val lazyReport = archive.validate()
+            check("archive lazy validate: succeeds without decompressing assets/*", lazyReport.ok, lazyReport.render())
+            check("archive lazy validate: central-directory size matches", archive.entrySizes["assets/$lazyAssetId"] == lazyPayload.size.toLong())
+            val readFailed = try {
+                archive.openEntry("assets/$lazyAssetId")?.use { it.readBytes() }
+                false
+            } catch (_: Exception) {
+                true
+            }
+            check("archive lazy validate: openEntry detects corrupted compressed asset", readFailed)
+        }
+
+        // 6. Path-traversal rejection in LpWorldArchive.open.
+        for (badPath in listOf("../escape.txt", "/etc/passwd", "assets/../../escape.bin")) {
+            val evilZip = File(tmpDir, "evil-${UUID.randomUUID()}.lpworld")
+            ZipOutputStream(evilZip.outputStream()).use { z ->
+                z.putNextEntry(ZipEntry("world.json"))
+                z.write(classic.toJson().render().toByteArray(Charsets.UTF_8))
+                z.closeEntry()
+                z.putNextEntry(ZipEntry(badPath))
+                z.write(byteArrayOf(42))
+                z.closeEntry()
+            }
+            val rejected = try {
+                LpWorldArchive.open(evilZip).use { }
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            check("archive rejects path traversal '$badPath'", rejected)
+        }
+
+        // 7. Streaming importOar -> LpWorldArchive -> streaming exportOar -> re-import parity.
+        val streamedLpWorld = File(tmpDir, "streamed.lpworld")
+        val streamedImportLoss = ByteArrayInputStream(oarBytes).use { input ->
+            streamedLpWorld.outputStream().use { output ->
+                OarImporter.importOar(input, output, title = "Synthetic OAR", id = "oar-1")
+            }
+        }
+        check("streaming importOar: LossReport matches ByteArray API", streamedImportLoss == imported.loss, "${streamedImportLoss.entries} vs ${imported.loss.entries}")
+
+        LpWorldArchive.open(streamedLpWorld).use { archive ->
+            check("streaming importOar: manifest matches ByteArray API", archive.manifest == imported.pkg.manifest)
+            check("streaming importOar: scene matches ByteArray API", archive.scene == imported.pkg.scene)
+            check("streaming importOar: entrySizes match ByteArray API", archive.entrySizes == imported.pkg.contents().entrySizes)
+            val streamedAsset = archive.openEntry("assets/$texId")?.use { it.readBytes() }
+            check("streaming importOar: asset bytes match ByteArray API", streamedAsset?.contentEquals(imported.pkg.entries.getValue("assets/$texId")) == true)
+            val streamedTerrain = archive.openEntry("terrain/heightmap.r32")?.use { it.readBytes() }
+            check("streaming importOar: terrain bytes match ByteArray API", streamedTerrain?.contentEquals(imported.pkg.entries.getValue("terrain/heightmap.r32")) == true)
+            check("streaming importOar: archive validates ok", archive.validate().ok, archive.validate().render())
+
+            val streamedOarFile = File(tmpDir, "exported-from-archive.oar")
+            val archiveExportLoss = streamedOarFile.outputStream().use { out ->
+                OarImporter.exportOar(archive, out)
+            }
+            check("streaming exportOar(archive): LossReport matches ByteArray API", archiveExportLoss == exportLoss, "${archiveExportLoss.entries} vs ${exportLoss.entries}")
+
+            val pkgStreamOar = ByteArrayOutputStream()
+            val pkgStreamLoss = OarImporter.exportOar(imported.pkg, pkgStreamOar)
+            check("streaming exportOar(pkg): LossReport matches ByteArray API", pkgStreamLoss == exportLoss)
+
+            val roundTripFromArchive = OarImporter.importOar(streamedOarFile.readBytes(), title = "Synthetic OAR", id = "oar-1")
+            check("streaming exportOar(archive) round-trip: manifest matches", roundTripFromArchive.pkg.manifest == reimported.pkg.manifest)
+            check("streaming exportOar(archive) round-trip: scene matches", roundTripFromArchive.pkg.scene == reimported.pkg.scene)
+            check(
+                "streaming exportOar(archive) round-trip: asset bytes preserved",
+                roundTripFromArchive.pkg.entries["assets/$texId"]?.contentEquals(byteArrayOf(7, 7, 7)) == true,
+            )
+            check("streaming exportOar(archive) round-trip: validates", roundTripFromArchive.pkg.validate().ok, roundTripFromArchive.pkg.validate().render())
+        }
+    } finally {
+        tmpDir.deleteRecursively()
+    }
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {
+    outer@ for (i in 0..(haystack.size - needle.size)) {
+        for (j in needle.indices) {
+            if (haystack[i + j] != needle[j]) continue@outer
+        }
+        return i
+    }
+    return -1
 }
 
 /** A small but structurally real .oar, built in-test (no downloads). */
