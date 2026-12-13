@@ -3829,6 +3829,7 @@ dependencies = [
  "bevy_rapier3d",
  "bytes",
  "clap",
+ "glam",
  "iroh",
  "iroh-tickets",
  "loro",

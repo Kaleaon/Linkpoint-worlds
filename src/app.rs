@@ -173,7 +173,7 @@ fn setup_scene(
     let spawn_dir = Vec3::new(0.0, 0.25, 1.0).normalize();
     let surface_r = surface_radius_at(spawn_dir, world_state.params.seed, world_state.params.radius);
     let start_pos = spawn_dir * (surface_r + 2.0);
-    let controller = SphericalController::new(start_pos, Vec3::ZERO);
+    let controller = SphericalController::new_for_sphere(start_pos, Vec3::ZERO);
     let initial_rot = controller.orientation;
 
     // Local player dynamic body (Rapier handles trimesh collisions; global gravity is zero).

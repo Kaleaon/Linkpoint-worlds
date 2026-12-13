@@ -2,7 +2,7 @@
 name = "linkpoint-worlds"
 version = "0.1.0"
 edition = "2021"
-description = "Playable Bevy + Rapier + Loro + iroh spherical planetoid vertical slice for Linkpoint Worlds"
+description = "Playable Bevy + Rapier + Loro + iroh spherical planetoid vertical slice and curved-manifold controller for Linkpoint Worlds"
 license = "MIT"
 
 [dependencies]
@@ -29,6 +29,7 @@ bevy = { version = "0.15", default-features = false, features = [
 bevy_rapier3d = { version = "0.29", default-features = false, features = ["dim3"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+glam = "0.29"
 iroh = "1"
 iroh-tickets = "1"
 loro = "1"
