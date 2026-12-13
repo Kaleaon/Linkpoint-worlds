@@ -2,8 +2,9 @@ use iroh::SecretKey;
 use loro::{ExportMode, LoroDoc, LoroValue};
 use worlds_core::acl::TokenError;
 use worlds_core::{
-    peer_id_for_endpoint, verify_and_import_envelope, AvatarFrame, AvatarPacket, CapabilityToken,
-    DiffKind, ImportOutcome, ModerationReason, Role, SignedDiffEnvelope, WorldCrdt, WorldError,
+    peer_id_for_endpoint, verify_and_import_envelope, AuthorizedWorldCrdt, AvatarFrame, AvatarPacket,
+    CapabilityToken, DiffKind, ImportOutcome, ModerationReason, Role, SignedDiffEnvelope,
+    WorldError,
 };
 
 const NOW: u64 = 1_700_000_000;
@@ -12,7 +13,7 @@ const NOW: u64 = 1_700_000_000;
 fn visitor_is_read_only_by_default_with_plain_language_feedback() {
     let host_sk = SecretKey::generate();
     let visitor_sk = SecretKey::generate();
-    let visitor = WorldCrdt::new_joiner(visitor_sk, host_sk.public()).unwrap();
+    let visitor = AuthorizedWorldCrdt::new_joiner(visitor_sk, host_sk.public()).unwrap();
 
     assert_eq!(visitor.local_role_at(NOW), Role::Visitor);
     assert_eq!(visitor.local_role_label(), "Visitor");
@@ -128,9 +129,9 @@ fn promoted_builder_edits_merge_cleanly_across_peers() {
     let builder_sk = SecretKey::generate();
     let observer_sk = SecretKey::generate();
 
-    let mut host = WorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
-    let mut builder = WorldCrdt::new_joiner(builder_sk, host.host_id()).unwrap();
-    let mut observer = WorldCrdt::new_joiner(observer_sk, host.host_id()).unwrap();
+    let mut host = AuthorizedWorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
+    let mut builder = AuthorizedWorldCrdt::new_joiner(builder_sk, host.host_id()).unwrap();
+    let mut observer = AuthorizedWorldCrdt::new_joiner(observer_sk, host.host_id()).unwrap();
 
     // Sync initial host snapshot to builder and observer.
     let init_snap = host.export_authoritative_snapshot().unwrap();
@@ -189,7 +190,7 @@ fn forged_peer_id_diff_is_rejected_before_import() {
     let host_sk = SecretKey::generate();
     let builder_sk = SecretKey::generate();
 
-    let mut host = WorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
+    let mut host = AuthorizedWorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
     let (token, _acl_env) = host
         .promote_to_builder(builder_sk.public(), 3600, NOW)
         .unwrap();
@@ -224,8 +225,8 @@ fn builder_attempting_to_mutate_acl_map_is_rejected_before_import() {
     let builder_sk = SecretKey::generate();
     let accomplice_sk = SecretKey::generate();
 
-    let mut host = WorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
-    let mut builder = WorldCrdt::new_joiner(builder_sk.clone(), host.host_id()).unwrap();
+    let mut host = AuthorizedWorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
+    let mut builder = AuthorizedWorldCrdt::new_joiner(builder_sk.clone(), host.host_id()).unwrap();
 
     let init_snap = host.export_authoritative_snapshot().unwrap();
     verify_and_import_envelope(&mut builder, &init_snap, NOW).unwrap();
@@ -263,7 +264,7 @@ fn non_host_cannot_send_authoritative_snapshot_or_acl_update() {
     let host_sk = SecretKey::generate();
     let builder_sk = SecretKey::generate();
 
-    let mut host = WorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
+    let mut host = AuthorizedWorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
     let (token, _) = host
         .promote_to_builder(builder_sk.public(), 3600, NOW)
         .unwrap();
@@ -311,9 +312,9 @@ fn revoke_builder_and_restore_checkpoint_blocks_griefer_and_rolls_back_world() {
     let griefer_sk = SecretKey::generate();
     let observer_sk = SecretKey::generate();
 
-    let mut host = WorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
-    let mut griefer = WorldCrdt::new_joiner(griefer_sk.clone(), host.host_id()).unwrap();
-    let mut observer = WorldCrdt::new_joiner(observer_sk, host.host_id()).unwrap();
+    let mut host = AuthorizedWorldCrdt::new_host(host_sk, 42, 64.0).unwrap();
+    let mut griefer = AuthorizedWorldCrdt::new_joiner(griefer_sk.clone(), host.host_id()).unwrap();
+    let mut observer = AuthorizedWorldCrdt::new_joiner(observer_sk, host.host_id()).unwrap();
 
     // Host builds initial monument and saves a named checkpoint.
     let (_monument_id, monument_env) = host

@@ -8,7 +8,7 @@ use iroh_tickets::endpoint::EndpointTicket;
 use planet_mvp::{run_session, SessionCommand, ALPN};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
-use worlds_core::WorldCrdt;
+use worlds_core::AuthorizedWorldCrdt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -39,7 +39,7 @@ async fn run_host() -> Result<()> {
     let ticket = EndpointTicket::new(endpoint.addr());
     println!("Hosting planet! Share this ticket:\n\n{ticket}\n");
 
-    let world = Arc::new(Mutex::new(WorldCrdt::new_host(secret, 42, 50.0)?));
+    let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_host(secret, 42, 50.0)?));
 
     let incoming = endpoint.accept().await.expect("endpoint closed");
     let conn = incoming.await?;
@@ -67,7 +67,7 @@ async fn run_join(ticket_str: &str) -> Result<()> {
     println!("Connected to host: {host_id}");
     println!("Commands: spawn | voxel | quit");
 
-    let world = Arc::new(Mutex::new(WorldCrdt::new_joiner(secret, host_id)?));
+    let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_joiner(secret, host_id)?));
     let (send, recv) = conn.open_bi().await?;
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     spawn_stdin_commands(cmd_tx, None);

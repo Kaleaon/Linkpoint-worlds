@@ -3,12 +3,18 @@ name = "worlds-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Linkpoint Worlds core: Loro CRDT schema, host-signed capability ACLs, and direct QUIC stream sync with iroh-gossip"
 
 [dependencies]
+anyhow.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 iroh.workspace = true
+iroh-gossip.workspace = true
+iroh-tickets.workspace = true
 loro.workspace = true
+n0-future.workspace = true
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio.workspace = true

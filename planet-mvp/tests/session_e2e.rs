@@ -8,7 +8,7 @@ use loro::{ExportMode, LoroDoc};
 use planet_mvp::{run_session, SessionCommand, SessionEvent, ALPN};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use worlds_core::{WorldCrdt, MSG_CRDT_DIFF};
+use worlds_core::{AuthorizedWorldCrdt, MSG_CRDT_DIFF};
 
 async fn wait_for_event<F>(
     rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
@@ -52,9 +52,11 @@ async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_data
     let host_id = host_ep.id();
     let joiner_id = joiner_ep.id();
 
-    let host_world = Arc::new(Mutex::new(WorldCrdt::new_host(host_sk, 42, 50.0).unwrap()));
+    let host_world = Arc::new(Mutex::new(
+        AuthorizedWorldCrdt::new_host(host_sk, 42, 50.0).unwrap(),
+    ));
     let joiner_world = Arc::new(Mutex::new(
-        WorldCrdt::new_joiner(joiner_sk, host_id).unwrap(),
+        AuthorizedWorldCrdt::new_joiner(joiner_sk, host_id).unwrap(),
     ));
 
     let (host_cmd_tx, host_cmd_rx) = mpsc::unbounded_channel();

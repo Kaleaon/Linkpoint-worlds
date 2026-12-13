@@ -9,8 +9,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use worlds_core::acl::current_unix_secs;
 use worlds_core::{
-    verify_and_import_envelope, AvatarPacket, CapabilityToken, ImportOutcome, ModerationEvent,
-    SignedDiffEnvelope, WorldCrdt, MSG_CAPABILITY_GRANT, MSG_CRDT_DIFF, MSG_SYNC_REQ,
+    verify_and_import_envelope, AuthorizedWorldCrdt, AvatarPacket, CapabilityToken, ImportOutcome,
+    ModerationEvent, SignedDiffEnvelope, MSG_CAPABILITY_GRANT, MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 
 pub const ALPN: &[u8] = b"planet-mvp/1";
@@ -59,7 +59,7 @@ pub enum SessionEvent {
 /// Run a 1-to-1 `planet-mvp` session with signed CRDT diff envelopes, capability token
 /// grants, pre-import verification, and fast-path unreliable avatar datagrams.
 pub async fn run_session(
-    world: Arc<Mutex<WorldCrdt>>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
     conn: Connection,
     mut send: SendStream,
     mut recv: RecvStream,

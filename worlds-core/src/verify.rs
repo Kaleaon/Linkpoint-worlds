@@ -4,7 +4,7 @@ use iroh::EndpointId;
 use loro::LoroDoc;
 
 use crate::acl::{Role, TokenError};
-use crate::crdt::{peer_id_for_endpoint, WorldCrdt};
+use crate::crdt::{peer_id_for_endpoint, AuthorizedWorldCrdt};
 use crate::envelope::{DiffKind, SignedDiffEnvelope, MAX_DIFF_BYTES};
 
 /// Categorized reason an incoming CRDT diff was dropped before `LoroDoc::import`.
@@ -63,7 +63,7 @@ pub enum ImportOutcome {
 /// Verify an incoming `SignedDiffEnvelope` (signature, capability token, issuer, revocation epoch,
 /// Loro peer-ID binding, and `acl` container immutability) **before** calling `LoroDoc::import`.
 pub fn verify_and_import_envelope(
-    world: &mut WorldCrdt,
+    world: &mut AuthorizedWorldCrdt,
     envelope: &SignedDiffEnvelope,
     now_unix_secs: u64,
 ) -> Result<ImportOutcome, ModerationEvent> {

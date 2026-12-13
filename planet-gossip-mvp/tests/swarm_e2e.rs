@@ -10,7 +10,7 @@ use loro::{ExportMode, LoroDoc};
 use planet_gossip_mvp::{run_planet_swarm, SwarmCommand, SwarmEvent, PLANET_TOPIC};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-use worlds_core::{ImportOutcome, WorldCrdt, MSG_CRDT_DIFF};
+use worlds_core::{AuthorizedWorldCrdt, ImportOutcome, MSG_CRDT_DIFF};
 
 async fn wait_for_swarm<F>(rx: &mut mpsc::UnboundedReceiver<SwarmEvent>, predicate: F) -> SwarmEvent
 where
@@ -67,12 +67,14 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
     let host_id = host_ep.id();
     let builder_id = builder_ep.id();
 
-    let host_world = Arc::new(Mutex::new(WorldCrdt::new_host(host_sk, 99, 64.0).unwrap()));
+    let host_world = Arc::new(Mutex::new(
+        AuthorizedWorldCrdt::new_host(host_sk, 99, 64.0).unwrap(),
+    ));
     let builder_world = Arc::new(Mutex::new(
-        WorldCrdt::new_joiner(builder_sk, host_id).unwrap(),
+        AuthorizedWorldCrdt::new_joiner(builder_sk, host_id).unwrap(),
     ));
     let observer_world = Arc::new(Mutex::new(
-        WorldCrdt::new_joiner(observer_sk, host_id).unwrap(),
+        AuthorizedWorldCrdt::new_joiner(observer_sk, host_id).unwrap(),
     ));
 
     let (host_sender, host_receiver) = host_gossip.subscribe(PLANET_TOPIC, vec![]).await.unwrap().split();

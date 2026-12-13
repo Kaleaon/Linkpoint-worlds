@@ -10,8 +10,8 @@ use n0_future::StreamExt;
 use tokio::sync::mpsc;
 use worlds_core::acl::current_unix_secs;
 use worlds_core::{
-    verify_and_import_envelope, AvatarFrame, CapabilityToken, ImportOutcome, ModerationEvent,
-    SignedDiffEnvelope, WorldCrdt, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT, MSG_CRDT_DIFF,
+    verify_and_import_envelope, AuthorizedWorldCrdt, AvatarFrame, CapabilityToken, ImportOutcome,
+    ModerationEvent, SignedDiffEnvelope, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT, MSG_CRDT_DIFF,
     MSG_SYNC_REQ,
 };
 
@@ -66,7 +66,7 @@ pub enum SwarmEvent {
 /// Run the multi-peer `iroh-gossip` swarm loop with host-signed capability verification,
 /// host-only `MSG_SYNC_REQ` authoritative snapshot responses, and fast-path `MSG_AVATAR_POS`.
 pub async fn run_planet_swarm(
-    world: Arc<Mutex<WorldCrdt>>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
     sender: GossipSender,
     mut receiver: GossipReceiver,
     mut cmd_rx: mpsc::UnboundedReceiver<SwarmCommand>,

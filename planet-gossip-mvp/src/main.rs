@@ -11,7 +11,7 @@ use iroh_tickets::endpoint::EndpointTicket;
 use planet_gossip_mvp::{run_planet_swarm, SwarmCommand, PLANET_TOPIC};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
-use worlds_core::WorldCrdt;
+use worlds_core::AuthorizedWorldCrdt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
 
     let (world, bootstrap_peers) = match args.get(1).map(|s| s.as_str()) {
         Some("host") => {
-            let world = Arc::new(Mutex::new(WorldCrdt::new_host(secret, 42, 50.0)?));
+            let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_host(secret, 42, 50.0)?));
             let ticket = EndpointTicket::new(endpoint.addr());
             println!("Hosting planet! Share this ticket with 8+ players:\n\n{ticket}\n");
             println!(
@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
             memory_lookup.add_endpoint_info(ticket.endpoint_addr().clone());
             println!("Joining planet via host: {host_id}");
             println!("Commands: spawn | voxel | quit");
-            let world = Arc::new(Mutex::new(WorldCrdt::new_joiner(secret, host_id)?));
+            let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_joiner(secret, host_id)?));
             (world, vec![host_id])
         }
         _ => {
