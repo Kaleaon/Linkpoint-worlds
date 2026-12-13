@@ -303,7 +303,13 @@ pub async fn run_join_with_endpoint(
             Ok(conn) => conn,
             Err(e) => {
                 let reason = format!("connect failed: {e}");
-                emit_status(&status_tx, DirectStatus::Disconnected { peer: None, reason: reason.clone() });
+                emit_status(
+                    &status_tx,
+                    DirectStatus::Disconnected {
+                        peer: None,
+                        reason: reason.clone(),
+                    },
+                );
                 if !wait_for_reconnect(attempt, &reason, &config, &shutdown, &status_tx).await? {
                     return Ok(());
                 }
@@ -391,7 +397,12 @@ async fn wait_for_reconnect(
             "exceeded max reconnect attempts ({}): {reason}",
             config.max_reconnect_attempts
         );
-        emit_status(status_tx, DirectStatus::Failed { reason: msg.clone() });
+        emit_status(
+            status_tx,
+            DirectStatus::Failed {
+                reason: msg.clone(),
+            },
+        );
         return Err(anyhow!(msg));
     }
 
@@ -515,7 +526,9 @@ pub async fn run_session_with_config(
 
             if len > MAX_CRDT_FRAME_BYTES {
                 reader_token.cancel();
-                return Err(anyhow!("CRDT frame length {len} exceeds maximum {MAX_CRDT_FRAME_BYTES}"));
+                return Err(anyhow!(
+                    "CRDT frame length {len} exceeds maximum {MAX_CRDT_FRAME_BYTES}"
+                ));
             }
 
             let mut buf = vec![0u8; len];
@@ -655,7 +668,10 @@ async fn write_crdt_frame(send: &mut SendStream, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn flatten_join(name: &str, res: std::result::Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+fn flatten_join(
+    name: &str,
+    res: std::result::Result<Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
     match res {
         Ok(inner) => inner,
         Err(e) => Err(anyhow!("task {name} panicked or was cancelled: {e}")),
@@ -736,7 +752,12 @@ mod tests {
     fn avatar_packet_roundtrip_32_bytes() {
         let pkt = AvatarPacket {
             pos: [1.5, -2.25, 50.0],
-            rot: [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2],
+            rot: [
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ],
             tick: 42,
         };
         let bytes = pkt.to_bytes();

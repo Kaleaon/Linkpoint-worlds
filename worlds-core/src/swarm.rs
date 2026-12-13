@@ -336,7 +336,12 @@ pub async fn run_planet_swarm_with_rejoin(
             Ok(t) => t,
             Err(e) => {
                 let reason = format!("gossip subscribe failed: {e}");
-                emit_status(&status_tx, SwarmStatus::StreamTerminated { reason: reason.clone() });
+                emit_status(
+                    &status_tx,
+                    SwarmStatus::StreamTerminated {
+                        reason: reason.clone(),
+                    },
+                );
                 rejoin_attempt += 1;
                 if !wait_for_rejoin(
                     rejoin_attempt,
@@ -363,7 +368,12 @@ pub async fn run_planet_swarm_with_rejoin(
 
         if let Err(e) = joined_res {
             let reason = format!("gossip join failed: {e}");
-            emit_status(&status_tx, SwarmStatus::StreamTerminated { reason: reason.clone() });
+            emit_status(
+                &status_tx,
+                SwarmStatus::StreamTerminated {
+                    reason: reason.clone(),
+                },
+            );
             rejoin_attempt += 1;
             if !wait_for_rejoin(
                 rejoin_attempt,
@@ -475,7 +485,12 @@ async fn wait_for_rejoin(
             "exceeded max swarm rejoin attempts ({}): {reason}",
             config.max_rejoin_attempts
         );
-        emit_status(status_tx, SwarmStatus::Failed { reason: msg.clone() });
+        emit_status(
+            status_tx,
+            SwarmStatus::Failed {
+                reason: msg.clone(),
+            },
+        );
         return Err(anyhow!(msg));
     }
 
@@ -876,8 +891,7 @@ where
                         };
 
                         if elected == Some(my_id) {
-                            if let Ok(delta) =
-                                doc.export(ExportMode::updates(&req.version_vector))
+                            if let Ok(delta) = doc.export(ExportMode::updates(&req.version_vector))
                             {
                                 let byte_len = delta.len();
                                 let resp = SyncResponse {
@@ -966,7 +980,6 @@ where
         Ok(())
     }
 }
-
 
 // ============================================================================
 // Direct QUIC stream initial sync swarm API (start_planet_swarm)
@@ -1092,7 +1105,9 @@ pub async fn start_planet_swarm(
             framed.push(MSG_CRDT_DIFF);
             framed.extend_from_slice(&diff);
             if diff_sender.broadcast(Bytes::from(framed)).await.is_ok() {
-                out_metrics.gossip_broadcasts.fetch_add(1, Ordering::Relaxed);
+                out_metrics
+                    .gossip_broadcasts
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     });
@@ -1376,12 +1391,24 @@ mod tests {
         let requester = random_id(40);
 
         let mut neighbors_of_a = BTreeSet::from([b, c, requester]);
-        assert_eq!(elect_sync_responder(a, &neighbors_of_a, requester, 0), Some(a));
-        assert_eq!(elect_sync_responder(a, &neighbors_of_a, requester, 1), Some(b));
-        assert_eq!(elect_sync_responder(a, &neighbors_of_a, requester, 2), Some(c));
+        assert_eq!(
+            elect_sync_responder(a, &neighbors_of_a, requester, 0),
+            Some(a)
+        );
+        assert_eq!(
+            elect_sync_responder(a, &neighbors_of_a, requester, 1),
+            Some(b)
+        );
+        assert_eq!(
+            elect_sync_responder(a, &neighbors_of_a, requester, 2),
+            Some(c)
+        );
 
         // After `a` drops (NeighborDown), `b` becomes the lowest active responder on attempt 0.
         neighbors_of_a.remove(&a);
-        assert_eq!(elect_sync_responder(b, &BTreeSet::from([c, requester]), requester, 0), Some(b));
+        assert_eq!(
+            elect_sync_responder(b, &BTreeSet::from([c, requester]), requester, 0),
+            Some(b)
+        );
     }
 }

@@ -320,7 +320,9 @@ async fn test_host_rejoin_and_buffered_edits() -> Result<()> {
     );
 
     // Buffer a local edit on the joiner WHILE DISCONNECTED.
-    join_doc.get_map("props").insert("offline_buffered", 999_i64)?;
+    join_doc
+        .get_map("props")
+        .insert("offline_buffered", 999_i64)?;
     join_doc.commit();
 
     // Restart the host on the same SecretKey + port (same cached EndpointTicket) with the same doc.
@@ -341,7 +343,9 @@ async fn test_host_rejoin_and_buffered_edits() -> Result<()> {
     ));
 
     // Also make an edit on the host so we verify bidirectional merge on reconnect.
-    host_doc.get_map("props").insert("host_after_restart", 777_i64)?;
+    host_doc
+        .get_map("props")
+        .insert("host_after_restart", 777_i64)?;
     host_doc.commit();
 
     // Wait for joiner to reconnect (second Connected event).
@@ -417,10 +421,7 @@ struct SwarmNode {
     doc: Arc<LoroDoc>,
 }
 
-async fn spawn_swarm_node(
-    seed: u8,
-    lookup: MemoryLookup,
-) -> Result<SwarmNode> {
+async fn spawn_swarm_node(seed: u8, lookup: MemoryLookup) -> Result<SwarmNode> {
     let key = SecretKey::from_bytes(&[seed; 32]);
     let endpoint = local_endpoint(Some(key), vec![], lookup.clone(), 0).await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
@@ -555,13 +556,19 @@ async fn test_swarm_host_departure_and_failover() -> Result<()> {
 
     // Wait for surviving peer to observe NeighborDown(host.id).
     let host_id = host.id;
-    let saw_down_b = wait_for_status(&mut b_rx, &mut b_events, Duration::from_secs(5), |ev| {
-        matches!(ev, SwarmStatus::NeighborDown { peer, .. } if *peer == host_id)
-    })
+    let saw_down_b = wait_for_status(
+        &mut b_rx,
+        &mut b_events,
+        Duration::from_secs(5),
+        |ev| matches!(ev, SwarmStatus::NeighborDown { peer, .. } if *peer == host_id),
+    )
     .await;
-    let saw_down_c = wait_for_status(&mut c_rx, &mut c_events, Duration::from_secs(5), |ev| {
-        matches!(ev, SwarmStatus::NeighborDown { peer, .. } if *peer == host_id)
-    })
+    let saw_down_c = wait_for_status(
+        &mut c_rx,
+        &mut c_events,
+        Duration::from_secs(5),
+        |ev| matches!(ev, SwarmStatus::NeighborDown { peer, .. } if *peer == host_id),
+    )
     .await;
     assert!(
         saw_down_b || saw_down_c,
@@ -569,7 +576,10 @@ async fn test_swarm_host_departure_and_failover() -> Result<()> {
     );
 
     // Surviving peers continue syncing new edits after host departure.
-    peer_b.doc.get_map("props").insert("after_host_left", 202_i64)?;
+    peer_b
+        .doc
+        .get_map("props")
+        .insert("after_host_left", 202_i64)?;
     peer_b.doc.commit();
     assert!(
         wait_for_prop(&peer_c.doc, "after_host_left", 202, Duration::from_secs(5)).await,
@@ -706,13 +716,22 @@ async fn test_swarm_lagged_resync() -> Result<()> {
 
     // Simulate lag: drop incoming live diffs on peer_b while peer_a commits a new edit.
     drop_received.store(true, std::sync::atomic::Ordering::Relaxed);
-    peer_a.doc.get_map("props").insert("missed_during_lag", 1234_i64)?;
+    peer_a
+        .doc
+        .get_map("props")
+        .insert("missed_during_lag", 1234_i64)?;
     peer_a.doc.commit();
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     // Confirm peer_b missed the live broadcast.
     assert!(
-        !wait_for_prop(&peer_b.doc, "missed_during_lag", 1234, Duration::from_millis(100)).await,
+        !wait_for_prop(
+            &peer_b.doc,
+            "missed_during_lag",
+            1234,
+            Duration::from_millis(100)
+        )
+        .await,
         "peer_b should not have received the dropped diff before Event::Lagged"
     );
 
@@ -723,14 +742,23 @@ async fn test_swarm_lagged_resync() -> Result<()> {
     // Verify SwarmStatus::Lagged is surfaced and delta resync recovers the missed edit.
     let mut b_events = Vec::new();
     assert!(
-        wait_for_status(&mut b_status_rx, &mut b_events, Duration::from_secs(3), |ev| {
-            matches!(ev, SwarmStatus::Lagged)
-        })
+        wait_for_status(
+            &mut b_status_rx,
+            &mut b_events,
+            Duration::from_secs(3),
+            |ev| { matches!(ev, SwarmStatus::Lagged) }
+        )
         .await,
         "SwarmStatus::Lagged should be emitted: {b_events:?}"
     );
     assert!(
-        wait_for_prop(&peer_b.doc, "missed_during_lag", 1234, Duration::from_secs(5)).await,
+        wait_for_prop(
+            &peer_b.doc,
+            "missed_during_lag",
+            1234,
+            Duration::from_secs(5)
+        )
+        .await,
         "Event::Lagged must trigger delta resync to recover missed CRDT edits"
     );
 
@@ -779,7 +807,9 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     let base_vv = base_doc.oplog_vv();
 
     // Add one new edit on top of base_doc so delta is much smaller than full snapshot.
-    base_doc.get_map("props").insert("delta_only_prop", 555_i64)?;
+    base_doc
+        .get_map("props")
+        .insert("delta_only_prop", 555_i64)?;
     base_doc.commit();
     let full_snapshot = base_doc.export(ExportMode::Snapshot)?;
     let expected_delta = base_doc.export(ExportMode::updates(&base_vv))?;
@@ -849,9 +879,12 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
         .await
     );
     assert!(
-        wait_for_status(&mut high_rx, &mut high_events, Duration::from_secs(5), |ev| {
-            matches!(ev, SwarmStatus::NeighborUp { peer, .. } if *peer == low_id)
-        })
+        wait_for_status(
+            &mut high_rx,
+            &mut high_events,
+            Duration::from_secs(5),
+            |ev| { matches!(ev, SwarmStatus::NeighborUp { peer, .. } if *peer == low_id) }
+        )
         .await
     );
     // Give gossip mesh a brief moment to settle neighbor lists across all 3 peers.
@@ -901,11 +934,15 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
         .collect();
     let mid_replies: usize = mid_events
         .iter()
-        .filter(|e| matches!(e, SwarmStatus::SyncResponded { requester, .. } if *requester == j1_id))
+        .filter(
+            |e| matches!(e, SwarmStatus::SyncResponded { requester, .. } if *requester == j1_id),
+        )
         .count();
     let high_replies: usize = high_events
         .iter()
-        .filter(|e| matches!(e, SwarmStatus::SyncResponded { requester, .. } if *requester == j1_id))
+        .filter(
+            |e| matches!(e, SwarmStatus::SyncResponded { requester, .. } if *requester == j1_id),
+        )
         .count();
 
     assert_eq!(

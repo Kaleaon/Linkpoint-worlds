@@ -30,45 +30,52 @@ async fn main() -> Result<()> {
     let my_id = endpoint.id();
     let doc = Arc::new(LoroDoc::new());
 
-    let (role, bootstrap_peers): (&'static str, Vec<EndpointId>) =
-        match args.get(1).map(|s| s.as_str()) {
-            Some("host") => {
-                let world = doc.get_map("world");
-                world.insert("seed", 42_i64)?;
-                world.insert("radius", 50.0_f64)?;
-                doc.commit();
+    let (role, bootstrap_peers): (&'static str, Vec<EndpointId>) = match args
+        .get(1)
+        .map(|s| s.as_str())
+    {
+        Some("host") => {
+            let world = doc.get_map("world");
+            world.insert("seed", 42_i64)?;
+            world.insert("radius", 50.0_f64)?;
+            doc.commit();
 
-                let ticket = EndpointTicket::new(endpoint.addr());
-                println!("Hosting planet! Share this ticket with 8+ players:\n\n{ticket}\n");
-                ("host", vec![])
-            }
-            Some("join") => {
-                let ticket_args = &args[2..];
-                if ticket_args.is_empty() {
-                    eprintln!("Usage: cargo run --bin planet_gossip_mvp -- join <ticket1> [ticket2 ...]");
-                    router.shutdown().await?;
-                    return Ok(());
-                }
-                let mut peers = Vec::with_capacity(ticket_args.len());
-                for ticket_str in ticket_args {
-                    let ticket = EndpointTicket::from_str(ticket_str)
-                        .with_context(|| format!("invalid bootstrap ticket: {ticket_str}"))?;
-                    let addr = ticket.endpoint_addr().clone();
-                    let peer_id = addr.id;
-                    memory_lookup.add_endpoint_info(addr);
-                    peers.push(peer_id);
-                }
-                println!("Joining planet via {} bootstrap peer(s): {peers:?}", peers.len());
-                ("joiner", peers)
-            }
-            _ => {
+            let ticket = EndpointTicket::new(endpoint.addr());
+            println!("Hosting planet! Share this ticket with 8+ players:\n\n{ticket}\n");
+            ("host", vec![])
+        }
+        Some("join") => {
+            let ticket_args = &args[2..];
+            if ticket_args.is_empty() {
                 eprintln!(
-                    "Usage:\n  cargo run --bin planet_gossip_mvp -- host\n  cargo run --bin planet_gossip_mvp -- join <ticket1> [ticket2 ...]"
+                    "Usage: cargo run --bin planet_gossip_mvp -- join <ticket1> [ticket2 ...]"
                 );
                 router.shutdown().await?;
                 return Ok(());
             }
-        };
+            let mut peers = Vec::with_capacity(ticket_args.len());
+            for ticket_str in ticket_args {
+                let ticket = EndpointTicket::from_str(ticket_str)
+                    .with_context(|| format!("invalid bootstrap ticket: {ticket_str}"))?;
+                let addr = ticket.endpoint_addr().clone();
+                let peer_id = addr.id;
+                memory_lookup.add_endpoint_info(addr);
+                peers.push(peer_id);
+            }
+            println!(
+                "Joining planet via {} bootstrap peer(s): {peers:?}",
+                peers.len()
+            );
+            ("joiner", peers)
+        }
+        _ => {
+            eprintln!(
+                    "Usage:\n  cargo run --bin planet_gossip_mvp -- host\n  cargo run --bin planet_gossip_mvp -- join <ticket1> [ticket2 ...]"
+                );
+            router.shutdown().await?;
+            return Ok(());
+        }
+    };
 
     let shutdown = CancellationToken::new();
     let ctrl_c = shutdown.clone();
