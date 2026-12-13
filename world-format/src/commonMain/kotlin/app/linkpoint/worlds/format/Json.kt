@@ -81,6 +81,7 @@ sealed class Json {
 
         internal fun numText(n: Num): String {
             val v = n.value
+            require(v.isFinite()) { "cannot render non-finite JSON number: $v" }
             return if (v == v.toLong().toDouble() && v in -9.0e15..9.0e15) v.toLong().toString()
             else v.toString()
         }
@@ -201,7 +202,9 @@ sealed class Json {
             if (!atEnd() && s[pos] == '-') pos++
             while (!atEnd() && s[pos] in "0123456789.eE+-") pos++
             if (start == pos) fail("expected a JSON value")
-            return Num(s.substring(start, pos).toDoubleOrNull() ?: fail("bad number"))
+            val v = s.substring(start, pos).toDoubleOrNull() ?: fail("bad number")
+            if (!v.isFinite()) fail("non-finite number")
+            return Num(v)
         }
     }
 }
