@@ -1,8 +1,21 @@
 //! `worlds-core`: engine-agnostic manifold locomotion/camera math, Loro CRDT
-//! schema, and direct QUIC stream sync with iroh-gossip for Linkpoint Worlds.
+//! schema, hardened 1-to-1 P2P networking, and direct QUIC stream sync with
+//! `iroh-gossip` for Linkpoint Worlds.
+//!
+//! - [`controller`]: Engine-agnostic spherical manifold locomotion and camera controller.
+//! - [`crdt`]: Section 5 `WorldCrdt` schema (`world`, `scene`, `terrain`).
+//! - [`direct`]: Section 6 1-to-1 P2P networking (`iroh` + `loro` live CRDT diffs + avatar
+//!   datagrams) with reconnecting host accept loop, bounded exponential-backoff joiner, and
+//!   coordinated `CancellationToken` task teardown.
+//! - [`math`]: Core vector and quaternion math primitives.
+//! - [`swarm`]: Section 7 multi-peer `iroh-gossip` swarm with both direct QUIC stream initial sync
+//!   (`start_planet_swarm`) and hardened lifecycle/rejoin + single-responder delta sync
+//!   (`run_planet_swarm_with_rejoin`).
+//! - [`sync`]: Direct 1-to-1 QUIC stream CRDT snapshot/delta sync (`planet-sync/1`).
 
 pub mod controller;
 pub mod crdt;
+pub mod direct;
 pub mod math;
 pub mod swarm;
 pub mod sync;
