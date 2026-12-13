@@ -134,11 +134,20 @@ data class WorldManifest(
                 else -> throw IllegalArgumentException("world.json kind must be classic|manifold, was '${o.str("kind")}'")
             }
             fun vec(obj: Json.Obj?, key: String, fallback: List<Double>): List<Double> {
-                val items = obj?.arr(key).orEmpty()
-                val nums = items.mapNotNull { (it as? Json.Num)?.value }
-                return if (nums.size == 3) nums else fallback
+                if (obj == null) return fallback
+                val raw = obj[key] ?: return fallback
+                val arr = raw as? Json.Arr
+                    ?: throw IllegalArgumentException("world.json spawn.$key must be a 3-number array, was $raw")
+                if (arr.items.size != 3 || arr.items.any { it !is Json.Num || !it.value.isFinite() }) {
+                    throw IllegalArgumentException("world.json spawn.$key must be a 3-number array, was $raw")
+                }
+                return arr.items.map { (it as Json.Num).value }
             }
-            val spawnObj = o.obj("spawn")
+            val spawnObj = when (val rawSpawn = o["spawn"]) {
+                null -> null
+                is Json.Obj -> rawSpawn
+                else -> throw IllegalArgumentException("world.json spawn must be an object, was $rawSpawn")
+            }
             val classicObj = o.obj("classic")
             val manifoldObj = o.obj("manifold")
             val (maturity, rawMaturity) = parseMaturityField(o["maturity"])
@@ -168,12 +177,22 @@ data class WorldManifest(
                     )
                 },
                 manifold = manifoldObj?.let {
-                    ManifoldSpec(
-                        shape = when (it.str("shape")?.lowercase()) {
+                    val shape = when (val rawShape = it["shape"]) {
+                        null -> ManifoldShape.SPHERE
+                        is Json.Str -> when (rawShape.value.lowercase()) {
+                            "sphere" -> ManifoldShape.SPHERE
                             "ring" -> ManifoldShape.RING
                             "flat" -> ManifoldShape.FLAT
-                            else -> ManifoldShape.SPHERE
-                        },
+                            else -> throw IllegalArgumentException(
+                                "world.json manifold.shape must be sphere|ring|flat, was '${rawShape.value}'"
+                            )
+                        }
+                        else -> throw IllegalArgumentException(
+                            "world.json manifold.shape must be sphere|ring|flat, was $rawShape"
+                        )
+                    }
+                    ManifoldSpec(
+                        shape = shape,
                         // Accept a numeric seed from hand-written manifests too.
                         seed = it.str("seed") ?: it.num("seed")?.toLong()?.toString() ?: "0",
                         genVersion = it.num("genVersion")?.toInt() ?: 1,
