@@ -29,6 +29,8 @@ data class OarImportResult(val pkg: LpWorldPackage, val loss: LossReport)
  */
 object OarImporter {
 
+    private val UNSAFE_FILENAME_RE = Regex("[^A-Za-z0-9_-]")
+
     fun importOar(bytes: ByteArray, title: String, id: String = UUID.randomUUID().toString()): OarImportResult {
         val loss = mutableListOf<String>()
         val files = readTarGz(bytes)
@@ -126,7 +128,7 @@ object OarImporter {
                 }
                 append("</SceneObjectGroup>")
             }
-            val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            val safe = root.name.replace(UNSAFE_FILENAME_RE, "_")
             tar.add("objects/${safe}_${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}__${root.id}.xml", group.toByteArray())
         }
         for ((path, data) in pkg.entries) {
@@ -164,11 +166,15 @@ object OarImporter {
         val rootXml = between(xml, "<RootPart>", "</RootPart>")
         if (rootXml != null) parts += rootXml to true
         val other = between(xml, "<OtherParts>", "</OtherParts>") ?: ""
-        var rest = other
+        var pos = 0
         while (true) {
-            val part = between(rest, "<Part>", "</Part>") ?: break
-            parts += part to false
-            rest = rest.substringAfter("</Part>")
+            val openIdx = other.indexOf("<Part>", pos)
+            if (openIdx < 0) break
+            val contentStart = openIdx + "<Part>".length
+            val closeIdx = other.indexOf("</Part>", contentStart)
+            if (closeIdx < 0) break
+            parts += other.substring(contentStart, closeIdx) to false
+            pos = closeIdx + "</Part>".length
         }
         if (parts.isEmpty()) {
             loss += "$path: no SceneObjectPart found; object not imported"
@@ -231,7 +237,7 @@ object OarImporter {
     // --- tiny XML helpers (elements are machine-generated, no namespaces in tags we read) ---
 
     private fun tag(xml: String, name: String): String? =
-        Regex("<$name>(.*?)</$name>", RegexOption.DOT_MATCHES_ALL).find(xml)?.groupValues?.get(1)?.trim()
+        between(xml, "<$name>", "</$name>")?.trim()
 
     private fun guid(xml: String, name: String): String? {
         val inner = tag(xml, name) ?: return null
