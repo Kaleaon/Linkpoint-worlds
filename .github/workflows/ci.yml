@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repo-checks:
+    name: Repo Checks
+    runs-on: ubuntu-latest
+    outputs:
+      has_cargo: ${{ steps.detect-cargo.outputs.has_cargo }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate workflow YAML syntax
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import sys
+          import yaml
+
+          files = sorted(
+              glob.glob(".github/workflows/*.yml")
+              + glob.glob(".github/workflows/*.yaml")
+          )
+          if not files:
+              sys.exit("No workflow files found under .github/workflows/")
+
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  doc = yaml.safe_load(fh)
+              if not isinstance(doc, dict):
+                  sys.exit(f"{path}: expected a YAML mapping at document root")
+              if True not in doc and "on" not in doc:
+                  sys.exit(f"{path}: missing required top-level 'on' trigger")
+              jobs = doc.get("jobs")
+              if not isinstance(jobs, dict) or not jobs:
+                  sys.exit(f"{path}: missing or empty top-level 'jobs' mapping")
+              print(f"OK: {path}")
+          PY
+
+      - name: Detect Cargo.toml
+        id: detect-cargo
+        shell: bash
+        run: |
+          if [[ -f Cargo.toml ]]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+            echo "Detected Cargo.toml at repository root."
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+            echo "No Cargo.toml found at repository root; rust-ci will be skipped."
+          fi
+
+  rust-ci:
+    name: Rust CI
+    needs:
+      - repo-checks
+    if: ${{ needs.repo-checks.outputs.has_cargo == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Cargo check
+        run: cargo check --workspace --all-targets
+
+      - name: Run Cargo tests
+        run: cargo test --workspace
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - repo-checks
+      - rust-ci
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required job results
+        shell: bash
+        env:
+          REPO_CHECKS_RESULT: ${{ needs.repo-checks.result }}
+          RUST_CI_RESULT: ${{ needs.rust-ci.result }}
+        run: |
+          echo "repo-checks: ${REPO_CHECKS_RESULT}"
+          echo "rust-ci: ${RUST_CI_RESULT}"
+
+          if [[ "${REPO_CHECKS_RESULT}" != "success" ]]; then
+            echo "::error::repo-checks did not succeed (result: ${REPO_CHECKS_RESULT})."
+            exit 1
+          fi
+
+          if [[ "${RUST_CI_RESULT}" != "success" && "${RUST_CI_RESULT}" != "skipped" ]]; then
+            echo "::error::rust-ci did not succeed or skip (result: ${RUST_CI_RESULT})."
+            exit 1
+          fi
+
+          echo "All required CI checks passed."
