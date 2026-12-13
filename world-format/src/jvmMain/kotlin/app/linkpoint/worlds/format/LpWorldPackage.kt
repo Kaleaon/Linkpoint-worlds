@@ -14,13 +14,8 @@ import java.util.zip.ZipOutputStream
 
 internal const val STREAM_COPY_BUFFER_BYTES = 65_536
 
-internal fun validateEntryPath(rawName: String): String {
-    val name = rawName.replace('\\', '/')
-    require(!name.startsWith("/") && !name.split('/').contains("..")) {
-        "unsafe package entry path: $rawName"
-    }
-    return name
-}
+internal fun validateEntryPath(rawPath: String): String =
+    LpWorldPackage.validateEntryPath(rawPath)
 
 internal class NonClosingOutputStream(private val delegate: OutputStream) : OutputStream() {
     override fun write(b: Int) = delegate.write(b)
@@ -68,7 +63,8 @@ class LpWorldPackage(
     fun writeTo(output: OutputStream) {
         ZipOutputStream(NonClosingOutputStream(output)).use { zip ->
             fun add(path: String, data: ByteArray) {
-                zip.putNextEntry(ZipEntry(path))
+                val normalized = validateEntryPath(path)
+                zip.putNextEntry(ZipEntry(normalized))
                 zip.write(data)
                 zip.closeEntry()
             }
@@ -85,6 +81,19 @@ class LpWorldPackage(
     }
 
     companion object {
+        internal fun validateEntryPath(rawPath: String): String {
+            val normalized = rawPath.replace('\\', '/')
+            val segments = normalized.split('/')
+            val valid = normalized.isNotEmpty() &&
+                !normalized.startsWith("/") &&
+                !normalized.endsWith("/") &&
+                ':' !in normalized &&
+                normalized.none { it.isISOControl() } &&
+                segments.none { it.isEmpty() || it == "." || it == ".." }
+            require(valid) { "unsafe package entry path: $rawPath" }
+            return normalized
+        }
+
         fun fromBytes(bytes: ByteArray): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
             ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
@@ -164,8 +173,8 @@ class LpWorldArchive private constructor(
                 val enumEntries = zipFile.entries()
                 while (enumEntries.hasMoreElements()) {
                     val entry = enumEntries.nextElement()
-                    val name = validateEntryPath(entry.name)
                     if (!entry.isDirectory) {
+                        val name = validateEntryPath(entry.name)
                         entriesByPath[name] = entry
                         if (name != "world.json" && name != "scene.json") {
                             val size = if (entry.size >= 0L) {
