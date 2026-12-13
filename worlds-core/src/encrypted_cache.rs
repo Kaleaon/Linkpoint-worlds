@@ -68,8 +68,14 @@ impl Drop for RamMeshBuffer {
 pub enum CacheError {
     Io(io::Error),
     PlaintextMeshRejected,
-    EntryExceedsCacheCap { entry_bytes: usize, max_bytes: usize },
-    HashMismatch { expected: Hash, actual: Hash },
+    EntryExceedsCacheCap {
+        entry_bytes: usize,
+        max_bytes: usize,
+    },
+    HashMismatch {
+        expected: Hash,
+        actual: Hash,
+    },
     InvalidEnvelope,
     AuthenticationFailed,
 }
@@ -402,11 +408,15 @@ mod tests {
         let mut cache = EncryptedBlobCache::open(&dir, 1024 * 1024).unwrap();
 
         let raw_glb = b"glTF\x02\x00\x00\x00raw-mesh-bytes";
-        let err = cache.put_ciphertext(blake3::hash(raw_glb), raw_glb).unwrap_err();
+        let err = cache
+            .put_ciphertext(blake3::hash(raw_glb), raw_glb)
+            .unwrap_err();
         assert!(matches!(err, CacheError::PlaintextMeshRejected));
 
         let raw_fbx = b"Kaydara FBX Binary  \x00raw-fbx-bytes";
-        let err = cache.put_ciphertext(blake3::hash(raw_fbx), raw_fbx).unwrap_err();
+        let err = cache
+            .put_ciphertext(blake3::hash(raw_fbx), raw_fbx)
+            .unwrap_err();
         assert!(matches!(err, CacheError::PlaintextMeshRejected));
 
         assert!(cache.is_empty());

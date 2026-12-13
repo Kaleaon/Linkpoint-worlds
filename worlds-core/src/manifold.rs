@@ -16,11 +16,31 @@ pub struct Vec3d {
 }
 
 impl Vec3d {
-    pub const ZERO: Self = Self { x: 0.0, y: 0.0, z: 0.0 };
-    pub const X: Self = Self { x: 1.0, y: 0.0, z: 0.0 };
-    pub const Y: Self = Self { x: 0.0, y: 1.0, z: 0.0 };
-    pub const Z: Self = Self { x: 0.0, y: 0.0, z: 1.0 };
-    pub const NEG_Z: Self = Self { x: 0.0, y: 0.0, z: -1.0 };
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    pub const X: Self = Self {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    pub const Y: Self = Self {
+        x: 0.0,
+        y: 1.0,
+        z: 0.0,
+    };
+    pub const Z: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+    pub const NEG_Z: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: -1.0,
+    };
 
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Self { x, y, z }
@@ -122,7 +142,12 @@ pub struct Quatd {
 }
 
 impl Quatd {
-    pub const IDENTITY: Self = Self { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
 
     pub const fn new(x: f64, y: f64, z: f64, w: f64) -> Self {
         Self { x, y, z, w }
@@ -370,7 +395,8 @@ pub fn step_kinematics(
     let target_up = manifold.local_up(state.position);
 
     // Parallel transport + yaw around local up.
-    let orientation = parallel_transport_orientation(state.orientation, target_up, input.yaw_delta_rad);
+    let orientation =
+        parallel_transport_orientation(state.orientation, target_up, input.yaw_delta_rad);
 
     // Tangent-plane velocity projection (-Z forward, +X right).
     let forward = orientation.mul_vec3(Vec3d::NEG_Z);

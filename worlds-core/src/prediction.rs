@@ -176,10 +176,12 @@ impl ClientPredictor {
 
         let pos_delta = prev_rendered.position - reconciled.position;
         let pos_err = pos_delta.length();
-        let rot_err = prev_rendered.orientation.angle_between(reconciled.orientation);
+        let rot_err = prev_rendered
+            .orientation
+            .angle_between(reconciled.orientation);
 
-        let hard_snapped = pos_err > self.config.hard_snap_distance_m
-            || rot_err > self.config.hard_snap_angle_rad;
+        let hard_snapped =
+            pos_err > self.config.hard_snap_distance_m || rot_err > self.config.hard_snap_angle_rad;
 
         if hard_snapped {
             self.visual_pos_offset = Vec3d::ZERO;
@@ -248,7 +250,8 @@ mod tests {
             grounded: true,
         };
         let params = KinematicParams::default();
-        let mut predictor = ClientPredictor::new(planet, initial, params, ReconciliationConfig::default());
+        let mut predictor =
+            ClientPredictor::new(planet, initial, params, ReconciliationConfig::default());
 
         // Simulate 9 frames (150 ms at 60 Hz) of steering before first authoritative ack.
         let dt = 1.0 / 60.0;
@@ -289,7 +292,10 @@ mod tests {
             max_frame_jump = max_frame_jump.max(jump);
             prev = cur.position;
         }
-        assert!(max_frame_jump < 0.15, "frame jump too large: {max_frame_jump}");
+        assert!(
+            max_frame_jump < 0.15,
+            "frame jump too large: {max_frame_jump}"
+        );
         assert!(
             predictor
                 .rendered_state()

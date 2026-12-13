@@ -13,8 +13,13 @@ use crate::session_keys::SessionKeyManager;
 /// Placeholder geometry rendered immediately (`< 100 ms` / tick 0) on spawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PlaceholderKind {
-    BoundingBox { half_extents: Vec3d },
-    LowPolyProxy { triangle_budget: u32, half_extents: Vec3d },
+    BoundingBox {
+        half_extents: Vec3d,
+    },
+    LowPolyProxy {
+        triangle_budget: u32,
+        half_extents: Vec3d,
+    },
 }
 
 /// Visual render state exposed to the viewer shell each frame.
@@ -34,9 +39,7 @@ pub enum AssetRenderState {
     /// Fully swapped to the RAM-decrypted mesh.
     Ready,
     /// Waiting for key recovery or retry while keeping placeholder visible.
-    AwaitingKeyRecovery {
-        kind: PlaceholderKind,
-    },
+    AwaitingKeyRecovery { kind: PlaceholderKind },
 }
 
 /// Per-asset streaming and RAM decryption controller.
@@ -147,8 +150,8 @@ impl EncryptedAssetLoader {
             if self.blend_elapsed_ms >= self.blend_duration_ms {
                 self.state = AssetRenderState::Ready;
             } else {
-                let factor = (self.blend_elapsed_ms as f32 / self.blend_duration_ms as f32)
-                    .clamp(0.0, 1.0);
+                let factor =
+                    (self.blend_elapsed_ms as f32 / self.blend_duration_ms as f32).clamp(0.0, 1.0);
                 self.state = AssetRenderState::BlendingIn {
                     kind,
                     blend_factor: factor,
