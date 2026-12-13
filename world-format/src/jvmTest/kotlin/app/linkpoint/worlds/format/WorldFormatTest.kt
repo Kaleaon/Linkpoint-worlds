@@ -327,8 +327,86 @@ fun main() {
     }
     check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
 
+    // 6. Malformed tar entry sizes in .oar fail fast with IllegalArgumentException (no infinite loop).
+    fun checkInvalidOar(label: String, bytes: ByteArray) {
+        val startMs = System.currentTimeMillis()
+        val thrown = try {
+            OarImporter.importOar(bytes, title = "test-world", id = "00000000-0000-0000-0000-000000000001")
+            null
+        } catch (e: Throwable) {
+            e
+        }
+        val elapsedMs = System.currentTimeMillis() - startMs
+        check(
+            "oar rejects $label (${elapsedMs}ms)",
+            thrown is IllegalArgumentException && elapsedMs < 2000L,
+            "thrown=${thrown?.javaClass?.simpleName}: ${thrown?.message}, elapsed=${elapsedMs}ms",
+        )
+    }
+
+    checkInvalidOar("negative octal size (-2000)", customTarGz(name = "dir/", type = '5', sizeField = "-2000"))
+    checkInvalidOar("overflowing unsigned octal size (37777776000)", customTarGz(name = "dir/", type = '5', sizeField = "37777776000"))
+    checkInvalidOar("Int.MAX_VALUE octal size (17777777777)", customTarGz(name = "big.bin", type = '0', sizeField = "17777777777"))
+    checkInvalidOar("non-octal size field (00000000089)", customTarGz(name = "bad.bin", type = '0', sizeField = "00000000089"))
+    checkInvalidOar(
+        "truncated entry data past tar.size",
+        customTarGz(name = "trunc.bin", type = '0', sizeField = "%011o".format(1024), data = ByteArray(10), eofBlocks = false),
+    )
+
+    // Empty size field on directory header advances by 512 bytes and allows following entries to import.
+    val dirThenFile = run {
+        val out = ByteArrayOutputStream()
+        out.write(rawTarHeader(name = "objects/", type = '5', sizeField = ""))
+        val content = "<archive major_version=\"0\" minor_version=\"8\"/>".toByteArray()
+        out.write(rawTarHeader(name = "archive.xml", type = '0', sizeField = "%011o".format(content.size)))
+        out.write(content)
+        out.write(ByteArray((512 - content.size % 512) % 512))
+        out.write(ByteArray(1024))
+        val gz = ByteArrayOutputStream()
+        GZIPOutputStream(gz).use { it.write(out.toByteArray()) }
+        gz.toByteArray()
+    }
+    val dirEntries = OarImporter.readTarGz(dirThenFile)
+    check(
+        "oar empty size on directory advances to next entry",
+        dirEntries.size == 1 && dirEntries[0].first == "archive.xml",
+        "${dirEntries.map { it.first }}",
+    )
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+private fun rawTarHeader(name: String, type: Char, sizeField: String): ByteArray {
+    val h = ByteArray(512)
+    fun put(off: Int, s: String) { s.toByteArray().copyInto(h, off) }
+    put(0, name)
+    put(100, "0000755\u0000")
+    put(108, "0000000\u0000")
+    put(116, "0000000\u0000")
+    put(124, sizeField)
+    put(136, "00000000000\u0000")
+    h[156] = type.code.toByte()
+    put(257, "ustar\u000000")
+    for (i in 148 until 156) h[i] = ' '.code.toByte()
+    put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+    return h
+}
+
+private fun customTarGz(
+    name: String,
+    type: Char,
+    sizeField: String,
+    data: ByteArray = ByteArray(0),
+    eofBlocks: Boolean = true,
+): ByteArray {
+    val raw = ByteArrayOutputStream()
+    raw.write(rawTarHeader(name, type, sizeField))
+    if (data.isNotEmpty()) raw.write(data)
+    if (eofBlocks) raw.write(ByteArray(1024))
+    val gz = ByteArrayOutputStream()
+    GZIPOutputStream(gz).use { it.write(raw.toByteArray()) }
+    return gz.toByteArray()
 }
 
 /** A small but structurally real .oar, built in-test (no downloads). */
