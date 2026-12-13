@@ -25,7 +25,7 @@ Linkpoint Worlds is the world-explorer and world-hosting sibling of the Linkpoin
 
 Linkpoint Worlds guarantees rendering and protocol parity with Linkpoint Viewer through a **two-tier compatibility strategy** for classic worlds, complemented by a native session track for non-Euclidean manifold worlds.
 
-```
+```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                         Linkpoint Viewer Shells                              │
 │           (Android · Linux · macOS · Windows · iOS · Quest)                  │
@@ -84,7 +84,7 @@ Linkpoint Worlds lives in its own repository (`Kaleaon/Linkpoint-worlds`) per th
 
 ### 3.1 Proposed Module Layout
 
-```
+```text
 Kaleaon/Linkpoint-worlds
 ├── world-format/      [KMP — A2 scaffold landed (JVM+KMP layout)]
 │                      Manifest (`world.json`), `.lpworld` zip reader/writer,
@@ -121,7 +121,7 @@ Kaleaon/Linkpoint-worlds
 
 ### 3.2 Dependency Flow Alongside `linkpoint-base` and `linkpoint-design`
 
-```
+```text
 Kaleaon/linkpoint-base (KMP core)          Kaleaon/linkpoint-design (Ktheme + layout packs)
   │ SceneStore, SimObject, GltfMaterial,     │ Tokens, Compose/multiplatform themes,
   │ LlMesh, TerrainDecoder, Environment,     │ adaptive layout packs, accessibility
@@ -137,6 +137,7 @@ world-format          world-host / world-directory / world-render   explorer/
 ```
 
 *Why KMP for `world-format` / `world-host` / `world-directory` / `world-render` and Rust for `worlds-core`?*
+
 - Modules that share `linkpoint-base` types or embed directly into Kotlin/Compose/JVM/Native viewer shells stay KMP so there is zero serialization friction and one model definition.
 - Track B's three load-bearing networking/CRDT libraries (**iroh** QUIC P2P, **loro** CRDT, and iroh's gossip/blobs protocols) are Rust, and iroh's official Kotlin/Swift bindings cover only the core endpoint surface (gossip/blobs sit outside it). Isolating Track B in `worlds-core` (Rust with thin C ABI + JNI/UniFFI bindings) keeps one source of truth for bit-for-bit peer determinism (see [DECISIONS.md](DECISIONS.md) D2).
 - Godot/Bevy/PlayCanvas are **not** adopted: every Linkpoint shell already ships Filament 1.81.0, materials, sky/water, and `linkpoint-design` accessibility/layout systems (D1).
@@ -199,9 +200,9 @@ A manifold world names its geometry in the manifest and CRDT `world` map; `world
 | `flat` | Constant `+Y` (starter/home world) | Planned (B2) |
 | `torus`, hyperbolic, portal-linked | — | Design only |
 
-- **Parallel transport (`worlds-core/src/controller.rs`, `SphericalController`)**: Character orientation is rotated by the shortest arc from its current up vector to the new surface normal (`ManifoldUp::Sphere` or `ManifoldUp::RingWorld`), then yawed around the new up — eliminating gimbal lock and pole flips. `SphericalController` stays engine-agnostic via a `PhysicsQuery` trait (`sphere_cast` for camera collision and `ground_cast` for surface contact, ignoring self-colliders) and a structured `ControllerInput`:
-  - **Collision-aware camera & view modes**: Adjustable boom zoom clamped to configurable bounds, immediate inward pull-in on `sphere_cast` hits (clamped to `0.0` within `skin_margin` for tight corners) with smooth exponential recovery, automatic (`< 0.4 m`) and manual first-person (mouselook) toggle, and free-orbit look (`free_orbit_held`) that smoothly resets on release.
-  - **Grounded locomotion, jump, stances & flight**: Pre-integration `ground_cast` along `-target_up` zeroes downward radial velocity on walkable slopes, projects movement onto steep slopes so avatars slide rather than launch, applies `jump_speed` along `target_up` when grounded, clamps fall velocity to `max_fall_speed`, and supports `Walk`, `Run`, `Crouch`, and `Flying` modes.
+- **Parallel transport & `SphericalController`**: Implemented in `worlds-core/src/controller.rs`, character orientation is rotated by the shortest arc from its current up vector to the new surface normal (`ManifoldUp::Sphere` or `ManifoldUp::RingWorld`), then yawed around the new up — eliminating gimbal lock and pole flips. `SphericalController` stays engine-agnostic via a `PhysicsQuery` trait (`sphere_cast` for camera collision and `ground_cast` for surface contact, ignoring self-colliders) and a structured `ControllerInput`:
+  - *Collision-aware camera & view modes*: adjustable clamped-pitch orbit boom zoom, immediate inward pull-in on `sphere_cast` hits (clamped to `0.0` within `skin_margin` for tight corners) with smooth exponential recovery, automatic (`< 0.4 m`) and manual first-person (mouselook) toggle, and free-orbit look (`free_orbit_held`) that smoothly resets on release.
+  - *Grounded locomotion, jump, stances & flight*: pre-integration `ground_cast` along `-target_up` zeroes downward radial velocity on walkable slopes, projects movement onto steep slopes so avatars slide rather than launch, applies `jump_speed` along `target_up` when grounded, clamps fall velocity to `max_fall_speed`, and supports `Walk`, `Run`, `Crouch`, and `Flying` modes.
 - **Coordinate boundary**: Manifold core math uses **right-handed Y-up** (`glam`/Filament native) with **`f64` world-space positions** and camera-relative `f32` rendering (preventing `f32` ~1 mm precision loss beyond ~8.4 km from origin). Classic worlds remain **Z-up meters**; conversion happens only at explicit import boundaries (D4).
 - **Default planet**: Radius ~64 m working assumption (~400 m equator walk; parameter per world, not hardcoded; see [DECISIONS.md](DECISIONS.md) Q3).
 - **Deterministic generation**: `world_seed: u64`, `gen_version: u32`, `manifold`, and `radius` live in the CRDT `world` map. Cubesphere subdivision displaced by seeded 3D simplex noise provides both the render mesh and the analytic collision heightfield so rendering and walking never disagree.

@@ -1,4 +1,4 @@
-//! `worlds-core`: engine-agnostic manifold locomotion, camera math, Loro CRDT
+//! `worlds-core`: engine-agnostic manifold locomotion/camera math, Loro CRDT
 //! schema, and direct QUIC stream sync with `iroh-gossip` for Linkpoint Worlds.
 
 pub mod controller;
