@@ -1,0 +1,216 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Dry-run version label (for example, v0.1.0-dry-run)'
+        required: false
+        default: 'v0.0.0-dry-run'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: client-linux-x86_64
+            target_kind: client
+            os: ubuntu-latest
+          - target: server-linux-x86_64
+            target_kind: server
+            os: ubuntu-latest
+          - target: web-browser
+            target_kind: web
+            os: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build and package release archive
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET: ${{ matrix.target }}
+          TARGET_KIND: ${{ matrix.target_kind }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+          else
+            RELEASE_TAG="${INPUT_RELEASE_TAG:-v0.0.0-dry-run}"
+          fi
+
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]] || [[ "$RELEASE_TAG" == *".."* ]]; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          if ! [[ "$TARGET" =~ ^[a-z0-9._-]+$ ]] || [[ "$TARGET" == *".."* ]]; then
+            echo "Invalid target identifier: $TARGET" >&2
+            exit 1
+          fi
+
+          ARCHIVE_STEM="linkpoint-worlds-${TARGET}-${RELEASE_TAG}"
+          STAGE_DIR="staging/${ARCHIVE_STEM}"
+          DIST_DIR="dist"
+          ARCHIVE_PATH="${DIST_DIR}/${ARCHIVE_STEM}.tar.gz"
+
+          rm -rf "$STAGE_DIR" "$DIST_DIR"
+          mkdir -p "$STAGE_DIR" "$DIST_DIR"
+
+          BUILD_MODE="scaffold"
+          if [ -f "Cargo.toml" ] || [ -f "project.godot" ] || [ -f "package.json" ]; then
+            BUILD_MODE="native"
+            echo "Detected project manifest; extend target build commands for ${TARGET}."
+          fi
+
+          if [ -f "README.md" ]; then
+            cp "README.md" "${STAGE_DIR}/README.md"
+          fi
+
+          jq -n \
+            --arg schema_version "1.0" \
+            --arg mode "$BUILD_MODE" \
+            --arg repository "$REPOSITORY" \
+            --arg release_tag "$RELEASE_TAG" \
+            --arg target "$TARGET" \
+            --arg target_kind "$TARGET_KIND" \
+            --arg commit_sha "$COMMIT_SHA" \
+            --arg workflow_ref "$WORKFLOW_REF" \
+            '{
+              schema_version: $schema_version,
+              mode: $mode,
+              repository: $repository,
+              release_tag: $release_tag,
+              target: $target,
+              target_kind: $target_kind,
+              commit_sha: $commit_sha,
+              workflow_ref: $workflow_ref
+            }' > "${STAGE_DIR}/release-manifest.json"
+
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct 2>/dev/null || date -u +%s)"
+          tar \
+            --sort=name \
+            --owner=0 \
+            --group=0 \
+            --numeric-owner \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            -C "staging" \
+            -czf "$ARCHIVE_PATH" \
+            "$ARCHIVE_STEM"
+
+          ls -lh "$ARCHIVE_PATH"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linkpoint-worlds-${{ matrix.target }}
+          path: dist/linkpoint-worlds-${{ matrix.target }}-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attest and Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Download all target archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: linkpoint-worlds-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          (
+            cd dist
+            shopt -s nullglob
+            archives=( *.tar.gz )
+            if [ "${#archives[@]}" -eq 0 ]; then
+              echo "No release archives found in dist/." >&2
+              exit 1
+            fi
+
+            LC_ALL=C printf '%s\n' "${archives[@]}" | sort | xargs sha256sum > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Attest build provenance
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: 'dist/*.tar.gz'
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]] || [[ "$RELEASE_TAG" == *".."* ]]; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          shopt -s nullglob
+          assets=( dist/*.tar.gz dist/SHA256SUMS.txt )
+          if [ "${#assets[@]}" -lt 2 ]; then
+            echo "Expected release archives and dist/SHA256SUMS.txt." >&2
+            exit 1
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --repo "$REPOSITORY" \
+              --title "$RELEASE_TAG" \
+              --generate-notes
+          fi
+
+      - name: Dry-run summary
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Dry-run completed. Archives and SHA256SUMS.txt were generated and verified without publishing a GitHub Release."
+          ls -lh dist/
