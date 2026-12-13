@@ -140,6 +140,24 @@ data class WorldManifest(
     }
 }
 
+/** Per-face 0x4175 runtime material override (KHR_texture_transform, factor, or texture override). */
+data class MaterialOverride(
+    val face: Int,
+    val gltfOverride: Json.Obj,
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "face" to face.json(),
+        "gltfOverride" to gltfOverride,
+    )
+
+    companion object {
+        fun fromJson(o: Json.Obj): MaterialOverride = MaterialOverride(
+            face = o.num("face")?.toInt() ?: 0,
+            gltfOverride = o.obj("gltfOverride") ?: Json.Obj(LinkedHashMap()),
+        )
+    }
+}
+
 /** One placed object/part in a classic scene graph (Z-up meters). */
 data class WorldObject(
     val id: String,
@@ -166,6 +184,8 @@ data class WorldObject(
     val text: String = "",
     val soundId: String = "",
     val assetRefs: List<String> = emptyList(),
+    /** Optional 0x4175 per-face glTF material overrides (e.g. KHR_texture_transform). */
+    val materialOverrides: List<MaterialOverride> = emptyList(),
 ) {
     fun toJson(): Json.Obj = jsonObj(
         "id" to id.json(),
@@ -188,6 +208,7 @@ data class WorldObject(
         "text" to text.takeIf { it.isNotEmpty() }.json(),
         "soundId" to soundId.takeIf { it.isNotEmpty() }.json(),
         "assetRefs" to assetRefs.takeIf { it.isNotEmpty() }?.jsonArr(),
+        "materialOverrides" to materialOverrides.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { mo -> mo.toJson() }) },
     )
 
     companion object {
@@ -217,6 +238,7 @@ data class WorldObject(
                 text = o.str("text") ?: "",
                 soundId = o.str("soundId") ?: "",
                 assetRefs = o.arr("assetRefs").mapNotNull { (it as? Json.Str)?.value },
+                materialOverrides = o.arr("materialOverrides").mapNotNull { (it as? Json.Obj)?.let(MaterialOverride::fromJson) },
             )
         }
     }
