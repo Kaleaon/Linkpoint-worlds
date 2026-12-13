@@ -3,6 +3,8 @@ package app.linkpoint.worlds.format
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Dependency-free test harness (no JUnit download): run via world-format/verify.sh.
@@ -131,8 +133,211 @@ fun main() {
     )
     check("oar round-trip validates", reimported.pkg.validate().ok, reimported.pkg.validate().render())
 
+    // 5. Archive security hardening: path checks, zip/gzip bombs, entry caps, duplicates, tar size edge cases.
+    check("path sanitize: normal relative path", sanitizeArchivePath("assets/1234.bin") == "assets/1234.bin")
+    check("path sanitize: strips leading ./", sanitizeArchivePath("././assets/1234.bin") == "assets/1234.bin")
+    check("path sanitize: normalizes backslashes", sanitizeArchivePath("assets\\1234.bin") == "assets/1234.bin")
+    for ((label, badPath) in listOf(
+        "blank" to "   ",
+        "null byte" to "assets/a\u0000b",
+        "leading slash" to "/etc/passwd",
+        "leading backslash" to "\\Windows\\win.ini",
+        "drive letter slash" to "C:/evil.txt",
+        "drive letter relative" to "c:evil.txt",
+        "drive letter after ./" to "./D:/evil.txt",
+        "parent traversal" to "../evil.txt",
+        "nested traversal" to "assets/../../evil.txt",
+        "backslash traversal" to "assets\\..\\evil.txt",
+        "dot only" to ".",
+        "dot slash only" to "./",
+        "mid dot segment" to "assets/./foo",
+        "empty segment" to "assets//foo",
+        "trailing slash" to "assets/foo/",
+    )) {
+        checkThrows("path sanitize rejects $label") { sanitizeArchivePath(badPath) }
+    }
+
+    // 5a. Zip (.lpworld) hardening.
+    val validManifestBytes = classic.toJson().render().toByteArray(Charsets.UTF_8)
+    val zipBomb = buildRawZip(
+        "world.json" to validManifestBytes,
+        "assets/bomb" to ByteArray(2 * 1024 * 1024), // 2 MiB zeros -> ~2 KiB compressed (>100x ratio)
+    )
+    checkThrows("zip: rejects decompression bomb (ratio)") { LpWorldPackage.fromBytes(zipBomb) }
+
+    val zipEntryCap = buildRawZip(
+        "world.json" to validManifestBytes,
+        "assets/big" to ByteArray(2048) { (it * 31).toByte() },
+    )
+    checkThrows("zip: rejects entry exceeding maxEntryBytes") {
+        LpWorldPackage.fromBytes(zipEntryCap, ArchiveLimits(maxEntryBytes = 1024))
+    }
+    checkThrows("zip: rejects archive exceeding maxTotalBytes") {
+        LpWorldPackage.fromBytes(zipEntryCap, ArchiveLimits(maxTotalBytes = 1500))
+    }
+    checkThrows("zip: rejects archive exceeding maxEntries") {
+        LpWorldPackage.fromBytes(zipEntryCap, ArchiveLimits(maxEntries = 1))
+    }
+
+    val zipDuplicate = buildRawZip(
+        "world.json" to validManifestBytes,
+        "assets/dup" to byteArrayOf(1),
+        "./assets/dup" to byteArrayOf(2),
+    )
+    checkThrows("zip: rejects duplicate normalized paths") { LpWorldPackage.fromBytes(zipDuplicate) }
+
+    for ((label, entryName) in listOf(
+        "traversal" to "../escape.txt",
+        "drive letter" to "C:/escape.txt",
+        "null byte" to "assets/bad\u0000name",
+        "leading slash" to "/escape.txt",
+    )) {
+        val badZip = buildRawZip("world.json" to validManifestBytes, entryName to byteArrayOf(1))
+        checkThrows("zip: rejects unsafe path ($label)") { LpWorldPackage.fromBytes(badZip) }
+    }
+
+    // 5b. Tar.gz (.oar) hardening.
+    val dotSlashOar = buildTarGzWithHeaders(
+        rawTarEntry("./archive.xml", "<archive major_version=\"0\" minor_version=\"8\"/>".toByteArray()),
+        rawTarEntry("./assets/${texId}_texture.jp2", byteArrayOf(1, 2, 3)),
+    )
+    val dotSlashRes = OarImporter.importOar(dotSlashOar, title = "DotSlash OAR", id = "oar-dot")
+    check("oar: accepts ./ prefixed entries", dotSlashRes.pkg.assetIds().contains(texId))
+
+    val gzipBomb = buildTarGzWithHeaders(
+        rawTarEntry("archive.xml", "<archive/>".toByteArray()),
+        rawTarEntry("assets/bomb_bin", ByteArray(2 * 1024 * 1024)), // 2 MiB zeros -> ~2 KiB compressed
+    )
+    checkThrows("oar: rejects gzip decompression bomb (ratio)") { OarImporter.readTarGz(gzipBomb) }
+
+    val tarSized = buildTarGzWithHeaders(
+        rawTarEntry("archive.xml", "<archive/>".toByteArray()),
+        rawTarEntry("assets/big_bin", ByteArray(2048) { (it * 31).toByte() }),
+    )
+    checkThrows("oar: rejects entry exceeding maxEntryBytes") {
+        OarImporter.readTarGz(tarSized, ArchiveLimits(maxEntryBytes = 1024))
+    }
+    checkThrows("oar: rejects archive exceeding maxTotalBytes") {
+        OarImporter.readTarGz(tarSized, ArchiveLimits(maxTotalBytes = 1500))
+    }
+    checkThrows("oar: rejects archive exceeding maxEntries") {
+        OarImporter.readTarGz(tarSized, ArchiveLimits(maxEntries = 1))
+    }
+
+    val tarDuplicate = buildTarGzWithHeaders(
+        rawTarEntry("./archive.xml", "<archive/>".toByteArray()),
+        rawTarEntry("archive.xml", "<archive/>".toByteArray()),
+    )
+    checkThrows("oar: rejects duplicate normalized paths") { OarImporter.readTarGz(tarDuplicate) }
+
+    for ((label, name, prefix) in listOf(
+        Triple("traversal", "../escape.xml", ""),
+        Triple("prefix traversal", "escape.xml", ".."),
+        Triple("drive letter", "C:/escape.xml", ""),
+        Triple("null byte", "assets/bad\u0000name", ""),
+        Triple("leading slash", "/etc/passwd", ""),
+    )) {
+        val badTar = buildTarGzWithHeaders(rawTarEntry(name, byteArrayOf(1), prefix = prefix))
+        checkThrows("oar: rejects unsafe tar path ($label)") { OarImporter.readTarGz(badTar) }
+    }
+
+    for ((label, sizeOverride) in listOf(
+        "non-octal" to "not-octal",
+        "negative" to "-0000000001",
+        "empty" to "",
+        "int-overflowing 2GiB" to "20000000000",
+        "max-12-octal 64GiB" to "777777777777",
+    )) {
+        val badSizeTar = buildTarGzWithHeaders(rawTarEntry("archive.xml", ByteArray(0), sizeOverride = sizeOverride))
+        checkThrows("oar: rejects malformed/oversized tar size ($label)") { OarImporter.readTarGz(badSizeTar) }
+    }
+
+    for ((label, assetPath) in listOf(
+        "parent dir assetId" to "assets/.._texture.jp2",
+        "dot assetId" to "assets/._texture.jp2",
+        "empty assetId" to "assets/_texture.jp2",
+        "nested slash assetId" to "assets/sub/id_texture.jp2",
+        "colon assetId" to "assets/C:_texture.jp2",
+    )) {
+        val badAssetOar = buildTarGzWithHeaders(
+            rawTarEntry("archive.xml", "<archive/>".toByteArray()),
+            rawTarEntry(assetPath, byteArrayOf(1, 2, 3)),
+        )
+        checkThrows("oar import: rejects unsafe assetId ($label)") {
+            OarImporter.importOar(badAssetOar, title = "Bad Asset")
+        }
+    }
+
+    val dupAssetOar = buildTarGzWithHeaders(
+        rawTarEntry("archive.xml", "<archive/>".toByteArray()),
+        rawTarEntry("assets/${texId}_texture.jp2", byteArrayOf(1)),
+        rawTarEntry("assets/${texId}_mesh.bin", byteArrayOf(2)),
+    )
+    checkThrows("oar import: rejects duplicate normalized assetId") {
+        OarImporter.importOar(dupAssetOar, title = "Dup Asset")
+    }
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+private fun checkThrows(name: String, block: () -> Unit) {
+    try {
+        block()
+        check(name, false, "expected IllegalArgumentException, but succeeded")
+    } catch (e: IllegalArgumentException) {
+        check(name, true)
+    } catch (e: Throwable) {
+        check(name, false, "expected IllegalArgumentException, got ${e::class.simpleName}: ${e.message}")
+    }
+}
+
+private fun buildRawZip(vararg entries: Pair<String, ByteArray>): ByteArray {
+    val out = ByteArrayOutputStream()
+    ZipOutputStream(out).use { zip ->
+        for ((name, data) in entries) {
+            zip.putNextEntry(ZipEntry(name))
+            zip.write(data)
+            zip.closeEntry()
+        }
+    }
+    return out.toByteArray()
+}
+
+private fun rawTarEntry(
+    name: String,
+    data: ByteArray,
+    prefix: String = "",
+    sizeOverride: String? = null,
+): ByteArray {
+    val out = ByteArrayOutputStream()
+    val h = ByteArray(512)
+    fun put(off: Int, s: String) { s.toByteArray(Charsets.UTF_8).copyInto(h, off) }
+    put(0, name)
+    put(100, "0000644\u0000")
+    put(108, "0000000\u0000")
+    put(116, "0000000\u0000")
+    put(124, sizeOverride ?: "%011o\u0000".format(data.size))
+    put(136, "%011o\u0000".format(1700000000L))
+    h[156] = '0'.code.toByte()
+    put(257, "ustar\u000000")
+    if (prefix.isNotEmpty()) put(345, prefix)
+    for (i in 148 until 156) h[i] = ' '.code.toByte()
+    put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+    out.write(h)
+    out.write(data)
+    val pad = (512 - data.size % 512) % 512
+    if (pad > 0) out.write(ByteArray(pad))
+    return out.toByteArray()
+}
+
+private fun buildTarGzWithHeaders(vararg blocks: ByteArray): ByteArray {
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { gz ->
+        for (b in blocks) gz.write(b)
+        gz.write(ByteArray(1024))
+    }
+    return out.toByteArray()
 }
 
 /** A small but structurally real .oar, built in-test (no downloads). */

@@ -1,0 +1,231 @@
+package app.linkpoint.worlds.format
+
+import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
+import java.io.InputStream
+
+/**
+ * Resource and safety bounds enforced while streaming untrusted .lpworld (zip)
+ * and .oar (tar.gz) archives.
+ */
+data class ArchiveLimits(
+    val maxEntryBytes: Long = ViewerLimits.MAX_ASSET_BYTES,
+    val maxTotalBytes: Long = WorldValidator.MAX_PACKAGE_BYTES_WARNING,
+    val maxEntries: Int = 10_000,
+    val maxCompressionRatio: Int = 100,
+    /**
+     * Minimum total decompressed bytes before enforcing [maxCompressionRatio],
+     * so small valid archives with repetitive XML or flat heightmaps are not
+     * rejected as decompression bombs.
+     */
+    val minBytesForRatioCheck: Long = 1024L * 1024L,
+) {
+    init {
+        require(maxEntryBytes > 0L) { "maxEntryBytes must be positive, was $maxEntryBytes" }
+        require(maxTotalBytes > 0L) { "maxTotalBytes must be positive, was $maxTotalBytes" }
+        require(maxEntries > 0) { "maxEntries must be positive, was $maxEntries" }
+        require(maxCompressionRatio > 0) { "maxCompressionRatio must be positive, was $maxCompressionRatio" }
+        require(minBytesForRatioCheck >= 0L) { "minBytesForRatioCheck must be non-negative, was $minBytesForRatioCheck" }
+    }
+}
+
+/**
+ * Normalizes and validates an archive entry path, rejecting blank paths,
+ * null bytes, leading slashes, Windows drive prefixes, empty segments, and
+ * `.` / `..` traversal segments. Leading `./` segments (common in OpenSim
+ * `.oar` archives) are stripped before segment validation.
+ */
+fun sanitizeArchivePath(rawPath: String): String {
+    if (rawPath.contains('\u0000') || rawPath.isBlank()) {
+        throw IllegalArgumentException("unsafe archive entry path: $rawPath")
+    }
+    var normalized = rawPath.replace('\\', '/')
+    if (normalized.startsWith("/") || hasWindowsDrivePrefix(normalized)) {
+        throw IllegalArgumentException("unsafe archive entry path: $rawPath")
+    }
+    while (normalized.startsWith("./")) {
+        normalized = normalized.removePrefix("./")
+    }
+    if (normalized.isEmpty() || normalized.startsWith("/") || hasWindowsDrivePrefix(normalized)) {
+        throw IllegalArgumentException("unsafe archive entry path: $rawPath")
+    }
+    val segments = normalized.split('/')
+    for (segment in segments) {
+        if (segment.isEmpty() || segment == "." || segment == ".." || hasWindowsDrivePrefix(segment)) {
+            throw IllegalArgumentException("unsafe archive entry path: $rawPath")
+        }
+    }
+    return segments.joinToString("/")
+}
+
+private fun hasWindowsDrivePrefix(path: String): Boolean =
+    path.length >= 2 && path[0].isLetter() && path[1] == ':'
+
+internal class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+    var bytesRead: Long = 0L
+        private set
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b >= 0) bytesRead += 1L
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(b, off, len)
+        if (n > 0) bytesRead += n.toLong()
+        return n
+    }
+
+    override fun skip(n: Long): Long {
+        val skipped = super.skip(n)
+        if (skipped > 0L) bytesRead += skipped
+        return skipped
+    }
+}
+
+internal class ArchiveBudget(
+    val limits: ArchiveLimits,
+    private val compressedBytesRead: () -> Long,
+) {
+    var totalDecompressedBytes: Long = 0L
+        private set
+    var entryCount: Int = 0
+        private set
+
+    fun recordEntry(label: String) {
+        entryCount += 1
+        if (entryCount > limits.maxEntries) {
+            throw IllegalArgumentException(
+                "archive exceeds max entry count (${limits.maxEntries}) at '$label'",
+            )
+        }
+    }
+
+    fun addDecompressedBytes(delta: Long) {
+        if (delta <= 0L) return
+        totalDecompressedBytes += delta
+        if (totalDecompressedBytes > limits.maxTotalBytes) {
+            throw IllegalArgumentException(
+                "archive exceeds max total decompressed size (${limits.maxTotalBytes} bytes)",
+            )
+        }
+        if (totalDecompressedBytes >= limits.minBytesForRatioCheck) {
+            val compressed = maxOf(1L, compressedBytesRead())
+            val ratio = totalDecompressedBytes.toDouble() / compressed.toDouble()
+            if (ratio > limits.maxCompressionRatio.toDouble()) {
+                throw IllegalArgumentException(
+                    "archive exceeds max compression ratio (${limits.maxCompressionRatio}x)",
+                )
+            }
+        }
+    }
+}
+
+private const val STREAM_CHUNK_SIZE = 8192
+
+internal fun readStreamBounded(
+    input: InputStream,
+    budget: ArchiveBudget,
+    entryName: String,
+    maxEntryBytes: Long = budget.limits.maxEntryBytes,
+): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(STREAM_CHUNK_SIZE)
+    var entryBytes = 0L
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) break
+        if (n == 0) continue
+        entryBytes += n.toLong()
+        if (entryBytes > maxEntryBytes) {
+            throw IllegalArgumentException(
+                "archive entry '$entryName' exceeds max entry size ($maxEntryBytes bytes)",
+            )
+        }
+        budget.addDecompressedBytes(n.toLong())
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
+internal fun readFullyOrEof(
+    input: InputStream,
+    buffer: ByteArray,
+    budget: ArchiveBudget,
+): Int {
+    var total = 0
+    while (total < buffer.size) {
+        val n = input.read(buffer, total, buffer.size - total)
+        if (n < 0) break
+        if (n == 0) continue
+        budget.addDecompressedBytes(n.toLong())
+        total += n
+    }
+    return total
+}
+
+internal fun readExactBounded(
+    input: InputStream,
+    size: Long,
+    budget: ArchiveBudget,
+    entryName: String,
+): ByteArray {
+    if (size < 0L) {
+        throw IllegalArgumentException("negative archive entry size ($size) for '$entryName'")
+    }
+    if (size > budget.limits.maxEntryBytes || size > Int.MAX_VALUE.toLong()) {
+        throw IllegalArgumentException(
+            "archive entry '$entryName' size ($size bytes) exceeds max entry size (${budget.limits.maxEntryBytes} bytes)",
+        )
+    }
+    if (size == 0L) return ByteArray(0)
+    val out = ByteArrayOutputStream(minOf(size, STREAM_CHUNK_SIZE.toLong()).toInt())
+    val buf = ByteArray(STREAM_CHUNK_SIZE)
+    var remaining = size
+    while (remaining > 0L) {
+        val toRead = minOf(remaining, buf.size.toLong()).toInt()
+        val n = input.read(buf, 0, toRead)
+        if (n < 0) {
+            throw IllegalArgumentException(
+                "truncated archive entry '$entryName': expected $size bytes, got ${size - remaining}",
+            )
+        }
+        if (n == 0) continue
+        budget.addDecompressedBytes(n.toLong())
+        out.write(buf, 0, n)
+        remaining -= n.toLong()
+    }
+    return out.toByteArray()
+}
+
+internal fun discardExactBounded(
+    input: InputStream,
+    count: Long,
+    budget: ArchiveBudget,
+    context: String,
+) {
+    if (count < 0L) {
+        throw IllegalArgumentException("negative skip count ($count) while skipping $context")
+    }
+    if (count == 0L) return
+    if (count > budget.limits.maxTotalBytes) {
+        throw IllegalArgumentException(
+            "archive exceeds max total decompressed size (${budget.limits.maxTotalBytes} bytes) while skipping $context",
+        )
+    }
+    val buf = ByteArray(STREAM_CHUNK_SIZE)
+    var remaining = count
+    while (remaining > 0L) {
+        val toRead = minOf(remaining, buf.size.toLong()).toInt()
+        val n = input.read(buf, 0, toRead)
+        if (n < 0) {
+            throw IllegalArgumentException(
+                "truncated archive stream while skipping $context: $remaining bytes remaining",
+            )
+        }
+        if (n == 0) continue
+        budget.addDecompressedBytes(n.toLong())
+        remaining -= n.toLong()
+    }
+}

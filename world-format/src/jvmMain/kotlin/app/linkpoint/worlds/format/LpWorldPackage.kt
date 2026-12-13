@@ -48,18 +48,22 @@ class LpWorldPackage(
     }
 
     companion object {
-        fun fromBytes(bytes: ByteArray): LpWorldPackage {
+        fun fromBytes(bytes: ByteArray, limits: ArchiveLimits = ArchiveLimits()): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
-            ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            val counting = CountingInputStream(ByteArrayInputStream(bytes))
+            val budget = ArchiveBudget(limits) { counting.bytesRead }
+            ZipInputStream(counting).use { zip ->
                 var e = zip.nextEntry
                 while (e != null) {
+                    budget.recordEntry(e.name)
                     if (!e.isDirectory) {
-                        val name = e.name.replace('\\', '/')
-                        require(!name.startsWith("/") && !name.split('/').contains("..")) {
-                            "unsafe package entry path: ${e.name}"
+                        val name = sanitizeArchivePath(e.name)
+                        if (raw.containsKey(name)) {
+                            throw IllegalArgumentException("duplicate archive entry path: $name")
                         }
-                        raw[name] = zip.readBytes()
+                        raw[name] = readStreamBounded(zip, budget, name)
                     }
+                    zip.closeEntry()
                     e = zip.nextEntry
                 }
             }
