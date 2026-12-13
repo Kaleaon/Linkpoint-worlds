@@ -205,21 +205,19 @@ object WorldValidator {
 
 /**
  * Normalizes `\` to `/` and validates that an archive/package entry path is a
- * safe relative path (non-blank, no NUL bytes, no leading `/`, no Windows
- * drive-letter prefix, and no empty, `.`, or `..` segments).
+ * safe relative path (non-blank, no colons / Windows drive prefixes, no ISO
+ * control characters including NUL, no leading or trailing `/`, and no empty,
+ * `.`, or `..` segments).
  */
 internal fun validateArchiveEntryPath(path: String): String {
-    require('\u0000' !in path) { "unsafe package entry path: $path" }
     val normalized = path.replace('\\', '/')
-    require(normalized.isNotBlank()) { "unsafe package entry path: $path" }
-    require(!normalized.startsWith("/")) { "unsafe package entry path: $path" }
-    val hasDrivePrefix = normalized.length >= 2 &&
-        (normalized[0] in 'A'..'Z' || normalized[0] in 'a'..'z') &&
-        normalized[1] == ':'
-    require(!hasDrivePrefix) { "unsafe package entry path: $path" }
     val segments = normalized.split('/')
-    require(segments.none { it.isEmpty() || it == "." || it == ".." }) {
-        "unsafe package entry path: $path"
-    }
+    val valid = normalized.isNotBlank() &&
+        !normalized.startsWith("/") &&
+        !normalized.endsWith("/") &&
+        ':' !in normalized &&
+        normalized.none { it.isISOControl() } &&
+        segments.none { it.isEmpty() || it == "." || it == ".." }
+    require(valid) { "unsafe package entry path: $path" }
     return normalized
 }
