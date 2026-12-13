@@ -29,9 +29,15 @@ data class OarImportResult(val pkg: LpWorldPackage, val loss: LossReport)
  */
 object OarImporter {
 
-    fun importOar(bytes: ByteArray, title: String, id: String = UUID.randomUUID().toString()): OarImportResult {
+    @JvmOverloads
+    fun importOar(
+        bytes: ByteArray,
+        title: String,
+        id: String = UUID.randomUUID().toString(),
+        limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+    ): OarImportResult {
         val loss = mutableListOf<String>()
-        val files = readTarGz(bytes)
+        val files = readTarGz(bytes, limits)
         val objects = mutableListOf<WorldObject>()
         val parcels = mutableListOf<Parcel>()
         val entries = LinkedHashMap<String, ByteArray>()
@@ -265,24 +271,69 @@ object OarImporter {
 
     // --- tar.gz ---
 
-    internal fun readTarGz(bytes: ByteArray): List<Pair<String, ByteArray>> {
-        val tar = GZIPInputStream(ByteArrayInputStream(bytes)).readBytes()
+    internal fun readTarGz(
+        bytes: ByteArray,
+        limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+    ): List<Pair<String, ByteArray>> {
         val out = mutableListOf<Pair<String, ByteArray>>()
-        var off = 0
-        while (off + 512 <= tar.size) {
-            val header = tar.copyOfRange(off, off + 512)
-            if (header.all { it == 0.toByte() }) break
-            val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
-            val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
-            val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000').trim()
-            val size = sizeText.toLongOrNull(8)?.toInt() ?: 0
-            val type = header[156].toInt().toChar()
-            val dataStart = off + 512
-            if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
+        var entryCount = 0
+        var totalBytes = 0L
+        val header = ByteArray(512)
+
+        GZIPInputStream(ByteArrayInputStream(bytes)).use { gz ->
+            while (true) {
+                val headerRead = readUpTo(gz, header)
+                if (headerRead < 512) break
+                if (header.all { it == 0.toByte() }) break
+
+                entryCount++
+                if (entryCount > limits.maxEntries) {
+                    throw IllegalArgumentException(
+                        "archive exceeds max entry count of ${limits.maxEntries}",
+                    )
+                }
+
+                val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
+                val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
                 val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
-                out += full to tar.copyOfRange(dataStart, minOf(dataStart + size, tar.size))
+                val sizeText = header.copyOfRange(124, 136).decodeToString().trim { it == '\u0000' || it == ' ' }
+                val size = if (sizeText.isEmpty()) {
+                    0L
+                } else {
+                    sizeText.toLongOrNull(8)
+                        ?: throw IllegalArgumentException("invalid TAR entry size '$sizeText' for '$full'")
+                }
+                if (size < 0L) {
+                    throw IllegalArgumentException("negative TAR entry size $size for '$full'")
+                }
+                if (size > limits.maxEntryBytes) {
+                    throw IllegalArgumentException(
+                        "archive entry '$full' exceeds max entry size of ${limits.maxEntryBytes} bytes",
+                    )
+                }
+                if (size > limits.maxTotalBytes - totalBytes) {
+                    throw IllegalArgumentException(
+                        "archive exceeds max total decompressed size of ${limits.maxTotalBytes} bytes (while reading '$full')",
+                    )
+                }
+
+                val type = header[156].toInt().toChar()
+                if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
+                    val data = readExactBounded(gz, size)
+                    totalBytes += data.size
+                    out += full to data
+                    if (data.size.toLong() < size) break
+                } else {
+                    val skipped = skipExact(gz, size)
+                    totalBytes += skipped
+                    if (skipped < size) break
+                }
+
+                val padding = (512L - (size % 512L)) % 512L
+                if (padding > 0L) {
+                    if (skipExact(gz, padding) < padding) break
+                }
             }
-            off = dataStart + ((size + 511) / 512) * 512
         }
         return out
     }

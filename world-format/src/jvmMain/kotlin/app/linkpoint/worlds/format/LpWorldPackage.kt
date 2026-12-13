@@ -48,17 +48,34 @@ class LpWorldPackage(
     }
 
     companion object {
-        fun fromBytes(bytes: ByteArray): LpWorldPackage {
+        @JvmOverloads
+        fun fromBytes(bytes: ByteArray, limits: ArchiveLimits = ArchiveLimits.DEFAULT): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
+            var entryCount = 0
+            var totalBytes = 0L
             ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
                 var e = zip.nextEntry
                 while (e != null) {
+                    entryCount++
+                    if (entryCount > limits.maxEntries) {
+                        throw IllegalArgumentException(
+                            "archive exceeds max entry count of ${limits.maxEntries}",
+                        )
+                    }
                     if (!e.isDirectory) {
                         val name = e.name.replace('\\', '/')
                         require(!name.startsWith("/") && !name.split('/').contains("..")) {
                             "unsafe package entry path: ${e.name}"
                         }
-                        raw[name] = zip.readBytes()
+                        val data = readBounded(
+                            input = zip,
+                            maxEntryBytes = limits.maxEntryBytes,
+                            remainingTotalBytes = limits.maxTotalBytes - totalBytes,
+                            entryName = name,
+                            maxTotalBytes = limits.maxTotalBytes,
+                        )
+                        totalBytes += data.size
+                        raw[name] = data
                     }
                     e = zip.nextEntry
                 }

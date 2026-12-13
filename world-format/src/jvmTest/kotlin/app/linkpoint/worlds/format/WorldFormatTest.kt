@@ -3,6 +3,8 @@ package app.linkpoint.worlds.format
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Dependency-free test harness (no JUnit download): run via world-format/verify.sh.
@@ -131,6 +133,93 @@ fun main() {
     )
     check("oar round-trip validates", reimported.pkg.validate().ok, reimported.pkg.validate().render())
 
+    // 5. Bounded decompression limits for .lpworld (ZIP) and .oar (tar.gz).
+    fun checkThrowsIAE(name: String, block: () -> Unit) {
+        val caught = try {
+            block()
+            null
+        } catch (e: IllegalArgumentException) {
+            e
+        }
+        check(name, caught != null, if (caught == null) "expected IllegalArgumentException" else "")
+    }
+
+    val sixtyFourMiB = 64L * 1024L * 1024L
+    val zipBomb = buildZeroFilledLpWorldZip(classic, sixtyFourMiB)
+    check("zip bomb compressed size is small (< 256 KiB)", zipBomb.size < 256 * 1024, "size=${zipBomb.size}")
+    checkThrowsIAE("lpworld rejects 64 MiB zip bomb under default limits") {
+        LpWorldPackage.fromBytes(zipBomb)
+    }
+
+    val oarBomb = buildZeroFilledOarTarGz(sixtyFourMiB)
+    check("oar bomb compressed size is small (< 256 KiB)", oarBomb.size < 256 * 1024, "size=${oarBomb.size}")
+    checkThrowsIAE("oar rejects 64 MiB gzip bomb under default limits") {
+        OarImporter.importOar(oarBomb, title = "BombTest", id = classic.id)
+    }
+
+    val multiEntryZip = LpWorldPackage(
+        classic,
+        WorldScene(),
+        mapOf(
+            "assets/a1" to ByteArray(600) { 1 },
+            "assets/a2" to ByteArray(600) { 2 },
+        ),
+    ).toBytes()
+    val manifestBytesSize = classic.toJson().render().toByteArray(Charsets.UTF_8).size.toLong()
+    val sceneBytesSize = WorldScene().toJson().render().toByteArray(Charsets.UTF_8).size.toLong()
+    val multiZipTotalBytes = manifestBytesSize + sceneBytesSize + 1200L
+    checkThrowsIAE("lpworld rejects ZIP exceeding maxEntries") {
+        LpWorldPackage.fromBytes(multiEntryZip, ArchiveLimits(maxEntryBytes = 4096, maxTotalBytes = 16384, maxEntries = 3))
+    }
+    checkThrowsIAE("lpworld rejects ZIP exceeding maxTotalBytes across multiple entries") {
+        LpWorldPackage.fromBytes(
+            multiEntryZip,
+            ArchiveLimits(maxEntryBytes = 1000, maxTotalBytes = multiZipTotalBytes - 1, maxEntries = 10),
+        )
+    }
+    val exactZip = LpWorldPackage.fromBytes(
+        multiEntryZip,
+        ArchiveLimits(
+            maxEntryBytes = maxOf(600L, manifestBytesSize, sceneBytesSize),
+            maxTotalBytes = multiZipTotalBytes,
+            maxEntries = 4,
+        ),
+    )
+    check("lpworld accepts ZIP at exact entry/total/count limits", exactZip.entries.size == 2)
+
+    val multiTarGz = buildMultiEntryTarGz(
+        listOf(
+            "archive.xml" to "<archive major_version=\"0\" minor_version=\"8\"/>".toByteArray(),
+            "assets/a1_bin" to ByteArray(600) { 1 },
+            "assets/a2_bin" to ByteArray(600) { 2 },
+        ),
+    )
+    val archiveXmlSize = "<archive major_version=\"0\" minor_version=\"8\"/>".toByteArray().size.toLong()
+    val multiTarTotalBytes = archiveXmlSize + 1200L
+    checkThrowsIAE("oar rejects TAR exceeding maxEntries") {
+        OarImporter.importOar(
+            multiTarGz,
+            title = "TooManyEntries",
+            id = "oar-entries",
+            limits = ArchiveLimits(maxEntryBytes = 4096, maxTotalBytes = 16384, maxEntries = 2),
+        )
+    }
+    checkThrowsIAE("oar rejects TAR exceeding maxTotalBytes across multiple entries") {
+        OarImporter.importOar(
+            multiTarGz,
+            title = "TooManyBytes",
+            id = "oar-bytes",
+            limits = ArchiveLimits(maxEntryBytes = 1000, maxTotalBytes = multiTarTotalBytes - 1, maxEntries = 10),
+        )
+    }
+    val exactOar = OarImporter.importOar(
+        multiTarGz,
+        title = "ExactOar",
+        id = "oar-exact",
+        limits = ArchiveLimits(maxEntryBytes = 600, maxTotalBytes = multiTarTotalBytes, maxEntries = 3),
+    )
+    check("oar accepts TAR at exact entry/total/count limits", exactOar.pkg.entries.size == 2)
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
@@ -173,6 +262,76 @@ private fun syntheticOar(texId: String): ByteArray {
             "<Description>d</Description><MediaURL>http://example.invalid/clip.mp4</MediaURL></LandData>").toByteArray(),
     )
     tar.add("settings/region.xml", "<RegionSettings/>".toByteArray())
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.finish()) }
+    return out.toByteArray()
+}
+
+/** Streams a zero-filled asset entry into a valid .lpworld ZIP without allocating [assetSizeBytes]. */
+private fun buildZeroFilledLpWorldZip(manifest: WorldManifest, assetSizeBytes: Long): ByteArray {
+    val out = ByteArrayOutputStream()
+    val zeros = ByteArray(8192)
+    ZipOutputStream(out).use { zip ->
+        zip.putNextEntry(ZipEntry("world.json"))
+        zip.write(manifest.toJson().render().toByteArray(Charsets.UTF_8))
+        zip.closeEntry()
+
+        zip.putNextEntry(ZipEntry("assets/bomb"))
+        var remaining = assetSizeBytes
+        while (remaining > 0L) {
+            val chunk = minOf(zeros.size.toLong(), remaining).toInt()
+            zip.write(zeros, 0, chunk)
+            remaining -= chunk
+        }
+        zip.closeEntry()
+    }
+    return out.toByteArray()
+}
+
+/** Streams a zero-filled asset entry into a valid .oar tar.gz without allocating [assetSizeBytes]. */
+private fun buildZeroFilledOarTarGz(assetSizeBytes: Long): ByteArray {
+    val out = ByteArrayOutputStream()
+    val zeros = ByteArray(8192)
+    GZIPOutputStream(out).use { gz ->
+        fun writeHeader(name: String, size: Long) {
+            val h = ByteArray(512)
+            fun put(off: Int, s: String) { s.toByteArray().copyInto(h, off) }
+            put(0, name)
+            put(100, "0000644\u0000")
+            put(108, "0000000\u0000")
+            put(116, "0000000\u0000")
+            put(124, "%011o\u0000".format(size))
+            put(136, "%011o\u0000".format(1700000000L))
+            h[156] = '0'.code.toByte()
+            put(257, "ustar\u000000")
+            for (i in 148 until 156) h[i] = ' '.code.toByte()
+            put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+            gz.write(h)
+        }
+        val archiveXml = "<archive major_version=\"0\" minor_version=\"8\"/>".toByteArray()
+        writeHeader("archive.xml", archiveXml.size.toLong())
+        gz.write(archiveXml)
+        val xmlPad = ((512 - archiveXml.size % 512) % 512)
+        if (xmlPad > 0) gz.write(zeros, 0, xmlPad)
+
+        writeHeader("assets/bomb_asset.bin", assetSizeBytes)
+        var remaining = assetSizeBytes
+        while (remaining > 0L) {
+            val chunk = minOf(zeros.size.toLong(), remaining).toInt()
+            gz.write(zeros, 0, chunk)
+            remaining -= chunk
+        }
+        val assetPad = ((512L - (assetSizeBytes % 512L)) % 512L).toInt()
+        if (assetPad > 0) gz.write(zeros, 0, assetPad)
+
+        gz.write(zeros, 0, 1024)
+    }
+    return out.toByteArray()
+}
+
+private fun buildMultiEntryTarGz(entries: List<Pair<String, ByteArray>>): ByteArray {
+    val tar = OarImporter.TarWriter()
+    for ((name, data) in entries) tar.add(name, data)
     val out = ByteArrayOutputStream()
     GZIPOutputStream(out).use { it.write(tar.finish()) }
     return out.toByteArray()
