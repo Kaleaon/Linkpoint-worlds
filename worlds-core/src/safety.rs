@@ -193,18 +193,36 @@ impl PeerSafetyStore {
     }
 
     pub fn muted_peers(&self) -> Vec<EndpointId> {
-        self.state.read().unwrap().muted_peers.iter().copied().collect()
+        self.state
+            .read()
+            .unwrap()
+            .muted_peers
+            .iter()
+            .copied()
+            .collect()
     }
 
     pub fn blocked_peers(&self) -> Vec<EndpointId> {
-        self.state.read().unwrap().blocked_peers.iter().copied().collect()
+        self.state
+            .read()
+            .unwrap()
+            .blocked_peers
+            .iter()
+            .copied()
+            .collect()
     }
 
     /// Enforce TPV isolation: refuse to read or write federated safety state inside
     /// Second Life credential or cache paths.
     fn assert_federated_vault_path(path: &Path) -> Result<()> {
         let normalized = path.to_string_lossy().to_lowercase().replace('\\', "/");
-        for forbidden in ["cache/sl/", "/cache/sl", "secondlife", "sl_credentials", "sl_mutes"] {
+        for forbidden in [
+            "cache/sl/",
+            "/cache/sl",
+            "secondlife",
+            "sl_credentials",
+            "sl_mutes",
+        ] {
             if normalized.contains(forbidden) {
                 bail!(
                     "TPV isolation violation: federated safety store must not use Second Life path '{}'",
@@ -219,14 +237,30 @@ impl PeerSafetyStore {
     pub fn save_to_federated_vault(&self, path: &Path) -> Result<()> {
         Self::assert_federated_vault_path(path)?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create federated vault dir {}", parent.display()))?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create federated vault dir {}", parent.display())
+            })?;
         }
         let persisted = {
             let guard = self.state.read().unwrap();
-            let mut muted: Vec<String> = guard.muted_peers.iter().copied().map(format_ed25519_key).collect();
-            let mut blocked: Vec<String> = guard.blocked_peers.iter().copied().map(format_ed25519_key).collect();
-            let mut trusted: Vec<String> = guard.trusted_peers.iter().copied().map(format_ed25519_key).collect();
+            let mut muted: Vec<String> = guard
+                .muted_peers
+                .iter()
+                .copied()
+                .map(format_ed25519_key)
+                .collect();
+            let mut blocked: Vec<String> = guard
+                .blocked_peers
+                .iter()
+                .copied()
+                .map(format_ed25519_key)
+                .collect();
+            let mut trusted: Vec<String> = guard
+                .trusted_peers
+                .iter()
+                .copied()
+                .map(format_ed25519_key)
+                .collect();
             muted.sort();
             blocked.sort();
             trusted.sort();
@@ -246,8 +280,9 @@ impl PeerSafetyStore {
             }
         };
         let json = serde_json::to_string_pretty(&persisted)?;
-        std::fs::write(path, json)
-            .with_context(|| format!("failed to write federated safety vault {}", path.display()))?;
+        std::fs::write(path, json).with_context(|| {
+            format!("failed to write federated safety vault {}", path.display())
+        })?;
         Ok(())
     }
 

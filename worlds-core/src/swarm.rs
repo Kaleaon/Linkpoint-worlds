@@ -313,7 +313,9 @@ pub async fn start_planet_swarm_with_safety(
             framed.push(MSG_CRDT_DIFF);
             framed.extend_from_slice(&diff);
             if diff_sender.broadcast(Bytes::from(framed)).await.is_ok() {
-                out_metrics.gossip_broadcasts.fetch_add(1, Ordering::Relaxed);
+                out_metrics
+                    .gossip_broadcasts
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     });
@@ -570,7 +572,9 @@ fn handle_gossip_event(
                                 .fetch_add(1, Ordering::Relaxed);
                             return;
                         }
-                        metrics.voice_frames_received.fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .voice_frames_received
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 DEPRECATED_MSG_SYNC_REQ => {

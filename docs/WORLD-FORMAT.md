@@ -21,7 +21,7 @@ One portable bundle format (`.lpworld`) represents both world tracks so the stan
 
 A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compressed assets like `.j2k`, `.ogg`, `.png`, `.glb`, and `DEFLATED` for JSON/XML/raw heightmaps) or an unpacked directory with the identical layout during authoring:
 
-```
+```text
 <world-name>.lpworld  (ZIP archive or directory)
 ├── world.json                  # Required: versioned manifest (Section 3)
 ├── map.png                     # Recommended: 256×256 (or 512×512) top-down map tile
@@ -43,6 +43,7 @@ A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compre
 ```
 
 ### Versioning & Forward Compatibility
+
 - `format` is an integer schema version (currently `1`). It increments **only** on breaking changes.
 - Readers **must ignore unknown JSON fields** (`ignoreUnknownKeys` semantics, already enforced in `world-format/src/commonMain/.../Manifest.kt`).
 - Optional subdirectories (`terrain/`, `environment/`, `assets/`, `signatures/`) may be omitted when empty — for example, a pointer-only live grid bookmark bundle contains only `world.json` and optionally `map.png`.
@@ -104,12 +105,13 @@ A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compre
 | `classic.waterHeight` | Classic | Implemented | Water plane Z elevation in meters (valid range `[-10.0, 1000.0]`, default `20.0`). |
 | `classic.environment` | Classic | Implemented | EEP/Windlight preset identifier or UUID of an asset in `assets/` / `environment/`. Empty string uses the viewer default. |
 | `classic.remoteGrid` | Classic | Implemented | Optional live SL/OpenSim login URI or SLURL (`secondlife://`, `hop://`, `linkpoint://`). A classic bundle may be pointer-only. |
-| `manifold` | Manifold | Implemented | `{ "shape": "sphere|ring|flat", "seed": "<u64 decimal string>", "genVersion": 1, "radius": 64.0, "ownerKey": "ed25519:..." }`. `seed` is stored as a decimal string so JSON IEEE-754 doubles cannot round 64-bit integers. |
+| `manifold` | Manifold | Implemented | `{ "shape": "sphere\|ring\|flat", "seed": "<u64 decimal string>", "genVersion": 1, "radius": 64.0, "ownerKey": "ed25519:..." }`. `seed` is stored as a decimal string so JSON IEEE-754 doubles cannot round 64-bit integers. |
 | `externalAssets` | No | Implemented | List of asset UUIDs/hashes intentionally resolved externally (e.g., default library textures) so `WorldValidator` does not flag them as dangling. |
 
 ### 3.3 LLSD Equivalence
 
 When `world-host` exposes world metadata over SL/OpenSim LLSD capabilities (or when `environment/*.llsd` is embedded), `world.json` maps deterministically to an LLSD `map`:
+
 - JSON strings → LLSD `string` (or `uuid` when matching canonical UUID format for `id` and asset UUID fields).
 - JSON numbers → LLSD `integer` (`format`, `regionSize[]`, `genVersion`) or `real` (`waterHeight`, `radius`, `spawn` vectors).
 - JSON arrays/objects → LLSD `array` / `map`.

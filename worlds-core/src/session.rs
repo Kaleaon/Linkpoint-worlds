@@ -37,6 +37,16 @@ pub struct WorldSession {
     report_endpoint: Option<(SocketAddr, String)>,
 }
 
+/// Input fields for signing and submitting an abuse report via [`WorldSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbuseReportRequest {
+    pub target_type: ReportTargetType,
+    pub target_id: String,
+    pub category: ReportCategory,
+    pub notes: String,
+    pub timestamp_ms: u64,
+}
+
 impl WorldSession {
     pub fn new(world: Arc<WorldCrdt>, safety: Arc<PeerSafetyStore>) -> Self {
         Self {
@@ -101,10 +111,12 @@ impl WorldSession {
             return false;
         }
         let mut guard = self.avatars.write().unwrap();
-        let entry = guard.entry(frame.origin).or_insert_with(|| PeerAvatarRecord {
-            frame,
-            gltf_asset_hash: gltf_asset_hash.clone(),
-        });
+        let entry = guard
+            .entry(frame.origin)
+            .or_insert_with(|| PeerAvatarRecord {
+                frame,
+                gltf_asset_hash: gltf_asset_hash.clone(),
+            });
         if frame.tick >= entry.frame.tick {
             entry.frame = frame;
         }
@@ -171,11 +183,7 @@ impl WorldSession {
     pub async fn submit_abuse_report(
         &self,
         reporter_secret: &SecretKey,
-        target_type: ReportTargetType,
-        target_id: impl Into<String>,
-        category: ReportCategory,
-        notes: impl Into<String>,
-        timestamp_ms: u64,
+        request: AbuseReportRequest,
         timeout: Duration,
     ) -> Result<(SignedAbuseReport, u16)> {
         let (addr, path) = self
@@ -184,11 +192,11 @@ impl WorldSession {
             .ok_or_else(|| anyhow::anyhow!("no report endpoint configured on WorldSession"))?;
         let report = SignedAbuseReport::sign(
             reporter_secret,
-            target_type,
-            target_id,
-            category,
-            notes,
-            timestamp_ms,
+            request.target_type,
+            request.target_id,
+            request.category,
+            request.notes,
+            request.timestamp_ms,
         )?;
         let status = deliver_report_http(*addr, path, &report, timeout).await?;
         Ok((report, status))

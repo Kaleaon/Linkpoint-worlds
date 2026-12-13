@@ -226,7 +226,10 @@ async fn test_swarm_ingress_drops_muted_chat_voice_and_blocked_avatars() {
     let host_gossip = Gossip::builder().spawn(host_ep.clone());
     let host_router = Router::builder(host_ep.clone())
         .accept(iroh_gossip::ALPN, host_gossip.clone())
-        .accept(SYNC_ALPN, SyncProtocolHandler::new(Arc::clone(&host_doc), SyncConfig::default()))
+        .accept(
+            SYNC_ALPN,
+            SyncProtocolHandler::new(Arc::clone(&host_doc), SyncConfig::default()),
+        )
         .spawn();
 
     let host_safety = Arc::new(PeerSafetyStore::new());
@@ -254,7 +257,10 @@ async fn test_swarm_ingress_drops_muted_chat_voice_and_blocked_avatars() {
     let griefer_gossip = Gossip::builder().spawn(griefer_ep.clone());
     let griefer_router = Router::builder(griefer_ep.clone())
         .accept(iroh_gossip::ALPN, griefer_gossip.clone())
-        .accept(SYNC_ALPN, SyncProtocolHandler::new(Arc::clone(&griefer_doc), SyncConfig::default()))
+        .accept(
+            SYNC_ALPN,
+            SyncProtocolHandler::new(Arc::clone(&griefer_doc), SyncConfig::default()),
+        )
         .spawn();
 
     let griefer_swarm = start_planet_swarm_with_safety(
@@ -374,11 +380,13 @@ async fn test_signed_abuse_report_verification_and_http_delivery() {
     let (submitted, status) = session
         .submit_abuse_report(
             &reporter_secret,
-            ReportTargetType::Peer,
-            &griefer_key,
-            ReportCategory::Harassment,
-            "Repeated voice spam in personal planet",
-            1_734_123_456_789,
+            worlds_core::AbuseReportRequest {
+                target_type: ReportTargetType::Peer,
+                target_id: griefer_key.clone(),
+                category: ReportCategory::Harassment,
+                notes: "Repeated voice spam in personal planet".to_string(),
+                timestamp_ms: 1_734_123_456_789,
+            },
             Duration::from_secs(3),
         )
         .await

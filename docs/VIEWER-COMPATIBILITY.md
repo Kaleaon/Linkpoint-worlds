@@ -7,10 +7,12 @@
 ## 1. Coordinate System, Depth Precision & Render-Priority Hierarchy
 
 ### 1.1 Coordinate System
+
 - **Classic worlds (Track A & Tier 2 preview)**: **Z-up, right-handed, meters**, matching Second Life, OpenSimulator, and `linkpoint-base` (`+X` East, `+Y` North, `+Z` Up).
 - **Manifold worlds (Track B)**: Core manifold math (`worlds-core`) operates in **Y-up, right-handed** with `f64` world-space positions, converted to camera-relative `f32` at the Filament render boundary. Classic `.lpworld` content is never silently rotated into Y-up; any glTF 2.0 (`.glb`, Y-up) asset imported into a classic world is converted to Z-up at import time ([WORLD-FORMAT.md §6.2](WORLD-FORMAT.md#62-gltf-20-glb--llmesh--gltfmaterial-conversion-pipeline-planned--phase-2)).
 
 ### 1.2 Reversed-Z Depth Buffer
+
 - Linkpoint Viewer shells configure Filament with a **reversed-Z floating-point depth buffer**:
   - **Near plane**: `1.0`
   - **Far plane**: `0.0` (infinite or extended far plane for 256 m–varregion draw distances)
@@ -18,6 +20,7 @@
 - Any `world-render` preview camera or custom `.mat` shader shipped by Linkpoint Worlds **must** preserve reversed-Z projection and depth comparison so distant terrain, sky domes, and water planes do not z-fight or clip.
 
 ### 1.3 Render-Priority Shell Hierarchy
+
 Linkpoint Viewer enforces a deterministic Filament render-priority order (`0` drawn first, `7` drawn last) so atmospheric shells, opaque geometry, water refraction/reflection, alpha-blended surfaces, and volumetric shafts compose cleanly without sorting artifacts:
 
 | Priority | Pass / Shell | Depth Write | Notes |
@@ -38,11 +41,13 @@ Linkpoint Viewer enforces a deterministic Filament render-priority order (`0` dr
 ## 2. Filament 1.81.0 Material & PBR Contract
 
 ### 2.1 Precompiled `.filamat` Pipeline (`matc 1.81.0`)
+
 - Linkpoint Viewer shells pin **Filament 1.81.0** (Vulkan / Metal primary backends; OpenGL ES fallback on Android/constrained GPUs).
 - Material sources (`.mat`) are compiled offline at build time into binary **`.filamat`** packages using **`matc` matching Filament 1.81.0** (`matc` ABI version must match the runtime Filament version — runtime `filamat` compilation is never required on mobile/XR).
 - Any custom material introduced by `world-render` must compile cleanly with `matc 1.81.0` across all target shader backends (`vulkan`, `metal`, `opengl`, `mobile`/`desktop` variants).
 
 ### 2.2 glTF 2.0 Metallic-Roughness PBR (`GltfMaterial` / `ResolvedPbr`)
+
 Classic worlds with PBR materials (via `ExtraParams` `PARAMS_RENDER_MATERIAL` `0x80` and UDP `GenericStreamingMessage` `0x4175` per-face `MaterialOverride`) map onto `linkpoint-base`'s `GltfMaterial` and `ResolvedPbr` contract:
 
 | `ResolvedPbr` Slot / Property | Color Space / Encoding | Contract & Notes |
@@ -56,6 +61,7 @@ Classic worlds with PBR materials (via `ExtraParams` `PARAMS_RENDER_MATERIAL` `0
 | **`doubleSided`** | Boolean | Disables back-face culling when `true` (two-sided foliage, thin planes, cloth). |
 
 ### 2.3 Z-Up Fog, Bloom & God-Ray Safety Guards
+
 - **Do NOT use Filament's built-in `View.FogOptions`**: Filament's stock height-fog assumes a **Y-up** world axis (`worldPosition.y`). Enabling `View.FogOptions` in a **Z-up** classic region causes inverted/sideways horizon fog bands.
 - **Z-up Atmospheric Fog**: Distance and height fog are computed in **Z-up** (`worldPosition.z`) inside the custom `.mat` shaders using `Environment` (EEP/Windlight) parameters.
 - **Bloom & God-Ray Safety Guards**:
@@ -129,7 +135,7 @@ These hard limits reflect **confirmed Linkpoint Viewer / `linkpoint-base` contra
 | `terrain` | Heightmap sample count equals `regionX * regionY` | ERROR | **Implemented (A2)** |
 | `object-id` / `parent` | Unique non-blank object IDs; all `parentId` references exist | ERROR | **Implemented (A2)** |
 | `faces` / `materials` / `vertices` | `faces ≤ 45`, `materials ≤ 8`, `maxVerticesPerFace ≤ 65,534` | ERROR | **Implemented (A2)** |
-| `scale` / `rotation` / `linkset` | Positive scale, `≥ 0.01 m` warn, `≤ 64 m` SL warn / `≤ 256 m` OpenSim error, unit quaternion (`|q| ≈ 1`), linkset `≤ 255` parts | ERROR / WARNING | **Implemented (A2)** |
+| `scale` / `rotation` / `linkset` | Positive scale, `≥ 0.01 m` warn, `≤ 64 m` SL warn / `≤ 256 m` OpenSim error, unit quaternion (`\|q\| ≈ 1`), linkset `≤ 255` parts | ERROR / WARNING | **Implemented (A2)** |
 | `asset-ref` / `asset-size` | Every referenced asset exists in `assets/` or `externalAssets`; each asset `< 50 MiB` | ERROR | **Implemented (A2)** |
 | `size` | Total package listing budget warning (`> 512 MiB`) | WARNING | **Implemented (A2)** |
 | `llmesh-lods` | Inspect `LLMesh` binary header for valid `high_lod`..`lowest_lod` blocks & `≤ 4` joint weights/vertex | ERROR | **Planned (Phase 2)** |
@@ -156,6 +162,7 @@ Every milestone touching rendering, protocol, or packaging is verified against t
 | **Flip-Phone / Text Client** | None (text UI) | — | Directory listing & chat | Not applicable (honest capability tag) | Text presence/chat |
 
 ### Baseline Automated Checks
+
 - **Unit & Format Harness (Available Today)**: `bash world-format/verify.sh` compiles `world-format` and runs manifest round-trips, `.lpworld` zip round-trips, seeded-defect `WorldValidator` assertions, and synthetic `.oar` import → validate → export → re-import checks.
 - **Real `.oar` & Wire Smoke Suite (Planned — Phase 2 / A3)**: CI test loading a real OpenSim `.oar` into `world-host`, connecting a `linkpoint-base` headless client over `/login` + caps + UDP, and verifying `RegionHandshake`, `LayerData`, `ObjectUpdate`, `0x4175`, and `ViewerAsset` round-trips.
 - **Visual Parity Check (Planned — Phase 2–3)**: Golden-frame comparison of a reference PBR + terrain + water + EEP `.lpworld` scene rendered via Tier 1 (`Linkpoint-Android` / Linux shell) vs. Tier 2 (`world-render` Filament 1.81.0).
