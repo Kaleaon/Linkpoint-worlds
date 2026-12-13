@@ -3,6 +3,8 @@ package app.linkpoint.worlds.format
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Dependency-free test harness (no JUnit download): run via world-format/verify.sh.
@@ -14,6 +16,18 @@ private var failed = 0
 private fun check(name: String, cond: Boolean, detail: String = "") {
     if (cond) { passed++; println("[ok] $name") }
     else { failed++; println("[FAIL] $name $detail") }
+}
+
+private fun checkThrows(name: String, expectedMsgPart: String? = null, block: () -> Unit) {
+    try {
+        block()
+        check(name, false, "expected IllegalArgumentException, but succeeded")
+    } catch (e: IllegalArgumentException) {
+        val msgOk = expectedMsgPart == null || (e.message?.contains(expectedMsgPart) == true)
+        check(name, msgOk, "unexpected message: ${e.message}")
+    } catch (t: Throwable) {
+        check(name, false, "expected IllegalArgumentException, got ${t::class.simpleName}: ${t.message}")
+    }
 }
 
 private fun classicManifest() = WorldManifest(
@@ -45,6 +59,78 @@ fun main() {
     val future = Json.parse("""{"format":1,"id":"x","kind":"classic","title":"T","futureField":{"a":1},"classic":{"regionSize":[256,256]}}""")
     check("unknown manifest fields ignored", WorldManifest.fromJson(future).title == "T")
 
+    // 1b. JSON parser hardening: nesting depth, finite numbers, RFC 8259 strings & numbers.
+    val deepArr = "[".repeat(129) + "]".repeat(129)
+    checkThrows("json: deep array nesting rejected", "depth") { Json.parse(deepArr) }
+    val deepObj = """{"a":""".repeat(129) + "1" + "}".repeat(129)
+    checkThrows("json: deep object nesting rejected", "depth") { Json.parse(deepObj) }
+    val exactDepthArr = "[".repeat(128) + "]".repeat(128)
+    check("json: array at exact default maxDepth (128) parses", Json.parse(exactDepthArr) is Json.Arr)
+    checkThrows("json: custom maxDepth enforced", "depth") { Json.parse("[[1]]", maxDepth = 1) }
+    check("json: custom maxDepth allows within limit", Json.parse("[[1]]", maxDepth = 2) is Json.Arr)
+
+    checkThrows("json: NaN render rejected", "finite") { Json.Num(Double.NaN).render() }
+    checkThrows("json: +Infinity render rejected", "finite") { Json.Num(Double.POSITIVE_INFINITY).render() }
+    checkThrows("json: -Infinity render rejected", "finite") { Json.Num(Double.NEGATIVE_INFINITY).render() }
+    checkThrows("json: NaN in numeric vector render rejected", "finite") {
+        Json.Arr(listOf(Json.Num(1.0), Json.Num(Double.NaN), Json.Num(3.0))).render()
+    }
+
+    for (badNum in listOf("+1", ".5", "1.", "01", "-01", "1e400", "-1e400", "1e", "1e+", "-")) {
+        checkThrows("json: non-RFC number '$badNum' rejected") { Json.parse(badNum) }
+    }
+    check("json: valid -0 parses", (Json.parse("-0") as Json.Num).value == 0.0)
+    check("json: valid 0.0 parses", (Json.parse("0.0") as Json.Num).value == 0.0)
+    check("json: valid 1e-5 parses", (Json.parse("1e-5") as Json.Num).value == 1e-5)
+    check("json: valid 1E+5 parses", (Json.parse("1E+5") as Json.Num).value == 1e5)
+
+    checkThrows("json: raw newline in string rejected", "control") { Json.parse("\"a\nb\"") }
+    checkThrows("json: raw tab in string rejected", "control") { Json.parse("\"a\tb\"") }
+    checkThrows("json: raw NUL in string rejected", "control") { Json.parse("\"a\u0000b\"") }
+    checkThrows("json: raw 0x1F in string rejected", "control") { Json.parse("\"a\u001Fb\"") }
+    check("json: escaped control chars parse", (Json.parse("\"a\\nb\\tb\\u0000\"") as Json.Str).value == "a\nb\tb\u0000")
+
+    checkThrows("json: signed \\u-001 escape rejected", "\\u") { Json.parse("\"\\u-001\"") }
+    checkThrows("json: signed \\u+001 escape rejected", "\\u") { Json.parse("\"\\u+001\"") }
+    checkThrows("json: short \\u12 escape rejected", "\\u") { Json.parse("\"\\u12\"") }
+    checkThrows("json: non-hex \\u123g escape rejected", "\\u") { Json.parse("\"\\u123g\"") }
+    check("json: valid \\uXXXX escape parses", (Json.parse("\"\\u0041\\u006a\"") as Json.Str).value == "Aj")
+
+    // 1c. Manifest decoder hardening: malformed spawn and manifold.shape rejected; omitted fields keep defaults.
+    checkThrows("manifest: short spawn.position rejected", "spawn.position") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":{"position":[1,2]}}"""))
+    }
+    checkThrows("manifest: non-numeric spawn.position rejected", "spawn.position") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":{"position":[1,2,"x"]}}"""))
+    }
+    checkThrows("manifest: non-array spawn.lookAt rejected", "spawn.lookAt") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":{"lookAt":"north"}}"""))
+    }
+    checkThrows("manifest: non-object spawn rejected", "spawn") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":[1,2,3]}"""))
+    }
+    val partialSpawn = WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":{"position":[1,2,3]}}"""))
+    check(
+        "manifest: omitted spawn.lookAt keeps default",
+        partialSpawn.spawn.position == listOf(1.0, 2.0, 3.0) && partialSpawn.spawn.lookAt == listOf(129.0, 128.0, 25.0),
+    )
+
+    checkThrows("manifest: unknown manifold.shape rejected", "torus") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":"torus"}}"""))
+    }
+    checkThrows("manifest: numeric manifold.shape rejected", "manifold.shape") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":42}}"""))
+    }
+    checkThrows("manifest: null manifold.shape rejected", "null") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":null}}"""))
+    }
+    val defaultShape = WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"seed":"1"}}"""))
+    check("manifest: omitted manifold.shape defaults to SPHERE", defaultShape.manifold?.shape == ManifoldShape.SPHERE)
+    val ringShape = WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":"ring"}}"""))
+    check("manifest: valid manifold.shape 'ring' parses", ringShape.manifold?.shape == ManifoldShape.RING)
+    val flatShape = WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":"flat"}}"""))
+    check("manifest: valid manifold.shape 'flat' parses", flatShape.manifold?.shape == ManifoldShape.FLAT)
+
     // 2. .lpworld write -> read -> validate.
     val texId = UUID.randomUUID().toString()
     val scene = WorldScene(
@@ -68,6 +154,59 @@ fun main() {
     check("lpworld round-trip assets", reread.entries["assets/$texId"]?.contentEquals(byteArrayOf(1, 2, 3)) == true)
     val goodReport = reread.validate()
     check("valid package validates clean", goodReport.ok && goodReport.warnings.isEmpty(), goodReport.render())
+
+    // 2b. Reject unsafe ZIP entry paths in fromBytes and toBytes.
+    val unsafePaths = listOf(
+        "C:\\canary.txt",
+        "C:/canary.txt",
+        "C:canary.txt",
+        "c:/a",
+        "c:a",
+        "/abs.txt",
+        "\\\\server\\share",
+        "../escape.txt",
+        "assets\\..\\evil",
+        "./dot.txt",
+        "a/./b",
+        "a//b",
+        "assets/foo:stream",
+        "a\u0000b",
+        "a\nb",
+        "assets/",
+        "",
+    )
+    for (badPath in unsafePaths) {
+        val label = badPath.replace("\u0000", "\\u0000").replace("\n", "\\n")
+        val toBytesRejected = try {
+            LpWorldPackage(classic, entries = mapOf(badPath to byteArrayOf(1))).toBytes()
+            false
+        } catch (_: IllegalArgumentException) {
+            true
+        }
+        check("toBytes rejects unsafe path '$label'", toBytesRejected)
+
+        // ZipEntry treats entries ending in '/' as directories (skipped by fromBytes),
+        // so test all non-directory unsafe entries through fromBytes as well.
+        if (!badPath.endsWith("/")) {
+            val zipBytes = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("world.json"))
+                    zos.write(classic.toJson().render().toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry(badPath))
+                    zos.write("canary".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val fromBytesRejected = try {
+                LpWorldPackage.fromBytes(zipBytes)
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            check("fromBytes rejects unsafe path '$label'", fromBytesRejected)
+        }
+    }
 
     // 3. Validator catches seeded defects.
     val bad = LpWorldPackage(
@@ -124,14 +263,71 @@ fun main() {
     check("oar export: loss report non-empty and explicit", exportLoss.entries.isNotEmpty(), exportLoss.render())
     val reimported = OarImporter.importOar(exported, title = "Synthetic OAR", id = "oar-1")
     check("oar round-trip: object count preserved", reimported.pkg.scene.objects.size == 3)
+    val signRot = listOf(0.5, -0.5, 0.5, 0.5)
     check(
-        "oar round-trip: names/positions preserved",
+        "oar round-trip: names/positions/rotations/scales preserved",
         reimported.pkg.scene.objects.map { it.name }.toSet() == setOf("Root Box", "Child", "Sign") &&
-            reimported.pkg.scene.objects.first { it.name == "Sign" }.text == "hello",
+            reimported.pkg.scene.objects.first { it.name == "Sign" }.text == "hello" &&
+            reimported.pkg.scene.objects.first { it.name == "Sign" }.rotation == signRot &&
+            reimported.pkg.scene.objects.first { it.name == "Child" }.position == listOf(0.0, 0.0, 1.5) &&
+            reimported.pkg.scene.objects.first { it.name == "Root Box" }.scale == listOf(2.0, 2.0, 2.0),
+        "${reimported.pkg.scene.objects}",
     )
     check("oar round-trip validates", reimported.pkg.validate().ok, reimported.pkg.validate().render())
 
-    // 5. JSON \uXXXX escape decoding (ASCII, BMP, surrogates, malformed signed).
+    // 5. OAR XML coordinate fallback behavior for missing tags and malformed axis values.
+    val edgeImported = OarImporter.importOar(malformedCoordsOar(), title = "Edge Coords", id = "oar-edge")
+    val edgeByName = edgeImported.pkg.scene.objects.associateBy { it.name }
+    check(
+        "oar coords: missing tags fall back to defaults (root)",
+        edgeByName["MissingRoot"]?.let {
+            it.position == listOf(0.0, 0.0, 0.0) &&
+                it.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+                it.scale == listOf(1.0, 1.0, 1.0)
+        } == true,
+        "${edgeByName["MissingRoot"]}",
+    )
+    check(
+        "oar coords: missing tags fall back to defaults (child)",
+        edgeByName["MissingChild"]?.let {
+            it.position == listOf(0.0, 0.0, 0.0) &&
+                it.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+                it.scale == listOf(1.0, 1.0, 1.0)
+        } == true,
+        "${edgeByName["MissingChild"]}",
+    )
+    check(
+        "oar coords: malformed axis values fall back to defaults (root)",
+        edgeByName["BadRoot"]?.let {
+            it.position == listOf(0.0, 0.0, 0.0) &&
+                it.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+                it.scale == listOf(1.0, 1.0, 1.0)
+        } == true,
+        "${edgeByName["BadRoot"]}",
+    )
+    check(
+        "oar coords: malformed axis values fall back to defaults (child)",
+        edgeByName["BadChild"]?.let {
+            it.position == listOf(0.0, 0.0, 0.0) &&
+                it.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+                it.scale == listOf(1.0, 1.0, 1.0)
+        } == true,
+        "${edgeByName["BadChild"]}",
+    )
+    val shortRotPkg = LpWorldPackage(
+        classic,
+        WorldScene(listOf(WorldObject("short", "ShortRot", listOf(1.0, 2.0, 3.0), rotation = listOf(0.0, 0.0, 1.0)))),
+        emptyMap(),
+    )
+    val threwForShortRot = try {
+        OarImporter.exportOar(shortRotPkg)
+        false
+    } catch (_: IndexOutOfBoundsException) {
+        true
+    }
+    check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
+
+    // 6. JSON \uXXXX escape decoding (ASCII, BMP, surrogates, malformed signed).
     val unicodeObj = Json.parse("""{"ascii":"\u0041\u0000","bmp":"\u00e9\u2603\uFFFF","surrogate":"\uD83D\uDE00"}""") as Json.Obj
     check("json \\uXXXX ASCII escape", unicodeObj.str("ascii") == "A\u0000", "${unicodeObj.str("ascii")}")
     check("json \\uXXXX BMP escape", unicodeObj.str("bmp") == "\u00e9\u2603\uFFFF", "${unicodeObj.str("bmp")}")
@@ -144,7 +340,7 @@ fun main() {
     }
     check("json \\uXXXX rejects malformed negative escape", badSignedEscapeThrew)
 
-    // 6. Tar header typeflags (normal '0', null '\u0000', non-file '5', high-bit signed bytes).
+    // 7. Tar header typeflags (normal '0', null '\u0000', non-file '5', high-bit signed bytes).
     val tarEntries = OarImporter.readTarGz(
         syntheticTarGz(
             listOf(
@@ -200,11 +396,20 @@ private fun syntheticOar(texId: String): ByteArray {
         "archive.xml",
         "<archive major_version=\"0\" minor_version=\"8\"><creation_info><datetime>1700000000</datetime><id>x</id></creation_info><region_info><is_megaregion>false</is_megaregion></region_info></archive>".toByteArray(),
     )
-    fun part(name: String, uuid: String, x: Double, y: Double, z: Double, link: Int, extra: String = "") =
+    fun part(
+        name: String,
+        uuid: String,
+        x: Double,
+        y: Double,
+        z: Double,
+        link: Int,
+        extra: String = "",
+        rot: List<Double> = listOf(0.0, 0.0, 0.0, 1.0),
+    ) =
         "<SceneObjectPart><UUID><Guid>$uuid</Guid></UUID><Name>$name</Name>" +
             "<GroupPosition><X>128.0</X><Y>128.0</Y><Z>25.0</Z></GroupPosition>" +
             "<OffsetPosition><X>$x</X><Y>$y</Y><Z>$z</Z></OffsetPosition>" +
-            "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+            "<RotationOffset><X>${rot[0]}</X><Y>${rot[1]}</Y><Z>${rot[2]}</Z><W>${rot[3]}</W></RotationOffset>" +
             "<LinkNum>$link</LinkNum><Shape><ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>" +
             "<TextureEntry>dGV4dHVyZQ==</TextureEntry>" +
             "<SculptTexture><Guid>${WorldValidator.ZERO_UUID}</Guid></SculptTexture><SculptType>0</SculptType></Shape>" +
@@ -220,7 +425,7 @@ private fun syntheticOar(texId: String): ByteArray {
     tar.add(
         "objects/Sign_130-128-25__$signId.xml",
         ("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart>" +
-            part("Sign", signId, 130.0, 128.0, 25.0, 0, "<Text>hello</Text>") +
+            part("Sign", signId, 130.0, 128.0, 25.0, 0, "<Text>hello</Text>", listOf(0.5, -0.5, 0.5, 0.5)) +
             "</RootPart><OtherParts /></SceneObjectGroup>").toByteArray(),
     )
     tar.add("assets/${texId}_texture.jp2", byteArrayOf(7, 7, 7))
@@ -231,6 +436,40 @@ private fun syntheticOar(texId: String): ByteArray {
             "<Description>d</Description><MediaURL>http://example.invalid/clip.mp4</MediaURL></LandData>").toByteArray(),
     )
     tar.add("settings/region.xml", "<RegionSettings/>".toByteArray())
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.finish()) }
+    return out.toByteArray()
+}
+
+/** Synthetic .oar with missing coordinate tags and malformed axis values. */
+private fun malformedCoordsOar(): ByteArray {
+    val tar = OarImporter.TarWriter()
+    val missingRootId = UUID.randomUUID().toString()
+    val missingChildId = UUID.randomUUID().toString()
+    val badRootId = UUID.randomUUID().toString()
+    val badChildId = UUID.randomUUID().toString()
+    tar.add(
+        "objects/Missing__$missingRootId.xml",
+        ("<?xml version=\"1.0\"?><SceneObjectGroup>" +
+            "<RootPart><SceneObjectPart><UUID><Guid>$missingRootId</Guid></UUID><Name>MissingRoot</Name></SceneObjectPart></RootPart>" +
+            "<OtherParts><Part><SceneObjectPart><UUID><Guid>$missingChildId</Guid></UUID><Name>MissingChild</Name></SceneObjectPart></Part></OtherParts>" +
+            "</SceneObjectGroup>").toByteArray(),
+    )
+    tar.add(
+        "objects/Bad__$badRootId.xml",
+        ("<?xml version=\"1.0\"?><SceneObjectGroup>" +
+            "<RootPart><SceneObjectPart><UUID><Guid>$badRootId</Guid></UUID><Name>BadRoot</Name>" +
+            "<GroupPosition><X>not-a-num</X><Y>2.0</Y><Z>3.0</Z></GroupPosition>" +
+            "<RotationOffset><X>0.5</X><Y>0.5</Y><Z>0.5</Z></RotationOffset>" +
+            "<Scale><X>2.0</X><Y>oops</Y><Z>2.0</Z></Scale>" +
+            "</SceneObjectPart></RootPart>" +
+            "<OtherParts><Part><SceneObjectPart><UUID><Guid>$badChildId</Guid></UUID><Name>BadChild</Name>" +
+            "<OffsetPosition><X>1.0</X><Y></Y><Z>3.0</Z></OffsetPosition>" +
+            "<RotationOffset><X>0.0</X><Y>0.0</Y><Z>0.0</Z><W>bad</W></RotationOffset>" +
+            "<Scale><X>2.0</X><Y>2.0</Y></Scale>" +
+            "</SceneObjectPart></Part></OtherParts>" +
+            "</SceneObjectGroup>").toByteArray(),
+    )
     val out = ByteArrayOutputStream()
     GZIPOutputStream(out).use { it.write(tar.finish()) }
     return out.toByteArray()
