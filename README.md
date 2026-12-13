@@ -17,8 +17,32 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 
 - **Phase 1 (Design & Format Contract)**: Foundational architecture, `.lpworld` format specification, Filament 1.81.0 compatibility contract, and viewer integration seams are documented under `docs/`.
 - **A2 `world-format` scaffold**: Pure-Kotlin manifest models (`world.json`, `scene.json`), `.lpworld` zip reader/writer, `WorldValidator` / `ViewerLimits`, and synthetic `.oar` import/export with explicit loss reports are landed in [`world-format/`](world-format/README.md) (verify via `bash world-format/verify.sh`).
+- **Playable Bevy vertical slice (v0.1)**: Run `cargo run` from the repository root to launch a native 3D spherical planetoid client built with `Bevy`, `Rapier` (`bevy_rapier3d`), `Loro`, and `iroh` (see [docs/adr/0001-bevy-playable-vertical-slice.md](docs/adr/0001-bevy-playable-vertical-slice.md) and [docs/PLAYTEST-AND-ROADMAP.md](docs/PLAYTEST-AND-ROADMAP.md)).
 - **Track B networking prototypes**: Rust prototypes for unicast QUIC CRDT delta sync, bounded framing/channels, anti-entropy reconciliation, and reconnects are in `planet-mvp/` and `planet-gossip-mvp/` (verify via `cargo test --workspace`).
-- **Phases 2–4**: `world-host`, real `.oar` CI fixture, `.glb` → `LLMesh`/`GltfMaterial` converter, `world-directory`, `world-render`, standalone `explorer/`, and Track B `worlds-core` are planned (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-phased-implementation-roadmap-phases-14) and [docs/MVP-PLAN.md](docs/MVP-PLAN.md)).
+- **Phases 2–4**: `world-host`, real `.oar` CI fixture, `.glb` → `LLMesh`/`GltfMaterial` converter, `world-directory`, `world-render`, standalone `explorer/`, and Track B `worlds-core` are planned (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-phased-implementation-roadmap-phases-14) and [docs/MVP-PLAN.md](docs/MVP-PLAN.md)), with high-complexity deferred subsystems gated behind playtest validation in [docs/PLAYTEST-AND-ROADMAP.md](docs/PLAYTEST-AND-ROADMAP.md).
+
+### Quickstart (Playable Vertical Slice)
+
+```bash
+# Host a private spherical planetoid (2–8 peers) and print a shareable EndpointTicket
+cargo run -- host --seed 42 --radius 32
+
+# Join a friend's planetoid using their EndpointTicket
+cargo run -- join <ENDPOINT_TICKET>
+
+# Solo offline exploration & building
+cargo run -- offline --seed 42 --radius 32
+
+# Run unit & end-to-end iroh P2P + Loro CRDT tests
+cargo test --workspace
+```
+
+### Controls
+
+- **Move:** `WASD` or Arrow keys, `Space` to jump (local tangent-space gravity + parallel-transport pole traversal)
+- **Orbit Camera:** Hold Right Mouse Button + drag (or `Q`/`E`/`R`/`F`)
+- **Select Shape:** `1` Cube, `2` Sphere, `3` Pillar
+- **Build:** `Left Click` or `B` to place prop, `Tab`/`N` to select nearest prop, `M`/`G` to move selected prop, `X`/`Delete` to delete selected prop
 
 ## Design Documentation
 

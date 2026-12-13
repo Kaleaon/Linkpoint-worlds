@@ -229,10 +229,18 @@ impl SyncProtocolHandler {
                 .await
                 .map_err(|_| anyhow!("timed out accepting sync bi-stream"))??;
 
-        let vv_bytes = match read_framed(&mut recv, self.config.max_vv_bytes, self.config.stream_timeout).await {
+        let vv_bytes = match read_framed(
+            &mut recv,
+            self.config.max_vv_bytes,
+            self.config.stream_timeout,
+        )
+        .await
+        {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.metrics.rejected_invalid.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rejected_invalid
+                    .fetch_add(1, Ordering::Relaxed);
                 connection.close(CLOSE_PROTOCOL_ERROR.into(), b"invalid-vv-frame");
                 return Err(err);
             }
@@ -249,7 +257,9 @@ impl SyncProtocolHandler {
             let vv = match VersionVector::decode(&vv_bytes) {
                 Ok(vv) => vv,
                 Err(err) => {
-                    self.metrics.rejected_invalid.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .rejected_invalid
+                        .fetch_add(1, Ordering::Relaxed);
                     connection.close(CLOSE_PROTOCOL_ERROR.into(), b"invalid-vv");
                     bail!("failed to decode peer VersionVector: {err}");
                 }
@@ -283,7 +293,9 @@ impl SyncProtocolHandler {
         )
         .await
         {
-            self.metrics.rejected_invalid.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .rejected_invalid
+                .fetch_add(1, Ordering::Relaxed);
             connection.close(CLOSE_PROTOCOL_ERROR.into(), b"payload-write-failed");
             return Err(err);
         }
@@ -291,7 +303,9 @@ impl SyncProtocolHandler {
         send.finish()?;
 
         if is_snapshot {
-            self.metrics.snapshots_served.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .snapshots_served
+                .fetch_add(1, Ordering::Relaxed);
         } else {
             self.metrics.deltas_served.fetch_add(1, Ordering::Relaxed);
         }
@@ -345,7 +359,13 @@ pub async fn fetch_sync_from_peer(
         local_vv.encode()
     };
 
-    write_framed(&mut send, &vv_bytes, config.max_vv_bytes, config.stream_timeout).await?;
+    write_framed(
+        &mut send,
+        &vv_bytes,
+        config.max_vv_bytes,
+        config.stream_timeout,
+    )
+    .await?;
     send.finish()?;
 
     let payload = read_framed(&mut recv, config.max_payload_bytes, config.stream_timeout).await?;
