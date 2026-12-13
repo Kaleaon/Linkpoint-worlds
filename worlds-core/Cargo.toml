@@ -2,7 +2,7 @@
 name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
-description = "Core networking and CRDT synchronization primitives for Linkpoint Worlds"
+description = "Linkpoint Worlds core: Loro CRDT worker actor, schema, and direct QUIC stream sync with iroh-gossip"
 
 [dependencies]
 anyhow = "1"
