@@ -17,6 +17,7 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 
 - **Phase 1 (Design & Format Contract)**: Foundational architecture, `.lpworld` format specification, Filament 1.81.0 compatibility contract, and viewer integration seams are documented under `docs/`.
 - **A2 `world-format` scaffold**: Pure-Kotlin manifest models (`world.json`, `scene.json`), `.lpworld` zip reader/writer, `WorldValidator` / `ViewerLimits`, and synthetic `.oar` import/export with explicit loss reports are landed in [`world-format/`](world-format/README.md) (verify via `bash world-format/verify.sh`).
+- **Track B networking prototypes**: Rust prototypes for unicast QUIC CRDT delta sync, bounded framing/channels, anti-entropy reconciliation, and reconnects are in `planet-mvp/` and `planet-gossip-mvp/` (verify via `cargo test --workspace`).
 - **Phases 2–4**: `world-host`, real `.oar` CI fixture, `.glb` → `LLMesh`/`GltfMaterial` converter, `world-directory`, `world-render`, standalone `explorer/`, and Track B `worlds-core` are planned (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-phased-implementation-roadmap-phases-14) and [docs/MVP-PLAN.md](docs/MVP-PLAN.md)).
 
 ## Design Documentation
