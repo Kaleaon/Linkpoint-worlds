@@ -1,0 +1,30 @@
+# Strict Clippy defaults for the Linkpoint-worlds Rust workspace
+# (worlds-core, glam, iroh, Loro, Rapier, Bevy, UniFFI/FFI layers).
+
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 7
+too-many-lines-threshold = 100
+type-complexity-threshold = 250
+max-struct-bools = 3
+max-fn-params-bools = 3
+allow-dbg-in-tests = false
+allow-print-in-tests = false
+
+doc-valid-idents = [
+  "Linkpoint",
+  "OpenSim",
+  "SecondLife",
+  "UniFFI",
+  "WebGPU",
+  "WebAssembly",
+  "QUIC",
+  "CRDT",
+  "Ed25519",
+  "BLAKE3",
+  "Loro",
+  "Rapier",
+  "Bevy",
+  "Filament",
+  "NonEuclidean",
+  "..",
+]
