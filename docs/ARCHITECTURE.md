@@ -219,6 +219,7 @@ Persistent world edits and ephemeral avatar motion are never mixed:
 2. **Ephemeral — Avatar Datagrams** (unreliable QUIC datagrams, 20–30 Hz):
    - Packet v1 (48 bytes, little-endian): `pos [f32;3] · rot quat [f32;4] · vel [f32;3] · tick u32 · flags u32` (`grounded | flying | typing | voice-active`).
    - Velocity supports dead reckoning across curved surfaces. Over gossip, frame origin is bound to the authenticated gossip sender key (mismatches dropped; D5).
+   - Interactive scripted UGC items (vehicles, combat HUDs, gear) follow the same channel separation: 30–60 Hz local prediction reconciles shared transforms over unreliable QUIC datagrams (`ItemTransformDatagram`) and is **prohibited from writing into `LoroDoc`** (see [LOCAL-PREDICTION-ASYNC-WASM.md](LOCAL-PREDICTION-ASYNC-WASM.md)).
    - Chat uses ephemeral-but-reliable streams rendered in the viewer's existing chat UI; voice reuses WebRTC initially (Media-over-QUIC is a later option).
 
 ### 5.3 Networking Tiers, Identity & UGC Assets
@@ -233,7 +234,7 @@ Persistent world edits and ephemeral avatar motion are never mixed:
 - *Gossip cliff mitigation*: Pre-1.0 `iroh-gossip` shares a single PlumTree across publishers, which fractures under concurrent senders. Track B targets per-sender trees + authorized topics (gossip 1.0), slow-peer backpressure, and hosted handoff well before ~64 avatars.
 - *Relays*: Relay endpoints are configurable (never hardcoded); iroh public relays vs. a Linkpoint-operated relay is an open operational decision (Q4).
 - *Identity*: One Ed25519 keypair per user/device (`did:key`-shaped) stored in platform keystore with offline-capable backup/export UX (part of B2).
-- *UGC Assets*: glTF/GLB content-addressed by **BLAKE3**, fetched via `iroh-blobs`, accompanied by a signed provenance manifest (creator key, hash, license terms) and buyer-bound license receipts. Encrypted streaming, geometric watermarking, and split-execution WASM scripting are explicitly later layers.
+- *UGC Assets*: glTF/GLB content-addressed by **BLAKE3**, fetched via `iroh-blobs`, accompanied by a signed provenance manifest (creator key, hash, license terms) and buyer-bound license receipts. Encrypted streaming, geometric watermarking, and split-execution WASM scripting are explicitly later layers; when split-execution WASM scripting arrives, high-frequency 30–60 Hz vehicle/HUD simulation runs locally from signed behavior descriptors while remote WASM stays strictly asynchronous and rate-limited (see [LOCAL-PREDICTION-ASYNC-WASM.md](LOCAL-PREDICTION-ASYNC-WASM.md)).
 - *Portals (later)*: Stencil masking + Lengyel oblique near-plane clipping, recursion cap 2–4 with cubemap fallback, ghost collider on exit side, pre-warmed destination connection on approach.
 - *Tangent-plane gateway (optional, later)*: Protocol gateway projecting a manifold neighborhood onto a flat 256 m chart for unmodified viewers — documented compatibility bridge with known fidelity loss, never the primary manifold path (D8).
 

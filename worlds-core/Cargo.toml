@@ -2,7 +2,12 @@
 name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
-description = "Linkpoint Worlds core: Loro CRDT schema and direct QUIC stream sync with iroh-gossip"
+license = "MIT"
+description = "Linkpoint Worlds core: Loro CRDT schema, direct QUIC stream sync with iroh-gossip, deterministic 30-60 Hz local prediction, manifold math, QUIC datagram reconciliation, and async remote WASM RPC scheduling"
+
+[lib]
+name = "worlds_core"
+path = "src/lib.rs"
 
 [dependencies]
 anyhow = "1"
