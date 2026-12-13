@@ -3,6 +3,8 @@ package app.linkpoint.worlds.format
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Dependency-free test harness (no JUnit download): run via world-format/verify.sh.
@@ -97,6 +99,59 @@ fun main() {
     check("lpworld round-trip assets", reread.entries["assets/$texId"]?.contentEquals(byteArrayOf(1, 2, 3)) == true)
     val goodReport = reread.validate()
     check("valid package validates clean", goodReport.ok && goodReport.warnings.isEmpty(), goodReport.render())
+
+    // 2b. Reject unsafe ZIP entry paths in fromBytes and toBytes.
+    val unsafePaths = listOf(
+        "C:\\canary.txt",
+        "C:/canary.txt",
+        "C:canary.txt",
+        "c:/a",
+        "c:a",
+        "/abs.txt",
+        "\\\\server\\share",
+        "../escape.txt",
+        "assets\\..\\evil",
+        "./dot.txt",
+        "a/./b",
+        "a//b",
+        "assets/foo:stream",
+        "a\u0000b",
+        "a\nb",
+        "assets/",
+        "",
+    )
+    for (badPath in unsafePaths) {
+        val label = badPath.replace("\u0000", "\\u0000").replace("\n", "\\n")
+        val toBytesRejected = try {
+            LpWorldPackage(classic, entries = mapOf(badPath to byteArrayOf(1))).toBytes()
+            false
+        } catch (_: IllegalArgumentException) {
+            true
+        }
+        check("toBytes rejects unsafe path '$label'", toBytesRejected)
+
+        // ZipEntry treats entries ending in '/' as directories (skipped by fromBytes),
+        // so test all non-directory unsafe entries through fromBytes as well.
+        if (!badPath.endsWith("/")) {
+            val zipBytes = ByteArrayOutputStream().apply {
+                ZipOutputStream(this).use { zos ->
+                    zos.putNextEntry(ZipEntry("world.json"))
+                    zos.write(classic.toJson().render().toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry(badPath))
+                    zos.write("canary".toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }.toByteArray()
+            val fromBytesRejected = try {
+                LpWorldPackage.fromBytes(zipBytes)
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            check("fromBytes rejects unsafe path '$label'", fromBytesRejected)
+        }
+    }
 
     // 3. Validator catches seeded defects.
     val bad = LpWorldPackage(
@@ -285,11 +340,16 @@ fun main() {
     val reimported = OarImporter.importOar(exported, title = "Synthetic OAR", id = "oar-1")
     check("oar round-trip: zero loss on re-import", reimported.loss.entries.isEmpty(), reimported.loss.render())
     check("oar round-trip: object count preserved", reimported.pkg.scene.objects.size == 3)
+    val signRot = listOf(0.5, -0.5, 0.5, 0.5)
     check(
-        "oar round-trip: names/positions/taskInventory preserved",
+        "oar round-trip: names/positions/rotations/scales/taskInventory preserved",
         reimported.pkg.scene.objects.map { it.name }.toSet() == setOf("Root Box", "Child", "Sign") &&
             reimported.pkg.scene.objects.first { it.name == "Sign" }.text == "hello" &&
-            reimported.pkg.scene.objects.first { it.name == "Sign" }.taskInventory == impSign.taskInventory,
+            reimported.pkg.scene.objects.first { it.name == "Sign" }.rotation == signRot &&
+            reimported.pkg.scene.objects.first { it.name == "Sign" }.taskInventory == impSign.taskInventory &&
+            reimported.pkg.scene.objects.first { it.name == "Child" }.position == listOf(0.0, 0.0, 1.5) &&
+            reimported.pkg.scene.objects.first { it.name == "Root Box" }.scale == listOf(2.0, 2.0, 2.0),
+        "${reimported.pkg.scene.objects}",
     )
     check("oar round-trip: classic spec preserved", reimported.pkg.manifest.classic == imported.pkg.manifest.classic, "${reimported.pkg.manifest.classic}")
     check("oar round-trip: parcels preserved", reimported.pkg.scene.parcels == imported.pkg.scene.parcels, "${reimported.pkg.scene.parcels}")
@@ -326,6 +386,58 @@ fun main() {
     check("opensim 0.8 fixture: full parcel round-trip", realReimported.pkg.scene.parcels == realImported.pkg.scene.parcels)
     check("opensim 0.8 fixture: full scene round-trip", realReimported.pkg.scene.objects == realImported.pkg.scene.objects)
 
+    // 6. OAR XML coordinate fallback behavior for missing tags and malformed axis values.
+    val edgeImported = OarImporter.importOar(malformedCoordsOar(), title = "Edge Coords", id = "oar-edge")
+    val edgeByName = edgeImported.pkg.scene.objects.associateBy { it.name }
+    check(
+        "oar coords: missing tags fall back to defaults (root)",
+        edgeByName["MissingRoot"]?.let {
+            it.position == listOf(0.0, 0.0, 0.0) &&
+                it.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+                it.scale == listOf(1.0, 1.0, 1.0)
+        } == true,
+        "${edgeByName["MissingRoot"]}",
+    )
+    check(
+        "oar coords: missing tags fall back to defaults (child)",
+        edgeByName["MissingChild"]?.let {
+            it.position == listOf(0.0, 0.0, 0.0) &&
+                it.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+                it.scale == listOf(1.0, 1.0, 1.0)
+        } == true,
+        "${edgeByName["MissingChild"]}",
+    )
+    check(
+        "oar coords: malformed axis values fall back to defaults (root)",
+        edgeByName["BadRoot"]?.let {
+            it.position == listOf(0.0, 0.0, 0.0) &&
+                it.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+                it.scale == listOf(1.0, 1.0, 1.0)
+        } == true,
+        "${edgeByName["BadRoot"]}",
+    )
+    check(
+        "oar coords: malformed axis values fall back to defaults (child)",
+        edgeByName["BadChild"]?.let {
+            it.position == listOf(0.0, 0.0, 0.0) &&
+                it.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+                it.scale == listOf(1.0, 1.0, 1.0)
+        } == true,
+        "${edgeByName["BadChild"]}",
+    )
+    val shortRotPkg = LpWorldPackage(
+        classic,
+        WorldScene(listOf(WorldObject("short", "ShortRot", listOf(1.0, 2.0, 3.0), rotation = listOf(0.0, 0.0, 1.0)))),
+        emptyMap(),
+    )
+    val threwForShortRot = try {
+        OarImporter.exportOar(shortRotPkg)
+        false
+    } catch (_: IndexOutOfBoundsException) {
+        true
+    }
+    check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
@@ -344,11 +456,20 @@ private fun syntheticOar(
         "archive.xml",
         "<archive major_version=\"0\" minor_version=\"8\"><creation_info><datetime>1700000000</datetime><id>x</id></creation_info><region_info><is_megaregion>false</is_megaregion></region_info></archive>".toByteArray(),
     )
-    fun part(name: String, uuid: String, x: Double, y: Double, z: Double, link: Int, extra: String = "") =
+    fun part(
+        name: String,
+        uuid: String,
+        x: Double,
+        y: Double,
+        z: Double,
+        link: Int,
+        extra: String = "",
+        rot: List<Double> = listOf(0.0, 0.0, 0.0, 1.0),
+    ) =
         "<SceneObjectPart><UUID><Guid>$uuid</Guid></UUID><Name>$name</Name>" +
             "<GroupPosition><X>128.0</X><Y>128.0</Y><Z>25.0</Z></GroupPosition>" +
             "<OffsetPosition><X>$x</X><Y>$y</Y><Z>$z</Z></OffsetPosition>" +
-            "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+            "<RotationOffset><X>${rot[0]}</X><Y>${rot[1]}</Y><Z>${rot[2]}</Z><W>${rot[3]}</W></RotationOffset>" +
             "<LinkNum>$link</LinkNum><Shape><ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>" +
             "<TextureEntry>dGV4dHVyZQ==</TextureEntry>" +
             "<SculptTexture><Guid>${WorldValidator.ZERO_UUID}</Guid></SculptTexture><SculptType>0</SculptType></Shape>" +
@@ -382,7 +503,7 @@ private fun syntheticOar(
     tar.add(
         "objects/Sign_130-128-25__$signId.xml",
         ("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart>" +
-            part("Sign", signId, 130.0, 128.0, 25.0, 0, "<Text>hello</Text>$taskInvXml") +
+            part("Sign", signId, 130.0, 128.0, 25.0, 0, "<Text>hello</Text>$taskInvXml", listOf(0.5, -0.5, 0.5, 0.5)) +
             "</RootPart><OtherParts /></SceneObjectGroup>").toByteArray(),
     )
     tar.add("assets/${texId}_texture.jp2", byteArrayOf(7, 7, 7))
@@ -498,6 +619,40 @@ private fun openSim08Fixture(): ByteArray {
     tar.add("assets/${scriptId}_lsltext.lsl", "default { state_entry() {} }".toByteArray())
     tar.add("assets/${envAssetId}_settings.llsd", "<llsd><map /></llsd>".toByteArray())
     tar.add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 22f }))
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.finish()) }
+    return out.toByteArray()
+}
+
+/** Synthetic .oar with missing coordinate tags and malformed axis values. */
+private fun malformedCoordsOar(): ByteArray {
+    val tar = OarImporter.TarWriter()
+    val missingRootId = UUID.randomUUID().toString()
+    val missingChildId = UUID.randomUUID().toString()
+    val badRootId = UUID.randomUUID().toString()
+    val badChildId = UUID.randomUUID().toString()
+    tar.add(
+        "objects/Missing__$missingRootId.xml",
+        ("<?xml version=\"1.0\"?><SceneObjectGroup>" +
+            "<RootPart><SceneObjectPart><UUID><Guid>$missingRootId</Guid></UUID><Name>MissingRoot</Name></SceneObjectPart></RootPart>" +
+            "<OtherParts><Part><SceneObjectPart><UUID><Guid>$missingChildId</Guid></UUID><Name>MissingChild</Name></SceneObjectPart></Part></OtherParts>" +
+            "</SceneObjectGroup>").toByteArray(),
+    )
+    tar.add(
+        "objects/Bad__$badRootId.xml",
+        ("<?xml version=\"1.0\"?><SceneObjectGroup>" +
+            "<RootPart><SceneObjectPart><UUID><Guid>$badRootId</Guid></UUID><Name>BadRoot</Name>" +
+            "<GroupPosition><X>not-a-num</X><Y>2.0</Y><Z>3.0</Z></GroupPosition>" +
+            "<RotationOffset><X>0.5</X><Y>0.5</Y><Z>0.5</Z></RotationOffset>" +
+            "<Scale><X>2.0</X><Y>oops</Y><Z>2.0</Z></Scale>" +
+            "</SceneObjectPart></RootPart>" +
+            "<OtherParts><Part><SceneObjectPart><UUID><Guid>$badChildId</Guid></UUID><Name>BadChild</Name>" +
+            "<OffsetPosition><X>1.0</X><Y></Y><Z>3.0</Z></OffsetPosition>" +
+            "<RotationOffset><X>0.0</X><Y>0.0</Y><Z>0.0</Z><W>bad</W></RotationOffset>" +
+            "<Scale><X>2.0</X><Y>2.0</Y></Scale>" +
+            "</SceneObjectPart></Part></OtherParts>" +
+            "</SceneObjectGroup>").toByteArray(),
+    )
     val out = ByteArrayOutputStream()
     GZIPOutputStream(out).use { it.write(tar.finish()) }
     return out.toByteArray()
