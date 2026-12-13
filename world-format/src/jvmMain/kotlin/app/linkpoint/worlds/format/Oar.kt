@@ -218,9 +218,9 @@ object OarImporter {
             WorldObject(
                 id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
                 name = name,
-                position = vec(part, if (isRoot) "GroupPosition" else "OffsetPosition"),
-                rotation = quat(part, "RotationOffset"),
-                scale = vec(part, "Scale", listOf(1.0, 1.0, 1.0)),
+                position = coords(part, if (isRoot) "GroupPosition" else "OffsetPosition", VEC3_AXES, listOf(0.0, 0.0, 0.0)),
+                rotation = coords(part, "RotationOffset", QUAT_AXES, listOf(0.0, 0.0, 0.0, 1.0)),
+                scale = coords(part, "Scale", VEC3_AXES, listOf(1.0, 1.0, 1.0)),
                 linkNum = tag(part, "LinkNum")?.toIntOrNull() ?: 0,
                 parentId = if (isRoot) "" else rootId,
                 profileCurve = tag(part, "ProfileCurve")?.toIntOrNull() ?: 1,
@@ -243,14 +243,9 @@ object OarImporter {
         writeNamespace("xsd", "http://www.w3.org/2001/XMLSchema")
         element("UUID") { textElement("Guid", o.id) }
         textElement("Name", o.name)
-        vecElement("GroupPosition", o.position)
-        vecElement("OffsetPosition", o.position)
-        element("RotationOffset") {
-            textElement("X", o.rotation[0].toString())
-            textElement("Y", o.rotation[1].toString())
-            textElement("Z", o.rotation[2].toString())
-            textElement("W", o.rotation[3].toString())
-        }
+        coordsElement("GroupPosition", VEC3_AXES, o.position)
+        coordsElement("OffsetPosition", VEC3_AXES, o.position)
+        coordsElement("RotationOffset", QUAT_AXES, o.rotation)
         textElement("LinkNum", o.linkNum.toString())
         element("Shape") {
             textElement("ProfileCurve", o.profileCurve.toString())
@@ -260,7 +255,7 @@ object OarImporter {
             element("SculptTexture") { textElement("Guid", o.sculptTexture.ifEmpty { WorldValidator.ZERO_UUID }) }
             textElement("SculptType", o.sculptType.toString())
         }
-        vecElement("Scale", o.scale)
+        coordsElement("Scale", VEC3_AXES, o.scale)
         if (o.text.isNotEmpty()) textElement("Text", o.text)
         if (o.particleSystem.isNotEmpty()) textElement("ParticleSystem", o.particleSystem)
         if (o.soundId.isNotEmpty()) element("SoundID") { textElement("Guid", o.soundId) }
@@ -300,11 +295,11 @@ object OarImporter {
         writeEndElement()
     }
 
-    private fun XMLStreamWriter.vecElement(name: String, v: List<Double>) {
+    private fun XMLStreamWriter.coordsElement(name: String, axes: List<String>, values: List<Double>) {
         element(name) {
-            textElement("X", v[0].toString())
-            textElement("Y", v[1].toString())
-            textElement("Z", v[2].toString())
+            for (i in axes.indices) {
+                textElement(axes[i], values[i].toString())
+            }
         }
     }
 
@@ -329,17 +324,12 @@ object OarImporter {
         return s.substring(a + open.length, b)
     }
 
-    private fun vec(xml: String, name: String, fallback: List<Double> = listOf(0.0, 0.0, 0.0)): List<Double> {
-        val inner = tag(xml, name) ?: return fallback
-        val x = tag(inner, "X")?.toDoubleOrNull(); val y = tag(inner, "Y")?.toDoubleOrNull(); val z = tag(inner, "Z")?.toDoubleOrNull()
-        return if (x != null && y != null && z != null) listOf(x, y, z) else fallback
-    }
+    private val VEC3_AXES = listOf("X", "Y", "Z")
+    private val QUAT_AXES = listOf("X", "Y", "Z", "W")
 
-    private fun quat(xml: String, name: String): List<Double> {
-        val inner = tag(xml, name) ?: return listOf(0.0, 0.0, 0.0, 1.0)
-        val x = tag(inner, "X")?.toDoubleOrNull(); val y = tag(inner, "Y")?.toDoubleOrNull()
-        val z = tag(inner, "Z")?.toDoubleOrNull(); val w = tag(inner, "W")?.toDoubleOrNull()
-        return if (x != null && y != null && z != null && w != null) listOf(x, y, z, w) else listOf(0.0, 0.0, 0.0, 1.0)
+    private fun coords(xml: String, name: String, axes: List<String>, fallback: List<Double>): List<Double> {
+        val inner = tag(xml, name) ?: return fallback
+        return axes.map { axis -> tag(inner, axis)?.toDoubleOrNull() ?: return fallback }
     }
 
     private fun unescape(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
