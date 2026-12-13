@@ -165,9 +165,18 @@ impl WorldConfig {
             ("world_seed", JsonValue::String(self.world_seed.to_string())),
             ("gen_version", JsonValue::Number(self.gen_version as f64)),
             ("topic_id", JsonValue::String(self.topic_hex())),
-            ("topic_fingerprint", JsonValue::String(self.topic_fingerprint())),
-            ("owner_pubkey", JsonValue::String(hex_encode(&self.owner_pubkey))),
-            ("owner_fingerprint", JsonValue::String(self.owner_fingerprint())),
+            (
+                "topic_fingerprint",
+                JsonValue::String(self.topic_fingerprint()),
+            ),
+            (
+                "owner_pubkey",
+                JsonValue::String(hex_encode(&self.owner_pubkey)),
+            ),
+            (
+                "owner_fingerprint",
+                JsonValue::String(self.owner_fingerprint()),
+            ),
             ("locked", JsonValue::Bool(self.locked)),
         ])
     }
@@ -213,8 +222,10 @@ mod tests {
     #[test]
     fn generates_unique_random_seed_and_topic() {
         let kp = Keypair::generate();
-        let w1 = WorldConfig::new_random("Luna One", ManifoldKind::Sphere, 64.0, kp.public).unwrap();
-        let w2 = WorldConfig::new_random("Halo Ring", ManifoldKind::Ring, 128.0, kp.public).unwrap();
+        let w1 =
+            WorldConfig::new_random("Luna One", ManifoldKind::Sphere, 64.0, kp.public).unwrap();
+        let w2 =
+            WorldConfig::new_random("Halo Ring", ManifoldKind::Ring, 128.0, kp.public).unwrap();
 
         assert_ne!(w1.topic_id, w2.topic_id);
         assert_ne!(w1.topic_id, [7u8; 32]); // Never hardcoded PLANET_TOPIC
@@ -224,7 +235,8 @@ mod tests {
     #[test]
     fn rotate_topic_changes_topic_id() {
         let kp = Keypair::generate();
-        let mut w = WorldConfig::new_random("Orbital", ManifoldKind::Ring, 96.0, kp.public).unwrap();
+        let mut w =
+            WorldConfig::new_random("Orbital", ManifoldKind::Ring, 96.0, kp.public).unwrap();
         let old_topic = w.topic_id;
         let new_topic = w.rotate_topic();
         assert_ne!(old_topic, new_topic);

@@ -67,7 +67,10 @@ impl SavedWorldEntry {
                 .to_string(),
             invite_uri: v.get("invite_uri")?.as_str()?.to_string(),
             last_visited: v.get("last_visited")?.as_u64()?,
-            bookmarked: v.get("bookmarked").and_then(JsonValue::as_bool).unwrap_or(false),
+            bookmarked: v
+                .get("bookmarked")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
             is_hosted_by_me: v
                 .get("is_hosted_by_me")
                 .and_then(JsonValue::as_bool)

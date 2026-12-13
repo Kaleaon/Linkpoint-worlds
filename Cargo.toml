@@ -8,8 +8,5 @@ description = "Curved-manifold avatar controller and world primitives for Linkpo
 glam = "0.29"
 
 [workspace]
-members = [
-    "worlds-core",
-    "worlds-lobby",
-]
+members = ["planet-mvp", "planet-gossip-mvp", "worlds-core", "worlds-lobby"]
 resolver = "2"

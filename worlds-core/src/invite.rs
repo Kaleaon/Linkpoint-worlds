@@ -87,10 +87,7 @@ impl EndpointTicket {
                 "endpoint ticket contains no reachable addresses".into(),
             ));
         }
-        let relay_url = val
-            .get("r")
-            .and_then(JsonValue::as_str)
-            .map(String::from);
+        let relay_url = val.get("r").and_then(JsonValue::as_str).map(String::from);
         Ok(Self {
             node_id,
             addrs,
@@ -143,7 +140,10 @@ impl fmt::Display for InviteError {
         match self {
             InviteError::EmptyInput => write!(f, "Please paste an invite link or endpoint ticket."),
             InviteError::PayloadTooLarge { max_bytes } => {
-                write!(f, "Invite link exceeds the maximum allowed size ({max_bytes} bytes).")
+                write!(
+                    f,
+                    "Invite link exceeds the maximum allowed size ({max_bytes} bytes)."
+                )
             }
             InviteError::UnsupportedScheme(s) => {
                 write!(f, "Unsupported link scheme '{s}'. Expected a linkpoint:// or https:// invite link.")
@@ -167,7 +167,10 @@ impl fmt::Display for InviteError {
                 write!(f, "Invite link signature verification failed. The link may have been tampered with or corrupted.")
             }
             InviteError::Expired { .. } => {
-                write!(f, "This invite link has expired. Ask the host for a fresh invite link.")
+                write!(
+                    f,
+                    "This invite link has expired. Ask the host for a fresh invite link."
+                )
             }
         }
     }
@@ -468,10 +471,7 @@ pub fn decode_and_verify_payload(
         .get("r")
         .and_then(JsonValue::as_f64)
         .ok_or_else(|| InviteError::InvalidMetadata("missing radius 'r'".into()))?;
-    if !radius.is_finite()
-        || radius < MIN_WORLD_RADIUS_METERS
-        || radius > MAX_WORLD_RADIUS_METERS
-    {
+    if !radius.is_finite() || radius < MIN_WORLD_RADIUS_METERS || radius > MAX_WORLD_RADIUS_METERS {
         return Err(InviteError::InvalidMetadata(format!(
             "radius {radius} out of bounds ({MIN_WORLD_RADIUS_METERS}..={MAX_WORLD_RADIUS_METERS})"
         )));
@@ -562,7 +562,9 @@ pub fn decode_and_verify_payload(
 mod tests {
     use super::*;
 
-    fn sample_world_and_invite(ttl: Option<u64>) -> (Keypair, WorldConfig, EndpointTicket, InvitePayload) {
+    fn sample_world_and_invite(
+        ttl: Option<u64>,
+    ) -> (Keypair, WorldConfig, EndpointTicket, InvitePayload) {
         let kp = Keypair::generate();
         let world = WorldConfig::new_random("Aether Sphere", ManifoldKind::Sphere, 72.0, kp.public)
             .unwrap();
@@ -631,7 +633,10 @@ mod tests {
 
     #[test]
     fn rejects_oversized_and_unsupported_version() {
-        let huge = format!("linkpoint://join#{}", "a".repeat(MAX_INVITE_PAYLOAD_BYTES + 10));
+        let huge = format!(
+            "linkpoint://join#{}",
+            "a".repeat(MAX_INVITE_PAYLOAD_BYTES + 10)
+        );
         assert!(matches!(
             parse_join_input(&huge),
             Err(InviteError::PayloadTooLarge { .. })

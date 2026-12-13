@@ -32,19 +32,28 @@ impl fmt::Display for JoinError {
         match self {
             JoinError::InvalidInvite(e) => write!(f, "{e}"),
             JoinError::ConnectionFailed(msg) => {
-                write!(f, "Could not connect to the host's world ({msg}). The host may be offline.")
+                write!(
+                    f,
+                    "Could not connect to the host's world ({msg}). The host may be offline."
+                )
             }
             JoinError::ProtocolMismatch(msg) => {
                 write!(f, "Protocol mismatch with host: {msg}.")
             }
             JoinError::WorldLocked => {
-                write!(f, "This world is currently locked by the host. Ask the host to unlock it.")
+                write!(
+                    f,
+                    "This world is currently locked by the host. Ask the host to unlock it."
+                )
             }
             JoinError::TopicRotated => {
                 write!(f, "This invite link has been revoked because the host rotated the world Topic ID. Ask the host for a new invite link.")
             }
             JoinError::HostKeyMismatch => {
-                write!(f, "Host identity verification failed (endpoint public key mismatch).")
+                write!(
+                    f,
+                    "Host identity verification failed (endpoint public key mismatch)."
+                )
             }
         }
     }
@@ -74,11 +83,7 @@ pub struct WorldHost {
 }
 
 impl WorldHost {
-    pub fn start(
-        keypair: Keypair,
-        config: WorldConfig,
-        bind_addr: &str,
-    ) -> std::io::Result<Self> {
+    pub fn start(keypair: Keypair, config: WorldConfig, bind_addr: &str) -> std::io::Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
         let listen_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -331,15 +336,17 @@ pub fn dial_host(
         Some("error") => match resp.get("code").and_then(JsonValue::as_str) {
             Some("world_locked") => Err(JoinError::WorldLocked),
             Some("topic_rotated") => Err(JoinError::TopicRotated),
-            Some("version_mismatch") => {
-                Err(JoinError::ProtocolMismatch("incompatible protocol version".into()))
-            }
+            Some("version_mismatch") => Err(JoinError::ProtocolMismatch(
+                "incompatible protocol version".into(),
+            )),
             other => Err(JoinError::ProtocolMismatch(format!(
                 "host rejected join ({})",
                 other.unwrap_or("unknown")
             ))),
         },
-        _ => Err(JoinError::ProtocolMismatch("unexpected handshake response".into())),
+        _ => Err(JoinError::ProtocolMismatch(
+            "unexpected handshake response".into(),
+        )),
     }
 }
 
@@ -384,7 +391,10 @@ fn parse_synced_world_doc(doc_val: Option<&JsonValue>) -> Result<WorldDoc, JoinE
         .and_then(|h| hex_decode(h).ok())
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| JoinError::ProtocolMismatch("invalid owner_pubkey".into()))?;
-    let locked = w.get("locked").and_then(JsonValue::as_bool).unwrap_or(false);
+    let locked = w
+        .get("locked")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     let revision = doc.get("revision").and_then(JsonValue::as_u64).unwrap_or(1);
 
     let mut scene_objects = std::collections::BTreeMap::new();
@@ -419,8 +429,8 @@ mod tests {
     #[test]
     fn host_and_guest_join_sync_and_access_controls() {
         let kp = Keypair::generate();
-        let cfg = WorldConfig::new_random("Emerald Ring", ManifoldKind::Ring, 120.0, kp.public)
-            .unwrap();
+        let cfg =
+            WorldConfig::new_random("Emerald Ring", ManifoldKind::Ring, 120.0, kp.public).unwrap();
         let host = WorldHost::start(kp, cfg.clone(), "127.0.0.1:0").unwrap();
 
         let invite = host.create_invite(Some(3600));

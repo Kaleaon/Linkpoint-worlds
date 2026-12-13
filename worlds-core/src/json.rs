@@ -296,7 +296,10 @@ impl<'a> Parser<'a> {
             }
             if b == b'\\' {
                 self.pos += 1;
-                let esc = *self.bytes.get(self.pos).ok_or_else(|| self.err("unterminated escape"))?;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| self.err("unterminated escape"))?;
                 self.pos += 1;
                 match esc {
                     b'"' => out.push('"'),
@@ -318,8 +321,10 @@ impl<'a> Parser<'a> {
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return Err(self.err("invalid low surrogate"));
                             }
-                            let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                            let ch = char::from_u32(cp).ok_or_else(|| self.err("invalid unicode scalar"))?;
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| self.err("invalid unicode scalar"))?;
                             out.push(ch);
                         } else {
                             let ch = char::from_u32(code as u32)
@@ -391,7 +396,9 @@ impl<'a> Parser<'a> {
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.err("invalid number utf8"))?;
-        let num = s.parse::<f64>().map_err(|_| self.err("failed to parse float"))?;
+        let num = s
+            .parse::<f64>()
+            .map_err(|_| self.err("failed to parse float"))?;
         if !num.is_finite() {
             return Err(self.err("non-finite number"));
         }
@@ -409,7 +416,10 @@ mod tests {
             ("name", JsonValue::String("Luna \"Prime\"\nBase".into())),
             ("radius", JsonValue::Number(64.5)),
             ("locked", JsonValue::Bool(false)),
-            ("tags", JsonValue::Array(vec![JsonValue::String("sphere".into())])),
+            (
+                "tags",
+                JsonValue::Array(vec![JsonValue::String("sphere".into())]),
+            ),
         ]);
         let s = v.to_json_string();
         let parsed = parse(&s).unwrap();

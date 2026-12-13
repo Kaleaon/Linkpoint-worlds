@@ -71,9 +71,13 @@ pub fn try_forward_uri(socket_path: &Path, uri: &str) -> io::Result<Option<IpcRe
             message: "Forwarded to running instance.".into(),
         }));
     }
-    let val = json::parse(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let val =
+        json::parse(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(IpcResponse {
-        accepted: val.get("accepted").and_then(JsonValue::as_bool).unwrap_or(false),
+        accepted: val
+            .get("accepted")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
         message: val
             .get("message")
             .and_then(JsonValue::as_str)
@@ -250,7 +254,9 @@ mod tests {
             "lp_worlds_ipc_test_{}.sock",
             crate::crypto::random_u64()
         ));
-        assert!(try_forward_uri(&sock, "linkpoint://join#test").unwrap().is_none());
+        assert!(try_forward_uri(&sock, "linkpoint://join#test")
+            .unwrap()
+            .is_none());
 
         let (_server, rx) = IpcServer::start(&sock).unwrap();
         let resp = try_forward_uri(&sock, "linkpoint://join#payload123")

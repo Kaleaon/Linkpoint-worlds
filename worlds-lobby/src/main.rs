@@ -339,9 +339,12 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
 
     match (method, path) {
         ("GET", "/") => send_http(&mut stream, 200, "text/html; charset=utf-8", LOBBY_UI_HTML),
-        ("GET", "/invite") | ("GET", "/join") => {
-            send_http(&mut stream, 200, "text/html; charset=utf-8", INVITE_FALLBACK_HTML)
-        }
+        ("GET", "/invite") | ("GET", "/join") => send_http(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            INVITE_FALLBACK_HTML,
+        ),
         ("GET", "/api/state") => {
             let payload = state.lock().unwrap().state_json().to_json_string();
             send_http(&mut stream, 200, "application/json", &payload);
@@ -559,7 +562,10 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
         });
         obj(vec![
             ("ok", JsonValue::Bool(true)),
-            ("topic_fingerprint", JsonValue::String(cfg.topic_fingerprint())),
+            (
+                "topic_fingerprint",
+                JsonValue::String(cfg.topic_fingerprint()),
+            ),
             ("https_url", JsonValue::String(https_url)),
             ("custom_uri", JsonValue::String(custom_uri)),
         ])
@@ -573,7 +579,10 @@ fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let locked = val.get("locked").and_then(JsonValue::as_bool).unwrap_or(true);
+    let locked = val
+        .get("locked")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
     let mut guard = state.lock().unwrap();
     if let Some(ActiveSession::Hosting { host, .. }) = &mut guard.session {
         host.set_locked(locked);
