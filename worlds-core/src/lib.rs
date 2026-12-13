@@ -1,6 +1,20 @@
+//! Linkpoint Worlds core runtime: Loro CRDT schema, direct QUIC stream sync
+//! with iroh-gossip, hybrid client prediction with resilient remote WASM
+//! fallback, encrypted streaming placeholder loader, bounded BLAKE3 ciphertext
+//! LRU cache, and proactive session key management.
+//!
+//! See `docs/HYBRID-WASM-RESILIENCE.md` for the hybrid prediction & resilience specification.
+
+pub mod asset_loader;
+pub mod blake3;
 pub mod crdt;
+pub mod encrypted_cache;
+pub mod manifold;
+pub mod prediction;
+pub mod session_keys;
 pub mod swarm;
 pub mod sync;
+pub mod wasm_session;
 
 pub use crdt::WorldCrdt;
 pub use swarm::{

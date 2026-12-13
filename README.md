@@ -29,7 +29,8 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 ### Companion Design Notes
 - [**`docs/VIEWER-INTEGRATION.md`**](docs/VIEWER-INTEGRATION.md) — How classic and manifold worlds appear in Linkpoint Viewer's grid picker, what code is reused, and exact UI/session seams.
 - [**`docs/MVP-PLAN.md`**](docs/MVP-PLAN.md) — Sequenced Track A (`A1`–`A4`) and Track B (`B0`–`B4`) build slices with checkable acceptance criteria.
-- [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D10`), and open questions.
+- [**`docs/HYBRID-WASM-RESILIENCE.md`**](docs/HYBRID-WASM-RESILIENCE.md) — Hybrid client prediction, remote WASM latency/fallback state machine, encrypted streaming placeholder loader, bounded ciphertext cache, and proactive session key rotation (reference core in [`worlds-core/`](worlds-core/README.md)).
+- [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D11`), and open questions.
 
 ## Family Rules Followed
 

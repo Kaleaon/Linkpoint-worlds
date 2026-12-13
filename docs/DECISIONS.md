@@ -64,3 +64,11 @@
   shallow snapshots, portal technique, optional tangent-plane gateway.
   The blueprint's React/Rust/Tauri Linkpoint audit is React-Linkpoint,
   not this family — recorded so nobody re-derives scope from it.
+- **D11. Hybrid client prediction with signed read-only local shell fallback**
+  (HYBRID-WASM-RESILIENCE.md): Interactive UGC keeps proprietary WASM
+  logic strictly on creator/host nodes (no replication to untrusted peers)
+  while clients run f64 parallel-transport kinematic prediction, enforce
+  50/150/500 ms latency budgets, degrade cleanly to signed read-only local
+  shells on timeout, cache only BLAKE3-addressed ciphertext on disk with
+  LRU eviction, decrypt meshes strictly in RAM, and renew session keys at
+  75% lifetime.

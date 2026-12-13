@@ -2,7 +2,8 @@
 name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
-description = "Linkpoint Worlds core: Loro CRDT schema and direct QUIC stream sync with iroh-gossip"
+license = "MIT"
+description = "Linkpoint Worlds core: Loro CRDT schema, direct QUIC stream sync with iroh-gossip, manifold parallel-transport prediction, resilient remote WASM fallback, bounded encrypted ciphertext cache, and proactive session key management."
 
 [dependencies]
 anyhow = "1"
