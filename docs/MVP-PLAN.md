@@ -67,13 +67,30 @@ a non-editor peer's edit is refused.
 
 ### B2. Viewer joins a hosted planet
 Ticket/QR join from the picker, two avatars, chat in existing UI, synced
-prop placement, identity keypair + backup/export.
-Done when: two phones on different networks share one planet by ticket.
+prop placement, identity keypair + backup/export, and **WebRTC spatial
+voice** over authenticated `iroh` signaling streams (`planet-voice-signal/1`
+bound to Ed25519 peer keys, reusing each shell's existing WebRTC audio
+stack off the Filament render thread). `PlanetRenderer` feeds each peer's
+interpolated 3D position and local tangent-plane orientation to the shell
+audio engine; `worlds-core` sets the `voice-active` bit in 48-byte avatar
+datagrams when local VAD triggers and clears it immediately on mute.
+Microphone permission denial or WebRTC failure degrades gracefully to text
+chat with a status badge and retry action without disconnecting
+`WorldSession`. Voice never uses Second Life credentials, SL voice servers,
+or SL identity claims (TPV isolation).
+Done when: two phones on different networks share one planet by ticket,
+talk with smooth 3D tangent-plane spatial attenuation, and degrade cleanly
+to text chat when microphone permission is denied.
 
 ### B3. Swarm + assets
 iroh-gossip tier (8+), saved worlds in the picker, glTF props via
-iroh-blobs with signed provenance, profile/avatar choice.
-Done when: 8 peers hold one world with edits merging and no central server.
+iroh-blobs with signed provenance, profile/avatar choice, and **swarm
+WebRTC voice** with active-speaker indicators driven by the `voice-active`
+datagram flag, `PlanetMain` mute/deafen/push-to-talk/input-device/per-peer
+mute controls, and a nearest-N full-mesh WebRTC peer cap (default 12
+nearest peers) to stay within mobile CPU and uplink budgets.
+Done when: 8 peers hold one world with edits merging, active-speaker voice
+indicators, mute/deafen/per-peer mute controls, and no central server.
 
 ### B4. Ring world, hosted node, moderation
 Ring manifold; `linkpoint-worlds-host` always-on node; kick/ban by key,

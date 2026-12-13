@@ -11,8 +11,8 @@ use iroh_gossip::Gossip;
 use iroh_tickets::endpoint::EndpointTicket;
 use loro::LoroDoc;
 use worlds_core::{
-    start_planet_swarm, AvatarFrame, SwarmRole, SyncConfig, SyncProtocolHandler, WorldCrdt,
-    PLANET_TOPIC, SYNC_ALPN,
+    start_planet_swarm, AdmittedPeers, AvatarFrame, SwarmRole, SyncConfig, SyncProtocolHandler,
+    VoiceConfig, VoiceSession, WorldCrdt, PLANET_TOPIC, SYNC_ALPN, VOICE_SIGNAL_ALPN,
 };
 
 #[tokio::main]
@@ -28,11 +28,18 @@ async fn main() -> Result<()> {
     let doc = Arc::new(LoroDoc::new());
     let sync_config = SyncConfig::default();
     let sync_handler = SyncProtocolHandler::new(Arc::clone(&doc), sync_config.clone());
+    let admitted_peers = AdmittedPeers::new();
+    let (voice_session, voice_handler) = VoiceSession::new(
+        endpoint.clone(),
+        admitted_peers.clone(),
+        VoiceConfig::default(),
+    );
 
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let router = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
         .accept(SYNC_ALPN, sync_handler)
+        .accept(VOICE_SIGNAL_ALPN, voice_handler)
         .spawn();
 
     endpoint.online().await;
@@ -54,6 +61,7 @@ async fn main() -> Result<()> {
             let peer_addr = ticket.endpoint_addr().clone();
             let peer_id = peer_addr.id;
             memory_lookup.add_endpoint_info(peer_addr);
+            voice_session.admit_peer(peer_id);
             println!("Joining planet via bootstrap peer: {peer_id}");
             (SwarmRole::Joiner, vec![peer_id])
         }
