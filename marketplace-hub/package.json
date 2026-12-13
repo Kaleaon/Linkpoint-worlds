@@ -1,0 +1,15 @@
+{
+  "name": "linkpoint-worlds-marketplace-hub",
+  "version": "0.1.0",
+  "description": "Managed reference UGC marketplace hub with federated revocable DID licenses for Linkpoint Worlds",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "verify": "bash verify.sh"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
