@@ -27,12 +27,19 @@ Not yet: a **real** OpenSim `.oar` round-trip in CI (the original
 done-when), glTF→llMesh transcoder, texture-dimension/joint-weight checks
 (constants recorded in `ViewerLimits`, enforced when data exists).
 
-### A3. `world-host` from MockGrid
+### A3. `world-host` from MockGrid — host landed Dec 13, 2026; viewer hookup next
 
 Promote the MockGrid wire behavior into production `world-host` serving a
 classic `.lpworld`: login, caps, handshake, terrain, objects, assets.
-Embedded mode in Android viewer: "Open world file…" adds a localhost grid
-destination and logs in.
+Landed: `world-host/` module + CLI (`world-host <file.lpworld>`, fixed
+port 18805 HTTP+UDP, invite-code or labeled open-local auth), verified by
+`bash world-host/verify.sh` speaking viewer-style login/caps/UDP circuit
+against a rich synthetic world (exported to `.oar` and re-imported).
+Not yet: a **real** OpenSim-exported `.oar` (none available on the build
+VM; live instance has no console/export access in-bounds), a real viewer
+actually rendering a hosted world, and embedded mode in the Android
+viewer ("Open world file…" adds a localhost grid destination and logs
+in) — that hookup is the next step, then Joe's on-phone done-when below.
 Implementation note (blueprint): viewers send an initial AgentUpdate with
 bogus coordinates before the spawn ObjectUpdate — defer interest-list
 culling until the first post-spawn AgentUpdate, or the world renders empty.
