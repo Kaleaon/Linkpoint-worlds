@@ -25,7 +25,7 @@ Linkpoint Worlds is the world-explorer and world-hosting sibling of the Linkpoin
 
 Linkpoint Worlds guarantees rendering and protocol parity with Linkpoint Viewer through a **two-tier compatibility strategy** for classic worlds, complemented by a native session track for non-Euclidean manifold worlds.
 
-```
+```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                         Linkpoint Viewer Shells                              │
 │           (Android · Linux · macOS · Windows · iOS · Quest)                  │
@@ -84,7 +84,7 @@ Linkpoint Worlds lives in its own repository (`Kaleaon/Linkpoint-worlds`) per th
 
 ### 3.1 Proposed Module Layout
 
-```
+```text
 Kaleaon/Linkpoint-worlds
 ├── world-format/      [KMP — A2 scaffold landed (JVM+KMP layout)]
 │                      Manifest (`world.json`), `.lpworld` zip reader/writer,
@@ -121,7 +121,7 @@ Kaleaon/Linkpoint-worlds
 
 ### 3.2 Dependency Flow Alongside `linkpoint-base` and `linkpoint-design`
 
-```
+```text
 Kaleaon/linkpoint-base (KMP core)          Kaleaon/linkpoint-design (Ktheme + layout packs)
   │ SceneStore, SimObject, GltfMaterial,     │ Tokens, Compose/multiplatform themes,
   │ LlMesh, TerrainDecoder, Environment,     │ adaptive layout packs, accessibility
@@ -137,6 +137,7 @@ world-format          world-host / world-directory / world-render   explorer/
 ```
 
 *Why KMP for `world-format` / `world-host` / `world-directory` / `world-render` and Rust for `worlds-core`?*
+
 - Modules that share `linkpoint-base` types or embed directly into Kotlin/Compose/JVM/Native viewer shells stay KMP so there is zero serialization friction and one model definition.
 - Track B's three load-bearing networking/CRDT libraries (**iroh** QUIC P2P, **loro** CRDT, and iroh's gossip/blobs protocols) are Rust, and iroh's official Kotlin/Swift bindings cover only the core endpoint surface (gossip/blobs sit outside it). Isolating Track B in `worlds-core` (Rust with thin C ABI + JNI/UniFFI bindings) keeps one source of truth for bit-for-bit peer determinism (see [DECISIONS.md](DECISIONS.md) D2).
 - Godot/Bevy/PlayCanvas are **not** adopted: every Linkpoint shell already ships Filament 1.81.0, materials, sky/water, and `linkpoint-design` accessibility/layout systems (D1).
