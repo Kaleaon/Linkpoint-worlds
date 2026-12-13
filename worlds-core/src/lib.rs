@@ -1,4 +1,24 @@
+//! `worlds-core`: Linkpoint Worlds Rust core runtime.
+//!
+//! Provides the Loro CRDT schema, direct QUIC stream sync with `iroh-gossip`, and
+//! the hybrid remote-WASM + DID-signed local-fallback script runtime:
+//! - [`crdt`]: Section 5 `WorldCrdt` schema (`world`, `scene`, `terrain`).
+//! - [`swarm`]: `iroh-gossip` personal planet swarm and avatar frames.
+//! - [`sync`]: Direct QUIC stream CRDT snapshot/delta sync with version vectors.
+//! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
+//! - [`identity`]: `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
+//! - [`sandbox`]: Fuel- and memory-limited `wasmi` local fallback sandbox.
+//! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
+//! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
+//! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
+
+pub mod checkpoint;
 pub mod crdt;
+pub mod health;
+pub mod identity;
+pub mod protocol;
+pub mod runtime;
+pub mod sandbox;
 pub mod swarm;
 pub mod sync;
 
