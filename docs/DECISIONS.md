@@ -57,8 +57,14 @@
   cozier, or bigger? One starter biome or varied?
 - **Q4. Relays:** iroh public relays to start, or run a Linkpoint relay
   from day one (cost/privacy/reliability)?
-- **Q5. Directory trust:** curated-only listings at first, or open
-  federated listings with reporting/moderation from the start?
+- **Q5. Directory trust (Resolved — D11):** A4 starts with **curated
+  directory listings** that display maturity ratings (`G`/`M`/`A` or
+  `Unrated`) and content warnings before download, accept
+  **Ed25519-signed abuse reports** (`SignedAbuseReport`), and escalate
+  verified reports to operator review. Local peer mute/block and the
+  Avatar Safety Shield operate offline and over direct iroh connections
+  without requiring a central moderation server; cross-directory
+  automated enforcement and shared blocklists remain out of scope.
 - **D10. Blueprint amendments adopted** (ARCHITECTURE §9): TPV isolation,
   f64 positions, gossip-cliff tiering, Jolt as physics candidate,
   shallow snapshots, portal technique, optional tangent-plane gateway.

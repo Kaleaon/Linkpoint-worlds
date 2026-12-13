@@ -66,6 +66,10 @@ object WorldValidator {
         if (m.id.isBlank()) err("id", "manifest id is blank")
         if (m.title.isBlank()) err("title", "manifest title is blank")
         if (m.license.isBlank()) warn("license", "no license declared; directory will show 'license unknown'")
+        when {
+            m.rawMaturity != null -> err("maturity", "unrecognized maturity rating '${m.rawMaturity}' (expected G, M, or A)")
+            m.maturity == null -> warn("maturity", "no maturity rating declared; directory will show 'unrated'")
+        }
         if (!pkg.hasMapTile) warn("map", "no map.png tile; directory/picker will show a placeholder")
 
         when (m.kind) {

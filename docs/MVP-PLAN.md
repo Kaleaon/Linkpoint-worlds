@@ -42,9 +42,13 @@ Done when: Joe opens an `.oar`-derived world on his phone in Linkpoint,
 walks around it, and the same world renders in a second shell unchanged.
 
 ### A4. Explorer + directory (local/LAN)
-Standalone explorer app v1: local packages, map tiles, search/filter,
-"Open in Linkpoint" handoff; LAN hosting with invite code; grid bookmarks
-(live SL/OpenSim destinations listed beside local worlds).
+Standalone explorer app v1: local packages, map tiles, search/filter
+(including maturity ceiling `G`/`M`/`A` filtering, unrated labeling, and
+pre-download maturity + content warnings beside author and license),
+curated directory listings accepting Ed25519-signed abuse reports for
+operator review, "Open in Linkpoint" handoff; LAN hosting with invite
+code; grid bookmarks (live SL/OpenSim destinations listed beside local
+worlds).
 Done when: a world hosted on one device is joined from another on the LAN
 by invite code, through the picker.
 
@@ -67,12 +71,17 @@ a non-editor peer's edit is refused.
 
 ### B2. Viewer joins a hosted planet
 Ticket/QR join from the picker, two avatars, chat in existing UI, synced
-prop placement, identity keypair + backup/export.
+prop placement, identity keypair + backup/export, local peer safety store
+in `worlds-core` + `WorldSession` (mute chat/voice, block avatars and
+authored props locally, stored in the segregated federated vault), and
+Ed25519-signed abuse reports.
 Done when: two phones on different networks share one planet by ticket.
 
 ### B3. Swarm + assets
 iroh-gossip tier (8+), saved worlds in the picker, glTF props via
-iroh-blobs with signed provenance, profile/avatar choice.
+iroh-blobs with signed provenance, profile/avatar choice, and Avatar
+Safety Shield (default untrusted peers to safe capsule avatars, per-peer
+show/hide overrides, and one-tap Safe Mode toggle).
 Done when: 8 peers hold one world with edits merging and no central server.
 
 ### B4. Ring world, hosted node, moderation

@@ -11,6 +11,7 @@ use n0_future::StreamExt;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::safety::PeerSafetyStore;
 use crate::sync::{sync_with_fallback, SyncConfig, SyncResult};
 
 /// Default gossip topic for personal planet swarms.
@@ -22,6 +23,78 @@ pub const MSG_CRDT_DIFF: u8 = 0x01;
 pub const MSG_AVATAR_POS: u8 = 0x02;
 /// Deprecated sync request tag (0x03). Never broadcast and explicitly ignored on receipt.
 pub const DEPRECATED_MSG_SYNC_REQ: u8 = 0x03;
+/// Gossip frame tag for chat messages.
+pub const MSG_CHAT: u8 = 0x04;
+/// Gossip frame tag for WebRTC voice audio/signaling frames.
+pub const MSG_VOICE: u8 = 0x05;
+
+/// Chat message frame: `[32B sender EndpointId][8B timestamp_ms LE][UTF-8 text]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatFrame {
+    pub sender: EndpointId,
+    pub timestamp_ms: u64,
+    pub text: String,
+}
+
+impl ChatFrame {
+    pub fn encode(&self) -> Bytes {
+        let text_bytes = self.text.as_bytes();
+        let mut buf = Vec::with_capacity(1 + 32 + 8 + text_bytes.len());
+        buf.push(MSG_CHAT);
+        buf.extend_from_slice(self.sender.as_bytes());
+        buf.extend_from_slice(&self.timestamp_ms.to_le_bytes());
+        buf.extend_from_slice(text_bytes);
+        Bytes::from(buf)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 40 {
+            return None;
+        }
+        let sender_bytes: [u8; 32] = payload[0..32].try_into().ok()?;
+        let sender = EndpointId::from_bytes(&sender_bytes).ok()?;
+        let timestamp_ms = u64::from_le_bytes(payload[32..40].try_into().ok()?);
+        let text = String::from_utf8(payload[40..].to_vec()).ok()?;
+        Some(Self {
+            sender,
+            timestamp_ms,
+            text,
+        })
+    }
+}
+
+/// WebRTC voice frame: `[32B sender EndpointId][4B seq LE][opus/webrtc payload]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceFrame {
+    pub sender: EndpointId,
+    pub seq: u32,
+    pub data: Vec<u8>,
+}
+
+impl VoiceFrame {
+    pub fn encode(&self) -> Bytes {
+        let mut buf = Vec::with_capacity(1 + 32 + 4 + self.data.len());
+        buf.push(MSG_VOICE);
+        buf.extend_from_slice(self.sender.as_bytes());
+        buf.extend_from_slice(&self.seq.to_le_bytes());
+        buf.extend_from_slice(&self.data);
+        Bytes::from(buf)
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        if payload.len() < 36 {
+            return None;
+        }
+        let sender_bytes: [u8; 32] = payload[0..32].try_into().ok()?;
+        let sender = EndpointId::from_bytes(&sender_bytes).ok()?;
+        let seq = u32::from_le_bytes(payload[32..36].try_into().ok()?);
+        Some(Self {
+            sender,
+            seq,
+            data: payload[36..].to_vec(),
+        })
+    }
+}
 
 /// 64-byte avatar frame: `[32B origin EndpointId][12B pos][16B rot][4B tick]`
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,6 +146,11 @@ pub struct SwarmMetrics {
     pub buffered_diffs_drained: AtomicUsize,
     pub ignored_sync_reqs: AtomicUsize,
     pub avatar_frames_received: AtomicUsize,
+    pub avatar_frames_dropped_blocked: AtomicUsize,
+    pub chat_frames_received: AtomicUsize,
+    pub chat_frames_dropped_muted: AtomicUsize,
+    pub voice_frames_received: AtomicUsize,
+    pub voice_frames_dropped_muted: AtomicUsize,
 }
 
 impl SwarmMetrics {
@@ -99,6 +177,30 @@ impl SwarmMetrics {
     pub fn ignored_sync_reqs(&self) -> usize {
         self.ignored_sync_reqs.load(Ordering::Relaxed)
     }
+
+    pub fn avatar_frames_received(&self) -> usize {
+        self.avatar_frames_received.load(Ordering::Relaxed)
+    }
+
+    pub fn avatar_frames_dropped_blocked(&self) -> usize {
+        self.avatar_frames_dropped_blocked.load(Ordering::Relaxed)
+    }
+
+    pub fn chat_frames_received(&self) -> usize {
+        self.chat_frames_received.load(Ordering::Relaxed)
+    }
+
+    pub fn chat_frames_dropped_muted(&self) -> usize {
+        self.chat_frames_dropped_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn voice_frames_received(&self) -> usize {
+        self.voice_frames_received.load(Ordering::Relaxed)
+    }
+
+    pub fn voice_frames_dropped_muted(&self) -> usize {
+        self.voice_frames_dropped_muted.load(Ordering::Relaxed)
+    }
 }
 
 /// Role of a peer in the planet swarm.
@@ -112,6 +214,7 @@ pub enum SwarmRole {
 pub struct SwarmHandle {
     pub sender: GossipSender,
     pub metrics: Arc<SwarmMetrics>,
+    pub safety: Arc<PeerSafetyStore>,
     pub sync_result: Option<SyncResult>,
     neighbors_rx: watch::Receiver<HashSet<EndpointId>>,
     _local_sub: loro::Subscription,
@@ -151,6 +254,32 @@ pub async fn start_planet_swarm(
     bootstrap_peers: Vec<EndpointId>,
     doc: Arc<LoroDoc>,
     sync_config: SyncConfig,
+) -> Result<SwarmHandle> {
+    start_planet_swarm_with_safety(
+        role,
+        endpoint,
+        gossip,
+        topic,
+        bootstrap_peers,
+        doc,
+        sync_config,
+        Arc::new(PeerSafetyStore::new()),
+    )
+    .await
+}
+
+/// Same as [`start_planet_swarm`], with an explicit [`PeerSafetyStore`] enforced at the
+/// gossip ingress boundary for mute/block rules.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_planet_swarm_with_safety(
+    role: SwarmRole,
+    endpoint: Endpoint,
+    gossip: &Gossip,
+    topic: TopicId,
+    bootstrap_peers: Vec<EndpointId>,
+    doc: Arc<LoroDoc>,
+    sync_config: SyncConfig,
+    safety: Arc<PeerSafetyStore>,
 ) -> Result<SwarmHandle> {
     let my_id = endpoint.id();
     let metrics = Arc::new(SwarmMetrics::default());
@@ -218,12 +347,14 @@ pub async fn start_planet_swarm(
 
     let recv_doc = Arc::clone(&doc);
     let recv_metrics = Arc::clone(&metrics);
+    let recv_safety = Arc::clone(&safety);
     let max_buffered = sync_config.max_buffered_diffs;
     let recv_task = tokio::spawn(async move {
         run_gossip_receive_loop(
             &mut receiver,
             recv_doc,
             recv_metrics,
+            recv_safety,
             neighbors_tx,
             sync_result_rx,
             ready_tx,
@@ -239,6 +370,7 @@ pub async fn start_planet_swarm(
     Ok(SwarmHandle {
         sender,
         metrics,
+        safety,
         sync_result,
         neighbors_rx,
         _local_sub: local_sub,
@@ -247,10 +379,12 @@ pub async fn start_planet_swarm(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_gossip_receive_loop(
     receiver: &mut GossipReceiver,
     doc: Arc<LoroDoc>,
     metrics: Arc<SwarmMetrics>,
+    safety: Arc<PeerSafetyStore>,
     neighbors_tx: watch::Sender<HashSet<EndpointId>>,
     mut sync_result_rx: Option<oneshot::Receiver<Result<SyncResult>>>,
     ready_tx: oneshot::Sender<Result<Option<SyncResult>>>,
@@ -322,6 +456,7 @@ async fn run_gossip_receive_loop(
                                 false,
                                 &doc,
                                 &metrics,
+                                &safety,
                                 &mut active_neighbors,
                                 &neighbors_tx,
                                 &mut buffered_diffs,
@@ -346,6 +481,7 @@ async fn run_gossip_receive_loop(
                         true,
                         &doc,
                         &metrics,
+                        &safety,
                         &mut active_neighbors,
                         &neighbors_tx,
                         &mut buffered_diffs,
@@ -365,6 +501,7 @@ fn handle_gossip_event(
     is_synced: bool,
     doc: &LoroDoc,
     metrics: &SwarmMetrics,
+    safety: &PeerSafetyStore,
     active_neighbors: &mut HashSet<EndpointId>,
     neighbors_tx: &watch::Sender<HashSet<EndpointId>>,
     buffered_diffs: &mut Vec<Vec<u8>>,
@@ -399,6 +536,12 @@ fn handle_gossip_event(
                 }
                 MSG_AVATAR_POS => {
                     if let Some(frame) = AvatarFrame::decode(payload) {
+                        if safety.is_blocked(frame.origin) {
+                            metrics
+                                .avatar_frames_dropped_blocked
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
                         let entry = last_ticks.entry(frame.origin).or_insert(0);
                         if frame.tick > *entry {
                             *entry = frame.tick;
@@ -406,6 +549,28 @@ fn handle_gossip_event(
                                 .avatar_frames_received
                                 .fetch_add(1, Ordering::Relaxed);
                         }
+                    }
+                }
+                MSG_CHAT => {
+                    if let Some(chat) = ChatFrame::decode(payload) {
+                        if safety.is_chat_or_voice_suppressed(chat.sender) {
+                            metrics
+                                .chat_frames_dropped_muted
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        metrics.chat_frames_received.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                MSG_VOICE => {
+                    if let Some(voice) = VoiceFrame::decode(payload) {
+                        if safety.is_chat_or_voice_suppressed(voice.sender) {
+                            metrics
+                                .voice_frames_dropped_muted
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        metrics.voice_frames_received.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 DEPRECATED_MSG_SYNC_REQ => {
