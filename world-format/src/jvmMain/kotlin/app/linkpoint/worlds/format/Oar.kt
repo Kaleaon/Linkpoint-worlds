@@ -116,12 +116,12 @@ object OarImporter {
         for (root in roots) {
             val group = buildString {
                 append("<?xml version=\"1.0\" encoding=\"utf-8\"?><SceneObjectGroup><RootPart>")
-                append(partXml(root, isRoot = true))
+                append(partXml(root))
                 append("</RootPart>")
                 val kids = children[root.id].orEmpty()
                 if (kids.isEmpty()) append("<OtherParts />") else {
                     append("<OtherParts>")
-                    for (kid in kids) append("<Part>").append(partXml(kid, isRoot = false)).append("</Part>")
+                    for (kid in kids) append("<Part>").append(partXml(kid)).append("</Part>")
                     append("</OtherParts>")
                 }
                 append("</SceneObjectGroup>")
@@ -209,7 +209,7 @@ object OarImporter {
         }
     }
 
-    private fun partXml(o: WorldObject, isRoot: Boolean): String = buildString {
+    private fun partXml(o: WorldObject): String = buildString {
         append("<SceneObjectPart xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">")
         append("<UUID><Guid>${o.id}</Guid></UUID><Name>${escape(o.name)}</Name>")
         append(vecXml("GroupPosition", o.position))
