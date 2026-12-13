@@ -34,6 +34,7 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 - [**`docs/MVP-PLAN.md`**](docs/MVP-PLAN.md) — Sequenced Track A (`A1`–`A4`) and Track B (`B0`–`B4`) build slices with checkable acceptance criteria.
 - [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D10`), and open questions.
 - [**`docs/MARKETPLACE-HUB.md`**](docs/MARKETPLACE-HUB.md) — Managed reference marketplace hub with federated revocable DID licenses ([`marketplace-hub/`](marketplace-hub/)).
+- [**`docs/DEEP-LINK-INVITES-AND-BACKUP.md`**](docs/DEEP-LINK-INVITES-AND-BACKUP.md) — Deep-link world invites (`linkpoint://join` + HTTPS `#fragment` redirect), silent first-launch DIDs, and passkey PRF / local recovery kit backup (`worlds-core/` + `web/invite-client/`).
 
 ## Family Rules Followed
 

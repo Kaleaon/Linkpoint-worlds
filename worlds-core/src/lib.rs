@@ -1,9 +1,21 @@
 //! `worlds-core`: engine-agnostic manifold locomotion/camera math, Loro CRDT
-//! schema, and direct QUIC stream sync with iroh-gossip for Linkpoint Worlds.
+//! schema, direct QUIC stream sync with iroh-gossip, identity, deep-link
+//! invite, and passkey DID backup primitives for Linkpoint Worlds.
+//!
+//! Design invariants:
+//! - Federated DID keys are isolated from Second Life credentials (TPV isolation).
+//! - Raw connection tickets and unencrypted DID private keys are never transmitted to a central server.
+//! - HTTPS invite URLs place encoded payloads strictly in the URL fragment (`#...`).
+//! - User-facing errors and prompts use plain language without protocol jargon.
 
+pub mod backup;
 pub mod controller;
 pub mod crdt;
+pub mod deeplink;
+pub mod identity;
+pub mod invite;
 pub mod math;
+pub mod session;
 pub mod swarm;
 pub mod sync;
 
