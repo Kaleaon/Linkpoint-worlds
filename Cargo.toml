@@ -6,3 +6,10 @@ description = "Curved-manifold avatar controller and world primitives for Linkpo
 
 [dependencies]
 glam = "0.29"
+
+[workspace]
+members = [
+    "worlds-core",
+    "worlds-lobby",
+]
+resolver = "2"

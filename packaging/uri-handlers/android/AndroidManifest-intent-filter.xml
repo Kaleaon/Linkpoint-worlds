@@ -1,0 +1,7 @@
+<!-- Merge into the Android Linkpoint viewer's main <activity> in AndroidManifest.xml -->
+<intent-filter android:label="@string/app_name">
+    <action android:name="android.intent.action.VIEW" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <category android:name="android.intent.category.BROWSABLE" />
+    <data android:scheme="linkpoint" android:host="join" />
+</intent-filter>

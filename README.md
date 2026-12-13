@@ -30,6 +30,7 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 - [**`docs/VIEWER-INTEGRATION.md`**](docs/VIEWER-INTEGRATION.md) — How classic and manifold worlds appear in Linkpoint Viewer's grid picker, what code is reused, and exact UI/session seams.
 - [**`docs/MVP-PLAN.md`**](docs/MVP-PLAN.md) — Sequenced Track A (`A1`–`A4`) and Track B (`B0`–`B4`) build slices with checkable acceptance criteria.
 - [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D10`), and open questions.
+- [**`docs/INVITE-LINKS.md`**](docs/INVITE-LINKS.md) — Custom `linkpoint://join` URI deep links, fragment-only HTTPS fallback (`web/invite/`), single-instance IPC, and the built-in Starter Lobby (`worlds-core` + `worlds-lobby`).
 
 ## Family Rules Followed
 

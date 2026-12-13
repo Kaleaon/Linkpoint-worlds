@@ -1,6 +1,17 @@
+//! `worlds-core`: Serverless manifold world engine primitives, Loro CRDT schema,
+//! direct QUIC stream sync with `iroh-gossip`, Ed25519 invite links, single-instance IPC,
+//! and local world history for Linkpoint Worlds.
+
 pub mod crdt;
+pub mod crypto;
+pub mod history;
+pub mod invite;
+pub mod ipc;
+pub mod json;
 pub mod swarm;
 pub mod sync;
+pub mod transport;
+pub mod world;
 
 pub use crdt::WorldCrdt;
 pub use swarm::{
