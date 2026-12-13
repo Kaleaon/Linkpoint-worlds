@@ -112,6 +112,11 @@ Kaleaon/Linkpoint-worlds
 │                      terrain generation, Loro CRDT schema + admission control,
 │                      iroh QUIC transport (streams, gossip, blobs, tickets),
 │                      48-byte avatar datagram codec and interpolation buffers.
+├── worlds-identity/   [Rust crate — Landed (zero-dependency reference)]
+│                      Root DID (`did:key`), 24-word BIP-39 recovery phrase,
+│                      encrypted vault (`lpvault/v1`: Argon2id/Passkey PRF +
+│                      XChaCha20-Poly1305), QR/`iroh` delegated device pairing,
+│                      Root-signed BLAKE3 `KeyStateLog`, and backup verification gate.
 └── explorer/          [Standalone World Explorer App — Planned (Phase 3 / A4)]
                        Browse, search, validate, preview (Filament 1.81.0), import
                        `.oar`/`.glb`, host locally/LAN, and launch into Linkpoint
@@ -235,8 +240,8 @@ Persistent world edits and ephemeral avatar motion are never mixed:
 
 - *Gossip cliff mitigation*: Pre-1.0 `iroh-gossip` shares a single PlumTree across publishers, which fractures under concurrent senders. Track B targets per-sender trees + authorized topics (gossip 1.0), slow-peer backpressure, and hosted handoff well before ~64 avatars.
 - *Relays*: Relay endpoints are configurable (never hardcoded); iroh public relays vs. a Linkpoint-operated relay is an open operational decision (Q4).
-- *Identity*: One Ed25519 keypair per user/device (`did:key`-shaped) stored in platform keystore with offline-capable backup/export UX (part of B2).
-- *UGC Assets*: glTF/GLB content-addressed by **BLAKE3**, fetched via `iroh-blobs`, accompanied by a signed provenance manifest (creator key, hash, license terms) and buyer-bound license receipts. Encrypted streaming, geometric watermarking, and split-execution WASM scripting are explicitly later layers.
+- *Identity*: Each person holds a recoverable **Root DID** (`did:key:z6Mk...`, Ed25519) derived deterministically from a 24-word BIP-39 recovery phrase, separated from scoped **delegated device subkeys** (stored in the platform keystore; public key is the device's `iroh` `EndpointId` and CRDT session identity, unable to sign revocations or rotations) and **creator signing subkeys** (D11; see [IDENTITY-RECOVERY.md](IDENTITY-RECOVERY.md) and `worlds-identity/`). Second devices (such as `Linkpoint-Android`) pair via a short-lived QR code + `iroh` ticket (`lpworld-pair://v1/...`) in <= 4 user actions without exporting the Root DID private key. A Root-signed, append-only BLAKE3 hash-chained `KeyStateLog` replicates over `iroh-blobs` so federated worlds reject revoked devices within one sync cycle. Backup/recovery uses a client-side encrypted vault (`lpvault/v1`: Argon2id or platform Passkey PRF + XChaCha20-Poly1305 AEAD), gated before a player's first paid marketplace purchase or first creator asset upload (offline-capable restore; never linked to Second Life identity by default, D6).
+- *UGC Assets*: glTF/GLB content-addressed by **BLAKE3**, fetched via `iroh-blobs`, accompanied by a signed provenance manifest (creator Root DID, active creator signing subkey, hash, license terms) verified against the creator's replicated `KeyStateLog` across key rotations, and buyer-bound license receipts tied to the buyer's **Root DID** (surviving device wipes and multi-device pairing). Encrypted streaming, geometric watermarking, and split-execution WASM scripting are explicitly later layers; no Second Life assets (D7).
 - *Portals (later)*: Stencil masking + Lengyel oblique near-plane clipping, recursion cap 2–4 with cubemap fallback, ghost collider on exit side, pre-warmed destination connection on approach.
 - *Tangent-plane gateway (optional, later)*: Protocol gateway projecting a manifold neighborhood onto a flat 256 m chart for unmodified viewers — documented compatibility bridge with known fidelity loss, never the primary manifold path (D8).
 
