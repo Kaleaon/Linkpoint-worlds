@@ -45,6 +45,8 @@ data class WorldManifest(
     val manifold: ManifoldSpec? = null,
     /** Asset ids intentionally not inside the package (resolved by host/grid). */
     val externalAssets: List<String> = emptyList(),
+    /** Original OpenSim asset filename suffixes keyed by asset id (e.g. "texture.jp2"). */
+    val assetTypes: Map<String, String> = emptyMap(),
 ) {
     fun toJson(): Json.Obj = jsonObj(
         "format" to format.json(),
@@ -80,6 +82,11 @@ data class WorldManifest(
             )
         },
         "externalAssets" to externalAssets.takeIf { it.isNotEmpty() }?.jsonArr(),
+        "assetTypes" to assetTypes.takeIf { it.isNotEmpty() }?.let { map ->
+            val sorted = LinkedHashMap<String, Json>()
+            for (k in map.keys.sorted()) sorted[k] = Json.Str(map.getValue(k))
+            Json.Obj(sorted)
+        },
     )
 
     companion object {
@@ -154,6 +161,9 @@ data class WorldManifest(
                     )
                 },
                 externalAssets = o.arr("externalAssets").mapNotNull { (it as? Json.Str)?.value },
+                assetTypes = o.obj("assetTypes")?.fields?.mapNotNull { (k, v) ->
+                    (v as? Json.Str)?.value?.let { k to it }
+                }?.toMap() ?: emptyMap(),
             )
         }
     }
@@ -170,6 +180,22 @@ data class WorldObject(
     val parentId: String = "",
     val profileCurve: Int = 1,
     val pathCurve: Int = 16,
+    val pathBegin: Int = 0,
+    val pathEnd: Int = 0,
+    val pathScale: List<Int> = listOf(100, 100),
+    val pathShear: List<Int> = listOf(0, 0),
+    val pathTwist: Int = 0,
+    val pathTwistBegin: Int = 0,
+    val pathTaper: List<Int> = listOf(0, 0),
+    val pathRevolutions: Int = 0,
+    val pathRadiusOffset: Int = 0,
+    val pathSkew: Int = 0,
+    val profileBegin: Int = 0,
+    val profileEnd: Int = 0,
+    val profileHollow: Int = 0,
+    val hollowShape: String = "Same",
+    val pCode: Int = 9,
+    val flags: String = "",
     /** Face count when known (validator enforces the viewer's 45-face cap). */
     val faces: Int? = null,
     /** Material count when known (glTF import); viewer cap is 8 per part. */
@@ -196,6 +222,22 @@ data class WorldObject(
         "parentId" to parentId.takeIf { it.isNotEmpty() }.json(),
         "profileCurve" to profileCurve.json(),
         "pathCurve" to pathCurve.json(),
+        "pathBegin" to pathBegin.takeIf { it != 0 }?.json(),
+        "pathEnd" to pathEnd.takeIf { it != 0 }?.json(),
+        "pathScale" to pathScale.takeIf { it != listOf(100, 100) }?.let { Json.Arr(it.map { n -> n.json() }) },
+        "pathShear" to pathShear.takeIf { it != listOf(0, 0) }?.let { Json.Arr(it.map { n -> n.json() }) },
+        "pathTwist" to pathTwist.takeIf { it != 0 }?.json(),
+        "pathTwistBegin" to pathTwistBegin.takeIf { it != 0 }?.json(),
+        "pathTaper" to pathTaper.takeIf { it != listOf(0, 0) }?.let { Json.Arr(it.map { n -> n.json() }) },
+        "pathRevolutions" to pathRevolutions.takeIf { it != 0 }?.json(),
+        "pathRadiusOffset" to pathRadiusOffset.takeIf { it != 0 }?.json(),
+        "pathSkew" to pathSkew.takeIf { it != 0 }?.json(),
+        "profileBegin" to profileBegin.takeIf { it != 0 }?.json(),
+        "profileEnd" to profileEnd.takeIf { it != 0 }?.json(),
+        "profileHollow" to profileHollow.takeIf { it != 0 }?.json(),
+        "hollowShape" to hollowShape.takeIf { it.isNotEmpty() && it != "Same" }.json(),
+        "pCode" to pCode.takeIf { it != 9 }?.json(),
+        "flags" to flags.takeIf { it.isNotEmpty() }.json(),
         "faces" to faces?.json(),
         "materials" to materials?.json(),
         "maxVerticesPerFace" to maxVerticesPerFace?.json(),
@@ -215,6 +257,10 @@ data class WorldObject(
                 val nums = o.arr(key).mapNotNull { (it as? Json.Num)?.value }
                 return if (nums.size == fallback.size) nums else fallback
             }
+            fun intVec(key: String, fallback: List<Int>): List<Int> {
+                val nums = o.arr(key).mapNotNull { (it as? Json.Num)?.value?.toInt() }
+                return if (nums.size == fallback.size) nums else fallback
+            }
             return WorldObject(
                 id = o.str("id") ?: "",
                 name = o.str("name") ?: "",
@@ -225,6 +271,22 @@ data class WorldObject(
                 parentId = o.str("parentId") ?: "",
                 profileCurve = o.num("profileCurve")?.toInt() ?: 1,
                 pathCurve = o.num("pathCurve")?.toInt() ?: 16,
+                pathBegin = o.num("pathBegin")?.toInt() ?: 0,
+                pathEnd = o.num("pathEnd")?.toInt() ?: 0,
+                pathScale = intVec("pathScale", listOf(100, 100)),
+                pathShear = intVec("pathShear", listOf(0, 0)),
+                pathTwist = o.num("pathTwist")?.toInt() ?: 0,
+                pathTwistBegin = o.num("pathTwistBegin")?.toInt() ?: 0,
+                pathTaper = intVec("pathTaper", listOf(0, 0)),
+                pathRevolutions = o.num("pathRevolutions")?.toInt() ?: 0,
+                pathRadiusOffset = o.num("pathRadiusOffset")?.toInt() ?: 0,
+                pathSkew = o.num("pathSkew")?.toInt() ?: 0,
+                profileBegin = o.num("profileBegin")?.toInt() ?: 0,
+                profileEnd = o.num("profileEnd")?.toInt() ?: 0,
+                profileHollow = o.num("profileHollow")?.toInt() ?: 0,
+                hollowShape = o.str("hollowShape")?.ifEmpty { "Same" } ?: "Same",
+                pCode = o.num("pCode")?.toInt() ?: 9,
+                flags = o.str("flags") ?: "",
                 faces = o.num("faces")?.toInt(),
                 materials = o.num("materials")?.toInt(),
                 maxVerticesPerFace = o.num("maxVerticesPerFace")?.toInt(),
