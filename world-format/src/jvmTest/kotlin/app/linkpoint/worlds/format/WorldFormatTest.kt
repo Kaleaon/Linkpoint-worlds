@@ -21,6 +21,18 @@ private fun check(name: String, cond: Boolean, detail: String = "") {
     else { failed++; println("[FAIL] $name $detail") }
 }
 
+private fun checkThrows(name: String, expectedMsgPart: String? = null, block: () -> Unit) {
+    try {
+        block()
+        check(name, false, "expected IllegalArgumentException, but succeeded")
+    } catch (e: IllegalArgumentException) {
+        val msgOk = expectedMsgPart == null || (e.message?.contains(expectedMsgPart) == true)
+        check(name, msgOk, "unexpected message: ${e.message}")
+    } catch (t: Throwable) {
+        check(name, false, "expected IllegalArgumentException, got ${t::class.simpleName}: ${t.message}")
+    }
+}
+
 private fun classicManifest() = WorldManifest(
     id = "11111111-2222-4333-8444-555555555555",
     kind = WorldKind.CLASSIC,
@@ -49,6 +61,78 @@ fun main() {
     // Unknown fields ignored (forward compatibility).
     val future = Json.parse("""{"format":1,"id":"x","kind":"classic","title":"T","futureField":{"a":1},"classic":{"regionSize":[256,256]}}""")
     check("unknown manifest fields ignored", WorldManifest.fromJson(future).title == "T")
+
+    // 1b. JSON parser hardening: nesting depth, finite numbers, RFC 8259 strings & numbers.
+    val deepArr = "[".repeat(129) + "]".repeat(129)
+    checkThrows("json: deep array nesting rejected", "depth") { Json.parse(deepArr) }
+    val deepObj = """{"a":""".repeat(129) + "1" + "}".repeat(129)
+    checkThrows("json: deep object nesting rejected", "depth") { Json.parse(deepObj) }
+    val exactDepthArr = "[".repeat(128) + "]".repeat(128)
+    check("json: array at exact default maxDepth (128) parses", Json.parse(exactDepthArr) is Json.Arr)
+    checkThrows("json: custom maxDepth enforced", "depth") { Json.parse("[[1]]", maxDepth = 1) }
+    check("json: custom maxDepth allows within limit", Json.parse("[[1]]", maxDepth = 2) is Json.Arr)
+
+    checkThrows("json: NaN render rejected", "finite") { Json.Num(Double.NaN).render() }
+    checkThrows("json: +Infinity render rejected", "finite") { Json.Num(Double.POSITIVE_INFINITY).render() }
+    checkThrows("json: -Infinity render rejected", "finite") { Json.Num(Double.NEGATIVE_INFINITY).render() }
+    checkThrows("json: NaN in numeric vector render rejected", "finite") {
+        Json.Arr(listOf(Json.Num(1.0), Json.Num(Double.NaN), Json.Num(3.0))).render()
+    }
+
+    for (badNum in listOf("+1", ".5", "1.", "01", "-01", "1e400", "-1e400", "1e", "1e+", "-")) {
+        checkThrows("json: non-RFC number '$badNum' rejected") { Json.parse(badNum) }
+    }
+    check("json: valid -0 parses", (Json.parse("-0") as Json.Num).value == 0.0)
+    check("json: valid 0.0 parses", (Json.parse("0.0") as Json.Num).value == 0.0)
+    check("json: valid 1e-5 parses", (Json.parse("1e-5") as Json.Num).value == 1e-5)
+    check("json: valid 1E+5 parses", (Json.parse("1E+5") as Json.Num).value == 1e5)
+
+    checkThrows("json: raw newline in string rejected", "control") { Json.parse("\"a\nb\"") }
+    checkThrows("json: raw tab in string rejected", "control") { Json.parse("\"a\tb\"") }
+    checkThrows("json: raw NUL in string rejected", "control") { Json.parse("\"a\u0000b\"") }
+    checkThrows("json: raw 0x1F in string rejected", "control") { Json.parse("\"a\u001Fb\"") }
+    check("json: escaped control chars parse", (Json.parse("\"a\\nb\\tb\\u0000\"") as Json.Str).value == "a\nb\tb\u0000")
+
+    checkThrows("json: signed \\u-001 escape rejected", "\\u") { Json.parse("\"\\u-001\"") }
+    checkThrows("json: signed \\u+001 escape rejected", "\\u") { Json.parse("\"\\u+001\"") }
+    checkThrows("json: short \\u12 escape rejected", "\\u") { Json.parse("\"\\u12\"") }
+    checkThrows("json: non-hex \\u123g escape rejected", "\\u") { Json.parse("\"\\u123g\"") }
+    check("json: valid \\uXXXX escape parses", (Json.parse("\"\\u0041\\u006a\"") as Json.Str).value == "Aj")
+
+    // 1c. Manifest decoder hardening: malformed spawn and manifold.shape rejected; omitted fields keep defaults.
+    checkThrows("manifest: short spawn.position rejected", "spawn.position") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":{"position":[1,2]}}"""))
+    }
+    checkThrows("manifest: non-numeric spawn.position rejected", "spawn.position") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":{"position":[1,2,"x"]}}"""))
+    }
+    checkThrows("manifest: non-array spawn.lookAt rejected", "spawn.lookAt") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":{"lookAt":"north"}}"""))
+    }
+    checkThrows("manifest: non-object spawn rejected", "spawn") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":[1,2,3]}"""))
+    }
+    val partialSpawn = WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":{"position":[1,2,3]}}"""))
+    check(
+        "manifest: omitted spawn.lookAt keeps default",
+        partialSpawn.spawn.position == listOf(1.0, 2.0, 3.0) && partialSpawn.spawn.lookAt == listOf(129.0, 128.0, 25.0),
+    )
+
+    checkThrows("manifest: unknown manifold.shape rejected", "torus") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":"torus"}}"""))
+    }
+    checkThrows("manifest: numeric manifold.shape rejected", "manifold.shape") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":42}}"""))
+    }
+    checkThrows("manifest: null manifold.shape rejected", "null") {
+        WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":null}}"""))
+    }
+    val defaultShape = WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"seed":"1"}}"""))
+    check("manifest: omitted manifold.shape defaults to SPHERE", defaultShape.manifold?.shape == ManifoldShape.SPHERE)
+    val ringShape = WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":"ring"}}"""))
+    check("manifest: valid manifold.shape 'ring' parses", ringShape.manifold?.shape == ManifoldShape.RING)
+    val flatShape = WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":"flat"}}"""))
+    check("manifest: valid manifold.shape 'flat' parses", flatShape.manifold?.shape == ManifoldShape.FLAT)
 
     // 2. .lpworld write -> read -> validate.
     val texId = UUID.randomUUID().toString()
