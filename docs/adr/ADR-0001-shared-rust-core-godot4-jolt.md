@@ -60,10 +60,12 @@ We standardize on the following cross-platform stack before MVP feature work beg
 ## 5. Consequences
 
 ### Positive
+
 - Zero protocol drift between Godot 4 (desktop/Android/XR) and `Linkpoint-Android`.
 - Double-precision Jolt Physics eliminates floating-point jitter on planetary and ring manifolds.
 - CI verifies `linkpoint-core`, `linkpoint-gdext`, and `linkpoint-uniffi` (including Android ARM64 and Kotlin binding generation) on every pull request.
 
 ### Trade-offs
+
 - Double-precision Godot 4 builds require compiling `linkpoint-gdext` against a double-precision Godot binary (`--features double-precision` / `api-custom`); standard CI validates the prebuilt Godot 4.4 API surface while keeping `double-precision` feature-gated.
 - Maintainers must keep `uniffi` and `godot` crate versions synchronized with `Linkpoint-Android` and Godot 4 releases.

@@ -43,6 +43,7 @@ Binding to an existing `Linkpoint-Android` account is **opt-in, revocable, and p
 ```
 
 ### Validation Rules
+
 - `schema_version` must equal `1`.
 - `did` must start with `did:key:z` and be at least 16 characters.
 - `iroh_endpoint_id` and `display_name` must be non-empty.
@@ -69,6 +70,7 @@ Avatars are portable glTF 2.0 / GLB assets content-addressed by BLAKE3 hash and 
 ```
 
 Supported `rig_profile` values:
+
 - `humanoid_gltf`: Standard glTF 2.0 humanoid rig.
 - `vrm1`: VRM 1.0 humanoid avatar.
 - `capsule_fallback`: Minimal procedural capsule + nameplate for constrained devices or unverified assets.
@@ -107,6 +109,7 @@ linkpoint://world/join?v=1&ticket=<percent-encoded-EndpointTicket>&world_id=<id>
 ```
 
 ### Android Intent Filter & Handoff Flow
+
 1. `Linkpoint-Android` registers an `ACTION_VIEW` intent filter for scheme `linkpoint`, host `world`, pathPrefix `/join`.
 2. On tap or QR scan, `Linkpoint-Android` calls `parseWorldInviteDeepLink(uri)` in `linkpoint-uniffi`.
 3. `linkpoint-uniffi` validates `v == 1`, decodes the `EndpointTicket`, and returns `FfiWorldInviteLink`.

@@ -13,8 +13,8 @@ members = [
     "crates/linkpoint-core",
     "crates/linkpoint-gdext",
     "crates/linkpoint-uniffi",
-]
-exclude = [
+    "planet-mvp",
+    "planet-gossip-mvp",
     "worlds-core",
 ]
 
