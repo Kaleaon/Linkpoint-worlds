@@ -39,6 +39,7 @@ object OarImporter {
         var regionSize = listOf(256, 256)
 
         for ((path, data) in files) {
+            requireSafeTarPath(path)
             when {
                 path == "archive.xml" -> {
                     val xml = data.decodeToString()
@@ -52,7 +53,8 @@ object OarImporter {
                 }
                 path.startsWith("assets/") -> {
                     val file = path.removePrefix("assets/")
-                    val assetId = file.substringBefore('_')
+                    require(!file.contains('/')) { "unsafe asset path: $path" }
+                    val assetId = requireSafeSegment(file.substringBefore('_'), "asset id")
                     entries["assets/$assetId"] = data
                     if (!file.contains('_')) loss += "asset '$file' has no <uuid>_<type> name; stored under '$assetId'"
                 }
@@ -126,13 +128,14 @@ object OarImporter {
                 }
                 append("</SceneObjectGroup>")
             }
+            val safeId = requireSafeSegment(root.id, "object id")
             val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_")
-            tar.add("objects/${safe}_${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}__${root.id}.xml", group.toByteArray())
+            tar.add("objects/${safe}_${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}__${safeId}.xml", group.toByteArray())
         }
         for ((path, data) in pkg.entries) {
             when {
                 path.startsWith("assets/") -> {
-                    val assetId = path.removePrefix("assets/")
+                    val assetId = requireSafeSegment(path.removePrefix("assets/"), "asset id")
                     // Type/extension were normalized away on import; OpenSim
                     // keys assets by UUID, the suffix is advisory.
                     tar.add("assets/${assetId}_asset.bin", data)
@@ -144,9 +147,10 @@ object OarImporter {
             }
         }
         for (p in pkg.scene.parcels) {
+            val parcelId = requireSafeSegment(p.id, "parcel id")
             tar.add(
-                "landdata/${p.id}.xml",
-                ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>${p.id}</GlobalID>" +
+                "landdata/${parcelId}.xml",
+                ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>${parcelId}</GlobalID>" +
                     "<Name>${escape(p.name)}</Name><Description>${escape(p.description)}</Description></LandData>")
                     .toByteArray(),
             )
@@ -263,6 +267,37 @@ object OarImporter {
     private fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     private fun unescape(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
+    // --- path safety ---
+
+    private val SAFE_SEGMENT_RE = Regex("^[A-Za-z0-9._-]+$")
+    private const val USTAR_NAME_MAX_BYTES = 100
+
+    internal fun requireSafeSegment(value: String, label: String): String {
+        require(value.isNotBlank() && value != "." && value != ".." && SAFE_SEGMENT_RE.matches(value)) {
+            "unsafe $label: '$value'"
+        }
+        return value
+    }
+
+    internal fun requireSafeTarPath(name: String, maxBytes: Int? = null) {
+        require(name.isNotBlank()) { "unsafe tar entry path: blank name" }
+        require(!name.contains('\u0000') && !name.contains('\\')) {
+            "unsafe tar entry path: '$name'"
+        }
+        require(!name.startsWith("/") && !name.endsWith("/")) {
+            "unsafe tar entry path: '$name'"
+        }
+        val segments = name.split('/')
+        require(segments.none { it.isEmpty() || it == "." || it == ".." }) {
+            "unsafe tar entry path: '$name'"
+        }
+        if (maxBytes != null) {
+            require(name.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+                "tar entry path exceeds $maxBytes-byte ustar name limit: '$name'"
+            }
+        }
+    }
+
     // --- tar.gz ---
 
     internal fun readTarGz(bytes: ByteArray): List<Pair<String, ByteArray>> {
@@ -290,8 +325,9 @@ object OarImporter {
     internal class TarWriter {
         private val out = ByteArrayOutputStream()
         fun add(name: String, data: ByteArray) {
+            requireSafeTarPath(name, maxBytes = USTAR_NAME_MAX_BYTES)
             val h = ByteArray(512)
-            fun put(off: Int, s: String) { s.toByteArray().copyInto(h, off) }
+            fun put(off: Int, s: String) { s.toByteArray(Charsets.UTF_8).copyInto(h, off) }
             put(0, name); put(100, "0000644\u0000"); put(108, "0000000\u0000"); put(116, "0000000\u0000")
             put(124, "%011o\u0000".format(data.size)); put(136, "%011o\u0000".format(System.currentTimeMillis() / 1000))
             h[156] = '0'.code.toByte(); put(257, "ustar\u000000")

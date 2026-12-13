@@ -3,6 +3,8 @@ package app.linkpoint.worlds.format
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Dependency-free test harness (no JUnit download): run via world-format/verify.sh.
@@ -14,6 +16,16 @@ private var failed = 0
 private fun check(name: String, cond: Boolean, detail: String = "") {
     if (cond) { passed++; println("[ok] $name") }
     else { failed++; println("[FAIL] $name $detail") }
+}
+
+private fun checkThrowsIllegalArgument(name: String, block: () -> Unit) {
+    val threw = try {
+        block()
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check(name, threw, "expected IllegalArgumentException")
 }
 
 private fun classicManifest() = WorldManifest(
@@ -131,6 +143,97 @@ fun main() {
     )
     check("oar round-trip validates", reimported.pkg.validate().ok, reimported.pkg.validate().render())
 
+    // 5. TarWriter.add path validation.
+    val invalidTarPaths = listOf(
+        "blank" to "",
+        "whitespace" to "   ",
+        "nul byte" to "objects/a\u0000b.xml",
+        "backslash" to "objects\\evil.xml",
+        "windows traversal" to "..\\evil.xml",
+        "leading slash" to "/etc/passwd",
+        "trailing slash" to "objects/",
+        "empty segment" to "objects//a.xml",
+        "parent traversal" to "../escape.xml",
+        "nested traversal" to "objects/foo/../../bar.xml",
+        "dot segment leading" to "./archive.xml",
+        "dot segment nested" to "objects/./a.xml",
+        "over 100 bytes" to "a".repeat(101),
+    )
+    for ((label, badPath) in invalidTarPaths) {
+        checkThrowsIllegalArgument("TarWriter rejects $label") {
+            OarImporter.TarWriter().add(badPath, byteArrayOf(1))
+        }
+    }
+    val exact100 = "a".repeat(100)
+    val writer100 = OarImporter.TarWriter()
+    writer100.add(exact100, byteArrayOf(1))
+    val gz100 = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(writer100.finish()) } }.toByteArray()
+    check("TarWriter accepts 100-byte name", OarImporter.readTarGz(gz100).singleOrNull()?.first == exact100)
+
+    // 6. OarImporter.exportOar rejects traversal IDs and asset paths.
+    val worldJson = """{"format":1,"id":"w1","kind":"classic","title":"T","classic":{"regionSize":[256,256]}}"""
+    val sceneJson = """{"objects":[{"id":"/../../canary_obj","name":"box","position":[10,20,30]}],"parcels":[{"id":"../../canary","name":"Parcel"}]}"""
+    val maliciousZipPkg = LpWorldPackage.fromBytes(buildLpWorldZip(worldJson, sceneJson))
+    checkThrowsIllegalArgument("oar export rejects traversal object/parcel IDs from .lpworld zip") {
+        OarImporter.exportOar(maliciousZipPkg)
+    }
+
+    for ((label, badId) in listOf(
+        "leading slash traversal" to "/../../canary_obj",
+        "nested traversal" to "foo/../../bar",
+        "windows backslash" to "..\\canary",
+        "dot-dot" to "..",
+        "dot" to ".",
+        "nul byte" to "abc\u0000def",
+    )) {
+        val badObjPkg = LpWorldPackage(
+            classic,
+            WorldScene(objects = listOf(WorldObject(badId, "Box", listOf(10.0, 20.0, 30.0)))),
+        )
+        checkThrowsIllegalArgument("oar export rejects object id ($label)") {
+            OarImporter.exportOar(badObjPkg)
+        }
+    }
+
+    checkThrowsIllegalArgument("oar export rejects traversal parcel id") {
+        val badParcelPkg = LpWorldPackage(
+            classic,
+            WorldScene(parcels = listOf(Parcel("../../canary", "Parcel"))),
+        )
+        OarImporter.exportOar(badParcelPkg)
+    }
+
+    for ((label, badAssetPath) in listOf(
+        "parent traversal" to "assets/../../canary_asset.bin",
+        "windows backslash" to "assets/..\\canary_asset.bin",
+        "nested traversal" to "assets/foo/../../bar",
+    )) {
+        val badAssetPkg = LpWorldPackage(
+            classic,
+            WorldScene(),
+            mapOf(badAssetPath to byteArrayOf(1, 2, 3)),
+        )
+        checkThrowsIllegalArgument("oar export rejects asset path ($label)") {
+            OarImporter.exportOar(badAssetPkg)
+        }
+    }
+
+    // 7. OarImporter.importOar rejects traversal tar entries before entering LpWorldPackage.entries.
+    for ((label, badEntry) in listOf(
+        "asset traversal" to "assets/../../canary_asset.bin",
+        "parent traversal" to "../escape.xml",
+        "leading slash" to "/abs/archive.xml",
+        "backslash asset" to "assets/..\\canary.bin",
+        "dot-dot asset id" to "assets/.._asset.bin",
+        "nested asset path" to "assets/sub/nested_asset.bin",
+        "nul byte" to "objects/foo\u0000bar.xml",
+    )) {
+        val rawOar = buildRawTarGz(listOf(badEntry to byteArrayOf(1, 2, 3)))
+        checkThrowsIllegalArgument("oar import rejects tar entry ($label)") {
+            OarImporter.importOar(rawOar, title = "Malicious OAR", id = "bad-oar")
+        }
+    }
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
@@ -176,4 +279,38 @@ private fun syntheticOar(texId: String): ByteArray {
     val out = ByteArrayOutputStream()
     GZIPOutputStream(out).use { it.write(tar.finish()) }
     return out.toByteArray()
+}
+
+private fun buildLpWorldZip(worldJson: String, sceneJson: String): ByteArray {
+    val out = ByteArrayOutputStream()
+    ZipOutputStream(out).use { zip ->
+        zip.putNextEntry(ZipEntry("world.json"))
+        zip.write(worldJson.toByteArray(Charsets.UTF_8))
+        zip.closeEntry()
+        zip.putNextEntry(ZipEntry("scene.json"))
+        zip.write(sceneJson.toByteArray(Charsets.UTF_8))
+        zip.closeEntry()
+    }
+    return out.toByteArray()
+}
+
+/** Builds raw tar.gz bytes bypassing TarWriter validation so importOar defenses can be tested. */
+private fun buildRawTarGz(entries: List<Pair<String, ByteArray>>): ByteArray {
+    val tarOut = ByteArrayOutputStream()
+    for ((name, data) in entries) {
+        val h = ByteArray(512)
+        fun put(off: Int, s: String) { s.toByteArray(Charsets.UTF_8).copyInto(h, off) }
+        put(0, name); put(100, "0000644\u0000"); put(108, "0000000\u0000"); put(116, "0000000\u0000")
+        put(124, "%011o\u0000".format(data.size)); put(136, "%011o\u0000".format(1700000000L))
+        h[156] = '0'.code.toByte(); put(257, "ustar\u000000")
+        for (i in 148 until 156) h[i] = ' '.code.toByte()
+        put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+        tarOut.write(h)
+        tarOut.write(data)
+        tarOut.write(ByteArray((512 - data.size % 512) % 512))
+    }
+    tarOut.write(ByteArray(1024))
+    val gzOut = ByteArrayOutputStream()
+    GZIPOutputStream(gzOut).use { it.write(tarOut.toByteArray()) }
+    return gzOut.toByteArray()
 }
