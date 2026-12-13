@@ -1,5 +1,7 @@
 package app.linkpoint.worlds.format
 
+import kotlin.jvm.JvmOverloads
+
 /**
  * Minimal JSON value model + parser + writer, pure common Kotlin.
  *
@@ -26,15 +28,20 @@ sealed class Json {
     data class Bool(val value: Boolean) : Json()
     object Null : Json()
 
-    fun render(indent: Int = 0): String {
+    @JvmOverloads
+    fun render(indent: Int = 0, maxDepth: Int = DEFAULT_MAX_DEPTH): String {
+        require(maxDepth > 0) { "maxDepth must be positive: $maxDepth" }
         val sb = StringBuilder()
-        write(sb, indent)
+        write(sb, indent, depth = 0, maxDepth = maxDepth)
         return sb.toString()
     }
 
-    private fun write(sb: StringBuilder, indent: Int) {
+    private fun write(sb: StringBuilder, indent: Int, depth: Int, maxDepth: Int) {
         when (this) {
             is Obj -> {
+                if (depth >= maxDepth) {
+                    throw IllegalArgumentException("JSON nesting depth exceeds maximum of $maxDepth")
+                }
                 if (fields.isEmpty()) { sb.append("{}"); return }
                 sb.append("{\n")
                 val pad = "  ".repeat(indent + 1)
@@ -43,11 +50,14 @@ sealed class Json {
                     if (!first) sb.append(",\n")
                     first = false
                     sb.append(pad).append(quote(k)).append(": ")
-                    v.write(sb, indent + 1)
+                    v.write(sb, indent + 1, depth + 1, maxDepth)
                 }
                 sb.append("\n").append("  ".repeat(indent)).append("}")
             }
             is Arr -> {
+                if (depth >= maxDepth) {
+                    throw IllegalArgumentException("JSON nesting depth exceeds maximum of $maxDepth")
+                }
                 if (items.isEmpty()) { sb.append("[]"); return }
                 // Short numeric arrays (vectors) stay on one line.
                 if (items.all { it is Num } && items.size <= 4) {
@@ -58,7 +68,7 @@ sealed class Json {
                 val pad = "  ".repeat(indent + 1)
                 items.forEachIndexed { i, v ->
                     if (i > 0) sb.append(",\n")
-                    sb.append(pad); v.write(sb, indent + 1)
+                    sb.append(pad); v.write(sb, indent + 1, depth + 1, maxDepth)
                 }
                 sb.append("\n").append("  ".repeat(indent)).append("]")
             }
@@ -70,8 +80,12 @@ sealed class Json {
     }
 
     companion object {
-        fun parse(text: String): Json {
-            val p = Parser(text)
+        const val DEFAULT_MAX_DEPTH = 64
+
+        @JvmOverloads
+        fun parse(text: String, maxDepth: Int = DEFAULT_MAX_DEPTH): Json {
+            require(maxDepth > 0) { "maxDepth must be positive: $maxDepth" }
+            val p = Parser(text, maxDepth)
             p.ws()
             val v = p.value()
             p.ws()
@@ -99,8 +113,9 @@ sealed class Json {
         }
     }
 
-    private class Parser(private val s: String) {
+    private class Parser(private val s: String, private val maxDepth: Int) {
         var pos = 0
+        private var depth = 0
         fun atEnd() = pos >= s.length
         fun ws() { while (pos < s.length && s[pos] in " \t\r\n") pos++ }
         private fun fail(msg: String): Nothing = throw IllegalArgumentException("$msg at $pos")
@@ -124,43 +139,55 @@ sealed class Json {
         }
 
         private fun obj(): Obj {
-            pos++ // {
-            val map = LinkedHashMap<String, Json>()
-            ws()
-            if (!atEnd() && s[pos] == '}') { pos++; return Obj(map) }
-            while (true) {
+            if (depth >= maxDepth) fail("JSON nesting depth exceeds maximum of $maxDepth")
+            depth++
+            try {
+                pos++ // {
+                val map = LinkedHashMap<String, Json>()
                 ws()
-                if (atEnd() || s[pos] != '"') fail("expected object key")
-                val key = string()
-                ws()
-                if (atEnd() || s[pos] != ':') fail("expected ':'")
-                pos++; ws()
-                map[key] = value()
-                ws()
-                if (atEnd()) fail("unterminated object")
-                when (s[pos]) {
-                    ',' -> pos++
-                    '}' -> { pos++; return Obj(map) }
-                    else -> fail("expected ',' or '}'")
+                if (!atEnd() && s[pos] == '}') { pos++; return Obj(map) }
+                while (true) {
+                    ws()
+                    if (atEnd() || s[pos] != '"') fail("expected object key")
+                    val key = string()
+                    ws()
+                    if (atEnd() || s[pos] != ':') fail("expected ':'")
+                    pos++; ws()
+                    map[key] = value()
+                    ws()
+                    if (atEnd()) fail("unterminated object")
+                    when (s[pos]) {
+                        ',' -> pos++
+                        '}' -> { pos++; return Obj(map) }
+                        else -> fail("expected ',' or '}'")
+                    }
                 }
+            } finally {
+                depth--
             }
         }
 
         private fun arr(): Arr {
-            pos++ // [
-            val items = mutableListOf<Json>()
-            ws()
-            if (!atEnd() && s[pos] == ']') { pos++; return Arr(items) }
-            while (true) {
+            if (depth >= maxDepth) fail("JSON nesting depth exceeds maximum of $maxDepth")
+            depth++
+            try {
+                pos++ // [
+                val items = mutableListOf<Json>()
                 ws()
-                items.add(value())
-                ws()
-                if (atEnd()) fail("unterminated array")
-                when (s[pos]) {
-                    ',' -> pos++
-                    ']' -> { pos++; return Arr(items) }
-                    else -> fail("expected ',' or ']'")
+                if (!atEnd() && s[pos] == ']') { pos++; return Arr(items) }
+                while (true) {
+                    ws()
+                    items.add(value())
+                    ws()
+                    if (atEnd()) fail("unterminated array")
+                    when (s[pos]) {
+                        ',' -> pos++
+                        ']' -> { pos++; return Arr(items) }
+                        else -> fail("expected ',' or ']'")
+                    }
                 }
+            } finally {
+                depth--
             }
         }
 
