@@ -44,7 +44,10 @@ pub enum IdentityError {
     #[error("escrow bundle requires a valid buyer ownership receipt for DID {0}")]
     OwnershipReceiptRequired(String),
     #[error("escrow retirement grant is not yet active (effective_after_ms={effective_after_ms}, now_ms={now_ms})")]
-    EscrowNotYetEffective { effective_after_ms: u64, now_ms: u64 },
+    EscrowNotYetEffective {
+        effective_after_ms: u64,
+        now_ms: u64,
+    },
 }
 
 /// Creator or buyer Ed25519 keypair with `did:key` representation.
@@ -174,7 +177,11 @@ pub fn parse_did_key(did: &str) -> Result<VerifyingKey, IdentityError> {
     VerifyingKey::from_bytes(&key_bytes).map_err(|_| IdentityError::InvalidPublicKey)
 }
 
-fn verify_signature(did: &str, message: &[u8], signature_bytes: &[u8]) -> Result<(), IdentityError> {
+fn verify_signature(
+    did: &str,
+    message: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), IdentityError> {
     let verifying_key = parse_did_key(did)?;
     let sig_array: [u8; 64] = signature_bytes
         .try_into()
@@ -331,8 +338,7 @@ impl OwnershipReceipt {
                 expected_buyer_did.to_string(),
             ));
         }
-        let payload =
-            receipt_signing_payload(&self.item_id, &self.buyer_did, self.issued_at_ms);
+        let payload = receipt_signing_payload(&self.item_id, &self.buyer_did, self.issued_at_ms);
         verify_signature(expected_creator_did, &payload, &self.signature)
     }
 }

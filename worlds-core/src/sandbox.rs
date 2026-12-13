@@ -185,7 +185,10 @@ fn register_safe_host_api(linker: &mut Linker<HostState>) -> Result<(), SandboxE
                 };
                 let input = caller.data().input.clone();
                 let n = input.len().min(max_len as usize);
-                if mem.write(&mut caller, dst_ptr as usize, &input[..n]).is_err() {
+                if mem
+                    .write(&mut caller, dst_ptr as usize, &input[..n])
+                    .is_err()
+                {
                     return -3;
                 }
                 n as i32
@@ -206,7 +209,10 @@ fn register_safe_host_api(linker: &mut Linker<HostState>) -> Result<(), SandboxE
                 };
                 let state = caller.data().state.clone();
                 let n = state.len().min(max_len as usize);
-                if mem.write(&mut caller, dst_ptr as usize, &state[..n]).is_err() {
+                if mem
+                    .write(&mut caller, dst_ptr as usize, &state[..n])
+                    .is_err()
+                {
                     return -3;
                 }
                 n as i32

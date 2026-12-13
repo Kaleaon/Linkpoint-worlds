@@ -4,7 +4,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use worlds_core::checkpoint::{CheckpointPolicy, CheckpointReason, ItemCheckpoint, LoroCheckpointStore};
+use worlds_core::checkpoint::{
+    CheckpointPolicy, CheckpointReason, ItemCheckpoint, LoroCheckpointStore,
+};
 use worlds_core::health::{FallbackCause, HealthStatus};
 use worlds_core::identity::{
     DidKeypair, EscrowBundle, IdentityError, InteractiveItemPackage, WasmModuleKind,
@@ -341,13 +343,17 @@ async fn online_remote_execution_keeps_proprietary_logic_on_creator_node() {
     let creator = DidKeypair::from_secret_bytes([1u8; 32]);
     let transport = Arc::new(SimulatedIrohTransport::new());
     let clock = Arc::new(MockClock::new(10_000));
-    let mut runtime = HybridScriptRuntime::new(ScriptRuntimeConfig::default(), transport.clone(), clock);
+    let mut runtime =
+        HybridScriptRuntime::new(ScriptRuntimeConfig::default(), transport.clone(), clock);
 
     runtime
         .register_item(make_vehicle_package(&creator, "rover-1"))
         .unwrap();
 
-    let res = runtime.execute_action("rover-1", "steer", &[2]).await.unwrap();
+    let res = runtime
+        .execute_action("rover-1", "steer", &[2])
+        .await
+        .unwrap();
     assert!(!res.executed_locally);
     assert_eq!(res.mode, ExecutionMode::RemoteOnline);
     assert_eq!(res.output, b"remote_heading:20");
@@ -374,7 +380,10 @@ async fn creator_node_outage_falls_back_within_timeout_and_shows_health_badge() 
         .unwrap();
 
     // First action succeeds online (heading = 10).
-    let r1 = runtime.execute_action("rover-2", "steer", &[1]).await.unwrap();
+    let r1 = runtime
+        .execute_action("rover-2", "steer", &[1])
+        .await
+        .unwrap();
     assert!(!r1.executed_locally);
     assert_eq!(r1.output, b"remote_heading:10");
 
@@ -382,16 +391,25 @@ async fn creator_node_outage_falls_back_within_timeout_and_shows_health_badge() 
     transport.set_stall(true);
 
     let start = std::time::Instant::now();
-    let r2 = runtime.execute_action("rover-2", "steer", &[1]).await.unwrap();
+    let r2 = runtime
+        .execute_action("rover-2", "steer", &[1])
+        .await
+        .unwrap();
     let elapsed = start.elapsed();
 
     // Entered local fallback promptly within timeout threshold + small scheduling margin.
-    assert!(elapsed < Duration::from_millis(250), "fallback took too long: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "fallback took too long: {elapsed:?}"
+    );
     assert!(r2.executed_locally);
     assert!(matches!(
         r2.mode,
         ExecutionMode::LocalFallback {
-            cause: FallbackCause::RemoteTimeout { threshold_ms: 60, .. }
+            cause: FallbackCause::RemoteTimeout {
+                threshold_ms: 60,
+                ..
+            }
         }
     ));
     // Local fallback added +5 to previous heading 10 -> 15 without stalling buyer steering.
@@ -432,7 +450,10 @@ async fn high_rtt_switches_to_local_fallback_and_recovers_with_backoff_and_recon
 
     // Spike RTT to 55ms (> 33ms 30 Hz interactive budget).
     transport.set_latency_ms(55);
-    let r1 = runtime.execute_action("rover-3", "steer", &[2]).await.unwrap();
+    let r1 = runtime
+        .execute_action("rover-3", "steer", &[2])
+        .await
+        .unwrap();
     assert!(r1.executed_locally);
     assert!(matches!(
         r1.mode,
@@ -472,10 +493,16 @@ async fn high_rtt_switches_to_local_fallback_and_recovers_with_backoff_and_recon
         RecoveryOutcome::ReconciledAndResumed { .. }
     ));
     assert_eq!(transport.reconcile_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(runtime.item_mode("rover-3").unwrap(), ExecutionMode::RemoteOnline);
+    assert_eq!(
+        runtime.item_mode("rover-3").unwrap(),
+        ExecutionMode::RemoteOnline
+    );
 
     // Next steering action runs remotely starting from reconciled heading 10 (+10 -> 20).
-    let r2 = runtime.execute_action("rover-3", "steer", &[1]).await.unwrap();
+    let r2 = runtime
+        .execute_action("rover-3", "steer", &[1])
+        .await
+        .unwrap();
     assert!(!r2.executed_locally);
     assert_eq!(r2.output, b"remote_heading:20");
 }
@@ -485,14 +512,18 @@ async fn manual_reconnect_bypasses_backoff_and_restores_remote() {
     let creator = DidKeypair::from_secret_bytes([4u8; 32]);
     let transport = Arc::new(SimulatedIrohTransport::new());
     let clock = Arc::new(MockClock::new(40_000));
-    let mut runtime = HybridScriptRuntime::new(ScriptRuntimeConfig::default(), transport.clone(), clock);
+    let mut runtime =
+        HybridScriptRuntime::new(ScriptRuntimeConfig::default(), transport.clone(), clock);
     runtime
         .register_item(make_vehicle_package(&creator, "hud-1"))
         .unwrap();
 
     // Disconnect remote node -> immediate fallback.
     transport.set_online(false);
-    let r1 = runtime.execute_action("hud-1", "steer", &[1]).await.unwrap();
+    let r1 = runtime
+        .execute_action("hud-1", "steer", &[1])
+        .await
+        .unwrap();
     assert!(r1.executed_locally);
     assert!(matches!(
         r1.mode,
@@ -524,8 +555,11 @@ async fn p2p_to_sfu_escalation_and_cell_handoff_preserve_state_without_30hz_loro
     let creator = DidKeypair::from_secret_bytes([5u8; 32]);
     let transport = Arc::new(SimulatedIrohTransport::new());
     let clock = Arc::new(MockClock::new(50_000));
-    let mut runtime =
-        HybridScriptRuntime::new(ScriptRuntimeConfig::default(), transport.clone(), clock.clone());
+    let mut runtime = HybridScriptRuntime::new(
+        ScriptRuntimeConfig::default(),
+        transport.clone(),
+        clock.clone(),
+    );
     runtime
         .register_item(make_vehicle_package(&creator, "rover-5"))
         .unwrap();
@@ -533,7 +567,10 @@ async fn p2p_to_sfu_escalation_and_cell_handoff_preserve_state_without_30hz_loro
     // Run 30 high-frequency 30 Hz ticks online -> MUST produce 0 LoroDoc writes.
     for _ in 0..30 {
         clock.advance_ms(33);
-        let _ = runtime.execute_action("rover-5", "steer", &[1]).await.unwrap();
+        let _ = runtime
+            .execute_action("rover-5", "steer", &[1])
+            .await
+            .unwrap();
     }
     assert_eq!(
         runtime.checkpoint_store().total_writes(),
@@ -545,7 +582,10 @@ async fn p2p_to_sfu_escalation_and_cell_handoff_preserve_state_without_30hz_loro
     transport.set_online(false);
     for _ in 0..30 {
         clock.advance_ms(33);
-        let _ = runtime.execute_action("rover-5", "steer", &[1]).await.unwrap();
+        let _ = runtime
+            .execute_action("rover-5", "steer", &[1])
+            .await
+            .unwrap();
     }
     assert_eq!(
         runtime.checkpoint_store().total_writes(),
@@ -733,12 +773,8 @@ fn sandbox_enforces_cpu_memory_and_api_guardrails() {
         "#,
     )
     .unwrap();
-    let signed_bomb = creator.sign_wasm_module(
-        "bad-mem",
-        WasmModuleKind::LocalFallback,
-        1,
-        mem_bomb_wasm,
-    );
+    let signed_bomb =
+        creator.sign_wasm_module("bad-mem", WasmModuleKind::LocalFallback, 1, mem_bomb_wasm);
     assert!(matches!(
         sandbox.execute_verified(
             &signed_bomb,
@@ -810,8 +846,11 @@ async fn creator_permanent_retirement_activates_did_verified_escrow_bundle() {
     };
 
     // Missing ownership receipt rejects buyer-bound escrow activation.
-    let mut runtime_no_receipt =
-        HybridScriptRuntime::new(ScriptRuntimeConfig::default(), transport.clone(), clock.clone());
+    let mut runtime_no_receipt = HybridScriptRuntime::new(
+        ScriptRuntimeConfig::default(),
+        transport.clone(),
+        clock.clone(),
+    );
     runtime_no_receipt
         .register_item(make_vehicle_package(&creator, "rover-9"))
         .unwrap();
@@ -832,7 +871,10 @@ async fn creator_permanent_retirement_activates_did_verified_escrow_bundle() {
     runtime.register_item(pkg).unwrap();
 
     transport.set_retired(true);
-    let res = runtime.execute_action("rover-9", "steer", &[3]).await.unwrap();
+    let res = runtime
+        .execute_action("rover-9", "steer", &[3])
+        .await
+        .unwrap();
     assert!(res.executed_locally);
     assert!(matches!(res.mode, ExecutionMode::EscrowArchived { .. }));
     // Archival WASM runs full +10 steering locally -> 3 * 10 = 30.

@@ -73,11 +73,7 @@ pub struct ItemHealthBadge {
 }
 
 impl ItemHealthBadge {
-    pub fn healthy(
-        item_id: &str,
-        display_name: &str,
-        last_rtt_ms: Option<u64>,
-    ) -> Self {
+    pub fn healthy(item_id: &str, display_name: &str, last_rtt_ms: Option<u64>) -> Self {
         Self {
             item_id: item_id.to_string(),
             display_name: display_name.to_string(),
@@ -119,18 +115,16 @@ impl ItemHealthBadge {
         }
     }
 
-    pub fn reconciling(
-        item_id: &str,
-        display_name: &str,
-        last_rtt_ms: Option<u64>,
-    ) -> Self {
+    pub fn reconciling(item_id: &str, display_name: &str, last_rtt_ms: Option<u64>) -> Self {
         Self {
             item_id: item_id.to_string(),
             display_name: display_name.to_string(),
             status: HealthStatus::Reconciling,
             visible: true,
             badge_label: "Reconciling…".to_string(),
-            cause_text: "Remote node responded; reconciling local state before resuming remote execution.".to_string(),
+            cause_text:
+                "Remote node responded; reconciling local state before resuming remote execution."
+                    .to_string(),
             last_rtt_ms,
             next_retry_in_ms: None,
             reconnect_action: Some(ReconnectAction {
@@ -141,20 +135,14 @@ impl ItemHealthBadge {
         }
     }
 
-    pub fn escrow_local(
-        item_id: &str,
-        display_name: &str,
-        reason: &str,
-    ) -> Self {
+    pub fn escrow_local(item_id: &str, display_name: &str, reason: &str) -> Self {
         Self {
             item_id: item_id.to_string(),
             display_name: display_name.to_string(),
             status: HealthStatus::EscrowLocal,
             visible: true,
             badge_label: "Archived Local Mode".to_string(),
-            cause_text: format!(
-                "Running DID-verified archival escrow module locally ({reason})."
-            ),
+            cause_text: format!("Running DID-verified archival escrow module locally ({reason})."),
             last_rtt_ms: None,
             next_retry_in_ms: None,
             reconnect_action: None,
