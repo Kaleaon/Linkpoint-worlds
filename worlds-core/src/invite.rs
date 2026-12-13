@@ -378,7 +378,10 @@ mod tests {
         let link = payload.to_deep_link().unwrap();
         let err = parse_invite_input(&link, 1001).unwrap_err();
         assert_eq!(err, InviteError::ExpiredHost);
-        assert_eq!(err.suggested_action(), InviteRecoveryAction::PasteInviteCode);
+        assert_eq!(
+            err.suggested_action(),
+            InviteRecoveryAction::PasteInviteCode
+        );
     }
 
     #[test]

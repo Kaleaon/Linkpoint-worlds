@@ -22,9 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::Zeroize;
 
-use crate::identity::{
-    DidIdentity, KeychainStore, MasterSeed, FEDERATED_KEYCHAIN_NAMESPACE,
-};
+use crate::identity::{DidIdentity, KeychainStore, MasterSeed, FEDERATED_KEYCHAIN_NAMESPACE};
 
 const PASSKEY_HKDF_INFO: &[u8] = b"linkpoint-worlds:passkey-backup:v1";
 pub const RECOVERY_KIT_FORMAT: &str = "linkpoint-recovery-kit-v1";
@@ -379,8 +377,8 @@ where
         .store_federated_seed(FEDERATED_KEYCHAIN_NAMESPACE, identity.master_seed())
         .map_err(|_| BackupError::KeychainSaveFailed)?;
 
-    let restored_state = load_state_for_did(identity.did())
-        .filter(|state| state.owner_did == identity.did());
+    let restored_state =
+        load_state_for_did(identity.did()).filter(|state| state.owner_did == identity.did());
 
     Ok(VerifiedRestore {
         identity,

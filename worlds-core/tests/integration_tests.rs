@@ -23,11 +23,21 @@ fn acceptance_1_and_2_host_1to1_and_swarm_then_join_via_deep_link_and_qr() {
 
     // 1. Host a 1-to-1 personal world.
     let direct_panel = host
-        .host_world("Luna's Planet", SessionMode::Direct, Some(2_000_000_000), &transport)
+        .host_world(
+            "Luna's Planet",
+            SessionMode::Direct,
+            Some(2_000_000_000),
+            &transport,
+        )
         .unwrap();
     assert!(!direct_panel.advanced_expanded);
     assert!(direct_panel.copy_invite_link.contains("#t="));
-    assert!(!direct_panel.copy_invite_link.split('#').next().unwrap().contains('?'));
+    assert!(!direct_panel
+        .copy_invite_link
+        .split('#')
+        .next()
+        .unwrap()
+        .contains('?'));
     assert!(direct_panel.deep_link.starts_with("linkpoint://join?t="));
     assert!(direct_panel.qr_svg.contains("<svg"));
 
@@ -70,7 +80,12 @@ fn acceptance_3_invite_error_states_are_plain_language_with_recovery_actions() {
     let mut joiner = WorldClient::launch(joiner_keychain, "Orion").unwrap();
 
     let panel = host
-        .host_world("Luna's Planet", SessionMode::Direct, Some(1_000), &online_transport)
+        .host_world(
+            "Luna's Planet",
+            SessionMode::Direct,
+            Some(1_000),
+            &online_transport,
+        )
         .unwrap();
 
     // Expired host
@@ -85,7 +100,11 @@ fn acceptance_3_invite_error_states_are_plain_language_with_recovery_actions() {
 
     // Invalid link
     let invalid_err = joiner
-        .join_from_deep_link("linkpoint://join?t=not-valid-base64!!!", 500, &online_transport)
+        .join_from_deep_link(
+            "linkpoint://join?t=not-valid-base64!!!",
+            500,
+            &online_transport,
+        )
         .unwrap_err();
     assert_eq!(invalid_err, InviteError::InvalidLink);
     assert_eq!(

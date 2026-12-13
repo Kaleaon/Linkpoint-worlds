@@ -179,12 +179,9 @@ impl WorldClient {
         let (ticket, topic_id) = transport.start_host(self.identity.did(), mode)?;
 
         let payload = match mode {
-            SessionMode::Direct => InvitePayload::new_direct(
-                &world_name,
-                &self.display_name,
-                &ticket,
-                expires_at,
-            ),
+            SessionMode::Direct => {
+                InvitePayload::new_direct(&world_name, &self.display_name, &ticket, expires_at)
+            }
             SessionMode::GossipSwarm => InvitePayload::new_gossip_swarm(
                 &world_name,
                 &self.display_name,
@@ -243,9 +240,7 @@ impl WorldClient {
     pub fn leave_world(&mut self) {
         if self.active_session.take().is_some() {
             self.completed_sessions += 1;
-            if self.completed_sessions == 1
-                && self.onboarding_phase == OnboardingPhase::InWorld
-            {
+            if self.completed_sessions == 1 && self.onboarding_phase == OnboardingPhase::InWorld {
                 self.onboarding_phase = OnboardingPhase::PromptIdentityBackup;
             } else if self.onboarding_phase == OnboardingPhase::InWorld {
                 self.onboarding_phase = OnboardingPhase::ReadyToExplore;

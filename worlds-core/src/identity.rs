@@ -256,10 +256,7 @@ pub struct EncryptedFileKeychain {
 
 impl EncryptedFileKeychain {
     pub fn new(data_dir: impl AsRef<Path>, device_wrapping_key: [u8; 32]) -> Self {
-        let vault_path = data_dir
-            .as_ref()
-            .join("federated")
-            .join("keychain.vault");
+        let vault_path = data_dir.as_ref().join("federated").join("keychain.vault");
         Self {
             vault_path,
             device_wrapping_key,
@@ -278,8 +275,7 @@ impl KeychainStore for EncryptedFileKeychain {
         seed: &MasterSeed,
     ) -> Result<(), IdentityError> {
         if let Some(parent) = self.vault_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
+            fs::create_dir_all(parent).map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
         }
         let cipher = Aes256Gcm::new_from_slice(&self.device_wrapping_key)
             .map_err(|_| IdentityError::CorruptedVault)?;
@@ -300,8 +296,7 @@ impl KeychainStore for EncryptedFileKeychain {
         blob.extend_from_slice(&nonce_bytes);
         blob.extend_from_slice(&ciphertext);
 
-        fs::write(&self.vault_path, &blob)
-            .map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
+        fs::write(&self.vault_path, &blob).map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
 
         #[cfg(unix)]
         {
@@ -315,8 +310,8 @@ impl KeychainStore for EncryptedFileKeychain {
         if !self.vault_path.exists() {
             return Ok(None);
         }
-        let blob = fs::read(&self.vault_path)
-            .map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
+        let blob =
+            fs::read(&self.vault_path).map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
         if blob.len() < 12 + 16 {
             return Err(IdentityError::CorruptedVault);
         }

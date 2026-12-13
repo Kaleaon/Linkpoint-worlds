@@ -65,11 +65,14 @@ mod tests {
 
     #[test]
     fn os_registration_manifests_contain_linkpoint_scheme() {
-        assert!(linux_desktop_entry("/usr/bin/linkpoint-worlds")
-            .contains("x-scheme-handler/linkpoint"));
+        assert!(
+            linux_desktop_entry("/usr/bin/linkpoint-worlds").contains("x-scheme-handler/linkpoint")
+        );
         assert!(macos_info_plist_url_types().contains("<string>linkpoint</string>"));
-        assert!(windows_registry_snippet("C:\\Program Files\\Linkpoint\\worlds.exe")
-            .contains("Software\\Classes\\linkpoint"));
+        assert!(
+            windows_registry_snippet("C:\\Program Files\\Linkpoint\\worlds.exe")
+                .contains("Software\\Classes\\linkpoint")
+        );
         assert!(android_manifest_intent_filter()
             .contains("android:scheme=\"linkpoint\" android:host=\"join\""));
     }

@@ -24,11 +24,7 @@ struct TestPeer {
 }
 
 impl TestPeer {
-    async fn spawn(
-        lookup: &MemoryLookup,
-        doc: Arc<LoroDoc>,
-        sync_config: SyncConfig,
-    ) -> Self {
+    async fn spawn(lookup: &MemoryLookup, doc: Arc<LoroDoc>, sync_config: SyncConfig) -> Self {
         let endpoint = Endpoint::builder(presets::Minimal)
             .address_lookup(lookup.clone())
             .bind()
@@ -189,7 +185,11 @@ async fn test_30_peer_swarm_1mb_snapshot_join_single_transfer_zero_existing_impo
 
     // Verify baseline: 0 syncs served, 0 gossip imports on all 29 existing peers.
     for (idx, p) in existing_peers.iter().enumerate() {
-        assert_eq!(p.sync_metrics.total_syncs_served(), 0, "peer {idx} baseline");
+        assert_eq!(
+            p.sync_metrics.total_syncs_served(),
+            0,
+            "peer {idx} baseline"
+        );
         assert_eq!(
             existing_swarms[idx].metrics.total_doc_imports(),
             0,
@@ -321,7 +321,8 @@ async fn test_reconnecting_peer_95_percent_history_receives_only_delta() {
     .unwrap();
 
     // Reconnecting peer rejoins with its 95% doc.
-    let reconnector = TestPeer::spawn(&lookup, Arc::clone(&reconnecting_doc), sync_config.clone()).await;
+    let reconnector =
+        TestPeer::spawn(&lookup, Arc::clone(&reconnecting_doc), sync_config.clone()).await;
     let reconnector_swarm = start_planet_swarm(
         SwarmRole::Joiner,
         reconnector.endpoint.clone(),
@@ -435,7 +436,9 @@ async fn test_concurrent_edits_during_slow_snapshot_transfer_converge_via_buffer
     tokio::time::sleep(Duration::from_millis(150)).await;
     for k in 1..=3 {
         let terrain = peer_b_doc.get_map("terrain");
-        terrain.insert(&format!("mid_sync_edit_{k}"), k as i64).unwrap();
+        terrain
+            .insert(&format!("mid_sync_edit_{k}"), k as i64)
+            .unwrap();
         peer_b_doc.commit();
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -682,9 +685,14 @@ async fn test_guardrail_max_payload_size_and_stream_timeout() {
         ..SyncConfig::default()
     };
 
-    let err = fetch_sync_from_peer(&client_ep, host.id(), &VersionVector::default(), &tiny_limit_cfg)
-        .await
-        .expect_err("oversized snapshot must be rejected");
+    let err = fetch_sync_from_peer(
+        &client_ep,
+        host.id(),
+        &VersionVector::default(),
+        &tiny_limit_cfg,
+    )
+    .await
+    .expect_err("oversized snapshot must be rejected");
     assert!(
         err.to_string().contains("exceeds limit"),
         "unexpected error: {err}"
@@ -784,8 +792,14 @@ async fn test_guardrail_outbound_concurrency_cap() {
         host.sync_metrics.rejected_concurrency() >= 1,
         "expected excess concurrent sync requests to be rejected"
     );
-    assert!(successes >= 2, "expected at least 2 concurrent syncs to succeed, got {successes}");
-    assert!(failures >= 1, "expected at least 1 excess request to fail, got {failures}");
+    assert!(
+        successes >= 2,
+        "expected at least 2 concurrent syncs to succeed, got {successes}"
+    );
+    assert!(
+        failures >= 1,
+        "expected at least 1 excess request to fail, got {failures}"
+    );
 
     host.shutdown().await;
 }
