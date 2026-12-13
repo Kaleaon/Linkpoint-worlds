@@ -116,12 +116,12 @@ object OarImporter {
         for (root in roots) {
             val group = buildString {
                 append("<?xml version=\"1.0\" encoding=\"utf-8\"?><SceneObjectGroup><RootPart>")
-                append(partXml(root, isRoot = true))
+                append(partXml(root))
                 append("</RootPart>")
                 val kids = children[root.id].orEmpty()
                 if (kids.isEmpty()) append("<OtherParts />") else {
                     append("<OtherParts>")
-                    for (kid in kids) append("<Part>").append(partXml(kid, isRoot = false)).append("</Part>")
+                    for (kid in kids) append("<Part>").append(partXml(kid)).append("</Part>")
                     append("</OtherParts>")
                 }
                 append("</SceneObjectGroup>")
@@ -193,9 +193,9 @@ object OarImporter {
             WorldObject(
                 id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
                 name = name,
-                position = vec(part, if (isRoot) "GroupPosition" else "OffsetPosition"),
-                rotation = quat(part, "RotationOffset"),
-                scale = vec(part, "Scale", listOf(1.0, 1.0, 1.0)),
+                position = coords(part, if (isRoot) "GroupPosition" else "OffsetPosition", VEC3_AXES, listOf(0.0, 0.0, 0.0)),
+                rotation = coords(part, "RotationOffset", QUAT_AXES, listOf(0.0, 0.0, 0.0, 1.0)),
+                scale = coords(part, "Scale", VEC3_AXES, listOf(1.0, 1.0, 1.0)),
                 linkNum = tag(part, "LinkNum")?.toIntOrNull() ?: 0,
                 parentId = if (isRoot) "" else rootId,
                 profileCurve = tag(part, "ProfileCurve")?.toIntOrNull() ?: 1,
@@ -212,19 +212,19 @@ object OarImporter {
         }
     }
 
-    private fun partXml(o: WorldObject, isRoot: Boolean): String = buildString {
+    private fun partXml(o: WorldObject): String = buildString {
         append("<SceneObjectPart xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">")
         append("<UUID><Guid>${o.id}</Guid></UUID><Name>${escape(o.name)}</Name>")
-        append(vecXml("GroupPosition", o.position))
-        append(vecXml("OffsetPosition", o.position))
-        append("<RotationOffset><X>${o.rotation[0]}</X><Y>${o.rotation[1]}</Y><Z>${o.rotation[2]}</Z><W>${o.rotation[3]}</W></RotationOffset>")
+        append(coordsXml("GroupPosition", VEC3_AXES, o.position))
+        append(coordsXml("OffsetPosition", VEC3_AXES, o.position))
+        append(coordsXml("RotationOffset", QUAT_AXES, o.rotation))
         append("<LinkNum>${o.linkNum}</LinkNum>")
         append("<Shape><ProfileCurve>${o.profileCurve}</ProfileCurve><PathCurve>${o.pathCurve}</PathCurve>")
         if (o.textureEntry.isNotEmpty()) append("<TextureEntry>${o.textureEntry}</TextureEntry>")
         if (o.extraParams.isNotEmpty()) append("<ExtraParams>${o.extraParams}</ExtraParams>")
         append("<SculptTexture><Guid>${o.sculptTexture.ifEmpty { WorldValidator.ZERO_UUID }}</Guid></SculptTexture>")
         append("<SculptType>${o.sculptType}</SculptType></Shape>")
-        append(vecXml("Scale", o.scale))
+        append(coordsXml("Scale", VEC3_AXES, o.scale))
         if (o.text.isNotEmpty()) append("<Text>${escape(o.text)}</Text>")
         if (o.particleSystem.isNotEmpty()) append("<ParticleSystem>${o.particleSystem}</ParticleSystem>")
         if (o.soundId.isNotEmpty()) append("<SoundID><Guid>${o.soundId}</Guid></SoundID>")
@@ -247,21 +247,22 @@ object OarImporter {
         return s.substring(a + open.length, b)
     }
 
-    private fun vec(xml: String, name: String, fallback: List<Double> = listOf(0.0, 0.0, 0.0)): List<Double> {
+    private val VEC3_AXES = listOf("X", "Y", "Z")
+    private val QUAT_AXES = listOf("X", "Y", "Z", "W")
+
+    private fun coords(xml: String, name: String, axes: List<String>, fallback: List<Double>): List<Double> {
         val inner = tag(xml, name) ?: return fallback
-        val x = tag(inner, "X")?.toDoubleOrNull(); val y = tag(inner, "Y")?.toDoubleOrNull(); val z = tag(inner, "Z")?.toDoubleOrNull()
-        return if (x != null && y != null && z != null) listOf(x, y, z) else fallback
+        return axes.map { axis -> tag(inner, axis)?.toDoubleOrNull() ?: return fallback }
     }
 
-    private fun quat(xml: String, name: String): List<Double> {
-        val inner = tag(xml, name) ?: return listOf(0.0, 0.0, 0.0, 1.0)
-        val x = tag(inner, "X")?.toDoubleOrNull(); val y = tag(inner, "Y")?.toDoubleOrNull()
-        val z = tag(inner, "Z")?.toDoubleOrNull(); val w = tag(inner, "W")?.toDoubleOrNull()
-        return if (x != null && y != null && z != null && w != null) listOf(x, y, z, w) else listOf(0.0, 0.0, 0.0, 1.0)
+    private fun coordsXml(name: String, axes: List<String>, values: List<Double>): String = buildString {
+        append('<').append(name).append('>')
+        for (i in axes.indices) {
+            val axis = axes[i]
+            append('<').append(axis).append('>').append(values[i]).append("</").append(axis).append('>')
+        }
+        append("</").append(name).append('>')
     }
-
-    private fun vecXml(name: String, v: List<Double>) =
-        "<$name><X>${v[0]}</X><Y>${v[1]}</Y><Z>${v[2]}</Z></$name>"
 
     private fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     private fun unescape(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
