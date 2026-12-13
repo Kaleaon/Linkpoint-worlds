@@ -6,13 +6,15 @@ pub mod glb;
 pub mod identity;
 pub mod loader;
 pub mod p2p_blobs;
+pub mod swarm;
+pub mod sync;
 pub mod watermark;
 
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
 };
-pub use crdt::WorldCrdt;
+pub use crdt::{IntoAssetHash, WorldCrdt};
 pub use envelope::{
     LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, WatermarkIssuanceRecord,
     MAX_ENVELOPE_BYTES,
@@ -24,7 +26,17 @@ pub use identity::{
     ViewerSessionKeypair,
 };
 pub use loader::{ClientAssetLoader, LoadedAsset};
-pub use p2p_blobs::{EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics};
+pub use p2p_blobs::{
+    EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
+};
+pub use swarm::{
+    start_planet_swarm, AvatarFrame, SwarmHandle, SwarmMetrics, SwarmRole, DEPRECATED_MSG_SYNC_REQ,
+    MSG_AVATAR_POS, MSG_CRDT_DIFF, PLANET_TOPIC,
+};
+pub use sync::{
+    fetch_sync_from_peer, read_framed, sync_with_fallback, write_framed, SyncConfig, SyncMetrics,
+    SyncProtocolHandler, SyncResult, SYNC_ALPN,
+};
 pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
