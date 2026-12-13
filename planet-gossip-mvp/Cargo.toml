@@ -13,4 +13,5 @@ iroh-tickets.workspace = true
 loro.workspace = true
 n0-future.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 worlds-core.workspace = true

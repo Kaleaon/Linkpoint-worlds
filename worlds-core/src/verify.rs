@@ -10,17 +10,31 @@ use crate::envelope::{DiffKind, SignedDiffEnvelope, MAX_DIFF_BYTES};
 /// Categorized reason an incoming CRDT diff was dropped before `LoroDoc::import`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModerationReason {
-    PayloadTooLarge { size: usize, max: usize },
+    PayloadTooLarge {
+        size: usize,
+        max: usize,
+    },
     InvalidEnvelopeSignature,
-    StaleAclEpoch { envelope_epoch: u64, current_epoch: u64 },
-    HostOnlyOperation { kind: DiffKind },
+    StaleAclEpoch {
+        envelope_epoch: u64,
+        current_epoch: u64,
+    },
+    HostOnlyOperation {
+        kind: DiffKind,
+    },
     MissingCapabilityToken,
     InvalidCapabilityToken(String),
-    EpochMismatchWithToken { envelope_epoch: u64, token_epoch: u64 },
+    EpochMismatchWithToken {
+        envelope_epoch: u64,
+        token_epoch: u64,
+    },
     RevokedPeer,
     MalformedLoroBlob(String),
     UnauthorizedSnapshotFromNonHost,
-    ForgedPeerId { expected_peer_id: u64, found_peer_id: u64 },
+    ForgedPeerId {
+        expected_peer_id: u64,
+        found_peer_id: u64,
+    },
     UnauthorizedAclMutation,
     ImportFailed(String),
 }
@@ -167,7 +181,9 @@ pub fn verify_and_import_envelope(
         .map_err(|e| make_event(ModerationReason::MalformedLoroBlob(e.to_string())))?;
 
     if meta.mode.is_snapshot() {
-        return Err(make_event(ModerationReason::UnauthorizedSnapshotFromNonHost));
+        return Err(make_event(
+            ModerationReason::UnauthorizedSnapshotFromNonHost,
+        ));
     }
 
     let expected_peer_id = peer_id_for_endpoint(&envelope.author_id);

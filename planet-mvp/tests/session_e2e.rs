@@ -5,7 +5,7 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayMode, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use loro::{ExportMode, LoroDoc};
-use planet_mvp::{run_session, SessionCommand, SessionEvent, ALPN};
+use planet_mvp::{run_authorized_session, SessionCommand, SessionEvent, ALPN};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use worlds_core::{AuthorizedWorldCrdt, MSG_CRDT_DIFF};
@@ -69,7 +69,7 @@ async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_data
         let incoming = host_ep.accept().await.unwrap();
         let conn = incoming.await.unwrap();
         let (send, recv) = conn.accept_bi().await.unwrap();
-        run_session(
+        run_authorized_session(
             host_world_clone,
             conn,
             send,
@@ -89,7 +89,7 @@ async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_data
             .await
             .unwrap();
         let (send, recv) = conn.open_bi().await.unwrap();
-        run_session(
+        run_authorized_session(
             joiner_world_clone,
             conn,
             send,
@@ -141,7 +141,13 @@ async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_data
         matches!(e, SessionEvent::Moderation(_))
     })
     .await;
-    assert!(host_world.lock().unwrap().doc.get_tree("scene").nodes().is_empty());
+    assert!(host_world
+        .lock()
+        .unwrap()
+        .doc
+        .get_tree("scene")
+        .nodes()
+        .is_empty());
 
     // 4. Host saves a clean checkpoint, then promotes Joiner to Builder.
     host_cmd_tx
@@ -179,15 +185,18 @@ async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_data
         })
         .unwrap();
 
-    wait_for_event(&mut host_ev_rx, |e| {
-        matches!(e, SessionEvent::Imported(_))
-    })
-    .await;
-    wait_for_event(&mut host_ev_rx, |e| {
-        matches!(e, SessionEvent::Imported(_))
-    })
-    .await;
-    assert_eq!(host_world.lock().unwrap().doc.get_tree("scene").nodes().len(), 1);
+    wait_for_event(&mut host_ev_rx, |e| matches!(e, SessionEvent::Imported(_))).await;
+    wait_for_event(&mut host_ev_rx, |e| matches!(e, SessionEvent::Imported(_))).await;
+    assert_eq!(
+        host_world
+            .lock()
+            .unwrap()
+            .doc
+            .get_tree("scene")
+            .nodes()
+            .len(),
+        1
+    );
 
     // 6. Host revokes Builder and restores checkpoint "clean".
     host_cmd_tx
@@ -206,8 +215,20 @@ async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_data
         )
     })
     .await;
-    assert!(host_world.lock().unwrap().doc.get_tree("scene").nodes().is_empty());
-    assert!(joiner_world.lock().unwrap().doc.get_tree("scene").nodes().is_empty());
+    assert!(host_world
+        .lock()
+        .unwrap()
+        .doc
+        .get_tree("scene")
+        .nodes()
+        .is_empty());
+    assert!(joiner_world
+        .lock()
+        .unwrap()
+        .doc
+        .get_tree("scene")
+        .nodes()
+        .is_empty());
     assert_eq!(host_world.lock().unwrap().acl_epoch(), 2);
     assert_eq!(joiner_world.lock().unwrap().acl_epoch(), 2);
 

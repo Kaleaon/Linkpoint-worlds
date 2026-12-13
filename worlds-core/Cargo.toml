@@ -3,7 +3,7 @@ name = "worlds-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Linkpoint Worlds core: Loro CRDT schema, host-signed capability ACLs, and direct QUIC stream sync with iroh-gossip"
+description = "Linkpoint Worlds core: Loro CRDT schema, host-signed capability ACLs, direct QUIC stream sync with iroh-gossip, and engine-agnostic manifold locomotion/camera controller"
 
 [dependencies]
 anyhow.workspace = true

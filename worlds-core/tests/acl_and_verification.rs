@@ -2,9 +2,9 @@ use iroh::SecretKey;
 use loro::{ExportMode, LoroDoc, LoroValue};
 use worlds_core::acl::TokenError;
 use worlds_core::{
-    peer_id_for_endpoint, verify_and_import_envelope, AuthorizedWorldCrdt, AvatarFrame, AvatarPacket,
-    CapabilityToken, DiffKind, ImportOutcome, ModerationReason, Role, SignedDiffEnvelope,
-    WorldError,
+    peer_id_for_endpoint, verify_and_import_envelope, AuthorizedWorldCrdt, AvatarFrame,
+    AvatarPacket, CapabilityToken, DiffKind, ImportOutcome, ModerationReason, Role,
+    SignedDiffEnvelope, WorldError,
 };
 
 const NOW: u64 = 1_700_000_000;
@@ -67,13 +67,7 @@ fn capability_token_validation_and_replay_protection() {
     let builder_sk = SecretKey::generate();
     let bystander_sk = SecretKey::generate();
 
-    let token = CapabilityToken::issue(
-        &host_sk,
-        builder_sk.public(),
-        Role::Builder,
-        2,
-        NOW + 600,
-    );
+    let token = CapabilityToken::issue(&host_sk, builder_sk.public(), Role::Builder, 2, NOW + 600);
 
     // Valid token passes
     assert!(token
@@ -108,13 +102,8 @@ fn capability_token_validation_and_replay_protection() {
     ));
 
     // Visitor role token is not writable
-    let visitor_tok = CapabilityToken::issue(
-        &host_sk,
-        builder_sk.public(),
-        Role::Visitor,
-        2,
-        NOW + 600,
-    );
+    let visitor_tok =
+        CapabilityToken::issue(&host_sk, builder_sk.public(), Role::Visitor, 2, NOW + 600);
     assert!(matches!(
         visitor_tok.verify(&host_sk.public(), &builder_sk.public(), 2, NOW),
         Err(TokenError::InsufficientRole {
@@ -256,7 +245,10 @@ fn builder_attempting_to_mutate_acl_map_is_rejected_before_import() {
     let err = verify_and_import_envelope(&mut host, &env, NOW).unwrap_err();
     assert_eq!(err.reason, ModerationReason::UnauthorizedAclMutation);
     // Accomplice remains Visitor on host.
-    assert_eq!(host.acl_state().role_of(&accomplice_sk.public()), Role::Visitor);
+    assert_eq!(
+        host.acl_state().role_of(&accomplice_sk.public()),
+        Role::Visitor
+    );
 }
 
 #[test]
@@ -397,8 +389,14 @@ fn revoke_builder_and_restore_checkpoint_blocks_griefer_and_rolls_back_world() {
         .unwrap();
     let host_err = verify_and_import_envelope(&mut host, &replayed_env, NOW).unwrap_err();
     let obs_err = verify_and_import_envelope(&mut observer, &replayed_env, NOW).unwrap_err();
-    assert!(matches!(host_err.reason, ModerationReason::StaleAclEpoch { .. }));
-    assert!(matches!(obs_err.reason, ModerationReason::StaleAclEpoch { .. }));
+    assert!(matches!(
+        host_err.reason,
+        ModerationReason::StaleAclEpoch { .. }
+    ));
+    assert!(matches!(
+        obs_err.reason,
+        ModerationReason::StaleAclEpoch { .. }
+    ));
     assert_eq!(host.doc.get_tree("scene").nodes().len(), 1);
     assert_eq!(observer.doc.get_tree("scene").nodes().len(), 1);
 

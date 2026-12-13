@@ -7,7 +7,7 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, RelayMode, SecretKey};
 use iroh_gossip::Gossip;
 use loro::{ExportMode, LoroDoc};
-use planet_gossip_mvp::{run_planet_swarm, SwarmCommand, SwarmEvent, PLANET_TOPIC};
+use planet_gossip_mvp::{run_authorized_planet_swarm, SwarmCommand, SwarmEvent, PLANET_TOPIC};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use worlds_core::{AuthorizedWorldCrdt, ImportOutcome, MSG_CRDT_DIFF};
@@ -77,7 +77,11 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
         AuthorizedWorldCrdt::new_joiner(observer_sk, host_id).unwrap(),
     ));
 
-    let (host_sender, host_receiver) = host_gossip.subscribe(PLANET_TOPIC, vec![]).await.unwrap().split();
+    let (host_sender, host_receiver) = host_gossip
+        .subscribe(PLANET_TOPIC, vec![])
+        .await
+        .unwrap()
+        .split();
     let (builder_sender, builder_receiver) = builder_gossip
         .subscribe(PLANET_TOPIC, vec![host_id])
         .await
@@ -98,13 +102,19 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
 
     let hw = Arc::clone(&host_world);
     let host_task = tokio::spawn(async move {
-        run_planet_swarm(hw, host_sender, host_receiver, host_cmd_rx, Some(host_ev_tx))
-            .await
-            .unwrap();
+        run_authorized_planet_swarm(
+            hw,
+            host_sender,
+            host_receiver,
+            host_cmd_rx,
+            Some(host_ev_tx),
+        )
+        .await
+        .unwrap();
     });
     let bw = Arc::clone(&builder_world);
     let builder_task = tokio::spawn(async move {
-        run_planet_swarm(
+        run_authorized_planet_swarm(
             bw,
             builder_sender,
             builder_receiver,
@@ -116,7 +126,7 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
     });
     let ow = Arc::clone(&observer_world);
     let observer_task = tokio::spawn(async move {
-        run_planet_swarm(
+        run_authorized_planet_swarm(
             ow,
             observer_sender,
             observer_receiver,
@@ -128,10 +138,7 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
     });
 
     // 1. Both joiners join swarm and receive host's authoritative snapshot via MSG_SYNC_REQ.
-    wait_for_swarm(&mut builder_ev_rx, |e| {
-        matches!(e, SwarmEvent::Imported(_))
-    })
-    .await;
+    wait_for_swarm(&mut builder_ev_rx, |e| matches!(e, SwarmEvent::Imported(_))).await;
     wait_for_swarm(&mut observer_ev_rx, |e| {
         matches!(e, SwarmEvent::Imported(_))
     })
@@ -154,16 +161,25 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
         .send(SwarmCommand::BroadcastRaw(bad_frame))
         .unwrap();
 
-    wait_for_swarm(&mut host_ev_rx, |e| {
-        matches!(e, SwarmEvent::Moderation(_))
-    })
-    .await;
+    wait_for_swarm(&mut host_ev_rx, |e| matches!(e, SwarmEvent::Moderation(_))).await;
     wait_for_swarm(&mut observer_ev_rx, |e| {
         matches!(e, SwarmEvent::Moderation(_))
     })
     .await;
-    assert!(host_world.lock().unwrap().doc.get_tree("scene").nodes().is_empty());
-    assert!(observer_world.lock().unwrap().doc.get_tree("scene").nodes().is_empty());
+    assert!(host_world
+        .lock()
+        .unwrap()
+        .doc
+        .get_tree("scene")
+        .nodes()
+        .is_empty());
+    assert!(observer_world
+        .lock()
+        .unwrap()
+        .doc
+        .get_tree("scene")
+        .nodes()
+        .is_empty());
 
     // 3. Host promotes builder -> builder receives capability token and broadcasts signed diff directly to swarm!
     host_cmd_tx
@@ -219,9 +235,24 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
         )
     })
     .await;
-    assert_eq!(host_world.lock().unwrap().doc.get_tree("scene").nodes().len(), 1);
     assert_eq!(
-        observer_world.lock().unwrap().doc.get_tree("scene").nodes().len(),
+        host_world
+            .lock()
+            .unwrap()
+            .doc
+            .get_tree("scene")
+            .nodes()
+            .len(),
+        1
+    );
+    assert_eq!(
+        observer_world
+            .lock()
+            .unwrap()
+            .doc
+            .get_tree("scene")
+            .nodes()
+            .len(),
         1
     );
 

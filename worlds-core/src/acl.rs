@@ -155,7 +155,8 @@ impl CapabilityToken {
         expires_at_unix_secs: u64,
     ) -> Self {
         let host_id = host_secret.public();
-        let payload = Self::signing_bytes(&host_id, &grantee_id, role, acl_epoch, expires_at_unix_secs);
+        let payload =
+            Self::signing_bytes(&host_id, &grantee_id, role, acl_epoch, expires_at_unix_secs);
         let signature = host_secret.sign(&payload);
         Self {
             host_id,

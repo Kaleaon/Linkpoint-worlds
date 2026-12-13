@@ -136,7 +136,13 @@ pub struct CheckpointStore {
 }
 
 impl CheckpointStore {
-    pub fn save(&mut self, name: impl Into<String>, acl_epoch: u64, now_unix_secs: u64, snapshot_bytes: Vec<u8>) -> CheckpointMeta {
+    pub fn save(
+        &mut self,
+        name: impl Into<String>,
+        acl_epoch: u64,
+        now_unix_secs: u64,
+        snapshot_bytes: Vec<u8>,
+    ) -> CheckpointMeta {
         let name = name.into();
         let meta = CheckpointMeta {
             name: name.clone(),
@@ -269,7 +275,12 @@ impl AuthorizedWorldCrdt {
         }
         if let Some(tok) = &self.local_capability {
             if tok
-                .verify(&self.host_id, &self.local_id, self.acl.acl_epoch, now_unix_secs)
+                .verify(
+                    &self.host_id,
+                    &self.local_id,
+                    self.acl.acl_epoch,
+                    now_unix_secs,
+                )
                 .is_ok()
                 && self.acl.role_of(&self.local_id) != Role::Visitor
             {
@@ -278,7 +289,12 @@ impl AuthorizedWorldCrdt {
             // Also allow immediate Builder unlock when the token is freshly issued at an epoch
             // >= current known epoch (before the ACL CRDT diff arrives over gossip).
             if tok
-                .verify(&self.host_id, &self.local_id, self.acl.acl_epoch, now_unix_secs)
+                .verify(
+                    &self.host_id,
+                    &self.local_id,
+                    self.acl.acl_epoch,
+                    now_unix_secs,
+                )
                 .is_ok()
                 && tok.acl_epoch >= self.acl.acl_epoch
             {
@@ -314,7 +330,12 @@ impl AuthorizedWorldCrdt {
         token: CapabilityToken,
         now_unix_secs: u64,
     ) -> Result<(), WorldError> {
-        token.verify(&self.host_id, &self.local_id, self.acl.acl_epoch, now_unix_secs)?;
+        token.verify(
+            &self.host_id,
+            &self.local_id,
+            self.acl.acl_epoch,
+            now_unix_secs,
+        )?;
         self.local_capability = Some(token);
         Ok(())
     }
@@ -329,10 +350,13 @@ impl AuthorizedWorldCrdt {
         let (acl_epoch, capability) = if self.is_host() {
             (self.acl.acl_epoch, None)
         } else {
-            let tok = self.local_capability.clone().ok_or_else(|| WorldError::WriteDenied {
-                role: Role::Visitor,
-                message: Role::Visitor.read_only_edit_feedback().to_string(),
-            })?;
+            let tok = self
+                .local_capability
+                .clone()
+                .ok_or_else(|| WorldError::WriteDenied {
+                    role: Role::Visitor,
+                    message: Role::Visitor.read_only_edit_feedback().to_string(),
+                })?;
             (tok.acl_epoch, Some(tok))
         };
         Ok(SignedDiffEnvelope::sign(
@@ -455,7 +479,9 @@ impl AuthorizedWorldCrdt {
             .doc
             .export(ExportMode::Snapshot)
             .map_err(|e| WorldError::Loro(e.to_string()))?;
-        Ok(self.checkpoints.save(name, self.acl.acl_epoch, now_unix_secs, snap))
+        Ok(self
+            .checkpoints
+            .save(name, self.acl.acl_epoch, now_unix_secs, snap))
     }
 
     /// Host-only: restore world state from a named checkpoint snapshot in one step.

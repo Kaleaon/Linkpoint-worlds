@@ -5,7 +5,7 @@ use anyhow::Result;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
-use planet_mvp::{run_session, SessionCommand, ALPN};
+use planet_mvp::{run_authorized_session, SessionCommand, ALPN};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use worlds_core::AuthorizedWorldCrdt;
@@ -51,7 +51,7 @@ async fn run_host() -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     spawn_stdin_commands(cmd_tx, Some(remote_id));
 
-    run_session(world, conn, send, recv, cmd_rx, None).await
+    run_authorized_session(world, conn, send, recv, cmd_rx, None).await
 }
 
 async fn run_join(ticket_str: &str) -> Result<()> {
@@ -63,16 +63,20 @@ async fn run_join(ticket_str: &str) -> Result<()> {
         .bind()
         .await?;
 
-    let conn = endpoint.connect(ticket.endpoint_addr().clone(), ALPN).await?;
+    let conn = endpoint
+        .connect(ticket.endpoint_addr().clone(), ALPN)
+        .await?;
     println!("Connected to host: {host_id}");
     println!("Commands: spawn | voxel | quit");
 
-    let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_joiner(secret, host_id)?));
+    let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_joiner(
+        secret, host_id,
+    )?));
     let (send, recv) = conn.open_bi().await?;
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     spawn_stdin_commands(cmd_tx, None);
 
-    run_session(world, conn, send, recv, cmd_rx, None).await
+    run_authorized_session(world, conn, send, recv, cmd_rx, None).await
 }
 
 fn spawn_stdin_commands(

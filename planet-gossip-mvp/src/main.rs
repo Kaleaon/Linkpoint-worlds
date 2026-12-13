@@ -8,7 +8,7 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_gossip::Gossip;
 use iroh_tickets::endpoint::EndpointTicket;
-use planet_gossip_mvp::{run_planet_swarm, SwarmCommand, PLANET_TOPIC};
+use planet_gossip_mvp::{run_authorized_planet_swarm, SwarmCommand, PLANET_TOPIC};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use worlds_core::AuthorizedWorldCrdt;
@@ -48,7 +48,9 @@ async fn main() -> Result<()> {
             memory_lookup.add_endpoint_info(ticket.endpoint_addr().clone());
             println!("Joining planet via host: {host_id}");
             println!("Commands: spawn | voxel | quit");
-            let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_joiner(secret, host_id)?));
+            let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_joiner(
+                secret, host_id,
+            )?));
             (world, vec![host_id])
         }
         _ => {
@@ -70,8 +72,7 @@ async fn main() -> Result<()> {
             let parts: Vec<&str> = line.split_whitespace().collect();
             match parts.first().copied() {
                 Some("promote") => {
-                    if let Some(peer_id) = parts.get(1).and_then(|s| EndpointId::from_str(s).ok())
-                    {
+                    if let Some(peer_id) = parts.get(1).and_then(|s| EndpointId::from_str(s).ok()) {
                         let _ = cmd_tx.send(SwarmCommand::PromoteBuilder {
                             peer_id,
                             ttl_secs: 3600,
@@ -79,8 +80,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 Some("revoke") => {
-                    if let Some(peer_id) = parts.get(1).and_then(|s| EndpointId::from_str(s).ok())
-                    {
+                    if let Some(peer_id) = parts.get(1).and_then(|s| EndpointId::from_str(s).ok()) {
                         let _ = cmd_tx.send(SwarmCommand::RevokeBuilder { peer_id });
                     }
                 }
@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    run_planet_swarm(world, sender, receiver, cmd_rx, None).await?;
+    run_authorized_planet_swarm(world, sender, receiver, cmd_rx, None).await?;
     router.shutdown().await?;
     Ok(())
 }
