@@ -327,6 +327,81 @@ fun main() {
     }
     check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
 
+    // 6. OarImporter linear XML scanning and limits regressions.
+    fun singleFileOar(entryPath: String, content: ByteArray): ByteArray {
+        val tar = OarImporter.TarWriter()
+        tar.add(entryPath, content)
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(tar.finish()) }
+        return out.toByteArray()
+    }
+
+    // 6a. Leading orphan </Part> tags must not cause duplicate object amplification or quadratic copying.
+    val orphanCloseXml = "<SceneObjectGroup><OtherParts>" +
+        "</Part>".repeat(5000) +
+        "<Part><Name>x</Name></Part></OtherParts></SceneObjectGroup>"
+    val orphanStartNs = System.nanoTime()
+    val orphanRes = OarImporter.importOar(singleFileOar("objects/a.xml", orphanCloseXml.toByteArray()), "test", "orphan-1")
+    val orphanMs = (System.nanoTime() - orphanStartNs) / 1_000_000L
+    check(
+        "oar import: orphan </Part> tags do not amplify objects",
+        orphanRes.pkg.scene.objects.size == 1 && orphanRes.pkg.scene.objects.single().name == "x",
+        "size=${orphanRes.pkg.scene.objects.size}, names=${orphanRes.pkg.scene.objects.map { it.name }}",
+    )
+    check("oar import: orphan </Part> scan completes fast (< 200ms)", orphanMs < 200, "took ${orphanMs}ms")
+
+    // 6b. Thousands of unclosed <Name> tags must not trigger regex backtracking.
+    val unclosedLandOar = singleFileOar("landdata/a.xml", "<Name>".repeat(9000).toByteArray())
+    // Warm up once, then measure.
+    OarImporter.importOar(unclosedLandOar, "warmup", "n2-warm")
+    val unclosedStartNs = System.nanoTime()
+    val unclosedRes = OarImporter.importOar(unclosedLandOar, "n2", "n2-1")
+    val unclosedMs = (System.nanoTime() - unclosedStartNs) / 1_000_000L
+    check("oar import: 9000 unclosed <Name> tags parsed cleanly", unclosedRes.pkg.scene.parcels.size == 1)
+    check("oar import: 9000 unclosed <Name> tags linear time (< 50ms)", unclosedMs < 50, "took ${unclosedMs}ms")
+
+    // 6c. Malformed unclosed <Part> tag terminates cleanly without error.
+    val unclosedPartXml = "<SceneObjectGroup><RootPart><Name>Root</Name></RootPart><OtherParts><Part><Name>Unclosed</Name></OtherParts></SceneObjectGroup>"
+    val unclosedPartRes = OarImporter.importOar(singleFileOar("objects/unclosed.xml", unclosedPartXml.toByteArray()), "unclosed", "u-1")
+    check("oar import: unclosed <Part> ignored safely", unclosedPartRes.pkg.scene.objects.size == 1)
+
+    // 6d. Valid linkset at ViewerLimits.MAX_LINKED_PARTS (255 = 1 root + 254 children) succeeds.
+    val maxPartsXml = buildString {
+        append("<SceneObjectGroup><RootPart><Name>Root</Name></RootPart><OtherParts>")
+        repeat(ViewerLimits.MAX_LINKED_PARTS - 1) { i -> append("<Part><Name>Child$i</Name></Part>") }
+        append("</OtherParts></SceneObjectGroup>")
+    }
+    val maxPartsRes = OarImporter.importOar(singleFileOar("objects/max.xml", maxPartsXml.toByteArray()), "max", "m-1")
+    check(
+        "oar import: linkset at MAX_LINKED_PARTS (255) succeeds",
+        maxPartsRes.pkg.scene.objects.size == ViewerLimits.MAX_LINKED_PARTS,
+        "size=${maxPartsRes.pkg.scene.objects.size}",
+    )
+
+    // 6e. Linkset exceeding MAX_PARTS_PER_GROUP (256 parts) is rejected with IllegalArgumentException.
+    val tooManyPartsXml = buildString {
+        append("<SceneObjectGroup><RootPart><Name>Root</Name></RootPart><OtherParts>")
+        repeat(ViewerLimits.MAX_LINKED_PARTS) { i -> append("<Part><Name>Child$i</Name></Part>") }
+        append("</OtherParts></SceneObjectGroup>")
+    }
+    val tooManyPartsRejected = try {
+        OarImporter.importOar(singleFileOar("objects/too_many.xml", tooManyPartsXml.toByteArray()), "too-many", "tm-1")
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("oar import: linkset exceeding MAX_PARTS_PER_GROUP throws IllegalArgumentException", tooManyPartsRejected)
+
+    // 6f. Oversized XML entry (> MAX_XML_ENTRY_BYTES) is rejected with IllegalArgumentException.
+    val oversizedXmlBytes = ByteArray(OarImporter.MAX_XML_ENTRY_BYTES + 1) { ' '.code.toByte() }
+    val oversizedRejected = try {
+        OarImporter.importOar(singleFileOar("objects/huge.xml", oversizedXmlBytes), "huge", "h-1")
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("oar import: oversized XML entry throws IllegalArgumentException", oversizedRejected)
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
