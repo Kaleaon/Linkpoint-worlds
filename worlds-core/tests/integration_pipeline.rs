@@ -29,8 +29,14 @@ fn assert_no_plaintext_mesh_on_disk(root: &Path) {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            assert_ne!(ext, "glb", "found forbidden plaintext .glb file on disk: {path:?}");
-            assert_ne!(ext, "fbx", "found forbidden plaintext .fbx file on disk: {path:?}");
+            assert_ne!(
+                ext, "glb",
+                "found forbidden plaintext .glb file on disk: {path:?}"
+            );
+            assert_ne!(
+                ext, "fbx",
+                "found forbidden plaintext .fbx file on disk: {path:?}"
+            );
 
             let bytes = fs::read(&path).expect("file should be readable");
             assert!(
@@ -223,7 +229,10 @@ fn viewer_bound_envelope_fails_on_other_session_or_when_expired() {
         &session_b,
         BASE_TIME + 5,
     );
-    assert!(matches!(err_did, Err(AssetError::EnvelopeViewerMismatch { .. })));
+    assert!(matches!(
+        err_did,
+        Err(AssetError::EnvelopeViewerMismatch { .. })
+    ));
 
     // Even if Viewer B spoofs Viewer A's DID string, ECDH with session_b fails AEAD unwrap.
     let err_key = envelope_a.verify_and_unwrap_cek(
@@ -252,7 +261,10 @@ fn viewer_bound_envelope_fails_on_other_session_or_when_expired() {
         &session_a,
         BASE_TIME + 5,
     );
-    assert!(matches!(err_sig, Err(AssetError::InvalidAuthoritySignature)));
+    assert!(matches!(
+        err_sig,
+        Err(AssetError::InvalidAuthoritySignature)
+    ));
 }
 
 #[test]

@@ -112,8 +112,8 @@ impl VolatileMesh {
             texture_byte_offset: pos_bytes_len + uv_bytes_len,
         };
 
-        let mut json_bytes = serde_json::to_vec(&manifest)
-            .map_err(|e| AssetError::Serialization(e.to_string()))?;
+        let mut json_bytes =
+            serde_json::to_vec(&manifest).map_err(|e| AssetError::Serialization(e.to_string()))?;
         while json_bytes.len() % 4 != 0 {
             json_bytes.push(0x20); // GLB JSON chunks are space-padded to 4-byte alignment
         }
@@ -182,11 +182,16 @@ impl VolatileMesh {
             .map_err(|e| AssetError::InvalidFormat(format!("invalid GLB JSON: {e}")))?;
 
         let bin_header_off = 20 + json_len;
-        let bin_len =
-            u32::from_le_bytes(bytes[bin_header_off..bin_header_off + 4].try_into().unwrap())
-                as usize;
-        let bin_type =
-            u32::from_le_bytes(bytes[bin_header_off + 4..bin_header_off + 8].try_into().unwrap());
+        let bin_len = u32::from_le_bytes(
+            bytes[bin_header_off..bin_header_off + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let bin_type = u32::from_le_bytes(
+            bytes[bin_header_off + 4..bin_header_off + 8]
+                .try_into()
+                .unwrap(),
+        );
         let bin_start = bin_header_off + 8;
         if bin_type != CHUNK_TYPE_BIN || bin_start + bin_len > bytes.len() {
             return Err(AssetError::InvalidFormat("invalid GLB BIN chunk".into()));

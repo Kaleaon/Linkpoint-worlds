@@ -24,10 +24,7 @@ pub enum AssetError {
     BlobNotFound(String),
 
     #[error("envelope expired at {expires_at_unix}, current time {now_unix}")]
-    EnvelopeExpired {
-        expires_at_unix: u64,
-        now_unix: u64,
-    },
+    EnvelopeExpired { expires_at_unix: u64, now_unix: u64 },
 
     #[error("envelope viewer DID mismatch: expected {expected}, got {actual}")]
     EnvelopeViewerMismatch { expected: String, actual: String },
@@ -62,7 +59,9 @@ pub enum AssetError {
     #[error("watermark extraction failed CRC verification (expected {expected_crc:#06x}, got {actual_crc:#06x})")]
     WatermarkCorrupted { expected_crc: u16, actual_crc: u16 },
 
-    #[error("vertex count mismatch between base mesh ({base_count}) and ripped mesh ({ripped_count})")]
+    #[error(
+        "vertex count mismatch between base mesh ({base_count}) and ripped mesh ({ripped_count})"
+    )]
     VertexCountMismatch {
         base_count: usize,
         ripped_count: usize,

@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use worlds_core::{
     compute_perceptual_3d_hash, extract_watermark, BuyerReceipt, ClientAssetLoader,
-    CreatorUploadPipeline, IdentityKeypair, IrohBlobsSwarm, LicenseAuthority,
-    ViewerSessionKeypair, VolatileMesh, WorldCrdt,
+    CreatorUploadPipeline, IdentityKeypair, IrohBlobsSwarm, LicenseAuthority, ViewerSessionKeypair,
+    VolatileMesh, WorldCrdt,
 };
 
 const FIVE_MB: usize = 5_000_000;
@@ -28,7 +28,9 @@ fn main() {
         [1.0, 1.0, 1.0],
     );
 
-    println!("=== Linkpoint Worlds: Shared Encrypted Blob + Key Envelope + Watermark Benchmark ===");
+    println!(
+        "=== Linkpoint Worlds: Shared Encrypted Blob + Key Envelope + Watermark Benchmark ==="
+    );
     println!(
         "Base GLB mesh size:       {:.2} MB ({} bytes, {} vertices)",
         base_glb.len() as f64 / 1_000_000.0,
@@ -48,12 +50,7 @@ fn main() {
     println!();
     println!(
         "{:<10} | {:<14} | {:<14} | {:<12} | {:<14} | {:<12}",
-        "Viewers",
-        "Origin Egress",
-        "Naive O(N)",
-        "P2P Hit Rate",
-        "Max Envelope",
-        "Env % Bulk"
+        "Viewers", "Origin Egress", "Naive O(N)", "P2P Hit Rate", "Max Envelope", "Env % Bulk"
     );
     println!("{}", "-".repeat(90));
 

@@ -12,7 +12,9 @@ use zeroize::Zeroizing;
 
 use crate::blob::AssetHash;
 use crate::error::AssetError;
-use crate::identity::{sig_serde, verify_did_signature, BuyerReceipt, IdentityKeypair, ViewerSessionKeypair};
+use crate::identity::{
+    sig_serde, verify_did_signature, BuyerReceipt, IdentityKeypair, ViewerSessionKeypair,
+};
 use crate::watermark::WatermarkPatch;
 
 /// Hard upper bound for per-viewer license envelopes (4 KB).
@@ -112,9 +114,8 @@ impl LicenseEnvelope {
         }
 
         // 3. Derive KEK via X25519 ECDH + HKDF-SHA256 bound to envelope context.
-        let shared_secret = Zeroizing::new(
-            viewer_session.diffie_hellman(&self.payload.ephemeral_x25519_pk),
-        );
+        let shared_secret =
+            Zeroizing::new(viewer_session.diffie_hellman(&self.payload.ephemeral_x25519_pk));
         let kek = derive_kek(
             &shared_secret,
             &self.payload.asset_hash,
@@ -219,7 +220,8 @@ impl LicenseAuthority {
         let authority_ephemeral_sk = X25519StaticSecret::random_from_rng(OsRng);
         let authority_ephemeral_pk = X25519PublicKey::from(&authority_ephemeral_sk).to_bytes();
         let viewer_pk = X25519PublicKey::from(*viewer_session_pk);
-        let shared_secret = Zeroizing::new(*authority_ephemeral_sk.diffie_hellman(&viewer_pk).as_bytes());
+        let shared_secret =
+            Zeroizing::new(*authority_ephemeral_sk.diffie_hellman(&viewer_pk).as_bytes());
 
         let kek = derive_kek(
             &shared_secret,
@@ -230,7 +232,12 @@ impl LicenseAuthority {
 
         let mut cek_nonce = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut cek_nonce);
-        let aad = cek_wrap_aad(asset_hash.as_bytes(), viewer_did, &receipt_id, expires_at_unix);
+        let aad = cek_wrap_aad(
+            asset_hash.as_bytes(),
+            viewer_did,
+            &receipt_id,
+            expires_at_unix,
+        );
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&*kek));
         let wrapped_cek = cipher
             .encrypt(

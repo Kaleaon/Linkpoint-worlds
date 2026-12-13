@@ -48,7 +48,10 @@ impl EncryptedDiskBlobCache {
     }
 
     /// Reads an encrypted base blob from disk and verifies its BLAKE3 content hash.
-    pub fn get_encrypted_blob(&self, expected_hash: &AssetHash) -> Result<Option<Vec<u8>>, AssetError> {
+    pub fn get_encrypted_blob(
+        &self,
+        expected_hash: &AssetHash,
+    ) -> Result<Option<Vec<u8>>, AssetError> {
         let path = self.blob_path(expected_hash);
         if !path.exists() {
             return Ok(None);

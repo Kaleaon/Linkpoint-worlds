@@ -70,9 +70,8 @@ pub fn compute_perceptual_3d_hash(positions: &[[f32; 3]]) -> [u8; 32] {
         let bin = ((r * 16.0) as usize).min(15);
         radial_bins[bin] += 1;
 
-        let octant = (usize::from(dx >= 0.0) << 2)
-            | (usize::from(dy >= 0.0) << 1)
-            | usize::from(dz >= 0.0);
+        let octant =
+            (usize::from(dx >= 0.0) << 2) | (usize::from(dy >= 0.0) << 1) | usize::from(dz >= 0.0);
         octant_bins[octant] += 1;
     }
 
@@ -156,7 +155,11 @@ pub fn extract_watermark(
     let mut counts = [0u64; WATERMARK_TOTAL_BITS];
     let mut max_vertex_displacement = 0.0_f32;
 
-    for (v_idx, (base, ripped)) in base_positions.iter().zip(ripped_positions.iter()).enumerate() {
+    for (v_idx, (base, ripped)) in base_positions
+        .iter()
+        .zip(ripped_positions.iter())
+        .enumerate()
+    {
         let dx = ripped[0] - base[0];
         let dy = ripped[1] - base[1];
         let dz = ripped[2] - base[2];
@@ -255,10 +258,7 @@ fn basis_sign(asset_hash: &[u8; 32], coord_index: u64) -> f32 {
 fn uv_sign(seed: &[u8; 32], idx: u64) -> f32 {
     let k0 = u64::from_le_bytes(seed[0..8].try_into().unwrap());
     let domain_tag = u64::from_le_bytes(WATERMARK_UV_DOMAIN[0..8].try_into().unwrap());
-    let mut x = idx
-        .wrapping_add(k0)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ domain_tag;
+    let mut x = idx.wrapping_add(k0).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ domain_tag;
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 31;
     if (x & 1) == 0 {

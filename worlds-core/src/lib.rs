@@ -1,10 +1,16 @@
+//! `worlds-core`: engine-agnostic manifold locomotion/camera math, Loro CRDT
+//! schema, direct QUIC stream sync with iroh-gossip, encrypted blob distribution,
+//! per-viewer key envelopes, and 3D forensic watermarking for Linkpoint Worlds.
+
 pub mod blob;
+pub mod controller;
 pub mod crdt;
 pub mod envelope;
 pub mod error;
 pub mod glb;
 pub mod identity;
 pub mod loader;
+pub mod math;
 pub mod p2p_blobs;
 pub mod swarm;
 pub mod sync;
@@ -13,6 +19,10 @@ pub mod watermark;
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
+};
+pub use controller::{
+    CameraMode, CameraPose, CastHit, ControllerConfig, ControllerInput, LocomotionMode, ManifoldUp,
+    MoveStance, NoPhysics, PhysicsQuery, SphericalController,
 };
 pub use crdt::{IntoAssetHash, WorldCrdt};
 pub use envelope::{
@@ -26,6 +36,7 @@ pub use identity::{
     ViewerSessionKeypair,
 };
 pub use loader::{ClientAssetLoader, LoadedAsset};
+pub use math::{Quat, Vec2, Vec3};
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
