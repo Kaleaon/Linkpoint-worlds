@@ -7,6 +7,8 @@ import java.nio.ByteOrder
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
+import javax.xml.stream.XMLOutputFactory
+import javax.xml.stream.XMLStreamWriter
 
 /**
  * Explicit account of everything an import/export could not carry.
@@ -105,29 +107,50 @@ object OarImporter {
         val c = pkg.manifest.classic ?: ClassicSpec()
         tar.add(
             "archive.xml",
-            ("<archive major_version=\"0\" minor_version=\"8\"><creation_info>" +
-                "<datetime>${System.currentTimeMillis() / 1000}</datetime><id>${pkg.manifest.id}</id></creation_info>" +
-                "<region_info><is_megaregion>false</is_megaregion>" +
-                "<size_x>${c.regionSize[0]}</size_x><size_y>${c.regionSize[1]}</size_y></region_info></archive>")
-                .toByteArray(),
+            writeXmlBytes(includeDeclaration = false) {
+                writeStartElement("archive")
+                writeAttribute("major_version", "0")
+                writeAttribute("minor_version", "8")
+                element("creation_info") {
+                    textElement("datetime", (System.currentTimeMillis() / 1000).toString())
+                    textElement("id", pkg.manifest.id)
+                }
+                element("region_info") {
+                    textElement("is_megaregion", "false")
+                    textElement("size_x", c.regionSize[0].toString())
+                    textElement("size_y", c.regionSize[1].toString())
+                }
+                writeEndElement()
+            },
         )
         val roots = pkg.scene.objects.filter { it.parentId.isEmpty() }
         val children = pkg.scene.objects.filter { it.parentId.isNotEmpty() }.groupBy { it.parentId }
         for (root in roots) {
-            val group = buildString {
-                append("<?xml version=\"1.0\" encoding=\"utf-8\"?><SceneObjectGroup><RootPart>")
-                append(partXml(root, isRoot = true))
-                append("</RootPart>")
-                val kids = children[root.id].orEmpty()
-                if (kids.isEmpty()) append("<OtherParts />") else {
-                    append("<OtherParts>")
-                    for (kid in kids) append("<Part>").append(partXml(kid, isRoot = false)).append("</Part>")
-                    append("</OtherParts>")
+            val group = writeXmlBytes(includeDeclaration = true) {
+                element("SceneObjectGroup") {
+                    element("RootPart") {
+                        writePartXml(root)
+                    }
+                    val kids = children[root.id].orEmpty()
+                    if (kids.isEmpty()) {
+                        writeEmptyElement("OtherParts")
+                    } else {
+                        element("OtherParts") {
+                            for (kid in kids) {
+                                element("Part") {
+                                    writePartXml(kid)
+                                }
+                            }
+                        }
+                    }
                 }
-                append("</SceneObjectGroup>")
             }
-            val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_")
-            tar.add("objects/${safe}_${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}__${root.id}.xml", group.toByteArray())
+            val safeName = sanitizeFilename(root.name, maxLen = 32)
+            val safeId = sanitizeFilename(root.id, maxLen = 40)
+            tar.add(
+                "objects/${safeName}_${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}__${safeId}.xml",
+                group,
+            )
         }
         for ((path, data) in pkg.entries) {
             when {
@@ -144,11 +167,16 @@ object OarImporter {
             }
         }
         for (p in pkg.scene.parcels) {
+            val safeParcelId = sanitizeFilename(p.id, maxLen = 64).ifEmpty { "parcel" }
             tar.add(
-                "landdata/${p.id}.xml",
-                ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>${p.id}</GlobalID>" +
-                    "<Name>${escape(p.name)}</Name><Description>${escape(p.description)}</Description></LandData>")
-                    .toByteArray(),
+                "landdata/$safeParcelId.xml",
+                writeXmlBytes(includeDeclaration = true) {
+                    element("LandData") {
+                        textElement("GlobalID", p.id)
+                        textElement("Name", p.name)
+                        textElement("Description", p.description)
+                    }
+                },
             )
             loss += "parcel '${p.name}' exported with name/description only (bitmap, media, owner were not in .lpworld v1)"
         }
@@ -209,24 +237,81 @@ object OarImporter {
         }
     }
 
-    private fun partXml(o: WorldObject, isRoot: Boolean): String = buildString {
-        append("<SceneObjectPart xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">")
-        append("<UUID><Guid>${o.id}</Guid></UUID><Name>${escape(o.name)}</Name>")
-        append(vecXml("GroupPosition", o.position))
-        append(vecXml("OffsetPosition", o.position))
-        append("<RotationOffset><X>${o.rotation[0]}</X><Y>${o.rotation[1]}</Y><Z>${o.rotation[2]}</Z><W>${o.rotation[3]}</W></RotationOffset>")
-        append("<LinkNum>${o.linkNum}</LinkNum>")
-        append("<Shape><ProfileCurve>${o.profileCurve}</ProfileCurve><PathCurve>${o.pathCurve}</PathCurve>")
-        if (o.textureEntry.isNotEmpty()) append("<TextureEntry>${o.textureEntry}</TextureEntry>")
-        if (o.extraParams.isNotEmpty()) append("<ExtraParams>${o.extraParams}</ExtraParams>")
-        append("<SculptTexture><Guid>${o.sculptTexture.ifEmpty { WorldValidator.ZERO_UUID }}</Guid></SculptTexture>")
-        append("<SculptType>${o.sculptType}</SculptType></Shape>")
-        append(vecXml("Scale", o.scale))
-        if (o.text.isNotEmpty()) append("<Text>${escape(o.text)}</Text>")
-        if (o.particleSystem.isNotEmpty()) append("<ParticleSystem>${o.particleSystem}</ParticleSystem>")
-        if (o.soundId.isNotEmpty()) append("<SoundID><Guid>${o.soundId}</Guid></SoundID>")
-        append("</SceneObjectPart>")
+    private fun XMLStreamWriter.writePartXml(o: WorldObject) {
+        writeStartElement("SceneObjectPart")
+        writeNamespace("xsi", "http://www.w3.org/2001/XMLSchema-instance")
+        writeNamespace("xsd", "http://www.w3.org/2001/XMLSchema")
+        element("UUID") { textElement("Guid", o.id) }
+        textElement("Name", o.name)
+        vecElement("GroupPosition", o.position)
+        vecElement("OffsetPosition", o.position)
+        element("RotationOffset") {
+            textElement("X", o.rotation[0].toString())
+            textElement("Y", o.rotation[1].toString())
+            textElement("Z", o.rotation[2].toString())
+            textElement("W", o.rotation[3].toString())
+        }
+        textElement("LinkNum", o.linkNum.toString())
+        element("Shape") {
+            textElement("ProfileCurve", o.profileCurve.toString())
+            textElement("PathCurve", o.pathCurve.toString())
+            if (o.textureEntry.isNotEmpty()) textElement("TextureEntry", o.textureEntry)
+            if (o.extraParams.isNotEmpty()) textElement("ExtraParams", o.extraParams)
+            element("SculptTexture") { textElement("Guid", o.sculptTexture.ifEmpty { WorldValidator.ZERO_UUID }) }
+            textElement("SculptType", o.sculptType.toString())
+        }
+        vecElement("Scale", o.scale)
+        if (o.text.isNotEmpty()) textElement("Text", o.text)
+        if (o.particleSystem.isNotEmpty()) textElement("ParticleSystem", o.particleSystem)
+        if (o.soundId.isNotEmpty()) element("SoundID") { textElement("Guid", o.soundId) }
+        writeEndElement()
     }
+
+    private fun writeXmlBytes(
+        includeDeclaration: Boolean = true,
+        block: XMLStreamWriter.() -> Unit,
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        val writer = XMLOutputFactory.newInstance().createXMLStreamWriter(out, "UTF-8")
+        try {
+            if (includeDeclaration) {
+                writer.writeStartDocument("utf-8", "1.0")
+            }
+            writer.block()
+            if (includeDeclaration) {
+                writer.writeEndDocument()
+            }
+            writer.flush()
+        } finally {
+            writer.close()
+        }
+        return out.toByteArray()
+    }
+
+    private fun XMLStreamWriter.element(name: String, block: XMLStreamWriter.() -> Unit) {
+        writeStartElement(name)
+        block()
+        writeEndElement()
+    }
+
+    private fun XMLStreamWriter.textElement(name: String, value: String) {
+        writeStartElement(name)
+        writeCharacters(value)
+        writeEndElement()
+    }
+
+    private fun XMLStreamWriter.vecElement(name: String, v: List<Double>) {
+        element(name) {
+            textElement("X", v[0].toString())
+            textElement("Y", v[1].toString())
+            textElement("Z", v[2].toString())
+        }
+    }
+
+    private val safeFilenameRegex = Regex("[^A-Za-z0-9_-]")
+
+    private fun sanitizeFilename(s: String, maxLen: Int): String =
+        s.replace(safeFilenameRegex, "_").take(maxLen)
 
     // --- tiny XML helpers (elements are machine-generated, no namespaces in tags we read) ---
 
@@ -257,10 +342,6 @@ object OarImporter {
         return if (x != null && y != null && z != null && w != null) listOf(x, y, z, w) else listOf(0.0, 0.0, 0.0, 1.0)
     }
 
-    private fun vecXml(name: String, v: List<Double>) =
-        "<$name><X>${v[0]}</X><Y>${v[1]}</Y><Z>${v[2]}</Z></$name>"
-
-    private fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     private fun unescape(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
     // --- tar.gz ---
