@@ -3,7 +3,7 @@
 //! If Rust and Kotlin ever diverge, this test is the tripwire.
 
 use worlds_core::manifold::{Manifold, Quatd, Vec3d};
-use worlds_core::packet::{flags, AvatarPacket};
+use worlds_core::packet::{flags, is_newer_tick, AvatarPacket};
 use worlds_core::terrain::{LocalPlanet, MoveInput, PlanetParams};
 use worlds_core::world_doc::{AdmissionError, WorldDoc};
 
@@ -112,6 +112,91 @@ fn packet_round_trip_and_rejects() {
     let mut nan = bytes;
     nan[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
     assert_eq!(AvatarPacket::decode(&nan), None);
+
+    // Reject Inf payloads
+    let mut inf = bytes;
+    inf[28..32].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert_eq!(AvatarPacket::decode(&inf), None);
+
+    // Reject zero or non-unit quaternions
+    let zero_quat = AvatarPacket {
+        rot: [0.0, 0.0, 0.0, 0.0],
+        ..pkt
+    };
+    assert_eq!(AvatarPacket::decode(&zero_quat.encode()), None);
+    let non_unit_quat = AvatarPacket {
+        rot: [2.0, 0.0, 0.0, 0.0],
+        ..pkt
+    };
+    assert_eq!(AvatarPacket::decode(&non_unit_quat.encode()), None);
+
+    // Monotonic tick filtering
+    assert!(is_newer_tick(None, 0));
+    assert!(is_newer_tick(Some(10), 11));
+    assert!(!is_newer_tick(Some(10), 10));
+    assert!(!is_newer_tick(Some(10), 9));
+    assert!(is_newer_tick(Some(u32::MAX), 0));
+    assert!(!is_newer_tick(Some(0), u32::MAX));
+}
+
+#[test]
+fn crdt_f64_positions_24_bytes_and_rejects_non_finite() {
+    let owner = "owner-key";
+    let world = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "Large", owner);
+    let far_pos = [12_345.678_901_234, -98_765.432_109_876, 54_321.123_456_789];
+    let node = world
+        .spawn_object(
+            None,
+            "blake3:far",
+            far_pos,
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            owner,
+        )
+        .expect("finite f64 pos accepted");
+
+    // Verify raw Loro storage is an exact 24-byte little-endian f64 binary blob
+    let tree = world.doc().get_tree("scene");
+    let meta = tree.get_meta(node).expect("meta");
+    match meta.get("pos").expect("pos entry") {
+        loro::ValueOrContainer::Value(loro::LoroValue::Binary(bytes)) => {
+            assert_eq!(bytes.len(), 24, "pos must be stored as 24-byte f64 blob");
+        }
+        other => panic!("expected 24-byte Binary blob, got {other:?}"),
+    }
+    assert_eq!(world.get_position(node), Some(far_pos));
+
+    // Update position with f64 precision
+    let updated_pos = [12_345.678_901_500, -98_765.432_109_000, 54_321.123_457_000];
+    world
+        .set_position(node, updated_pos)
+        .expect("finite update accepted");
+    assert_eq!(world.get_position(node), Some(updated_pos));
+
+    // Reject NaN and Inf inputs without mutating CRDT
+    for bad in [
+        [f64::NAN, 0.0, 0.0],
+        [0.0, f64::INFINITY, 0.0],
+        [0.0, 0.0, f64::NEG_INFINITY],
+    ] {
+        assert_eq!(
+            world.spawn_object(
+                None,
+                "blake3:bad",
+                bad,
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                owner
+            ),
+            Err(AdmissionError::NonFiniteTransform)
+        );
+        assert_eq!(
+            world.set_position(node, bad),
+            Err(AdmissionError::NonFiniteTransform)
+        );
+    }
+    assert_eq!(world.scene_entity_count(), 1);
+    assert_eq!(world.get_position(node), Some(updated_pos));
 }
 
 #[test]
@@ -125,7 +210,8 @@ fn admission_refuses_non_editor_accepts_editor() {
         [0.0, 0.0, 0.0, 1.0],
         [1.0; 3],
         owner,
-    );
+    )
+    .unwrap();
 
     // Guest copy attempts an edit.
     let guest = WorldDoc::new(
@@ -134,14 +220,16 @@ fn admission_refuses_non_editor_accepts_editor() {
         "My World",
         "guest-key",
     );
-    guest.spawn_object(
-        None,
-        "blake3:bb",
-        [1.0, 65.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-        [1.0; 3],
-        "guest-key",
-    );
+    guest
+        .spawn_object(
+            None,
+            "blake3:bb",
+            [1.0, 65.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            "guest-key",
+        )
+        .unwrap();
     let diff = guest.export_snapshot();
 
     let err = host.import_diff("guest-key", &diff).unwrap_err();
@@ -176,22 +264,26 @@ fn version_vector_delta_and_reparent() {
     // version-vector delta export for rejoining peers.
     let owner = "owner-key";
     let host = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "My World", owner);
-    let parent = host.spawn_object(
-        None,
-        "blake3:aa",
-        [0.0, 65.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-        [1.0; 3],
-        owner,
-    );
-    let child = host.spawn_object(
-        None,
-        "blake3:bb",
-        [1.0, 65.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-        [1.0; 3],
-        owner,
-    );
+    let parent = host
+        .spawn_object(
+            None,
+            "blake3:aa",
+            [0.0, 65.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            owner,
+        )
+        .unwrap();
+    let child = host
+        .spawn_object(
+            None,
+            "blake3:bb",
+            [1.0, 65.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            owner,
+        )
+        .unwrap();
     host.reparent_object(child, Some(parent));
     assert_eq!(host.scene_entity_count(), 2);
 
@@ -209,7 +301,8 @@ fn version_vector_delta_and_reparent() {
         [0.0, 0.0, 0.0, 1.0],
         [1.0; 3],
         owner,
-    );
+    )
+    .unwrap();
     let delta = host
         .export_updates_since(&guest.version_vector())
         .expect("delta for known VV");

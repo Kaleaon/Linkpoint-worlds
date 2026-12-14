@@ -7,6 +7,7 @@ description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro 
 
 [dependencies]
 bytes = "1"
+glam = "0.29"
 iroh = "=1.7.0"
 iroh-tickets = "=1.0.0"
 loro = "=1.20.0"

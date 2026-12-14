@@ -1,61 +1,67 @@
-use glam::{Quat, Vec2, Vec3};
+//! Hardened curved-manifold character and third-person camera controller in `f64` world-space
+//! (right-handed Y-up, `glam::{DVec3, DQuat, DVec2}`).
+//!
+//! Camera-relative `f32` conversion happens only at the render boundary via
+//! [`crate::manifold::world_pose_to_camera_relative_f32`].
+
+use glam::{DQuat, DVec2, DVec3};
 
 /// Distance threshold (meters) below which local up-vector normalization is skipped
 /// and the avatar's previous `current_up` is retained to avoid center/axis singularities.
-pub const SINGULARITY_EPSILON: f32 = 1e-4;
+pub const SINGULARITY_EPSILON: f64 = 1e-4;
 
 /// Dot-product threshold below which two unit vectors are treated as antipodal (180 degrees).
-pub const ANTIPODAL_DOT_THRESHOLD: f32 = -0.999;
+pub const ANTIPODAL_DOT_THRESHOLD: f64 = -0.999;
 
-/// Default avatar movement speed in meters per second (design doc Section 4.2).
-pub const DEFAULT_MOVE_SPEED: f32 = 8.0;
+/// Default avatar movement speed in meters per second.
+pub const DEFAULT_MOVE_SPEED: f64 = 8.0;
 
-/// Default gravitational acceleration in meters per second squared (design doc Section 4.2).
-pub const DEFAULT_GRAVITY: f32 = 9.81;
+/// Default gravitational acceleration in meters per second squared.
+pub const DEFAULT_GRAVITY: f64 = 9.81;
 
-/// Default camera eye height above avatar position in meters (design doc Section 4.2).
-pub const DEFAULT_EYE_HEIGHT: f32 = 1.6;
+/// Default camera eye height above avatar position in meters.
+pub const DEFAULT_EYE_HEIGHT: f64 = 1.6;
 
-/// Default unobstructed third-person camera boom distance in meters (design doc Section 4.2).
-pub const DEFAULT_BOOM_DISTANCE: f32 = 5.0;
+/// Default unobstructed third-person camera boom distance in meters.
+pub const DEFAULT_BOOM_DISTANCE: f64 = 5.0;
 
-/// Minimum pitch angle in radians (design doc Section 4.2).
-pub const MIN_CAM_PITCH: f32 = -1.4;
+/// Minimum pitch angle in radians.
+pub const MIN_CAM_PITCH: f64 = -1.4;
 
-/// Maximum pitch angle in radians (design doc Section 4.2).
-pub const MAX_CAM_PITCH: f32 = 1.4;
+/// Maximum pitch angle in radians.
+pub const MAX_CAM_PITCH: f64 = 1.4;
 
 /// Default avatar collision radius in meters.
-pub const DEFAULT_AVATAR_RADIUS: f32 = 0.5;
+pub const DEFAULT_AVATAR_RADIUS: f64 = 0.5;
 
 /// Default spherecast probe radius for camera occlusion in meters.
-pub const DEFAULT_CAMERA_PROBE_RADIUS: f32 = 0.2;
+pub const DEFAULT_CAMERA_PROBE_RADIUS: f64 = 0.2;
 
 /// Default skin margin pulled back from a camera obstacle hit in meters.
-pub const DEFAULT_CAMERA_SKIN_MARGIN: f32 = 0.05;
+pub const DEFAULT_CAMERA_SKIN_MARGIN: f64 = 0.05;
 
 /// Minimum allowed camera boom distance in meters so the camera never enters the avatar.
-pub const DEFAULT_MIN_BOOM_DISTANCE: f32 = 0.3;
+pub const DEFAULT_MIN_BOOM_DISTANCE: f64 = 0.3;
 
 /// Default exponential damping rate (1/s) for camera boom recovery when obstacles clear.
-pub const DEFAULT_BOOM_RECOVERY_RATE: f32 = 8.0;
+pub const DEFAULT_BOOM_RECOVERY_RATE: f64 = 8.0;
 
 /// Small altitude tolerance (meters) used to keep a grounded avatar adhered to curved
 /// surfaces during tangent-plane stepping without sticking to cliffs or jumps.
-const GROUND_STICK_EPSILON: f32 = 0.02;
+const GROUND_STICK_EPSILON: f64 = 0.02;
 
-/// Small radial velocity tolerance (m/s) so IEEE-754 tangent-projection noise (~1e-6)
+/// Small radial velocity tolerance (m/s) so IEEE-754 tangent-projection noise
 /// does not falsely trigger airborne/jump transitions while grounded.
-const RADIAL_VELOCITY_EPSILON: f32 = 1e-4;
+const RADIAL_VELOCITY_EPSILON: f64 = 1e-6;
 
 /// Curved manifold topology used to derive local gravity and surface up vectors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ManifoldKind {
     /// Spherical planetoid where local `up` points radially outward from `center`.
-    Sphere { center: Vec3 },
+    Sphere { center: DVec3 },
     /// Halo-style ring world centered on the Y-axis passing through `center`,
     /// where local `up` points radially inward on the XZ plane.
-    Ring { center: Vec3 },
+    Ring { center: DVec3 },
 }
 
 /// Collision and surface-query interface bridging analytical manifolds and physics backends
@@ -65,7 +71,7 @@ pub trait WorldCollider {
     /// `surface_point.dot(up)`, at the given `position`.
     ///
     /// Returning `None` indicates no supporting surface exists under `position`.
-    fn surface_height(&self, position: Vec3, up: Vec3) -> Option<f32>;
+    fn surface_height(&self, position: DVec3, up: DVec3) -> Option<f64>;
 
     /// Sweeps a sphere of `radius` from `origin` along unit `direction` up to `max_distance`.
     ///
@@ -73,39 +79,39 @@ pub trait WorldCollider {
     /// if the sweep is unobstructed.
     fn spherecast(
         &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        radius: f32,
-    ) -> Option<f32>;
+        origin: DVec3,
+        direction: DVec3,
+        max_distance: f64,
+        radius: f64,
+    ) -> Option<f64>;
 }
 
 /// Analytical collider for a solid spherical planetoid.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SphereCollider {
-    pub center: Vec3,
-    pub radius: f32,
+    pub center: DVec3,
+    pub radius: f64,
 }
 
 impl SphereCollider {
-    pub fn new(center: Vec3, radius: f32) -> Self {
+    pub fn new(center: DVec3, radius: f64) -> Self {
         Self { center, radius }
     }
 }
 
 impl WorldCollider for SphereCollider {
-    fn surface_height(&self, _position: Vec3, up: Vec3) -> Option<f32> {
+    fn surface_height(&self, _position: DVec3, up: DVec3) -> Option<f64> {
         let up = up.try_normalize()?;
         Some(self.center.dot(up) + self.radius)
     }
 
     fn spherecast(
         &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        radius: f32,
-    ) -> Option<f32> {
+        origin: DVec3,
+        direction: DVec3,
+        max_distance: f64,
+        radius: f64,
+    ) -> Option<f64> {
         if max_distance <= 0.0 || !max_distance.is_finite() {
             return None;
         }
@@ -134,18 +140,18 @@ impl WorldCollider for SphereCollider {
 /// passing through `center`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RingCollider {
-    pub center: Vec3,
-    pub radius: f32,
+    pub center: DVec3,
+    pub radius: f64,
 }
 
 impl RingCollider {
-    pub fn new(center: Vec3, radius: f32) -> Self {
+    pub fn new(center: DVec3, radius: f64) -> Self {
         Self { center, radius }
     }
 }
 
 impl WorldCollider for RingCollider {
-    fn surface_height(&self, _position: Vec3, up: Vec3) -> Option<f32> {
+    fn surface_height(&self, _position: DVec3, up: DVec3) -> Option<f64> {
         let up = up.try_normalize()?;
         // For a ring, `up` points inward from the wall toward the axis, so the inner surface
         // lies at `center - up * radius`, whose projection onto `up` is `center.dot(up) - radius`.
@@ -154,18 +160,18 @@ impl WorldCollider for RingCollider {
 
     fn spherecast(
         &self,
-        origin: Vec3,
-        direction: Vec3,
-        max_distance: f32,
-        radius: f32,
-    ) -> Option<f32> {
+        origin: DVec3,
+        direction: DVec3,
+        max_distance: f64,
+        radius: f64,
+    ) -> Option<f64> {
         if max_distance <= 0.0 || !max_distance.is_finite() {
             return None;
         }
         let dir = direction.try_normalize()?;
         let effective_radius = (self.radius - radius.max(0.0)).max(0.0);
-        let oc_xz = Vec2::new(origin.x - self.center.x, origin.z - self.center.z);
-        let d_xz = Vec2::new(dir.x, dir.z);
+        let oc_xz = DVec2::new(origin.x - self.center.x, origin.z - self.center.z);
+        let d_xz = DVec2::new(dir.x, dir.z);
 
         let c = oc_xz.length_squared() - effective_radius * effective_radius;
         if c >= 0.0 {
@@ -194,33 +200,33 @@ impl WorldCollider for RingCollider {
 ///
 /// When `from` and `to` are antipodal, rotates by `PI` radians around `fallback_axis`
 /// (projected orthogonal to `from`, falling back to any orthogonal axis if degenerate).
-pub fn safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
+pub fn safe_rotation_arc(from: DVec3, to: DVec3, fallback_axis: DVec3) -> DQuat {
     let Some(from_n) = from.try_normalize() else {
-        return Quat::IDENTITY;
+        return DQuat::IDENTITY;
     };
     let Some(to_n) = to.try_normalize() else {
-        return Quat::IDENTITY;
+        return DQuat::IDENTITY;
     };
 
     let dot = from_n.dot(to_n);
-    if dot > 0.999_999 {
-        return Quat::IDENTITY;
+    if dot > 1.0 - 1e-12 {
+        return DQuat::IDENTITY;
     }
     if dot < ANTIPODAL_DOT_THRESHOLD {
         let ortho = fallback_axis - from_n * fallback_axis.dot(from_n);
         let axis = ortho
             .try_normalize()
             .unwrap_or_else(|| from_n.any_orthogonal_vector().normalize());
-        return Quat::from_axis_angle(axis, std::f32::consts::PI);
+        return DQuat::from_axis_angle(axis, std::f64::consts::PI);
     }
 
-    Quat::from_rotation_arc(from_n, to_n).normalize()
+    DQuat::from_rotation_arc(from_n, to_n).normalize()
 }
 
 /// Computes the local surface up vector for `manifold` at `position`, retaining `current_up`
 /// whenever the distance to the sphere center or ring axis falls below `SINGULARITY_EPSILON`.
-fn compute_target_up(manifold: ManifoldKind, position: Vec3, current_up: Vec3) -> Vec3 {
-    let fallback_up = current_up.try_normalize().unwrap_or(Vec3::Y);
+fn compute_target_up(manifold: ManifoldKind, position: DVec3, current_up: DVec3) -> DVec3 {
+    let fallback_up = current_up.try_normalize().unwrap_or(DVec3::Y);
     let eps_sq = SINGULARITY_EPSILON * SINGULARITY_EPSILON;
 
     match manifold {
@@ -233,7 +239,7 @@ fn compute_target_up(manifold: ManifoldKind, position: Vec3, current_up: Vec3) -
             }
         }
         ManifoldKind::Ring { center } => {
-            let radial_xz = Vec3::new(position.x - center.x, 0.0, position.z - center.z);
+            let radial_xz = DVec3::new(position.x - center.x, 0.0, position.z - center.z);
             if radial_xz.length_squared() < eps_sq {
                 fallback_up
             } else {
@@ -243,61 +249,61 @@ fn compute_target_up(manifold: ManifoldKind, position: Vec3, current_up: Vec3) -
     }
 }
 
-/// Hardened curved-manifold character and third-person camera controller.
+/// Hardened curved-manifold character and third-person camera controller in `f64` world-space.
 #[derive(Debug, Clone)]
 pub struct SphericalController {
     pub manifold: ManifoldKind,
-    pub position: Vec3,
-    pub velocity: Vec3,
+    pub position: DVec3,
+    pub velocity: DVec3,
     /// Parallel-transported character orientation frame.
-    pub orientation: Quat,
+    pub orientation: DQuat,
     /// Camera pitch angle in radians, clamped to `[-1.4, 1.4]`.
-    pub cam_pitch: f32,
+    pub cam_pitch: f64,
     /// Whether the avatar is currently supported by the ground surface.
     pub is_grounded: bool,
     /// Tangent-plane movement speed in meters per second.
-    pub move_speed: f32,
+    pub move_speed: f64,
     /// Local gravitational acceleration in meters per second squared.
-    pub gravity: f32,
+    pub gravity: f64,
     /// Avatar collision radius above the ground surface in meters.
-    pub avatar_radius: f32,
+    pub avatar_radius: f64,
     /// Eye height above `position` along local `up` in meters.
-    pub eye_height: f32,
+    pub eye_height: f64,
     /// Desired unobstructed camera boom distance in meters.
-    pub boom_distance: f32,
+    pub boom_distance: f64,
     /// Radius of the camera collision spherecast probe in meters.
-    pub camera_probe_radius: f32,
+    pub camera_probe_radius: f64,
     /// Pull-back skin margin from camera obstacle hits in meters.
-    pub camera_skin_margin: f32,
+    pub camera_skin_margin: f64,
     /// Minimum retracted camera distance in meters.
-    pub min_boom_distance: f32,
+    pub min_boom_distance: f64,
     /// Exponential damping rate (1/s) for smooth boom recovery after an obstacle clears.
-    pub boom_recovery_rate: f32,
+    pub boom_recovery_rate: f64,
     /// Current effective camera boom distance after retraction and recovery damping.
-    pub current_boom_distance: f32,
+    pub current_boom_distance: f64,
     /// Last valid `(cam_pos, cam_rot)` returned by `update` (or computed at construction).
-    last_camera_pose: (Vec3, Quat),
+    last_camera_pose: (DVec3, DQuat),
 }
 
 impl SphericalController {
-    /// Creates a new `SphericalController` on `manifold` with design-doc default parameters.
-    pub fn new(manifold: ManifoldKind, position: Vec3, orientation: Quat) -> Self {
-        let orientation = if orientation.length_squared() > 1e-8 && orientation.is_finite() {
+    /// Creates a new `SphericalController` on `manifold` with default parameters.
+    pub fn new(manifold: ManifoldKind, position: DVec3, orientation: DQuat) -> Self {
+        let orientation = if orientation.length_squared() > 1e-12 && orientation.is_finite() {
             orientation.normalize()
         } else {
-            Quat::IDENTITY
+            DQuat::IDENTITY
         };
-        let current_up = (orientation * Vec3::Y).try_normalize().unwrap_or(Vec3::Y);
+        let current_up = (orientation * DVec3::Y).try_normalize().unwrap_or(DVec3::Y);
         let initial_up = compute_target_up(manifold, position, current_up);
         let eye_height = DEFAULT_EYE_HEIGHT;
         let boom_distance = DEFAULT_BOOM_DISTANCE;
         let cam_rot = orientation;
-        let cam_pos = position + initial_up * eye_height + (cam_rot * Vec3::Z) * boom_distance;
+        let cam_pos = position + initial_up * eye_height + (cam_rot * DVec3::Z) * boom_distance;
 
         Self {
             manifold,
             position,
-            velocity: Vec3::ZERO,
+            velocity: DVec3::ZERO,
             orientation,
             cam_pitch: 0.0,
             is_grounded: false,
@@ -316,7 +322,7 @@ impl SphericalController {
     }
 
     /// Returns the last valid `(cam_pos, cam_rot)` computed by this controller.
-    pub fn last_camera_pose(&self) -> (Vec3, Quat) {
+    pub fn last_camera_pose(&self) -> (DVec3, DQuat) {
         self.last_camera_pose
     }
 
@@ -324,26 +330,26 @@ impl SphericalController {
     ///
     /// - `move_input`: `x` = strafe (`-1..1`), `y` = forward (`-1..1`).
     /// - `look_delta`: `x` = yaw delta (rad), `y` = pitch delta (rad).
-    /// - If `dt <= 0.0` or non-finite, skips physics integration and returns the last valid
-    ///   camera pose unchanged.
+    /// - If `dt <= 0.0` or non-finite (or inputs are non-finite), skips physics integration and
+    ///   returns the last valid camera pose unchanged.
     pub fn update(
         &mut self,
         collider: &dyn WorldCollider,
-        move_input: Vec2,
-        look_delta: Vec2,
-        dt: f32,
-    ) -> (Vec3, Quat) {
-        if dt <= 0.0 || !dt.is_finite() {
+        move_input: DVec2,
+        look_delta: DVec2,
+        dt: f64,
+    ) -> (DVec3, DQuat) {
+        if dt <= 0.0 || !dt.is_finite() || !move_input.is_finite() || !look_delta.is_finite() {
             return self.last_camera_pose;
         }
 
         // 1. Compute guarded local up vector
-        let current_up = (self.orientation * Vec3::Y)
+        let current_up = (self.orientation * DVec3::Y)
             .try_normalize()
-            .unwrap_or(Vec3::Y);
-        let current_right = (self.orientation * Vec3::X)
+            .unwrap_or(DVec3::Y);
+        let current_right = (self.orientation * DVec3::X)
             .try_normalize()
-            .unwrap_or(Vec3::X);
+            .unwrap_or(DVec3::X);
         let target_up = compute_target_up(self.manifold, self.position, current_up);
 
         // 2. Parallel transport with antipodal guard
@@ -351,12 +357,12 @@ impl SphericalController {
         let base_rot = (align_rot * self.orientation).normalize();
 
         // 3. Apply yaw around the new local up axis
-        let yaw_rot = Quat::from_axis_angle(target_up, -look_delta.x);
+        let yaw_rot = DQuat::from_axis_angle(target_up, -look_delta.x);
         self.orientation = (yaw_rot * base_rot).normalize();
 
         // 4. Tangent-plane movement and conditional gravity
-        let forward = self.orientation * Vec3::NEG_Z;
-        let right = self.orientation * Vec3::X;
+        let forward = self.orientation * DVec3::NEG_Z;
+        let right = self.orientation * DVec3::X;
 
         let wish_dir = (right * move_input.x + forward * move_input.y).normalize_or_zero();
         let radial_speed = self.velocity.dot(target_up);
@@ -366,7 +372,7 @@ impl SphericalController {
         let gravity_step = if apply_gravity {
             -target_up * self.gravity * dt
         } else {
-            Vec3::ZERO
+            DVec3::ZERO
         };
 
         self.velocity = (wish_dir * self.move_speed) + radial_vel + gravity_step;
@@ -409,10 +415,10 @@ impl SphericalController {
         // 6. Camera orientation and spherecast-retracted third-person boom
         self.cam_pitch = (self.cam_pitch - look_delta.y).clamp(MIN_CAM_PITCH, MAX_CAM_PITCH);
         let cam_rot =
-            (self.orientation * Quat::from_axis_angle(Vec3::X, self.cam_pitch)).normalize();
+            (self.orientation * DQuat::from_axis_angle(DVec3::X, self.cam_pitch)).normalize();
 
         let eye_origin = self.position + post_up * self.eye_height;
-        let boom_dir = (cam_rot * Vec3::Z).normalize();
+        let boom_dir = (cam_rot * DVec3::Z).normalize();
         let max_boom = self.boom_distance.max(self.min_boom_distance);
 
         let target_boom =
@@ -443,26 +449,27 @@ impl SphericalController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifold::world_pose_to_camera_relative_f32;
 
     /// Test collider that delegates surface height to an inner collider and injects a
     /// programmable camera obstacle hit distance for spherecast testing.
     struct ObstacleCollider<C: WorldCollider> {
         inner: C,
-        obstacle_hit: Option<f32>,
+        obstacle_hit: Option<f64>,
     }
 
     impl<C: WorldCollider> WorldCollider for ObstacleCollider<C> {
-        fn surface_height(&self, position: Vec3, up: Vec3) -> Option<f32> {
+        fn surface_height(&self, position: DVec3, up: DVec3) -> Option<f64> {
             self.inner.surface_height(position, up)
         }
 
         fn spherecast(
             &self,
-            origin: Vec3,
-            direction: Vec3,
-            max_distance: f32,
-            radius: f32,
-        ) -> Option<f32> {
+            origin: DVec3,
+            direction: DVec3,
+            max_distance: f64,
+            radius: f64,
+        ) -> Option<f64> {
             let inner_hit = self
                 .inner
                 .spherecast(origin, direction, max_distance, radius);
@@ -478,12 +485,12 @@ mod tests {
     #[test]
     fn sphere_grounding_clamps_position_and_zeros_inward_velocity() {
         let radius = 64.0;
-        let center = Vec3::ZERO;
+        let center = DVec3::ZERO;
         let collider = SphereCollider::new(center, radius);
         let mut ctrl = SphericalController::new(
             ManifoldKind::Sphere { center },
-            Vec3::new(0.0, radius + 3.0, 0.0),
-            Quat::IDENTITY,
+            DVec3::new(0.0, radius + 3.0, 0.0),
+            DQuat::IDENTITY,
         );
 
         assert!(!ctrl.is_grounded);
@@ -491,13 +498,13 @@ mod tests {
         // Simulate falling onto the sphere surface
         let dt = 1.0 / 60.0;
         for _ in 0..120 {
-            ctrl.update(&collider, Vec2::ZERO, Vec2::ZERO, dt);
+            ctrl.update(&collider, DVec2::ZERO, DVec2::ZERO, dt);
         }
 
         assert!(ctrl.is_grounded, "avatar should be grounded after falling");
         let dist = (ctrl.position - center).length();
         assert!(
-            (dist - (radius + ctrl.avatar_radius)).abs() < 1e-3,
+            (dist - (radius + ctrl.avatar_radius)).abs() < 1e-6,
             "expected altitude {}, got {}",
             radius + ctrl.avatar_radius,
             dist
@@ -506,45 +513,45 @@ mod tests {
         let up = (ctrl.position - center).normalize();
         let radial_vel = ctrl.velocity.dot(up);
         assert!(
-            radial_vel.abs() < 1e-5,
+            radial_vel.abs() < 1e-9,
             "inward radial velocity should be zeroed on contact, got {}",
             radial_vel
         );
 
         // Stepping while grounded should not accumulate downward velocity
         for _ in 0..30 {
-            ctrl.update(&collider, Vec2::ZERO, Vec2::ZERO, dt);
+            ctrl.update(&collider, DVec2::ZERO, DVec2::ZERO, dt);
         }
         assert!(ctrl.is_grounded);
-        assert!(ctrl.velocity.dot(up).abs() < 1e-5);
+        assert!(ctrl.velocity.dot(up).abs() < 1e-9);
     }
 
     #[test]
     fn sphere_walking_over_pole_stays_grounded_and_flip_free() {
         let radius = 20.0;
-        let center = Vec3::ZERO;
+        let center = DVec3::ZERO;
         let collider = SphereCollider::new(center, radius);
         let mut ctrl = SphericalController::new(
             ManifoldKind::Sphere { center },
-            Vec3::new(0.0, radius + DEFAULT_AVATAR_RADIUS, 0.0),
-            Quat::IDENTITY,
+            DVec3::new(0.0, radius + DEFAULT_AVATAR_RADIUS, 0.0),
+            DQuat::IDENTITY,
         );
         ctrl.is_grounded = true;
 
         let dt = 1.0 / 60.0;
-        let mut prev_forward = ctrl.orientation * Vec3::NEG_Z;
+        let mut prev_forward = ctrl.orientation * DVec3::NEG_Z;
 
         // Walk forward over the north pole and well past it (~120m > half circumference)
         for _ in 0..900 {
-            let (cam_pos, cam_rot) = ctrl.update(&collider, Vec2::new(0.0, 1.0), Vec2::ZERO, dt);
+            let (cam_pos, cam_rot) = ctrl.update(&collider, DVec2::new(0.0, 1.0), DVec2::ZERO, dt);
             assert!(cam_pos.is_finite());
             assert!(cam_rot.is_finite());
             assert!(ctrl.is_grounded);
 
             let dist = (ctrl.position - center).length();
-            assert!((dist - (radius + ctrl.avatar_radius)).abs() < 1e-3);
+            assert!((dist - (radius + ctrl.avatar_radius)).abs() < 1e-6);
 
-            let forward = ctrl.orientation * Vec3::NEG_Z;
+            let forward = ctrl.orientation * DVec3::NEG_Z;
             assert!(
                 prev_forward.dot(forward) > 0.99,
                 "orientation flipped abruptly: dot = {}",
@@ -555,59 +562,114 @@ mod tests {
     }
 
     #[test]
+    fn sphere_walking_and_grounding_beyond_10km_maintains_submillimeter_precision() {
+        // Planet centered far beyond 10,000 m from origin so f32 would suffer >1 mm jitter.
+        let center = DVec3::new(15_000.0, -12_000.0, 25_000.0);
+        let radius = 10_500.0;
+        let collider = SphereCollider::new(center, radius);
+        let mut ctrl = SphericalController::new(
+            ManifoldKind::Sphere { center },
+            center + DVec3::new(0.0, radius + 2.0, 0.0),
+            DQuat::IDENTITY,
+        );
+
+        let dt = 1.0 / 60.0;
+        // Fall to ground
+        for _ in 0..120 {
+            let (cam_pos, cam_rot) = ctrl.update(&collider, DVec2::ZERO, DVec2::ZERO, dt);
+            assert!(cam_pos.is_finite());
+            assert!(cam_rot.is_finite());
+        }
+        assert!(ctrl.is_grounded);
+        assert!(ctrl.position.length() > 10_000.0);
+
+        // Walk across the surface at >10,000 m from origin and verify sub-millimeter grounding
+        let expected_radius = radius + ctrl.avatar_radius;
+        for _ in 0..300 {
+            let (cam_pos, cam_rot) =
+                ctrl.update(&collider, DVec2::new(0.25, 1.0), DVec2::new(0.002, 0.0), dt);
+            assert!(ctrl.position.is_finite());
+            assert!(ctrl.velocity.is_finite());
+            assert!(ctrl.orientation.is_finite());
+            assert!(cam_pos.is_finite());
+            assert!(cam_rot.is_finite());
+            assert!(ctrl.is_grounded);
+
+            let dist = (ctrl.position - center).length();
+            let err_meters = (dist - expected_radius).abs();
+            assert!(
+                err_meters < 1e-4,
+                "expected sub-millimeter precision (<1e-4 m), got {err_meters} m"
+            );
+
+            // Camera-relative f32 conversion keeps relative offset accurate to sub-millimeter
+            let (rel_pos, rel_rot) =
+                world_pose_to_camera_relative_f32(ctrl.position, ctrl.orientation, cam_pos);
+            assert!(rel_pos.is_finite());
+            assert!(rel_rot.is_finite());
+            let exact_rel = ctrl.position - cam_pos;
+            let render_err = (rel_pos.as_dvec3() - exact_rel).length();
+            assert!(
+                render_err < 1e-4,
+                "camera-relative f32 error {render_err} m exceeded sub-millimeter bound"
+            );
+        }
+    }
+
+    #[test]
     fn ring_grounding_clamps_to_inner_surface() {
         let radius = 64.0;
-        let center = Vec3::ZERO;
+        let center = DVec3::ZERO;
         let collider = RingCollider::new(center, radius);
         // Start slightly inside the ring (above the inner floor)
         let mut ctrl = SphericalController::new(
             ManifoldKind::Ring { center },
-            Vec3::new(radius - 3.0, 0.0, 0.0),
-            Quat::IDENTITY,
+            DVec3::new(radius - 3.0, 0.0, 0.0),
+            DQuat::IDENTITY,
         );
 
         let dt = 1.0 / 60.0;
         for _ in 0..120 {
-            ctrl.update(&collider, Vec2::ZERO, Vec2::ZERO, dt);
+            ctrl.update(&collider, DVec2::ZERO, DVec2::ZERO, dt);
         }
 
         assert!(ctrl.is_grounded, "avatar should land on inner ring wall");
-        let radial_dist = Vec2::new(ctrl.position.x, ctrl.position.z).length();
+        let radial_dist = DVec2::new(ctrl.position.x, ctrl.position.z).length();
         let expected_dist = radius - ctrl.avatar_radius;
         assert!(
-            (radial_dist - expected_dist).abs() < 1e-3,
+            (radial_dist - expected_dist).abs() < 1e-6,
             "expected ring radius {}, got {}",
             expected_dist,
             radial_dist
         );
 
-        let up = compute_target_up(ManifoldKind::Ring { center }, ctrl.position, Vec3::NEG_X);
-        assert!(ctrl.velocity.dot(up).abs() < 1e-5);
+        let up = compute_target_up(ManifoldKind::Ring { center }, ctrl.position, DVec3::NEG_X);
+        assert!(ctrl.velocity.dot(up).abs() < 1e-9);
     }
 
     #[test]
     fn sphere_center_singularity_retains_current_up() {
-        let center = Vec3::new(10.0, -5.0, 2.0);
+        let center = DVec3::new(10.0, -5.0, 2.0);
         let collider = SphereCollider::new(center, 64.0);
-        let initial_rot = Quat::from_axis_angle(Vec3::Z, 0.7).normalize();
-        let expected_up = (initial_rot * Vec3::Y).normalize();
+        let initial_rot = DQuat::from_axis_angle(DVec3::Z, 0.7).normalize();
+        let expected_up = (initial_rot * DVec3::Y).normalize();
 
         // Position strictly within SINGULARITY_EPSILON (1e-4m) of planet center
         let mut ctrl = SphericalController::new(
             ManifoldKind::Sphere { center },
-            center + Vec3::new(1e-6, 0.0, 0.0),
+            center + DVec3::new(1e-6, 0.0, 0.0),
             initial_rot,
         );
 
         let computed_up = compute_target_up(ctrl.manifold, ctrl.position, expected_up);
         assert!(
-            (computed_up - expected_up).length() < 1e-6,
+            (computed_up - expected_up).length() < 1e-12,
             "expected current_up {:?}, got {:?}",
             expected_up,
             computed_up
         );
 
-        let (cam_pos, cam_rot) = ctrl.update(&collider, Vec2::ZERO, Vec2::ZERO, 1.0 / 60.0);
+        let (cam_pos, cam_rot) = ctrl.update(&collider, DVec2::ZERO, DVec2::ZERO, 1.0 / 60.0);
         assert!(cam_pos.is_finite());
         assert!(cam_rot.is_finite());
         assert!(ctrl.orientation.is_finite());
@@ -615,27 +677,27 @@ mod tests {
 
     #[test]
     fn ring_axis_singularity_retains_current_up() {
-        let center = Vec3::new(3.0, 0.0, -4.0);
+        let center = DVec3::new(3.0, 0.0, -4.0);
         let collider = RingCollider::new(center, 64.0);
-        let initial_rot = Quat::from_axis_angle(Vec3::X, 0.5).normalize();
-        let expected_up = (initial_rot * Vec3::Y).normalize();
+        let initial_rot = DQuat::from_axis_angle(DVec3::X, 0.5).normalize();
+        let expected_up = (initial_rot * DVec3::Y).normalize();
 
         // Position on the ring axis (XZ distance < 1e-4m), arbitrary Y offset
         let mut ctrl = SphericalController::new(
             ManifoldKind::Ring { center },
-            Vec3::new(center.x + 1e-6, 12.0, center.z - 1e-6),
+            DVec3::new(center.x + 1e-6, 12.0, center.z - 1e-6),
             initial_rot,
         );
 
         let computed_up = compute_target_up(ctrl.manifold, ctrl.position, expected_up);
         assert!(
-            (computed_up - expected_up).length() < 1e-6,
+            (computed_up - expected_up).length() < 1e-12,
             "expected current_up {:?}, got {:?}",
             expected_up,
             computed_up
         );
 
-        let (cam_pos, cam_rot) = ctrl.update(&collider, Vec2::ZERO, Vec2::ZERO, 1.0 / 60.0);
+        let (cam_pos, cam_rot) = ctrl.update(&collider, DVec2::ZERO, DVec2::ZERO, 1.0 / 60.0);
         assert!(cam_pos.is_finite());
         assert!(cam_rot.is_finite());
         assert!(ctrl.orientation.is_finite());
@@ -643,37 +705,39 @@ mod tests {
 
     #[test]
     fn antipodal_180_degree_flip_rotates_around_right_axis() {
-        let from = Vec3::Y;
-        let to = Vec3::NEG_Y;
-        let right = Vec3::X;
+        let from = DVec3::Y;
+        let to = DVec3::NEG_Y;
+        let right = DVec3::X;
 
         let rot = safe_rotation_arc(from, to, right);
         assert!(rot.is_finite());
-        assert!((rot * from - to).length() < 1e-5);
+        assert!((rot * from - to).length() < 1e-12);
         // Rotating around +X keeps +X invariant and maps -Z to +Z
-        assert!((rot * right - right).length() < 1e-5);
-        assert!((rot * Vec3::NEG_Z - Vec3::Z).length() < 1e-5);
+        assert!((rot * right - right).length() < 1e-12);
+        assert!((rot * DVec3::NEG_Z - DVec3::Z).length() < 1e-12);
 
         // Full controller update when teleported to the antipode (south pole while oriented for north)
         let radius = 64.0;
-        let collider = SphereCollider::new(Vec3::ZERO, radius);
+        let collider = SphereCollider::new(DVec3::ZERO, radius);
         let mut ctrl = SphericalController::new(
-            ManifoldKind::Sphere { center: Vec3::ZERO },
-            Vec3::new(0.0, -(radius + DEFAULT_AVATAR_RADIUS), 0.0),
-            Quat::IDENTITY, // current_up = +Y, target_up = -Y (dot = -1.0)
+            ManifoldKind::Sphere {
+                center: DVec3::ZERO,
+            },
+            DVec3::new(0.0, -(radius + DEFAULT_AVATAR_RADIUS), 0.0),
+            DQuat::IDENTITY, // current_up = +Y, target_up = -Y (dot = -1.0)
         );
-        let initial_right = ctrl.orientation * Vec3::X;
+        let initial_right = ctrl.orientation * DVec3::X;
 
-        let (cam_pos, cam_rot) = ctrl.update(&collider, Vec2::ZERO, Vec2::ZERO, 1.0 / 60.0);
+        let (cam_pos, cam_rot) = ctrl.update(&collider, DVec2::ZERO, DVec2::ZERO, 1.0 / 60.0);
         assert!(cam_pos.is_finite());
         assert!(cam_rot.is_finite());
         assert!(ctrl.orientation.is_finite());
 
-        let new_up = ctrl.orientation * Vec3::Y;
-        let new_right = ctrl.orientation * Vec3::X;
-        assert!((new_up - Vec3::NEG_Y).length() < 1e-4);
+        let new_up = ctrl.orientation * DVec3::Y;
+        let new_right = ctrl.orientation * DVec3::X;
+        assert!((new_up - DVec3::NEG_Y).length() < 1e-12);
         assert!(
-            (new_right - initial_right).length() < 1e-4,
+            (new_right - initial_right).length() < 1e-12,
             "180-degree flip should rotate around avatar right axis"
         );
     }
@@ -681,11 +745,13 @@ mod tests {
     #[test]
     fn camera_obstacle_retraction_min_clamp_and_damped_recovery() {
         let radius = 64.0;
-        let sphere = SphereCollider::new(Vec3::ZERO, radius);
+        let sphere = SphereCollider::new(DVec3::ZERO, radius);
         let mut ctrl = SphericalController::new(
-            ManifoldKind::Sphere { center: Vec3::ZERO },
-            Vec3::new(0.0, radius + DEFAULT_AVATAR_RADIUS, 0.0),
-            Quat::IDENTITY,
+            ManifoldKind::Sphere {
+                center: DVec3::ZERO,
+            },
+            DVec3::new(0.0, radius + DEFAULT_AVATAR_RADIUS, 0.0),
+            DQuat::IDENTITY,
         );
         ctrl.is_grounded = true;
 
@@ -696,17 +762,17 @@ mod tests {
             inner: sphere,
             obstacle_hit: Some(2.0),
         };
-        let (cam_pos, cam_rot) = ctrl.update(&hit_collider, Vec2::ZERO, Vec2::ZERO, dt);
+        let (cam_pos, cam_rot) = ctrl.update(&hit_collider, DVec2::ZERO, DVec2::ZERO, dt);
         let expected_retracted = 2.0 - ctrl.camera_skin_margin;
         assert!(
-            (ctrl.current_boom_distance - expected_retracted).abs() < 1e-4,
+            (ctrl.current_boom_distance - expected_retracted).abs() < 1e-9,
             "expected retracted boom {}, got {}",
             expected_retracted,
             ctrl.current_boom_distance
         );
-        let eye_origin = ctrl.position + Vec3::Y * ctrl.eye_height;
+        let eye_origin = ctrl.position + DVec3::Y * ctrl.eye_height;
         let actual_dist = (cam_pos - eye_origin).length();
-        assert!((actual_dist - expected_retracted).abs() < 1e-4);
+        assert!((actual_dist - expected_retracted).abs() < 1e-9);
         assert!(cam_rot.is_finite());
 
         // 2. Obstacle very close to eye (0.1m) -> clamped to min_boom_distance (0.3m)
@@ -714,9 +780,9 @@ mod tests {
             inner: sphere,
             obstacle_hit: Some(0.1),
         };
-        ctrl.update(&close_collider, Vec2::ZERO, Vec2::ZERO, dt);
+        ctrl.update(&close_collider, DVec2::ZERO, DVec2::ZERO, dt);
         assert!(
-            (ctrl.current_boom_distance - DEFAULT_MIN_BOOM_DISTANCE).abs() < 1e-5,
+            (ctrl.current_boom_distance - DEFAULT_MIN_BOOM_DISTANCE).abs() < 1e-9,
             "boom should clamp to {}m minimum, got {}",
             DEFAULT_MIN_BOOM_DISTANCE,
             ctrl.current_boom_distance
@@ -727,7 +793,7 @@ mod tests {
             inner: sphere,
             obstacle_hit: None,
         };
-        ctrl.update(&clear_collider, Vec2::ZERO, Vec2::ZERO, dt);
+        ctrl.update(&clear_collider, DVec2::ZERO, DVec2::ZERO, dt);
         assert!(
             ctrl.current_boom_distance > DEFAULT_MIN_BOOM_DISTANCE
                 && ctrl.current_boom_distance < DEFAULT_BOOM_DISTANCE,
@@ -737,7 +803,7 @@ mod tests {
 
         // After sufficient time, boom converges smoothly back to 5.0m
         for _ in 0..120 {
-            ctrl.update(&clear_collider, Vec2::ZERO, Vec2::ZERO, dt);
+            ctrl.update(&clear_collider, DVec2::ZERO, DVec2::ZERO, dt);
         }
         assert!(
             (ctrl.current_boom_distance - DEFAULT_BOOM_DISTANCE).abs() < 1e-2,
@@ -750,17 +816,19 @@ mod tests {
     #[test]
     fn non_positive_dt_skips_physics_and_returns_last_camera_pose() {
         let radius = 64.0;
-        let collider = SphereCollider::new(Vec3::ZERO, radius);
+        let collider = SphereCollider::new(DVec3::ZERO, radius);
         let mut ctrl = SphericalController::new(
-            ManifoldKind::Sphere { center: Vec3::ZERO },
-            Vec3::new(0.0, radius + 2.0, 0.0),
-            Quat::IDENTITY,
+            ManifoldKind::Sphere {
+                center: DVec3::ZERO,
+            },
+            DVec3::new(0.0, radius + 2.0, 0.0),
+            DQuat::IDENTITY,
         );
 
         let valid_pose = ctrl.update(
             &collider,
-            Vec2::new(1.0, 0.0),
-            Vec2::new(0.1, 0.05),
+            DVec2::new(1.0, 0.0),
+            DVec2::new(0.1, 0.05),
             1.0 / 60.0,
         );
         let saved_pos = ctrl.position;
@@ -768,8 +836,13 @@ mod tests {
         let saved_rot = ctrl.orientation;
         let saved_pitch = ctrl.cam_pitch;
 
-        for bad_dt in [0.0, -0.016, f32::NAN, f32::INFINITY] {
-            let pose = ctrl.update(&collider, Vec2::new(1.0, 1.0), Vec2::new(0.5, 0.5), bad_dt);
+        for bad_dt in [0.0, -0.016, f64::NAN, f64::INFINITY] {
+            let pose = ctrl.update(
+                &collider,
+                DVec2::new(1.0, 1.0),
+                DVec2::new(0.5, 0.5),
+                bad_dt,
+            );
             assert_eq!(pose, valid_pose);
             assert_eq!(ctrl.position, saved_pos);
             assert_eq!(ctrl.velocity, saved_vel);
@@ -781,24 +854,24 @@ mod tests {
     #[test]
     fn sphere_jump_becomes_airborne_and_lands_cleanly() {
         let radius = 64.0;
-        let center = Vec3::ZERO;
+        let center = DVec3::ZERO;
         let collider = SphereCollider::new(center, radius);
         let mut ctrl = SphericalController::new(
             ManifoldKind::Sphere { center },
-            Vec3::new(0.0, radius + DEFAULT_AVATAR_RADIUS, 0.0),
-            Quat::IDENTITY,
+            DVec3::new(0.0, radius + DEFAULT_AVATAR_RADIUS, 0.0),
+            DQuat::IDENTITY,
         );
         ctrl.is_grounded = true;
 
         // Apply upward jump impulse along local up
-        ctrl.velocity = Vec3::Y * 5.0;
+        ctrl.velocity = DVec3::Y * 5.0;
         let dt = 1.0 / 60.0;
-        ctrl.update(&collider, Vec2::ZERO, Vec2::ZERO, dt);
+        ctrl.update(&collider, DVec2::ZERO, DVec2::ZERO, dt);
         assert!(!ctrl.is_grounded, "avatar should leave ground when jumping");
 
-        let mut peak_altitude = 0.0_f32;
+        let mut peak_altitude = 0.0_f64;
         for _ in 0..120 {
-            ctrl.update(&collider, Vec2::ZERO, Vec2::ZERO, dt);
+            ctrl.update(&collider, DVec2::ZERO, DVec2::ZERO, dt);
             peak_altitude = peak_altitude.max((ctrl.position - center).length() - radius);
         }
 
@@ -813,31 +886,31 @@ mod tests {
     #[test]
     fn ring_walking_stays_grounded_and_clamps_pitch() {
         let radius = 40.0;
-        let center = Vec3::ZERO;
+        let center = DVec3::ZERO;
         let collider = RingCollider::new(center, radius);
         let mut ctrl = SphericalController::new(
             ManifoldKind::Ring { center },
-            Vec3::new(radius - DEFAULT_AVATAR_RADIUS, 0.0, 0.0),
-            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            DVec3::new(radius - DEFAULT_AVATAR_RADIUS, 0.0, 0.0),
+            DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2),
         );
         ctrl.is_grounded = true;
 
         let dt = 1.0 / 60.0;
         for _ in 0..300 {
             let (cam_pos, cam_rot) =
-                ctrl.update(&collider, Vec2::new(0.0, 1.0), Vec2::new(0.0, -0.5), dt);
+                ctrl.update(&collider, DVec2::new(0.0, 1.0), DVec2::new(0.0, -0.5), dt);
             assert!(cam_pos.is_finite());
             assert!(cam_rot.is_finite());
             assert!(ctrl.is_grounded);
             assert!((MIN_CAM_PITCH..=MAX_CAM_PITCH).contains(&ctrl.cam_pitch));
 
-            let radial_dist = Vec2::new(ctrl.position.x, ctrl.position.z).length();
-            assert!((radial_dist - (radius - ctrl.avatar_radius)).abs() < 1e-3);
+            let radial_dist = DVec2::new(ctrl.position.x, ctrl.position.z).length();
+            assert!((radial_dist - (radius - ctrl.avatar_radius)).abs() < 1e-6);
         }
-        assert!((ctrl.cam_pitch - MAX_CAM_PITCH).abs() < 1e-6);
+        assert!((ctrl.cam_pitch - MAX_CAM_PITCH).abs() < 1e-12);
 
         // Clamp in the negative direction as well
-        ctrl.update(&collider, Vec2::ZERO, Vec2::new(0.0, 10.0), dt);
-        assert!((ctrl.cam_pitch - MIN_CAM_PITCH).abs() < 1e-6);
+        ctrl.update(&collider, DVec2::ZERO, DVec2::new(0.0, 10.0), dt);
+        assert!((ctrl.cam_pitch - MIN_CAM_PITCH).abs() < 1e-12);
     }
 }

@@ -107,11 +107,13 @@ Kaleaon/Linkpoint-worlds
 │                      `GltfMaterial`, `LlMesh`, `TerrainDecoder`, `Environment`)
 │                      to precompiled Filament 1.81.0 `.filamat` pipelines for
 │                      standalone and embedded preview.
-├── worlds-core/       [Rust crate + C ABI / JNI / UniFFI — Planned (Track B / B1)]
-│                      Track B manifold math (sphere/ring/flat), deterministic seed
-│                      terrain generation, Loro CRDT schema + admission control,
-│                      iroh QUIC transport (streams, gossip, blobs, tickets),
-│                      48-byte avatar datagram codec and interpolation buffers.
+├── worlds-core/       [Rust workspace crate — B1–B2 core landed; C ABI / JNI / UniFFI planned]
+│                      Track B `f64` manifold math & `SphericalController` (`DVec3`/`DQuat` +
+│                      camera-relative `f32` render helper), deterministic seeded terrain,
+│                      Loro CRDT `WorldDoc` (24-byte `f64` positions + host-side admission),
+│                      iroh QUIC ticket host/join & multi-peer `HostSession`/`PeerSession`,
+│                      validated 48-byte avatar datagrams with monotonic tick filtering and
+│                      bounded pose subscribers (`cargo test --workspace`).
 └── explorer/          [Standalone World Explorer App — Planned (Phase 3 / A4)]
                        Browse, search, validate, preview (Filament 1.81.0), import
                        `.oar`/`.glb`, host locally/LAN, and launch into Linkpoint
@@ -200,9 +202,9 @@ A manifold world names its geometry in the manifest and CRDT `world` map; `world
 | `flat` | Constant `+Y` (starter/home world) | Planned (B2) |
 | `torus`, hyperbolic, portal-linked | — | Design only |
 
-- **Parallel transport & `SphericalController`**: Implemented in `worlds-core/src/controller.rs`, character orientation is rotated by the shortest arc from its current up vector to the new surface normal (`ManifoldUp::Sphere` or `ManifoldUp::RingWorld`), then yawed around the new up — eliminating gimbal lock and pole flips. `SphericalController` stays engine-agnostic via a `PhysicsQuery` trait (`sphere_cast` for camera collision and `ground_cast` for surface contact, ignoring self-colliders) and a structured `ControllerInput`:
-  - *Collision-aware camera & view modes*: adjustable clamped-pitch orbit boom zoom, immediate inward pull-in on `sphere_cast` hits (clamped to `0.0` within `skin_margin` for tight corners) with smooth exponential recovery, automatic (`< 0.4 m`) and manual first-person (mouselook) toggle, and free-orbit look (`free_orbit_held`) that smoothly resets on release.
-  - *Grounded locomotion, jump, stances & flight*: pre-integration `ground_cast` along `-target_up` zeroes downward radial velocity on walkable slopes, projects movement onto steep slopes so avatars slide rather than launch, applies `jump_speed` along `target_up` when grounded, clamps fall velocity to `max_fall_speed`, and supports `Walk`, `Run`, `Crouch`, and `Flying` modes.
+- **Parallel transport & `SphericalController`**: Implemented in `worlds-core/src/controller.rs` (re-exported via `worlds-core::manifold`) alongside `LocalPlanet` in `worlds-core/src/terrain.rs`, character orientation is rotated in `f64` by the shortest arc (`safe_rotation_arc`) from its current up vector to the new surface normal (`ManifoldKind::Sphere` or `ManifoldKind::Ring`), then yawed around the new up — eliminating gimbal lock and pole flips. `SphericalController` stays engine-agnostic via the `WorldCollider` trait (`surface_height` for grounding and `spherecast` for camera occlusion) with analytic `SphereCollider` and `RingCollider` implementations:
+  - *Collision-aware camera boom*: adjustable clamped-pitch orbit boom, immediate inward retraction on `spherecast` hits (clamped to `min_boom_distance` with `camera_skin_margin`), and exponential damped recovery when obstacles clear.
+  - *Grounded locomotion & precision*: `f64` tangent-plane stepping, ground clamping, radial velocity resolution, antipodal/singularity guards, and sub-millimeter precision verified past 10 km from the origin, with `world_pose_to_camera_relative_f32` converting poses to camera-relative `f32` only at the render boundary.
 - **Coordinate boundary**: Manifold core math uses **right-handed Y-up** (`glam`/Filament native) with **`f64` world-space positions** and camera-relative `f32` rendering (preventing `f32` ~1 mm precision loss beyond ~8.4 km from origin). Classic worlds remain **Z-up meters**; conversion happens only at explicit import boundaries (D4).
 - **Default planet**: Radius ~64 m working assumption (~400 m equator walk; parameter per world, not hardcoded; see [DECISIONS.md](DECISIONS.md) Q3).
 - **Deterministic generation**: `world_seed: u64`, `gen_version: u32`, `manifold`, and `radius` live in the CRDT `world` map. Cubesphere subdivision displaced by seeded 3D simplex noise provides both the render mesh and the analytic collision heightfield so rendering and walking never disagree.
@@ -257,7 +259,7 @@ The roadmap below aligns with the detailed acceptance criteria in [MVP-PLAN.md](
 |---|---|---|---|
 | **Phase 1 — Foundational Design & Format Contract** | Author architecture, `.lpworld` specification, Filament 1.81.0 viewer compatibility contract, integration seams, and `world-format` KMP-shaped scaffold (`Manifest`, `WorldValidator`, `LpWorldPackage`, synthetic `.oar` import/export). | Track A: A1 (Design lock), A2 (`world-format` scaffold) | **In progress / A2 scaffold landed** (real OpenSim `.oar` CI fixture & `.glb` transcoder pending) |
 | **Phase 2 — Local Hosting & Tier 1 Viewer Compatibility** | Build `world-host` (evolving `MockGrid` to production XML-RPC, LLSD caps, UDP `RegionHandshake`/`LayerData`/`ObjectUpdate`/`0x4175`/`AgentUpdate`), real `.oar` round-trip in CI, glTF 2.0 `.glb` → `LLMesh` + `GltfMaterial` converter, and embedded localhost launch in Linkpoint Viewer (`Android` first, verified on a second shell). Begin Track B offline planet spike (`B0`). | Track A: A2 remainder + A3 (`world-host`); Track B: B0 | **Planned** |
-| **Phase 3 — Standalone Explorer, LAN Sharing & Tier 2 Preview** | Deliver `world-directory` (local bundles, LAN invite-code sessions, live SL/OpenSim grid bookmarks + SLURL handoff), `world-render` (Tier 2 Filament 1.81.0 preview via `linkpoint-base` models), and standalone `explorer/` app using `Kaleaon/linkpoint-design` Ktheme + layout packs. Build `worlds-core` Rust crate + 2-peer ticket join (`B1`–`B2`). | Track A: A4 (Explorer + LAN); Track B: B1–B2 | **Planned** |
+| **Phase 3 — Standalone Explorer, LAN Sharing & Tier 2 Preview** | Deliver `world-directory` (local bundles, LAN invite-code sessions, live SL/OpenSim grid bookmarks + SLURL handoff), `world-render` (Tier 2 Filament 1.81.0 preview via `linkpoint-base` models), and standalone `explorer/` app using `Kaleaon/linkpoint-design` Ktheme + layout packs. Land `worlds-core` Rust crate + multi-peer ticket join (`B1`–`B2`, verified via `cargo test --workspace`: `f64` manifold/controller, 24-byte `f64` CRDT positions with admission, validated 48-byte QUIC avatar datagrams, and `two_peer`/`b2_core` integration proofs) and C ABI / JNI / UniFFI bindings. | Track A: A4 (Explorer + LAN); Track B: B1–B2 | **In progress** (`worlds-core` B1–B2 core landed; `world-render` & C ABI / JNI / UniFFI bindings planned) |
 | **Phase 4 — Federated Directories, Hosted Nodes & Manifold Expansion** | Launch federated internet-hosted world directory protocol with Ed25519 signed manifests, community always-on hosts (`world-host` remote + `linkpoint-worlds-host`), moderation (kick/ban by key, editor grants), swarm sync (`B3`), and ring manifold (`B4`). | Track A: Federated directory; Track B: B3–B4 | **Planned** |
 
 > **Explicitly deferred beyond Phase 4**: Server meshing for thousands of avatars, AoI impostors, portals, hyperbolic worlds, encrypted asset streaming + geometric watermarking, WASM scripting, marketplace payments, and Media-over-QUIC voice.

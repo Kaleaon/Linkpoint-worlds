@@ -24,6 +24,8 @@ pub enum AdmissionError {
     DiffTooLarge { bytes: usize },
     /// Import would push the scene past the entity cap.
     TooManyEntities { count: usize },
+    /// Transform component is NaN or infinite.
+    NonFiniteTransform,
     /// Loro rejected the bytes.
     ImportFailed(String),
 }
@@ -39,6 +41,9 @@ impl std::fmt::Display for AdmissionError {
             }
             AdmissionError::TooManyEntities { count } => {
                 write!(f, "refused: scene would hold {count} entities")
+            }
+            AdmissionError::NonFiniteTransform => {
+                write!(f, "refused: non-finite transform component")
             }
             AdmissionError::ImportFailed(e) => write!(f, "import failed: {e}"),
         }
@@ -147,27 +152,33 @@ impl WorldDoc {
     }
 
     /// Spawn a scene object. Transforms are atomic LWW binary blobs per
-    /// component (pos 12B / rot 16B / scale 12B), never lists, so concurrent
-    /// move/rotate merge cleanly.
+    /// component (`pos` 24 B little-endian `f64` / `rot` 16 B `f32` / `scale` 12 B `f32`),
+    /// never lists, so concurrent move/rotate merge cleanly. Non-finite coordinates are rejected.
     pub fn spawn_object(
         &self,
         parent: Option<TreeID>,
         asset_hash: &str,
-        pos: [f32; 3],
+        pos: [f64; 3],
         rot: [f32; 4],
         scale: [f32; 3],
         owner: &str,
-    ) -> TreeID {
+    ) -> Result<TreeID, AdmissionError> {
+        if !pos.iter().all(|v| v.is_finite())
+            || !rot.iter().all(|v| v.is_finite())
+            || !scale.iter().all(|v| v.is_finite())
+        {
+            return Err(AdmissionError::NonFiniteTransform);
+        }
         let tree = self.doc.get_tree("scene");
         let node = tree.create(parent).expect("tree create");
         let meta = tree.get_meta(node).expect("tree meta");
         let _ = meta.insert("asset_hash", asset_hash);
-        let _ = meta.insert("pos", pack_f32s(&pos));
+        let _ = meta.insert("pos", pack_f64s(&pos));
         let _ = meta.insert("rot", pack_f32s(&rot));
         let _ = meta.insert("scale", pack_f32s(&scale));
         let _ = meta.insert("owner", owner);
         self.doc.commit();
-        node
+        Ok(node)
     }
 
     /// Reparent a scene object (salvaged from the Stitch `crdt` module in
@@ -178,11 +189,32 @@ impl WorldDoc {
         self.doc.commit();
     }
 
-    pub fn set_position(&self, node: TreeID, pos: [f32; 3]) {
+    /// Update an object's `f64` world-space position (stored as a 24-byte little-endian blob).
+    /// Rejects non-finite coordinates without mutating the document.
+    pub fn set_position(&self, node: TreeID, pos: [f64; 3]) -> Result<(), AdmissionError> {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return Err(AdmissionError::NonFiniteTransform);
+        }
         let tree = self.doc.get_tree("scene");
         if let Ok(meta) = tree.get_meta(node) {
-            let _ = meta.insert("pos", pack_f32s(&pos));
+            let _ = meta.insert("pos", pack_f64s(&pos));
             self.doc.commit();
+        }
+        Ok(())
+    }
+
+    /// Read an object's 24-byte little-endian `f64` position blob from the scene tree.
+    pub fn get_position(&self, node: TreeID) -> Option<[f64; 3]> {
+        let tree = self.doc.get_tree("scene");
+        let meta = tree.get_meta(node).ok()?;
+        match meta.get("pos")? {
+            loro::ValueOrContainer::Value(LoroValue::Binary(bytes)) if bytes.len() == 24 => {
+                let x = f64::from_le_bytes(bytes[0..8].try_into().ok()?);
+                let y = f64::from_le_bytes(bytes[8..16].try_into().ok()?);
+                let z = f64::from_le_bytes(bytes[16..24].try_into().ok()?);
+                Some([x, y, z])
+            }
+            _ => None,
         }
     }
 
@@ -265,6 +297,11 @@ impl WorldDoc {
 }
 
 fn pack_f32s(slice: &[f32]) -> LoroValue {
+    let bytes: Vec<u8> = slice.iter().flat_map(|f| f.to_le_bytes()).collect();
+    LoroValue::Binary(bytes.into())
+}
+
+fn pack_f64s(slice: &[f64]) -> LoroValue {
     let bytes: Vec<u8> = slice.iter().flat_map(|f| f.to_le_bytes()).collect();
     LoroValue::Binary(bytes.into())
 }
