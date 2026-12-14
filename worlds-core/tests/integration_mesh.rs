@@ -13,7 +13,7 @@ use loro::LoroDoc;
 
 use worlds_core::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
 use worlds_core::mesh::{AvatarMeshNode, MeshConfig};
-use worlds_core::packet::{AvatarPacket, TickFilter, QUIC_MIN_MTU};
+use worlds_core::mesh_packet::{AvatarPacket, TickFilter, QUIC_MIN_MTU};
 use worlds_core::sim::{run_bandwidth_benchmark, simulate_lossy_link, LossyLinkParams};
 
 #[test]
