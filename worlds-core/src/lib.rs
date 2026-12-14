@@ -2,6 +2,11 @@
 //! schema, and direct QUIC stream sync with iroh-gossip for Linkpoint Worlds.
 
 pub mod controller;
+pub mod manifold;
+pub mod net;
+pub mod packet;
+pub mod terrain;
+pub mod world_doc;
 pub mod crdt;
 pub mod datagram;
 pub mod math;
