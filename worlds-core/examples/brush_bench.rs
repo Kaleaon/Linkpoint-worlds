@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use loro::LoroMap;
-use worlds_core::crdt::{VoxelEdit, WorldCrdt};
-use worlds_core::sync::{CoalescerConfig, OutboundDiffCoalescer};
+use worlds_core::manifold::Manifold;
+use worlds_core::terrain::PlanetParams;
+use worlds_core::world_doc::{CoalescerConfig, OutboundDiffCoalescer, VoxelEdit, WorldDoc};
 
 struct CountingAlloc;
 
@@ -45,6 +45,15 @@ fn read_alloc_counters() -> (usize, usize) {
     )
 }
 
+fn bench_world() -> WorldDoc {
+    WorldDoc::new(
+        PlanetParams::default(),
+        Manifold::Sphere,
+        "Bench World",
+        "owner-key",
+    )
+}
+
 fn spherical_brush_edits(center: [i32; 3], radius: i32) -> Vec<VoxelEdit> {
     let r2 = radius * radius;
     let mut edits = Vec::new();
@@ -73,19 +82,16 @@ fn spherical_brush_edits(center: [i32; 3], radius: i32) -> Vec<VoxelEdit> {
 }
 
 /// Reproduces the original pre-optimization per-voxel commit and heap string formatting path.
-#[allow(deprecated)]
-fn legacy_set_voxel(world: &WorldCrdt, edit: VoxelEdit) {
-    let terrain = world.doc.get_map("terrain");
+fn legacy_set_voxel(world: &WorldDoc, edit: VoxelEdit) {
+    let terrain = world.doc().get_map("terrain");
     let chunk_key = format!("{},{},{}", edit.chunk[0], edit.chunk[1], edit.chunk[2]);
-    let chunk_map = terrain
-        .get_or_create_container(&chunk_key, LoroMap::new())
-        .unwrap();
+    let chunk_map = terrain.ensure_mergeable_map(&chunk_key).unwrap();
     let voxel_idx =
         ((edit.local[0] as u16) | ((edit.local[1] as u16) << 4) | ((edit.local[2] as u16) << 8))
             .to_string();
     let packed_val = (((edit.material as u32) << 16) | (edit.density as u32)) as i64;
     chunk_map.insert(&voxel_idx, packed_val).unwrap();
-    world.doc.commit();
+    world.doc().commit();
 }
 
 fn main() {
@@ -109,14 +115,14 @@ fn main() {
         let edits = spherical_brush_edits([15, 15, 15], radius);
 
         // --- Baseline: legacy per-voxel commit + unbounded per-commit frame emission ---
-        let base_world = WorldCrdt::new(42, 64.0);
+        let base_world = bench_world();
         let base_commits = Arc::new(AtomicUsize::new(0));
         let base_frames = Arc::new(AtomicUsize::new(0));
         let bc = Arc::clone(&base_commits);
         let bf = Arc::clone(&base_frames);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let _base_sub = base_world
-            .doc
+            .doc()
             .subscribe_local_update(Box::new(move |bytes| {
                 bc.fetch_add(1, Ordering::Relaxed);
                 let _ = tx.send(bytes.to_vec());
@@ -135,30 +141,25 @@ fn main() {
         let (base_allocs, _base_bytes) = read_alloc_counters();
 
         // --- Optimized: set_voxels_batch + cached keys + bounded coalescer ---
-        let opt_world = WorldCrdt::new(42, 64.0);
+        let opt_world = bench_world();
         let opt_commits = Arc::new(AtomicUsize::new(0));
         let oc = Arc::clone(&opt_commits);
-        let _opt_sub = opt_world.doc.subscribe_local_update(Box::new(move |_| {
+        let _opt_sub = opt_world.doc().subscribe_local_update(Box::new(move |_| {
             oc.fetch_add(1, Ordering::Relaxed);
             true
         }));
-        let opt_doc = Arc::new(opt_world.doc);
         let mut coalescer = OutboundDiffCoalescer::attach(
-            Arc::clone(&opt_doc),
+            Arc::new(opt_world.doc().clone()),
             CoalescerConfig {
                 channel_capacity: 64,
                 flush_interval: Duration::ZERO,
                 max_payload_bytes: None,
             },
         );
-        // Re-wrap for benchmark call using the same underlying doc via WorldCrdt::set_voxels_batch
-        let opt_wrapper = WorldCrdt {
-            doc: (*opt_doc).clone(),
-        };
 
         reset_alloc_counters();
         let t1 = Instant::now();
-        opt_wrapper.set_voxels_batch(&edits);
+        opt_world.set_voxels_batch(&edits);
         let frames = coalescer.flush_now().unwrap();
         let opt_elapsed = t1.elapsed();
         let (opt_allocs, _opt_bytes) = read_alloc_counters();

@@ -3,8 +3,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use loro::{ExportMode, LoroDoc};
-use worlds_core::crdt::{VoxelEdit, WorldCrdt};
-use worlds_core::sync::{CoalescerConfig, OutboundDiffCoalescer, DEFAULT_GOSSIP_MAX_PAYLOAD_BYTES};
+use worlds_core::manifold::Manifold;
+use worlds_core::terrain::PlanetParams;
+use worlds_core::world_doc::{
+    CoalescerConfig, OutboundDiffCoalescer, VoxelEdit, WorldDoc, DEFAULT_GOSSIP_MAX_PAYLOAD_BYTES,
+};
+
+fn test_world(seed: u64) -> WorldDoc {
+    WorldDoc::new(
+        PlanetParams {
+            seed,
+            ..Default::default()
+        },
+        Manifold::Sphere,
+        "Brush Test World",
+        "owner-key",
+    )
+}
 
 /// Generate a spherical brush centered at `(cx, cy, cz)` in world voxel coordinates.
 /// Choosing `(15, 15, 15)` ensures every radius >= 1 crosses chunk boundaries into up to 8 chunks.
@@ -51,10 +66,10 @@ fn spherical_brush_radii_2_4_8_match_expected_voxel_counts_and_parity() {
         );
 
         // Baseline: per-voxel `set_voxel`
-        let baseline = WorldCrdt::new(12345, 64.0);
+        let baseline = test_world(12345);
         let baseline_commits = Arc::new(AtomicUsize::new(0));
         let bc = Arc::clone(&baseline_commits);
-        let _sub_base = baseline.doc.subscribe_local_update(Box::new(move |_| {
+        let _sub_base = baseline.doc().subscribe_local_update(Box::new(move |_| {
             bc.fetch_add(1, Ordering::SeqCst);
             true
         }));
@@ -64,10 +79,10 @@ fn spherical_brush_radii_2_4_8_match_expected_voxel_counts_and_parity() {
         assert_eq!(baseline_commits.load(Ordering::SeqCst), expected_voxels);
 
         // Batched: `set_voxels_batch`
-        let batched = WorldCrdt::new(12345, 64.0);
+        let batched = test_world(12345);
         let batched_commits = Arc::new(AtomicUsize::new(0));
         let tc = Arc::clone(&batched_commits);
-        let _sub_batch = batched.doc.subscribe_local_update(Box::new(move |_| {
+        let _sub_batch = batched.doc().subscribe_local_update(Box::new(move |_| {
             tc.fetch_add(1, Ordering::SeqCst);
             true
         }));
@@ -80,13 +95,13 @@ fn spherical_brush_radii_2_4_8_match_expected_voxel_counts_and_parity() {
 
         // Exact CRDT state parity across all touched chunks
         assert_eq!(
-            baseline.doc.get_deep_value(),
-            batched.doc.get_deep_value(),
+            baseline.doc().get_deep_value(),
+            batched.doc().get_deep_value(),
             "batched terrain state diverged from set_voxel for radius {radius}"
         );
 
         // Verify multiple chunks were actually touched
-        let terrain_val = batched.doc.get_map("terrain").get_deep_value();
+        let terrain_val = batched.doc().get_map("terrain").get_deep_value();
         let chunk_count = terrain_val.as_map().expect("terrain is a map").len();
         assert_eq!(chunk_count, 8, "brush at (15,15,15) must touch 8 chunks");
     }
@@ -97,8 +112,8 @@ fn radius_8_brush_syncs_over_gossip_with_size_splitting() {
     let edits = spherical_brush_edits([15, 15, 15], 8, 9, 4096);
     assert_eq!(edits.len(), 2109);
 
-    let world = WorldCrdt::new(99, 64.0);
-    let doc = Arc::new(world.doc);
+    let world = test_world(99);
+    let doc = Arc::new(world.doc().clone());
     let remote = LoroDoc::new();
     remote
         .import(&doc.export(ExportMode::Snapshot).unwrap())
@@ -113,9 +128,9 @@ fn radius_8_brush_syncs_over_gossip_with_size_splitting() {
         },
     );
 
-    let staged = WorldCrdt::new(99, 64.0);
+    let staged = test_world(99);
     staged.set_voxels_batch(&edits);
-    WorldCrdt::set_voxels_batch_on_doc(&doc, &edits);
+    WorldDoc::set_voxels_batch_on_doc(&doc, &edits);
 
     let payloads = coalescer.flush_now().unwrap();
     assert!(!payloads.is_empty());
@@ -130,13 +145,13 @@ fn radius_8_brush_syncs_over_gossip_with_size_splitting() {
     }
 
     assert_eq!(doc.get_deep_value(), remote.get_deep_value());
-    assert_eq!(staged.doc.get_deep_value(), remote.get_deep_value());
+    assert_eq!(staged.doc().get_deep_value(), remote.get_deep_value());
 }
 
 #[tokio::test]
 async fn async_next_batch_coalesces_bursty_commits_within_flush_tick() {
-    let world = WorldCrdt::new(7, 64.0);
-    let doc = Arc::new(world.doc);
+    let world = test_world(7);
+    let doc = Arc::new(world.doc().clone());
     let remote = LoroDoc::new();
     remote
         .import(&doc.export(ExportMode::Snapshot).unwrap())

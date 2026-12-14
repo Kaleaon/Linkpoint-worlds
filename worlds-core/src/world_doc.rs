@@ -1,0 +1,958 @@
+//! Persistent world state: Loro CRDT schema (ARCHITECTURE §3.1) plus the
+//! admission rules the source guide lacked. A CRDT merges whatever it is
+//! given, so *who may write* is enforced here, before import:
+//! owner + granted editors may write scene/terrain; guests are read-only;
+//! diffs are size-capped and entity-capped on a fork before they touch the
+//! real document. Profile entries are self-writable only (enforced by the
+//! session layer keying them to the authenticated peer; see net.rs).
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use loro::{
+    ExportMode, IdSpan, LoroDoc, LoroEncodeError, LoroValue, Subscription, TreeID, VersionVector,
+};
+use tokio::sync::mpsc;
+
+use crate::manifold::Manifold;
+use crate::terrain::PlanetParams;
+
+pub const MAX_DIFF_BYTES: usize = 1024 * 1024;
+pub const MAX_SCENE_ENTITIES: usize = 10_000;
+
+/// Number of voxels in a 16×16×16 chunk (12-bit local index: `0..=4095`).
+pub const CHUNK_VOXEL_COUNT: usize = 4096;
+
+/// Default bounded capacity for outbound local CRDT update notifications.
+pub const DEFAULT_DIFF_CHANNEL_CAPACITY: usize = 64;
+
+/// Default flush interval for coalescing bursty local CRDT commits.
+pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Default maximum payload size (excluding a 1-byte framing tag) for gossip
+/// broadcasts (matching `iroh-gossip`'s 4096-byte default message limit).
+pub const DEFAULT_GOSSIP_MAX_PAYLOAD_BYTES: usize = 4095;
+
+/// Exact byte length of the decimal strings `"0"` through `"4095"`:
+/// `10*1 + 90*2 + 900*3 + 3096*4 = 15_274`.
+const VOXEL_KEY_BUF_LEN: usize = 15_274;
+
+struct VoxelKeyStorage {
+    buf: [u8; VOXEL_KEY_BUF_LEN],
+    offsets: [(u16, u8); CHUNK_VOXEL_COUNT],
+}
+
+const fn build_voxel_key_storage() -> VoxelKeyStorage {
+    let mut buf = [0u8; VOXEL_KEY_BUF_LEN];
+    let mut offsets = [(0u16, 0u8); CHUNK_VOXEL_COUNT];
+    let mut pos = 0usize;
+    let mut i = 0usize;
+
+    while i < CHUNK_VOXEL_COUNT {
+        let start = pos;
+        if i == 0 {
+            buf[pos] = b'0';
+            pos += 1;
+        } else {
+            let mut digits = [0u8; 4];
+            let mut n = i;
+            let mut dlen = 0usize;
+            while n > 0 {
+                digits[dlen] = b'0' + (n % 10) as u8;
+                n /= 10;
+                dlen += 1;
+            }
+            while dlen > 0 {
+                dlen -= 1;
+                buf[pos] = digits[dlen];
+                pos += 1;
+            }
+        }
+        offsets[i] = (start as u16, (pos - start) as u8);
+        i += 1;
+    }
+
+    assert!(pos == VOXEL_KEY_BUF_LEN);
+    VoxelKeyStorage { buf, offsets }
+}
+
+const fn build_voxel_key_refs(
+    storage: &'static VoxelKeyStorage,
+) -> [&'static str; CHUNK_VOXEL_COUNT] {
+    let mut keys = [""; CHUNK_VOXEL_COUNT];
+    let mut i = 0usize;
+    while i < CHUNK_VOXEL_COUNT {
+        let (start, len) = storage.offsets[i];
+        let start = start as usize;
+        let end = start + len as usize;
+        let slice = storage.buf.split_at(end).0.split_at(start).1;
+        match std::str::from_utf8(slice) {
+            Ok(s) => keys[i] = s,
+            Err(_) => panic!("ASCII decimal digits are always valid UTF-8"),
+        }
+        i += 1;
+    }
+    keys
+}
+
+static VOXEL_KEY_STORAGE: VoxelKeyStorage = build_voxel_key_storage();
+
+/// Precomputed static table of all 4,096 decimal voxel keys (`"0"`..`"4095"`).
+pub static VOXEL_KEYS: [&str; CHUNK_VOXEL_COUNT] = build_voxel_key_refs(&VOXEL_KEY_STORAGE);
+
+/// Stack-allocated buffer for formatting chunk coordinates `"cx,cy,cz"` without
+/// heap allocation. Maximum length for three `i32` values plus two commas is
+/// `11 * 3 + 2 = 35` bytes; 40 bytes leaves comfortable headroom.
+#[derive(Debug, Clone, Copy)]
+pub struct ChunkKeyBuf {
+    buf: [u8; 40],
+    len: usize,
+}
+
+impl ChunkKeyBuf {
+    #[inline]
+    pub fn format(chunk: [i32; 3]) -> Self {
+        let mut out = Self {
+            buf: [0u8; 40],
+            len: 0,
+        };
+        out.push_i32(chunk[0]);
+        out.push_byte(b',');
+        out.push_i32(chunk[1]);
+        out.push_byte(b',');
+        out.push_i32(chunk[2]);
+        out
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        // SAFETY: only ASCII digits, '-', and ',' are ever written into `self.buf`.
+        std::str::from_utf8(&self.buf[..self.len]).expect("chunk key is valid ASCII")
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn push_i32(&mut self, value: i32) {
+        if value < 0 {
+            self.push_byte(b'-');
+        }
+        let mut n = value.unsigned_abs();
+        if n == 0 {
+            self.push_byte(b'0');
+            return;
+        }
+        let mut digits = [0u8; 10];
+        let mut dlen = 0usize;
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+        while dlen > 0 {
+            dlen -= 1;
+            self.push_byte(digits[dlen]);
+        }
+    }
+}
+
+/// Single voxel edit within a 16×16×16 chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoxelEdit {
+    pub chunk: [i32; 3],
+    pub local: [u8; 3],
+    pub material: u16,
+    pub density: u16,
+}
+
+impl VoxelEdit {
+    #[inline]
+    pub fn new(chunk: [i32; 3], local: [u8; 3], material: u16, density: u16) -> Self {
+        Self {
+            chunk,
+            local,
+            material,
+            density,
+        }
+    }
+}
+
+/// Encode local `(lx, ly, lz)` coordinates (each in `0..16`) into the 12-bit voxel index.
+#[inline]
+pub fn encode_voxel_index(local: [u8; 3]) -> u16 {
+    assert!(
+        local[0] < 16 && local[1] < 16 && local[2] < 16,
+        "local voxel coordinates {:?} out of bounds (expected 0..16)",
+        local
+    );
+    (local[0] as u16) | ((local[1] as u16) << 4) | ((local[2] as u16) << 8)
+}
+
+/// Look up the precomputed `&'static str` key for a 12-bit voxel index (`0..4096`).
+#[inline]
+pub fn voxel_key(index: u16) -> &'static str {
+    VOXEL_KEYS[index as usize]
+}
+
+/// Pack `(material, density)` into the schema's `i64` payload.
+#[inline]
+pub fn pack_voxel_value(material: u16, density: u16) -> i64 {
+    (((material as u32) << 16) | (density as u32)) as i64
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionError {
+    /// Peer is neither owner nor granted editor.
+    NotEditor { peer: String },
+    /// Diff exceeds the import size cap.
+    DiffTooLarge { bytes: usize },
+    /// Import would push the scene past the entity cap.
+    TooManyEntities { count: usize },
+    /// Loro rejected the bytes.
+    ImportFailed(String),
+}
+
+impl std::fmt::Display for AdmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdmissionError::NotEditor { peer } => {
+                write!(f, "refused: {peer} is not owner/editor")
+            }
+            AdmissionError::DiffTooLarge { bytes } => {
+                write!(f, "refused: diff {bytes}B over {MAX_DIFF_BYTES}B cap")
+            }
+            AdmissionError::TooManyEntities { count } => {
+                write!(f, "refused: scene would hold {count} entities")
+            }
+            AdmissionError::ImportFailed(e) => write!(f, "import failed: {e}"),
+        }
+    }
+}
+impl std::error::Error for AdmissionError {}
+
+pub struct WorldDoc {
+    doc: LoroDoc,
+    owner: String,
+    editors: HashSet<String>,
+}
+
+impl WorldDoc {
+    /// Create a fresh world document owned by `owner` (endpoint key string).
+    pub fn new(params: PlanetParams, manifold: Manifold, name: &str, owner: &str) -> Self {
+        let doc = LoroDoc::new();
+        let world = doc.get_map("world");
+        // u64 seed as string: JSON/JS number paths must never round it
+        // (same rule as world-format's manifest).
+        let _ = world.insert("seed", params.seed.to_string());
+        let _ = world.insert("gen_version", params.gen_version as i64);
+        let _ = world.insert("manifold", manifold.as_str());
+        let _ = world.insert("radius", params.radius);
+        let _ = world.insert("name", name);
+        let _ = world.insert("owner", owner);
+        // Touch the other roots so snapshots carry the full schema shape.
+        let _ = doc.get_tree("scene");
+        let _ = doc.get_map("terrain");
+        let _ = doc.get_map("profile");
+        doc.commit();
+        Self {
+            doc,
+            owner: owner.to_string(),
+            editors: HashSet::new(),
+        }
+    }
+
+    /// Wrap an existing document (e.g. after importing a host snapshot).
+    /// Owner is read from the `world` map; a document without one is owned
+    /// by nobody and therefore writable by nobody until re-homed.
+    pub fn from_doc(doc: LoroDoc) -> Self {
+        let owner = doc
+            .get_map("world")
+            .get("owner")
+            .and_then(|v| match v {
+                loro::ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        Self {
+            doc,
+            owner,
+            editors: HashSet::new(),
+        }
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+    pub fn grant_editor(&mut self, peer: &str) {
+        self.editors.insert(peer.to_string());
+    }
+    pub fn can_write(&self, peer: &str) -> bool {
+        !self.owner.is_empty() && (peer == self.owner || self.editors.contains(peer))
+    }
+
+    pub fn doc(&self) -> &LoroDoc {
+        &self.doc
+    }
+
+    pub fn scene_entity_count(&self) -> usize {
+        self.doc.get_tree("scene").nodes().len()
+    }
+
+    /// Spawn a scene object. Transforms are atomic LWW binary blobs per
+    /// component (pos 12B / rot 16B / scale 12B), never lists, so concurrent
+    /// move/rotate merge cleanly.
+    pub fn spawn_object(
+        &self,
+        parent: Option<TreeID>,
+        asset_hash: &str,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        scale: [f32; 3],
+        owner: &str,
+    ) -> TreeID {
+        let tree = self.doc.get_tree("scene");
+        let node = tree.create(parent).expect("tree create");
+        let meta = tree.get_meta(node).expect("tree meta");
+        let _ = meta.insert("asset_hash", asset_hash);
+        let _ = meta.insert("pos", pack_f32s(&pos));
+        let _ = meta.insert("rot", pack_f32s(&rot));
+        let _ = meta.insert("scale", pack_f32s(&scale));
+        let _ = meta.insert("owner", owner);
+        self.doc.commit();
+        node
+    }
+
+    /// Reparent a scene object (salvaged from the Stitch `crdt` module in
+    /// the D11 consolidation; `world_doc` is otherwise its superset).
+    pub fn reparent_object(&self, node: TreeID, new_parent: Option<TreeID>) {
+        let tree = self.doc.get_tree("scene");
+        let _ = tree.mov(node, new_parent);
+        self.doc.commit();
+    }
+
+    pub fn set_position(&self, node: TreeID, pos: [f32; 3]) {
+        let tree = self.doc.get_tree("scene");
+        if let Ok(meta) = tree.get_meta(node) {
+            let _ = meta.insert("pos", pack_f32s(&pos));
+            self.doc.commit();
+        }
+    }
+
+    /// Sparse terrain delta: chunk "cx,cy,cz" -> 12-bit local index ->
+    /// (material u16 << 16) | density u16.
+    ///
+    /// Delegates to [`Self::set_voxels_batch`].
+    pub fn set_voxel(&self, chunk: [i32; 3], local: [u8; 3], material: u16, density: u16) {
+        self.set_voxels_batch(&[VoxelEdit {
+            chunk,
+            local,
+            material,
+            density,
+        }]);
+    }
+
+    /// Apply a batch of voxel edits grouped by chunk with a single `doc.commit()`.
+    ///
+    /// - Returns early on empty input so no empty commit runs.
+    /// - Validates that all local coordinates are within `0..16` before mutating the document.
+    /// - Looks up each touched chunk's `LoroMap` container once.
+    /// - Uses stack-formatted chunk keys and precomputed static voxel keys (zero string allocations).
+    /// - Preserves last-write-wins when the batch writes the same `(chunk, local)` voxel more than once.
+    pub fn set_voxels_batch(&self, edits: &[VoxelEdit]) {
+        Self::set_voxels_batch_on_doc(&self.doc, edits);
+    }
+
+    /// Apply a batch of voxel edits directly to a [`LoroDoc`] using the `terrain`
+    /// `LoroMap` schema and a single `doc.commit()`.
+    pub fn set_voxels_batch_on_doc(doc: &LoroDoc, edits: &[VoxelEdit]) {
+        if edits.is_empty() {
+            return;
+        }
+
+        if edits.len() == 1 {
+            let edit = edits[0];
+            let voxel_idx = encode_voxel_index(edit.local);
+            let terrain = doc.get_map("terrain");
+            let chunk_key = ChunkKeyBuf::format(edit.chunk);
+            if let Ok(chunk_map) = terrain.ensure_mergeable_map(chunk_key.as_str()) {
+                let _ = chunk_map.insert(
+                    voxel_key(voxel_idx),
+                    pack_voxel_value(edit.material, edit.density),
+                );
+                doc.commit();
+            }
+            return;
+        }
+
+        #[derive(Clone, Copy)]
+        struct PreparedEdit {
+            chunk: [i32; 3],
+            voxel_idx: u16,
+            order: usize,
+            packed_val: i64,
+        }
+
+        // Validate all coordinates up front before mutating `doc`.
+        let mut prepared = Vec::with_capacity(edits.len());
+        for (order, edit) in edits.iter().enumerate() {
+            prepared.push(PreparedEdit {
+                chunk: edit.chunk,
+                voxel_idx: encode_voxel_index(edit.local),
+                order,
+                packed_val: pack_voxel_value(edit.material, edit.density),
+            });
+        }
+
+        // Group by chunk, then voxel index, preserving input order for duplicates.
+        prepared.sort_unstable_by_key(|e| (e.chunk, e.voxel_idx, e.order));
+
+        let terrain = doc.get_map("terrain");
+        let mut i = 0usize;
+        while i < prepared.len() {
+            let chunk = prepared[i].chunk;
+            let chunk_key = ChunkKeyBuf::format(chunk);
+            let chunk_map = terrain.ensure_mergeable_map(chunk_key.as_str());
+
+            while i < prepared.len() && prepared[i].chunk == chunk {
+                let voxel_idx = prepared[i].voxel_idx;
+                let mut packed_val = prepared[i].packed_val;
+                i += 1;
+                // Keep only the last edit in the batch for duplicate `(chunk, voxel_idx)`.
+                while i < prepared.len()
+                    && prepared[i].chunk == chunk
+                    && prepared[i].voxel_idx == voxel_idx
+                {
+                    packed_val = prepared[i].packed_val;
+                    i += 1;
+                }
+                if let Ok(ref map) = chunk_map {
+                    let _ = map.insert(voxel_key(voxel_idx), packed_val);
+                }
+            }
+        }
+
+        doc.commit();
+    }
+
+    /// Attach a bounded outbound diff coalescer to this world document.
+    pub fn attach_diff_coalescer(&self, config: CoalescerConfig) -> OutboundDiffCoalescer {
+        OutboundDiffCoalescer::attach(Arc::new(self.doc.clone()), config)
+    }
+
+    /// Encoded version vector, sent by a rejoining peer so the host can
+    /// answer with a delta instead of a full snapshot (salvaged from the
+    /// Stitch `sync` module's version-vector exchange, D11).
+    pub fn version_vector(&self) -> Vec<u8> {
+        self.doc.oplog_vv().encode()
+    }
+
+    /// Delta export for a peer at `vv_bytes`. `None` when the vector is
+    /// undecodable or empty (fresh peer): caller serves a snapshot.
+    pub fn export_updates_since(&self, vv_bytes: &[u8]) -> Option<Vec<u8>> {
+        let vv = VersionVector::decode(vv_bytes).ok()?;
+        if vv.is_empty() {
+            return None;
+        }
+        self.doc.export(ExportMode::updates(&vv)).ok()
+    }
+
+    pub fn export_snapshot(&self) -> Vec<u8> {
+        self.doc
+            .export(ExportMode::Snapshot)
+            .expect("snapshot export")
+    }
+
+    /// Admit a diff/snapshot from `peer`. This is the security boundary:
+    /// attribution comes from the authenticated transport, never from the
+    /// bytes themselves.
+    pub fn import_diff(&self, peer: &str, bytes: &[u8]) -> Result<(), AdmissionError> {
+        if !self.can_write(peer) {
+            return Err(AdmissionError::NotEditor {
+                peer: peer.to_string(),
+            });
+        }
+        if bytes.len() > MAX_DIFF_BYTES {
+            return Err(AdmissionError::DiffTooLarge { bytes: bytes.len() });
+        }
+        // Validate on a fork first so a hostile diff cannot balloon the
+        // real document before we count entities.
+        let fork = self.doc.fork();
+        fork.import(bytes)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let count = fork.get_tree("scene").nodes().len();
+        if count > MAX_SCENE_ENTITIES {
+            return Err(AdmissionError::TooManyEntities { count });
+        }
+        self.doc
+            .import(bytes)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Import a host snapshot as a guest. Guests may *receive* state; the
+    /// admission rule above governs what they may *write back*. Snapshot
+    /// size is still capped.
+    pub fn import_snapshot_as_guest(&self, bytes: &[u8]) -> Result<(), AdmissionError> {
+        if bytes.len() > MAX_DIFF_BYTES * 8 {
+            return Err(AdmissionError::DiffTooLarge { bytes: bytes.len() });
+        }
+        self.doc
+            .import(bytes)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn pack_f32s(slice: &[f32]) -> LoroValue {
+    let bytes: Vec<u8> = slice.iter().flat_map(|f| f.to_le_bytes()).collect();
+    LoroValue::Binary(bytes.into())
+}
+
+/// Configuration for [`OutboundDiffCoalescer`].
+#[derive(Debug, Clone, Copy)]
+pub struct CoalescerConfig {
+    /// Maximum number of local update buffers retained in the bounded channel
+    /// before backpressure collapses them via `VersionVector` catch-up.
+    pub channel_capacity: usize,
+    /// Interval between flush ticks that drain and coalesce queued commits.
+    pub flush_interval: Duration,
+    /// Optional per-frame payload byte cap (e.g. `DEFAULT_GOSSIP_MAX_PAYLOAD_BYTES`
+    /// for gossip broadcasts). When `None`, coalesced payloads are not split.
+    pub max_payload_bytes: Option<usize>,
+}
+
+impl CoalescerConfig {
+    /// Preset for reliable 1-to-1 QUIC streams (bounded queue, no small-packet split cap).
+    pub fn quic_stream() -> Self {
+        Self {
+            channel_capacity: DEFAULT_DIFF_CHANNEL_CAPACITY,
+            flush_interval: DEFAULT_FLUSH_INTERVAL,
+            max_payload_bytes: None,
+        }
+    }
+
+    /// Preset for gossip swarms (bounded queue + message-size splitting).
+    pub fn gossip() -> Self {
+        Self {
+            channel_capacity: DEFAULT_DIFF_CHANNEL_CAPACITY,
+            flush_interval: DEFAULT_FLUSH_INTERVAL,
+            max_payload_bytes: Some(DEFAULT_GOSSIP_MAX_PAYLOAD_BYTES),
+        }
+    }
+}
+
+/// Bounded outbound CRDT diff coalescer.
+///
+/// Subscribes to `LoroDoc::subscribe_local_update` using a bounded `mpsc::channel`
+/// instead of an unbounded queue. On each flush tick, all pending updates are drained:
+/// - If a single commit arrived without backpressure overflow and fits within
+///   `max_payload_bytes`, its bytes are forwarded directly.
+/// - If multiple commits arrived together (or backpressure caused an overflow),
+///   one merged `ExportMode::Updates` payload is exported from the last flushed
+///   `VersionVector`.
+/// - If `max_payload_bytes` is configured and a payload exceeds the limit, it is
+///   split along Loro `IdSpan` boundaries using `ExportMode::UpdatesInRange` so
+///   every emitted chunk is a standalone valid Loro update.
+pub struct OutboundDiffCoalescer {
+    doc: Arc<LoroDoc>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    overflowed: Arc<AtomicBool>,
+    last_sent_vv: Arc<Mutex<VersionVector>>,
+    config: CoalescerConfig,
+    _subscription: Subscription,
+}
+
+impl OutboundDiffCoalescer {
+    /// Attach a bounded coalescer to `doc`, initialized at `doc.oplog_vv()`.
+    pub fn attach(doc: Arc<LoroDoc>, config: CoalescerConfig) -> Self {
+        let capacity = config.channel_capacity.max(1);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(capacity);
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let overflow_flag = Arc::clone(&overflowed);
+        let initial_vv = doc.oplog_vv();
+
+        let subscription = doc.subscribe_local_update(Box::new(move |diff_bytes| {
+            match tx.try_send(diff_bytes.to_vec()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    overflow_flag.store(true, Ordering::Release);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return false;
+                }
+            }
+            true
+        }));
+
+        Self {
+            doc,
+            rx,
+            overflowed,
+            last_sent_vv: Arc::new(Mutex::new(initial_vv)),
+            config,
+            _subscription: subscription,
+        }
+    }
+
+    /// Record remote operations already present in `doc` (e.g. after `doc.import`)
+    /// so subsequent coalesced exports do not redundantly re-send remote ops.
+    pub fn advance_remote_vv(&self, vv: &VersionVector) {
+        let mut guard = self.last_sent_vv.lock().unwrap();
+        guard.merge(vv);
+    }
+
+    /// Returns a clone of the shared `last_sent_vv` handle for reader tasks that
+    /// call `doc.import` concurrently.
+    pub fn shared_last_sent_vv(&self) -> Arc<Mutex<VersionVector>> {
+        Arc::clone(&self.last_sent_vv)
+    }
+
+    /// Configured flush interval.
+    pub fn flush_interval(&self) -> Duration {
+        self.config.flush_interval
+    }
+
+    /// Wait for the next flush tick or at least one queued update, then drain
+    /// all currently queued updates and produce 0..N outbound CRDT payloads.
+    ///
+    /// Returns `Ok(None)` when the channel is closed and no pending overflow remains.
+    pub async fn next_batch(&mut self) -> Result<Option<Vec<Vec<u8>>>, LoroEncodeError> {
+        let first = if self.overflowed.load(Ordering::Acquire) {
+            self.rx.try_recv().ok()
+        } else {
+            match self.rx.recv().await {
+                Some(first) => Some(first),
+                None => {
+                    if !self.overflowed.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    None
+                }
+            }
+        };
+
+        if !self.config.flush_interval.is_zero() {
+            tokio::time::sleep(self.config.flush_interval).await;
+        }
+
+        self.drain_and_coalesce(first)
+    }
+
+    /// Synchronously drain all currently queued updates and produce coalesced payloads.
+    pub fn flush_now(&mut self) -> Result<Vec<Vec<u8>>, LoroEncodeError> {
+        let first = self.rx.try_recv().ok();
+        Ok(self.drain_and_coalesce(first)?.unwrap_or_default())
+    }
+
+    fn drain_and_coalesce(
+        &mut self,
+        first: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<Vec<u8>>>, LoroEncodeError> {
+        let mut drained_count = 0usize;
+        let mut single_diff = None;
+
+        if let Some(buf) = first {
+            drained_count = 1;
+            single_diff = Some(buf);
+        }
+
+        while let Ok(buf) = self.rx.try_recv() {
+            drained_count += 1;
+            single_diff = None;
+            let _ = buf;
+        }
+
+        let did_overflow = self.overflowed.swap(false, Ordering::AcqRel);
+        if drained_count == 0 && !did_overflow {
+            return Ok(Some(Vec::new()));
+        }
+
+        let from_vv = self.last_sent_vv.lock().unwrap().clone();
+        let current_vv = self.doc.oplog_vv();
+
+        let payloads = if drained_count == 1 && !did_overflow {
+            let diff = single_diff.expect("single_diff set when drained_count == 1");
+            match self.config.max_payload_bytes {
+                Some(limit) if diff.len() > limit => {
+                    export_coalesced_updates(&self.doc, &from_vv, &current_vv, Some(limit))?
+                }
+                _ => vec![diff],
+            }
+        } else {
+            export_coalesced_updates(
+                &self.doc,
+                &from_vv,
+                &current_vv,
+                self.config.max_payload_bytes,
+            )?
+        };
+
+        let mut guard = self.last_sent_vv.lock().unwrap();
+        guard.merge(&current_vv);
+
+        Ok(Some(payloads))
+    }
+}
+
+/// Export all operations between `from_vv` and `to_vv` as a single merged
+/// `ExportMode::Updates` payload, splitting via `ExportMode::UpdatesInRange`
+/// if `max_payload_bytes` is exceeded.
+pub fn export_coalesced_updates(
+    doc: &LoroDoc,
+    from_vv: &VersionVector,
+    to_vv: &VersionVector,
+    max_payload_bytes: Option<usize>,
+) -> Result<Vec<Vec<u8>>, LoroEncodeError> {
+    let spans = delta_spans(from_vv, to_vv);
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let merged = doc.export(ExportMode::updates(from_vv))?;
+    match max_payload_bytes {
+        None => Ok(vec![merged]),
+        Some(limit) if merged.len() <= limit => Ok(vec![merged]),
+        Some(limit) => {
+            let mut out = Vec::new();
+            for span in spans {
+                split_span_into_chunks(doc, span, limit, &mut out)?;
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn delta_spans(from_vv: &VersionVector, to_vv: &VersionVector) -> Vec<IdSpan> {
+    let mut spans = Vec::new();
+    for (&peer, &to_counter) in to_vv.iter() {
+        let from_counter = from_vv.get(&peer).copied().unwrap_or(0);
+        if to_counter > from_counter {
+            spans.push(IdSpan::new(peer, from_counter, to_counter));
+        }
+    }
+    spans
+}
+
+fn split_span_into_chunks(
+    doc: &LoroDoc,
+    span: IdSpan,
+    max_payload_bytes: usize,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<(), LoroEncodeError> {
+    let bytes = doc.export(ExportMode::UpdatesInRange {
+        spans: Cow::Borrowed(&[span]),
+    })?;
+
+    let len = span.counter.end - span.counter.start;
+    if bytes.len() <= max_payload_bytes || len <= 1 {
+        out.push(bytes);
+        return Ok(());
+    }
+
+    let mid = span.counter.start + len / 2;
+    let left = IdSpan::new(span.peer, span.counter.start, mid);
+    let right = IdSpan::new(span.peer, mid, span.counter.end);
+    split_span_into_chunks(doc, left, max_payload_bytes, out)?;
+    split_span_into_chunks(doc, right, max_payload_bytes, out)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn test_world(seed: u64) -> WorldDoc {
+        WorldDoc::new(
+            PlanetParams {
+                seed,
+                ..Default::default()
+            },
+            Manifold::Sphere,
+            "Test World",
+            "owner-key",
+        )
+    }
+
+    #[test]
+    fn static_voxel_key_table_matches_decimal_strings() {
+        for (i, &key) in VOXEL_KEYS.iter().enumerate() {
+            assert_eq!(key, i.to_string());
+        }
+    }
+
+    #[test]
+    fn chunk_key_buf_formats_edge_coordinates() {
+        assert_eq!(ChunkKeyBuf::format([0, 0, 0]).as_str(), "0,0,0");
+        assert_eq!(ChunkKeyBuf::format([-1, 42, -999]).as_str(), "-1,42,-999");
+        assert_eq!(
+            ChunkKeyBuf::format([i32::MIN, 0, i32::MAX]).as_str(),
+            format!("{},{},{}", i32::MIN, 0, i32::MAX)
+        );
+    }
+
+    #[test]
+    fn empty_batch_does_not_commit() {
+        let world = test_world(42);
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&commits);
+        let _sub = world.doc().subscribe_local_update(Box::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+
+        world.set_voxels_batch(&[]);
+        assert_eq!(commits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn duplicate_voxel_in_batch_keeps_last_edit() {
+        let world = test_world(7);
+        let edits = [
+            VoxelEdit::new([1, -2, 3], [4, 5, 6], 10, 100),
+            VoxelEdit::new([1, -2, 3], [4, 5, 6], 20, 200),
+            VoxelEdit::new([1, -2, 3], [4, 5, 6], 30, 300),
+        ];
+        world.set_voxels_batch(&edits);
+
+        let terrain = world.doc().get_map("terrain");
+        let chunk_map = terrain.ensure_mergeable_map("1,-2,3").unwrap();
+        let idx = encode_voxel_index([4, 5, 6]);
+        let val = chunk_map.get(voxel_key(idx)).unwrap().into_value().unwrap();
+        assert_eq!(val, LoroValue::I64(pack_voxel_value(30, 300)));
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn out_of_bounds_local_coord_panics_before_mutating() {
+        let world = test_world(1);
+        let edits = [
+            VoxelEdit::new([0, 0, 0], [0, 0, 0], 1, 1),
+            VoxelEdit::new([0, 0, 0], [16, 0, 0], 2, 2),
+        ];
+        world.set_voxels_batch(&edits);
+    }
+
+    #[test]
+    fn coalesces_multiple_commits_into_single_payload() {
+        let world = test_world(1);
+        let doc = Arc::new(world.doc().clone());
+        let mut coalescer = OutboundDiffCoalescer::attach(
+            Arc::clone(&doc),
+            CoalescerConfig {
+                channel_capacity: 16,
+                flush_interval: Duration::ZERO,
+                max_payload_bytes: None,
+            },
+        );
+
+        let remote = LoroDoc::new();
+        remote
+            .import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+
+        let props = doc.get_map("props");
+        for i in 0..10 {
+            props.insert(&format!("k{i}"), i as i64).unwrap();
+            doc.commit();
+        }
+
+        let payloads = coalescer.flush_now().unwrap();
+        assert_eq!(
+            payloads.len(),
+            1,
+            "10 queued commits should coalesce into 1 frame"
+        );
+
+        remote.import(&payloads[0]).unwrap();
+        assert_eq!(doc.get_deep_value(), remote.get_deep_value());
+    }
+
+    #[test]
+    fn bounded_channel_overflow_recovers_all_commits() {
+        let world = test_world(2);
+        let doc = Arc::new(world.doc().clone());
+        let mut coalescer = OutboundDiffCoalescer::attach(
+            Arc::clone(&doc),
+            CoalescerConfig {
+                channel_capacity: 2,
+                flush_interval: Duration::ZERO,
+                max_payload_bytes: None,
+            },
+        );
+
+        let remote = LoroDoc::new();
+        remote
+            .import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+
+        let props = doc.get_map("props");
+        for i in 0..25 {
+            props.insert(&format!("item_{i}"), i as i64).unwrap();
+            doc.commit();
+        }
+
+        let payloads = coalescer.flush_now().unwrap();
+        assert_eq!(
+            payloads.len(),
+            1,
+            "overflowed bounded queue must coalesce into 1 catch-up frame"
+        );
+
+        remote.import(&payloads[0]).unwrap();
+        assert_eq!(doc.get_deep_value(), remote.get_deep_value());
+    }
+
+    #[test]
+    fn splits_large_coalesced_payload_for_gossip_limit() {
+        let world = test_world(3);
+        let doc = Arc::new(world.doc().clone());
+        let remote = LoroDoc::new();
+        remote
+            .import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+
+        let limit = 1024;
+        let mut coalescer = OutboundDiffCoalescer::attach(
+            Arc::clone(&doc),
+            CoalescerConfig {
+                channel_capacity: 16,
+                flush_interval: Duration::ZERO,
+                max_payload_bytes: Some(limit),
+            },
+        );
+
+        // Write enough voxels in one batch so the diff exceeds 1024 bytes.
+        let mut edits = Vec::new();
+        for x in 0..16u8 {
+            for y in 0..16u8 {
+                edits.push(VoxelEdit::new([0, 0, 0], [x, y, 0], (x as u16) + 1, 500));
+            }
+        }
+        WorldDoc::set_voxels_batch_on_doc(&doc, &edits);
+
+        let payloads = coalescer.flush_now().unwrap();
+        assert!(
+            payloads.len() > 1,
+            "large payload should be split into multiple gossip frames"
+        );
+        for chunk in &payloads {
+            assert!(
+                chunk.len() <= limit,
+                "split chunk {} bytes exceeded limit {} bytes",
+                chunk.len(),
+                limit
+            );
+            remote.import(chunk).unwrap();
+        }
+
+        assert_eq!(doc.get_deep_value(), remote.get_deep_value());
+    }
+}
