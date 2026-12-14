@@ -279,12 +279,7 @@ impl SimulatedCreatorNode {
                             cooldown_secs,
                         },
                         Some(WasmRpcKind::AuthorizeDrop),
-                    ) => (
-                        WasmAuthDecision::Override as u32,
-                        slot,
-                        cooldown_secs,
-                        200,
-                    ),
+                    ) => (WasmAuthDecision::Override as u32, slot, cooldown_secs, 200),
                     _ => (WasmAuthDecision::Approved as u32, 0, 0.0, 0),
                 };
 

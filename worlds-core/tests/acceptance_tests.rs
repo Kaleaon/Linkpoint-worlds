@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use worlds_core::abi::{
-    HudStateDescriptor, ItemDegradationMode, LocalTickInput, VehicleKinematicParams,
-    FLAG_BOOSTING, FLAG_OFFLINE_LOCAL, FLAG_ROLLBACK_CORRECTION, FLAG_ROLLBACK_SMOOTHING,
+    HudStateDescriptor, ItemDegradationMode, LocalTickInput, VehicleKinematicParams, FLAG_BOOSTING,
+    FLAG_OFFLINE_LOCAL, FLAG_ROLLBACK_CORRECTION, FLAG_ROLLBACK_SMOOTHING,
 };
 use worlds_core::datagram::WorldHostReconciler;
 use worlds_core::manifest::{
@@ -21,7 +21,11 @@ fn make_key(seed: u8) -> [u8; 32] {
     k
 }
 
-fn default_vehicle_manifest(item_id: u64, creator: [u8; 32], buyer: [u8; 32]) -> worlds_core::manifest::ItemManifest {
+fn default_vehicle_manifest(
+    item_id: u64,
+    creator: [u8; 32],
+    buyer: [u8; 32],
+) -> worlds_core::manifest::ItemManifest {
     let local = LocalBehaviorDescriptor {
         kind: LocalBehaviorKind::Vehicle,
         tick_rate_hz: 60,
@@ -255,15 +259,9 @@ fn ac4_rejected_remote_wasm_reverts_and_reconciles_cleanly() {
 
     // Scenario A: Vehicle boost unlock is rejected by creator WASM after 120 ms RTT.
     let manifest = default_vehicle_manifest(3001, creator, buyer);
-    let mut rt = InteractiveItemRuntime::load(
-        manifest,
-        &verifier,
-        &buyer,
-        1_700_000_000_000,
-        planet,
-        500,
-    )
-    .expect("valid manifest");
+    let mut rt =
+        InteractiveItemRuntime::load(manifest, &verifier, &buyer, 1_700_000_000_000, planet, 500)
+            .expect("valid manifest");
     let mut host = WorldHostReconciler::new();
     let mut creator_node = SimulatedCreatorNode::new(
         120,
@@ -323,9 +321,18 @@ fn ac4_rejected_remote_wasm_reverts_and_reconciles_cleanly() {
         }
     }
 
-    assert!(saw_predicted_boost, "boost should be predicted locally immediately");
-    assert!(saw_rollback_correction, "rejected boost must trigger rollback");
-    assert!(saw_smoothing_active, "rollback must engage visual smoothing");
+    assert!(
+        saw_predicted_boost,
+        "boost should be predicted locally immediately"
+    );
+    assert!(
+        saw_rollback_correction,
+        "rejected boost must trigger rollback"
+    );
+    assert!(
+        saw_smoothing_active,
+        "rollback must engage visual smoothing"
+    );
     assert!(
         final_smoothing_mag < initial_smoothing_mag,
         "visual smoothing error must decay over subsequent ticks ({initial_smoothing_mag} -> {final_smoothing_mag})"
@@ -373,7 +380,10 @@ fn ac4_rejected_remote_wasm_reverts_and_reconciles_cleanly() {
             saw_predicted_deduction = true;
         }
     }
-    assert!(saw_predicted_deduction, "HUD spend should reflect locally on tick 1");
+    assert!(
+        saw_predicted_deduction,
+        "HUD spend should reflect locally on tick 1"
+    );
     assert_eq!(
         hud_rt.predictor.snapshot(false).predicted_currency,
         100,
@@ -393,15 +403,9 @@ fn ac5_unreachable_creator_node_degrades_safely_to_offline_local() {
     let planet = SphereManifold::new(64.0);
 
     let manifest = default_vehicle_manifest(4001, creator, buyer);
-    let mut rt = InteractiveItemRuntime::load(
-        manifest,
-        &verifier,
-        &buyer,
-        1_700_000_000_000,
-        planet,
-        200,
-    )
-    .expect("valid manifest");
+    let mut rt =
+        InteractiveItemRuntime::load(manifest, &verifier, &buyer, 1_700_000_000_000, planet, 200)
+            .expect("valid manifest");
     let mut host = WorldHostReconciler::new();
     let mut creator_node = SimulatedCreatorNode::new(40, CreatorNodePolicy::ApproveAll);
 

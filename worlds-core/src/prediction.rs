@@ -259,7 +259,8 @@ impl LocalPredictor {
             *cd = (*cd - dt_f32).max(0.0);
         }
 
-        if input.hud_slot_trigger >= 1 && (input.hud_slot_trigger as u32) <= self.hud_params.slot_count
+        if input.hud_slot_trigger >= 1
+            && (input.hud_slot_trigger as u32) <= self.hud_params.slot_count
         {
             let idx = (input.hud_slot_trigger - 1) as usize;
             if idx < 4 && self.state.hud_cooldowns[idx] <= 0.0 {

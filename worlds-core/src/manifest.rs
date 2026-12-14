@@ -260,7 +260,11 @@ impl ItemManifest {
             return Err(ManifestError::LicenseExpired);
         }
         let license_bytes = self.canonical_license_bytes();
-        if !verifier.verify(&receipt.creator_key, &license_bytes, &receipt.receipt_signature) {
+        if !verifier.verify(
+            &receipt.creator_key,
+            &license_bytes,
+            &receipt.receipt_signature,
+        ) {
             return Err(ManifestError::InvalidLicenseSignature);
         }
 

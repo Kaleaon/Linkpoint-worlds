@@ -32,7 +32,7 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 
 - [**`docs/VIEWER-INTEGRATION.md`**](docs/VIEWER-INTEGRATION.md) — How classic and manifold worlds appear in Linkpoint Viewer's grid picker, what code is reused, and exact UI/session seams.
 - [**`docs/MVP-PLAN.md`**](docs/MVP-PLAN.md) — Sequenced Track A (`A1`–`A4`) and Track B (`B0`–`B4`) build slices with checkable acceptance criteria.
-- [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D11`), and open questions.
+- [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D12`), and open questions.
 - [**`docs/LOCAL-PREDICTION-ASYNC-WASM.md`**](docs/LOCAL-PREDICTION-ASYNC-WASM.md) — Split contract for interactive UGC items: 30–60 Hz local deterministic prediction, unreliable QUIC datagram reconciliation, and asynchronous rate-limited remote WASM RPCs.
 - [**`docs/MARKETPLACE-HUB.md`**](docs/MARKETPLACE-HUB.md) — Managed reference marketplace hub with federated revocable DID licenses ([`marketplace-hub/`](marketplace-hub/)).
 
