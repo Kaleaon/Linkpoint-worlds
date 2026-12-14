@@ -180,14 +180,16 @@ impl WorldHostReconciler {
             return Err(DatagramError::SenderMismatch);
         }
 
-        let is_rollback_correction = (pkt.flags & (crate::abi::FLAG_ROLLBACK_CORRECTION as u16)) != 0;
+        let is_rollback_correction =
+            (pkt.flags & (crate::abi::FLAG_ROLLBACK_CORRECTION as u16)) != 0;
 
         if let Some(existing) = self.items.get_mut(&pkt.item_id) {
             if existing.owner_sender_hash != authenticated_sender_hash {
                 self.dropped_datagrams += 1;
                 return Err(DatagramError::SenderMismatch);
             }
-            if pkt.seq <= existing.last_seq || (pkt.tick < existing.last_tick && !is_rollback_correction)
+            if pkt.seq <= existing.last_seq
+                || (pkt.tick < existing.last_tick && !is_rollback_correction)
             {
                 self.dropped_datagrams += 1;
                 return Err(DatagramError::StaleFrame);

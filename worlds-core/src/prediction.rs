@@ -236,7 +236,7 @@ impl LocalPredictor {
         // Move along tangent plane, snap to manifold surface, and parallel-transport orientation.
         let yaw_delta = steering * (vp.turn_rate_rad_per_sec as f64) * dt;
         let forward = self.state.rot.local_forward();
-        let displaced = self.state.pos.add(forward.scale(self.state.speed_mps * dt));
+        let displaced = self.state.pos + forward.scale(self.state.speed_mps * dt);
         let new_pos = self
             .manifold
             .snap_to_surface(displaced, vp.surface_hover_offset_m as f64);
@@ -244,7 +244,7 @@ impl LocalPredictor {
             .manifold
             .parallel_transport_yaw(self.state.rot, new_pos, yaw_delta);
 
-        let vel_vec = new_pos.sub(self.state.pos).scale(1.0 / dt);
+        let vel_vec = (new_pos - self.state.pos).scale(1.0 / dt);
         self.state.pos = new_pos;
         self.state.rot = new_rot;
         self.state.vel = [vel_vec.x as f32, vel_vec.y as f32, vel_vec.z as f32];
@@ -259,7 +259,8 @@ impl LocalPredictor {
             *cd = (*cd - dt_f32).max(0.0);
         }
 
-        if input.hud_slot_trigger >= 1 && (input.hud_slot_trigger as u32) <= self.hud_params.slot_count
+        if input.hud_slot_trigger >= 1
+            && (input.hud_slot_trigger as u32) <= self.hud_params.slot_count
         {
             let idx = (input.hud_slot_trigger - 1) as usize;
             if idx < 4 && self.state.hud_cooldowns[idx] <= 0.0 {
@@ -394,7 +395,7 @@ impl LocalPredictor {
         }
 
         // Compute visual smoothing error offset so rendering glides smoothly.
-        let delta = prev_visual_pos.sub(self.state.pos);
+        let delta = prev_visual_pos - self.state.pos;
         self.visual_error = [delta.x as f32, delta.y as f32, delta.z as f32];
         self.rollback_count += 1;
         true
