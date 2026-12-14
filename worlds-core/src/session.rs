@@ -6,23 +6,39 @@ use std::time::Duration;
 use anyhow::Result;
 use iroh::{EndpointId, SecretKey};
 
-use crate::crdt::{SceneProp, WorldCrdt};
+use crate::packet::AvatarPacket;
 use crate::report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
 use crate::safety::{AvatarOverride, AvatarRenderMode, PeerSafetyStore};
-use crate::swarm::{AvatarFrame, ChatFrame, VoiceFrame};
+use crate::world_doc::{SceneProp, WorldDoc};
+
+/// Ephemeral chat message attributed to an authenticated sender key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatFrame {
+    pub sender: EndpointId,
+    pub timestamp_ms: u64,
+    pub text: String,
+}
+
+/// Ephemeral voice frame attributed to an authenticated sender key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceFrame {
+    pub sender: EndpointId,
+    pub seq: u32,
+    pub data: Vec<u8>,
+}
 
 /// Peer avatar state tracked inside `WorldSession` for `PlanetRenderer`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderedAvatar {
     pub peer: EndpointId,
-    pub frame: AvatarFrame,
+    pub packet: AvatarPacket,
     pub gltf_asset_hash: Option<String>,
     pub render_mode: AvatarRenderMode,
 }
 
 #[derive(Debug, Clone)]
 struct PeerAvatarRecord {
-    frame: AvatarFrame,
+    packet: AvatarPacket,
     gltf_asset_hash: Option<String>,
 }
 
@@ -30,7 +46,7 @@ struct PeerAvatarRecord {
 /// CRDT prop visibility, and signed abuse report submission without requiring a central server.
 pub struct WorldSession {
     pub safety: Arc<PeerSafetyStore>,
-    pub world: Arc<WorldCrdt>,
+    pub world: Arc<WorldDoc>,
     avatars: RwLock<HashMap<EndpointId, PeerAvatarRecord>>,
     chat_inbox: RwLock<Vec<ChatFrame>>,
     voice_inbox: RwLock<Vec<VoiceFrame>>,
@@ -48,7 +64,7 @@ pub struct AbuseReportRequest {
 }
 
 impl WorldSession {
-    pub fn new(world: Arc<WorldCrdt>, safety: Arc<PeerSafetyStore>) -> Self {
+    pub fn new(world: Arc<WorldDoc>, safety: Arc<PeerSafetyStore>) -> Self {
         Self {
             safety,
             world,
@@ -106,19 +122,22 @@ impl WorldSession {
     }
 
     /// Ingress boundary for ephemeral avatar datagrams. Returns `false` if dropped due to block.
-    pub fn ingest_avatar_frame(&self, frame: AvatarFrame, gltf_asset_hash: Option<String>) -> bool {
-        if self.safety.is_blocked(frame.origin) {
+    pub fn ingest_avatar_packet(
+        &self,
+        origin: EndpointId,
+        packet: AvatarPacket,
+        gltf_asset_hash: Option<String>,
+    ) -> bool {
+        if self.safety.is_blocked(origin) {
             return false;
         }
         let mut guard = self.avatars.write().unwrap();
-        let entry = guard
-            .entry(frame.origin)
-            .or_insert_with(|| PeerAvatarRecord {
-                frame,
-                gltf_asset_hash: gltf_asset_hash.clone(),
-            });
-        if frame.tick >= entry.frame.tick {
-            entry.frame = frame;
+        let entry = guard.entry(origin).or_insert_with(|| PeerAvatarRecord {
+            packet,
+            gltf_asset_hash: gltf_asset_hash.clone(),
+        });
+        if packet.tick >= entry.packet.tick {
+            entry.packet = packet;
         }
         if gltf_asset_hash.is_some() {
             entry.gltf_asset_hash = gltf_asset_hash;
@@ -157,7 +176,7 @@ impl WorldSession {
                 } else {
                     Some(RenderedAvatar {
                         peer,
-                        frame: rec.frame,
+                        packet: rec.packet,
                         gltf_asset_hash: rec.gltf_asset_hash.clone(),
                         render_mode: mode,
                     })

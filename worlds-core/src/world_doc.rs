@@ -8,10 +8,22 @@
 
 use std::collections::HashSet;
 
-use loro::{ExportMode, LoroDoc, LoroValue, TreeID};
+use loro::{ExportMode, LoroDoc, LoroValue, TreeID, VersionVector};
 
 use crate::manifold::Manifold;
+use crate::safety::PeerSafetyStore;
 use crate::terrain::PlanetParams;
+
+/// A scene prop read from `WorldDoc`'s `"scene"` LoroTree for rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneProp {
+    pub node: TreeID,
+    pub asset_hash: String,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub scale: [f32; 3],
+    pub author: Option<String>,
+}
 
 pub const MAX_DIFF_BYTES: usize = 1024 * 1024;
 pub const MAX_SCENE_ENTITIES: usize = 10_000;
@@ -106,6 +118,38 @@ impl WorldDoc {
         !self.owner.is_empty() && (peer == self.owner || self.editors.contains(peer))
     }
 
+    /// Granted editor ids (host-side admission state; persisted by the
+    /// identity/state layer, never read back from the CRDT itself).
+    pub fn editors(&self) -> Vec<String> {
+        let mut editors: Vec<String> = self.editors.iter().cloned().collect();
+        editors.sort();
+        editors
+    }
+
+    /// Record a peer's display name in the `profile` map, keyed by the
+    /// authenticated endpoint id (self-writable only: the session layer
+    /// passes the connection's key, never a self-asserted one).
+    pub fn set_profile_name(&self, peer: &str, display_name: &str) {
+        let profile = self.doc.get_map("profile");
+        if let Ok(entry) = profile.ensure_mergeable_map(peer) {
+            let _ = entry.insert("display_name", display_name);
+            self.doc.commit();
+        }
+    }
+
+    pub fn profile_name(&self, peer: &str) -> Option<String> {
+        let profile = self.doc.get_map("profile");
+        match profile.get(peer)? {
+            loro::ValueOrContainer::Container(loro::Container::Map(entry)) => {
+                match entry.get("display_name")? {
+                    loro::ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn doc(&self) -> &LoroDoc {
         &self.doc
     }
@@ -138,6 +182,14 @@ impl WorldDoc {
         node
     }
 
+    /// Reparent a scene object (salvaged from the Stitch `crdt` module in
+    /// the D11 consolidation; `world_doc` is otherwise its superset).
+    pub fn reparent_object(&self, node: TreeID, new_parent: Option<TreeID>) {
+        let tree = self.doc.get_tree("scene");
+        let _ = tree.mov(node, new_parent);
+        self.doc.commit();
+    }
+
     pub fn set_position(&self, node: TreeID, pos: [f32; 3]) {
         let tree = self.doc.get_tree("scene");
         if let Ok(meta) = tree.get_meta(node) {
@@ -158,6 +210,23 @@ impl WorldDoc {
             let _ = chunk_map.insert(&idx, packed);
             self.doc.commit();
         }
+    }
+
+    /// Encoded version vector, sent by a rejoining peer so the host can
+    /// answer with a delta instead of a full snapshot (salvaged from the
+    /// Stitch `sync` module's version-vector exchange, D11).
+    pub fn version_vector(&self) -> Vec<u8> {
+        self.doc.oplog_vv().encode()
+    }
+
+    /// Delta export for a peer at `vv_bytes`. `None` when the vector is
+    /// undecodable or empty (fresh peer): caller serves a snapshot.
+    pub fn export_updates_since(&self, vv_bytes: &[u8]) -> Option<Vec<u8>> {
+        let vv = VersionVector::decode(vv_bytes).ok()?;
+        if vv.is_empty() {
+            return None;
+        }
+        self.doc.export(ExportMode::updates(&vv)).ok()
     }
 
     pub fn export_snapshot(&self) -> Vec<u8> {
@@ -204,6 +273,58 @@ impl WorldDoc {
             .import(bytes)
             .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
         Ok(())
+    }
+
+    /// Return all scene props from the `"scene"` tree, locally hiding any props
+    /// authored by peers blocked in `safety` without mutating the shared CRDT.
+    pub fn visible_objects(&self, safety: &PeerSafetyStore) -> Vec<SceneProp> {
+        let tree = self.doc.get_tree("scene");
+        let mut out = Vec::new();
+        for node in tree.nodes() {
+            let Ok(meta) = tree.get_meta(node) else {
+                continue;
+            };
+            let author =
+                read_meta_string(&meta, "owner").or_else(|| read_meta_string(&meta, "author"));
+            if let Some(ref key) = author {
+                if safety.is_blocked_key_str(key) {
+                    continue;
+                }
+            }
+            let asset_hash = read_meta_string(&meta, "asset_hash").unwrap_or_default();
+            let pos = read_meta_f32s::<3>(&meta, "pos").unwrap_or([0.0; 3]);
+            let rot = read_meta_f32s::<4>(&meta, "rot").unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let scale = read_meta_f32s::<3>(&meta, "scale").unwrap_or([1.0; 3]);
+            out.push(SceneProp {
+                node,
+                asset_hash,
+                pos,
+                rot,
+                scale,
+                author,
+            });
+        }
+        out
+    }
+}
+
+fn read_meta_string(meta: &loro::LoroMap, key: &str) -> Option<String> {
+    match meta.get(key)? {
+        loro::ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn read_meta_f32s<const N: usize>(meta: &loro::LoroMap, key: &str) -> Option<[f32; N]> {
+    match meta.get(key)? {
+        loro::ValueOrContainer::Value(LoroValue::Binary(bytes)) if bytes.len() == N * 4 => {
+            let mut arr = [0.0f32; N];
+            for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                arr[i] = f32::from_le_bytes(*chunk);
+            }
+            Some(arr)
+        }
+        _ => None,
     }
 }
 

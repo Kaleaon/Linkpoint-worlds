@@ -115,12 +115,15 @@ the relay path exercises the real iroh connection/stream/datagram
 stack, snapshot import, 30 datagrams, and non-editor diff refusal end
 to end. CLI default host/join uses public N0 relays (real network,
 untested from this VM); `--local` direct mode is known-blocked here.
-Gaps: no FFI/JNI surface yet (B2), no identity persistence, single-peer
-host loop (one join per `host_once`); B1 `world_doc`/`net` and the
-Stitch `crdt`/`sync`/`swarm` modules overlap and need a consolidation
-pass before B2 builds on either. Note: the Stitch
-`sync_integration` test suite fails/hangs on this VM as merged
-(pre-existing, not B1); it is excluded from the B1 verify gate.
+Consolidation DONE (Dec 13, 2026, DECISIONS D11): one canonical
+implementation — B1 modules kept; Stitch `controller`/`math`/`crdt`/
+`sync`/`swarm`, the second CLI, and `sync_integration` deleted
+(root cause: ephemeral direct-UDP binds, blocked on this VM).
+Salvaged: `reparent_object` and version-vector delta sync (rejoining
+peers now get a delta, not a snapshot). `verify.sh` runs the full
+suite with no exclusions. Gaps at B1 close: no FFI/JNI surface yet
+(B2), no identity persistence, single-peer host loop — the last two
+closed by the B2 core slice below.
 
 ### B2. Viewer joins a hosted planet
 
@@ -130,6 +133,26 @@ in `worlds-core` + `WorldSession` (mute chat/voice, block avatars and
 authored props locally, stored in the segregated federated vault), and
 Ed25519-signed abuse reports.
 Done when: two phones on different networks share one planet by ticket.
+
+Core side DONE (Dec 13, 2026): `identity` module — persistent iroh
+keypair + display name in a state dir (default `~/.linkpoint-worlds`,
+`--state` overrides; secret key mode 0600, never printed; federated
+only, never an SL credential), hosted world snapshot + editor grants
+persisted and restored across restarts, joiner world cache so rejoin
+syncs by version-vector delta. `net` gained a multi-peer host loop
+(`HostSession`, bounded at 16 peers): admission enforced per sender,
+admitted diffs fan out to other peers, avatar datagrams relayed with
+origin stamped from the sender's authenticated connection (80 B
+relayed form), profile display names recorded keyed by endpoint id.
+`PeerSession` is the long-lived joiner. CLI `worlds-host host/join`
+gained `--state`/`--name`/`--grant`. Gate: `bash
+worlds-core/verify.sh` — identity/world persistence unit tests plus a
+three-joiner integration test (editor fan-out, non-editor refusal,
+origin-stamped datagram relay, host restart, delta rejoin smaller than
+snapshot), relay-only on fixed ports 18806/18807 as in B1.
+Still pending for B2 done-when: viewer FFI/JNI surface + Android
+ticket join (waits on the invite-join slice), chat, identity
+backup/export UX, two real phones on different networks.
 
 ### B3. Swarm + assets
 

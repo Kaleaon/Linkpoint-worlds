@@ -7,11 +7,13 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{presets, Connection};
-use iroh::Endpoint;
+use std::collections::HashMap;
+
+use iroh::endpoint::{presets, Connection, SendStream};
+use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 
 use crate::packet::{flags, AvatarPacket};
 use crate::world_doc::WorldDoc;
@@ -21,14 +23,58 @@ pub const ALPN: &[u8] = b"linkpoint-worlds/1";
 const TAG_SNAPSHOT: u8 = 0x01;
 const TAG_DIFF: u8 = 0x02;
 const TAG_STATUS: u8 = 0x03;
+/// Joiner -> host, first frame: encoded Loro version vector. Host answers
+/// TAG_DELTA when it can diff against it, TAG_SNAPSHOT otherwise
+/// (version-vector exchange salvaged from Stitch `sync`, D11).
+const TAG_VV: u8 = 0x04;
+const TAG_DELTA: u8 = 0x05;
+/// Host -> joiner, empty first frame: makes the host-opened QUIC stream
+/// visible so the joiner can answer with TAG_VV (a stream with no data
+/// is invisible to the peer; waiting for VV first would deadlock).
+const TAG_HELLO: u8 = 0x06;
+/// Joiner -> host: display name (UTF-8). Host records it in the profile
+/// map keyed by the connection's authenticated id and fans out
+/// `origin\nname` to the other peers; a name is never self-keyed.
+const TAG_PROFILE: u8 = 0x07;
+
+/// Default bound on concurrently hosted peers (B2 host loop).
+pub const MAX_PEERS: usize = 16;
+
+/// Relayed avatar datagram: 32 B origin endpoint id (stamped by the host
+/// from the sender's authenticated connection, never trusted from the
+/// payload — D5) + the 48 B avatar packet.
+pub const RELAYED_DATAGRAM_LEN: usize = 32 + crate::packet::AVATAR_PACKET_LEN;
+
+pub fn encode_relayed(origin: &EndpointId, pkt: &AvatarPacket) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(RELAYED_DATAGRAM_LEN);
+    buf.extend_from_slice(origin.as_bytes());
+    buf.extend_from_slice(&pkt.encode());
+    buf
+}
+
+pub fn decode_relayed(buf: &[u8]) -> Option<(String, AvatarPacket)> {
+    if buf.len() != RELAYED_DATAGRAM_LEN {
+        return None;
+    }
+    let origin = EndpointId::from_bytes(buf[..32].try_into().ok()?).ok()?;
+    let pkt = AvatarPacket::decode(&buf[32..])?;
+    Some((origin.to_string(), pkt))
+}
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 pub async fn bind_host() -> Result<Endpoint, BoxError> {
-    let ep = Endpoint::builder(presets::N0)
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await?;
+    bind_host_with_key(None).await
+}
+
+/// Host bind with a persistent identity key (B2): the endpoint id — and
+/// therefore world ownership and tickets — survives restarts.
+pub async fn bind_host_with_key(secret: Option<SecretKey>) -> Result<Endpoint, BoxError> {
+    let mut builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
+    if let Some(secret) = secret {
+        builder = builder.secret_key(secret);
+    }
+    let ep = builder.bind().await?;
     ep.online().await;
     Ok(ep)
 }
@@ -37,19 +83,31 @@ pub async fn bind_host() -> Result<Endpoint, BoxError> {
 /// direct addresses, so two processes on one machine connect peer-to-peer
 /// with no external service involved.
 pub async fn bind_local() -> Result<Endpoint, BoxError> {
-    bind_local_port(18806).await
+    bind_local_port(18806, None).await
 }
 
-async fn bind_local_port(port: u16) -> Result<Endpoint, BoxError> {
-    let ep = Endpoint::builder(presets::Minimal)
+pub async fn bind_local_with_key(secret: Option<SecretKey>) -> Result<Endpoint, BoxError> {
+    bind_local_port(18806, secret).await
+}
+
+/// Local joiner bind: fixed port 18807 (PORTS.md), so a host and a
+/// joiner can run on one machine without colliding on 18806.
+pub async fn bind_local_join_with_key(secret: Option<SecretKey>) -> Result<Endpoint, BoxError> {
+    bind_local_port(18807, secret).await
+}
+
+async fn bind_local_port(port: u16, secret: Option<SecretKey>) -> Result<Endpoint, BoxError> {
+    let mut builder = Endpoint::builder(presets::Minimal)
         .alpns(vec![ALPN.to_vec()])
         .relay_mode(iroh::RelayMode::Disabled)
         // Fixed localhost port (family rule: Track B = 18806) so the ticket
         // carries a concrete direct address; an unspecified bind with no
         // discovery/relay would leave the ticket undialable.
-        .bind_addr((std::net::Ipv4Addr::LOCALHOST, port))?
-        .bind()
-        .await?;
+        .bind_addr((std::net::Ipv4Addr::LOCALHOST, port))?;
+    if let Some(secret) = secret {
+        builder = builder.secret_key(secret);
+    }
+    let ep = builder.bind().await?;
     Ok(ep)
 }
 
@@ -62,10 +120,21 @@ pub async fn bind_relay(
     relay_map: iroh::RelayMap,
     ca_tls: Option<iroh_relay::tls::CaTlsConfig>,
 ) -> Result<Endpoint, BoxError> {
+    bind_relay_with_key(relay_map, ca_tls, None).await
+}
+
+pub async fn bind_relay_with_key(
+    relay_map: iroh::RelayMap,
+    ca_tls: Option<iroh_relay::tls::CaTlsConfig>,
+    secret: Option<SecretKey>,
+) -> Result<Endpoint, BoxError> {
     let mut builder = Endpoint::builder(presets::Minimal)
         .alpns(vec![ALPN.to_vec()])
         .relay_mode(iroh::RelayMode::Custom(relay_map))
         .clear_ip_transports();
+    if let Some(secret) = secret {
+        builder = builder.secret_key(secret);
+    }
     if let Some(ca) = ca_tls {
         builder = builder.ca_tls_config(ca);
     }
@@ -90,9 +159,7 @@ async fn write_frame(
     Ok(())
 }
 
-async fn read_frame(
-    recv: &mut iroh::endpoint::RecvStream,
-) -> Result<(u8, Vec<u8>), BoxError> {
+async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, Vec<u8>), BoxError> {
     let tag = recv.read_u8().await?;
     let len = recv.read_u32().await? as usize;
     if len > crate::world_doc::MAX_DIFF_BYTES * 8 {
@@ -126,9 +193,19 @@ pub async fn host_once(
     // until data flows, so joiner-open + host-accept deadlocks on snapshot.
     let (mut send, mut recv) = conn.open_bi().await?;
 
+    write_frame(&mut send, TAG_HELLO, &[]).await?;
+    // Read the joiner's version vector (bounded wait; a peer that sends
+    // nothing gets a snapshot, never a hang).
+    let peer_vv = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
+        Ok(Ok((TAG_VV, bytes))) => Some(bytes),
+        _ => None,
+    };
     {
         let w = world.lock().await;
-        write_frame(&mut send, TAG_SNAPSHOT, &w.export_snapshot()).await?;
+        match peer_vv.as_deref().and_then(|vv| w.export_updates_since(vv)) {
+            Some(delta) => write_frame(&mut send, TAG_DELTA, &delta).await?,
+            None => write_frame(&mut send, TAG_SNAPSHOT, &w.export_snapshot()).await?,
+        }
     }
 
     // Collect datagrams concurrently while waiting for the diff frame.
@@ -172,9 +249,7 @@ pub async fn host_once(
     // Give datagrams a brief tail, then close so the collector ends.
     tokio::time::sleep(Duration::from_millis(300)).await;
     conn.close(0u32.into(), b"done");
-    if let Ok(Ok((count, last))) =
-        tokio::time::timeout(Duration::from_secs(2), dgrams).await
-    {
+    if let Ok(Ok((count, last))) = tokio::time::timeout(Duration::from_secs(2), dgrams).await {
         report.datagrams_received = count;
         report.last_tick = last;
     }
@@ -185,6 +260,8 @@ pub async fn host_once(
 pub struct JoinReport {
     pub host: String,
     pub snapshot_entities: usize,
+    /// True when the host answered with a version-vector delta.
+    pub delta: bool,
     pub diff_status: String,
     pub datagrams_sent: usize,
 }
@@ -199,7 +276,7 @@ pub async fn join_once(
 ) -> Result<JoinReport, BoxError> {
     let ticket = EndpointTicket::from_str(ticket)?;
     let endpoint = if local {
-        bind_local_port(18807).await?
+        bind_local_port(18807, None).await?
     } else {
         Endpoint::bind(presets::N0).await?
     };
@@ -220,11 +297,20 @@ pub async fn join_with_endpoint(
     let host = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.accept_bi().await?;
 
-    let (tag, snapshot) = read_frame(&mut recv).await?;
-    if tag != TAG_SNAPSHOT {
-        return Err(format!("expected snapshot frame, got tag {tag}").into());
-    }
+    // Fresh guest doc: its (empty) version vector tells the host to send
+    // a snapshot. A persisted doc (B2 identity/world cache) sends its
+    // real vector here and receives only the delta.
     let guest = WorldDoc::from_doc(loro::LoroDoc::new());
+    let (tag, _) = read_frame(&mut recv).await?;
+    if tag != TAG_HELLO {
+        return Err(format!("expected hello frame, got tag {tag}").into());
+    }
+    write_frame(&mut send, TAG_VV, &guest.version_vector()).await?;
+    let (tag, snapshot) = read_frame(&mut recv).await?;
+    if tag != TAG_SNAPSHOT && tag != TAG_DELTA {
+        return Err(format!("expected snapshot/delta frame, got tag {tag}").into());
+    }
+    let delta = tag == TAG_DELTA;
     guest.import_snapshot_as_guest(&snapshot)?;
     let snapshot_entities = guest.scene_entity_count();
 
@@ -265,7 +351,372 @@ pub async fn join_with_endpoint(
     Ok(JoinReport {
         host,
         snapshot_entities,
+        delta,
         diff_status,
         datagrams_sent: sent,
     })
+}
+
+// ---- B2: multi-peer host loop + long-lived peer session ----
+
+type OnWorldChanged = Arc<dyn Fn(&WorldDoc) + Send + Sync>;
+
+struct PeerHandle {
+    conn: Connection,
+    send: Arc<Mutex<SendStream>>,
+}
+
+struct HostState {
+    world: Arc<Mutex<WorldDoc>>,
+    peers: Mutex<HashMap<String, PeerHandle>>,
+    max_peers: usize,
+    on_change: Option<OnWorldChanged>,
+}
+
+impl HostState {
+    /// Send a frame to every peer except `except` (fan-out of admitted
+    /// diffs and profile announcements).
+    async fn fan_out(&self, except: &str, tag: u8, payload: &[u8]) {
+        let targets: Vec<Arc<Mutex<SendStream>>> = {
+            let peers = self.peers.lock().await;
+            peers
+                .iter()
+                .filter(|(id, _)| id.as_str() != except)
+                .map(|(_, h)| h.send.clone())
+                .collect()
+        };
+        for send in targets {
+            let mut send = send.lock().await;
+            let _ = write_frame(&mut send, tag, payload).await;
+        }
+    }
+
+    /// Relay an avatar datagram to every peer except its sender, stamped
+    /// with the sender's authenticated endpoint id.
+    async fn relay_datagram(&self, origin: &EndpointId, pkt: &AvatarPacket) {
+        let origin_id = origin.to_string();
+        let targets: Vec<Connection> = {
+            let peers = self.peers.lock().await;
+            peers
+                .iter()
+                .filter(|(id, _)| id.as_str() != origin_id)
+                .map(|(_, h)| h.conn.clone())
+                .collect()
+        };
+        let bytes = bytes::Bytes::from(encode_relayed(origin, pkt));
+        for conn in targets {
+            let _ = conn.send_datagram(bytes.clone());
+        }
+    }
+}
+
+/// Long-lived multi-peer host (B2): accepts up to `max_peers` concurrent
+/// joiners, enforces admission per sender on every diff, fans admitted
+/// diffs out to the other peers, and relays avatar datagrams with the
+/// origin stamped from the authenticated connection.
+pub struct HostSession {
+    endpoint: Endpoint,
+    state: Arc<HostState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HostSession {
+    pub fn start(
+        endpoint: Endpoint,
+        world: Arc<Mutex<WorldDoc>>,
+        max_peers: usize,
+        on_change: Option<OnWorldChanged>,
+    ) -> Self {
+        let state = Arc::new(HostState {
+            world,
+            peers: Mutex::new(HashMap::new()),
+            max_peers,
+            on_change,
+        });
+        let accept_ep = endpoint.clone();
+        let accept_state = state.clone();
+        let task = tokio::spawn(async move {
+            while let Some(incoming) = accept_ep.accept().await {
+                let state = accept_state.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        handle_peer(conn, state).await;
+                    }
+                });
+            }
+        });
+        Self {
+            endpoint,
+            state,
+            task,
+        }
+    }
+
+    pub fn ticket(&self) -> String {
+        ticket_for(&self.endpoint)
+    }
+
+    pub async fn peer_count(&self) -> usize {
+        self.state.peers.lock().await.len()
+    }
+
+    pub async fn shutdown(self) {
+        self.endpoint.close().await;
+        let _ = self.task.await;
+    }
+}
+
+async fn handle_peer(conn: Connection, state: Arc<HostState>) {
+    let peer_id = conn.remote_id();
+    let peer = peer_id.to_string();
+    if state.peers.lock().await.len() >= state.max_peers {
+        conn.close(1u32.into(), b"world full");
+        return;
+    }
+    let Ok((mut send, mut recv)) = conn.open_bi().await else {
+        return;
+    };
+    if write_frame(&mut send, TAG_HELLO, &[]).await.is_err() {
+        return;
+    }
+    let peer_vv = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
+        Ok(Ok((TAG_VV, bytes))) => Some(bytes),
+        _ => None,
+    };
+    {
+        let w = state.world.lock().await;
+        let (tag, payload) = match peer_vv.as_deref().and_then(|vv| w.export_updates_since(vv)) {
+            Some(delta) => (TAG_DELTA, delta),
+            None => (TAG_SNAPSHOT, w.export_snapshot()),
+        };
+        if write_frame(&mut send, tag, &payload).await.is_err() {
+            return;
+        }
+    }
+    let send = Arc::new(Mutex::new(send));
+    state.peers.lock().await.insert(
+        peer.clone(),
+        PeerHandle {
+            conn: conn.clone(),
+            send: send.clone(),
+        },
+    );
+
+    // Avatar datagrams: validate, then relay origin-stamped.
+    let dgram_state = state.clone();
+    let dgram_conn = conn.clone();
+    let dgrams = tokio::spawn(async move {
+        while let Ok(bytes) = dgram_conn.read_datagram().await {
+            if let Some(pkt) = AvatarPacket::decode(&bytes) {
+                dgram_state.relay_datagram(&peer_id, &pkt).await;
+            }
+        }
+    });
+
+    // Frame loop until the peer leaves or the stream breaks.
+    while let Ok((tag, payload)) = read_frame(&mut recv).await {
+        match tag {
+            TAG_DIFF => {
+                let status = {
+                    let w = state.world.lock().await;
+                    match w.import_diff(&peer, &payload) {
+                        Ok(()) => {
+                            if let Some(on_change) = &state.on_change {
+                                on_change(&w);
+                            }
+                            "accepted".to_string()
+                        }
+                        Err(e) => e.to_string(),
+                    }
+                };
+                let accepted = status == "accepted";
+                {
+                    let mut s = send.lock().await;
+                    let _ = write_frame(&mut s, TAG_STATUS, status.as_bytes()).await;
+                }
+                if accepted {
+                    state.fan_out(&peer, TAG_DIFF, &payload).await;
+                }
+            }
+            TAG_PROFILE => {
+                if let Ok(name) = std::str::from_utf8(&payload) {
+                    let name = name.trim();
+                    if !name.is_empty() && name.len() <= 128 {
+                        {
+                            let w = state.world.lock().await;
+                            w.set_profile_name(&peer, name);
+                            if let Some(on_change) = &state.on_change {
+                                on_change(&w);
+                            }
+                        }
+                        let announcement = format!("{peer}\n{name}");
+                        state
+                            .fan_out(&peer, TAG_PROFILE, announcement.as_bytes())
+                            .await;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    state.peers.lock().await.remove(&peer);
+    dgrams.abort();
+    conn.close(0u32.into(), b"bye");
+}
+
+/// Long-lived joiner session (B2): holds the (possibly persisted) world
+/// document, applies host-fanned diffs as they arrive, and exchanges
+/// avatar datagrams. Rejoining with a persisted document syncs by
+/// version-vector delta (`delta == true`, `initial_bytes` is the delta
+/// size) instead of a full snapshot.
+pub struct PeerSession {
+    pub host: String,
+    pub delta: bool,
+    pub initial_bytes: usize,
+    pub snapshot_entities: usize,
+    pub doc: Arc<Mutex<WorldDoc>>,
+    conn: Connection,
+    send: Arc<Mutex<SendStream>>,
+    status_rx: Mutex<mpsc::Receiver<String>>,
+    avatar_rx: Mutex<mpsc::Receiver<(String, AvatarPacket)>>,
+}
+
+impl PeerSession {
+    pub async fn join(
+        endpoint: &Endpoint,
+        ticket: &str,
+        doc: WorldDoc,
+        display_name: Option<&str>,
+    ) -> Result<Self, BoxError> {
+        Self::join_with_safety(endpoint, ticket, doc, display_name, None).await
+    }
+
+    /// Join a hosted world with an optional local [`PeerSafetyStore`].
+    /// When provided, relayed avatar datagrams from locally blocked peers
+    /// are dropped at ingress before reaching the session consumer.
+    pub async fn join_with_safety(
+        endpoint: &Endpoint,
+        ticket: &str,
+        doc: WorldDoc,
+        display_name: Option<&str>,
+        safety: Option<Arc<crate::safety::PeerSafetyStore>>,
+    ) -> Result<Self, BoxError> {
+        let ticket = EndpointTicket::from_str(ticket)?;
+        let conn = endpoint
+            .connect(ticket.endpoint_addr().clone(), ALPN)
+            .await?;
+        let host = conn.remote_id().to_string();
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let (tag, _) = read_frame(&mut recv).await?;
+        if tag != TAG_HELLO {
+            return Err(format!("expected hello frame, got tag {tag}").into());
+        }
+        write_frame(&mut send, TAG_VV, &doc.version_vector()).await?;
+        let (tag, initial) = read_frame(&mut recv).await?;
+        if tag != TAG_SNAPSHOT && tag != TAG_DELTA {
+            return Err(format!("expected snapshot/delta frame, got tag {tag}").into());
+        }
+        let delta = tag == TAG_DELTA;
+        let initial_bytes = initial.len();
+        doc.import_snapshot_as_guest(&initial)?;
+        let snapshot_entities = doc.scene_entity_count();
+        // Re-wrap so owner reflects the imported document.
+        let doc = Arc::new(Mutex::new(WorldDoc::from_doc(doc.doc().clone())));
+        if let Some(name) = display_name {
+            write_frame(&mut send, TAG_PROFILE, name.as_bytes()).await?;
+        }
+        let send = Arc::new(Mutex::new(send));
+
+        let (status_tx, status_rx) = mpsc::channel::<String>(16);
+        let reader_doc = doc.clone();
+        tokio::spawn(async move {
+            while let Ok((tag, payload)) = read_frame(&mut recv).await {
+                match tag {
+                    // Host already ran admission on the sender; guests
+                    // apply admitted state, they do not re-adjudicate it.
+                    TAG_DIFF => {
+                        let d = reader_doc.lock().await;
+                        let _ = d.import_snapshot_as_guest(&payload);
+                    }
+                    TAG_STATUS => {
+                        let _ = status_tx
+                            .send(String::from_utf8_lossy(&payload).to_string())
+                            .await;
+                    }
+                    TAG_PROFILE => {
+                        if let Ok(text) = std::str::from_utf8(&payload) {
+                            if let Some((origin, name)) = text.split_once('\n') {
+                                let d = reader_doc.lock().await;
+                                d.set_profile_name(origin, name);
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let (avatar_tx, avatar_rx) = mpsc::channel::<(String, AvatarPacket)>(256);
+        let dgram_conn = conn.clone();
+        tokio::spawn(async move {
+            while let Ok(bytes) = dgram_conn.read_datagram().await {
+                if let Some(relayed) = decode_relayed(&bytes) {
+                    if let Some(store) = &safety {
+                        if store.is_blocked_key_str(&relayed.0) {
+                            continue;
+                        }
+                    }
+                    if avatar_tx.send(relayed).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            host,
+            delta,
+            initial_bytes,
+            snapshot_entities,
+            doc,
+            conn,
+            send,
+            status_rx: Mutex::new(status_rx),
+            avatar_rx: Mutex::new(avatar_rx),
+        })
+    }
+
+    /// Send a CRDT diff for host admission; returns the host's verdict.
+    pub async fn send_diff(&self, diff: &[u8]) -> Result<String, BoxError> {
+        {
+            let mut send = self.send.lock().await;
+            write_frame(&mut send, TAG_DIFF, diff).await?;
+        }
+        let mut rx = self.status_rx.lock().await;
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(status)) => Ok(status),
+            _ => Err("no admission verdict within window".into()),
+        }
+    }
+
+    pub fn send_avatar(&self, pkt: &AvatarPacket) -> Result<(), BoxError> {
+        self.conn
+            .send_datagram(bytes::Bytes::copy_from_slice(&pkt.encode()))?;
+        Ok(())
+    }
+
+    /// Next relayed avatar datagram: (origin endpoint id, packet). The
+    /// origin was stamped by the host from the sender's connection.
+    pub async fn recv_avatar(&self, window: Duration) -> Option<(String, AvatarPacket)> {
+        let mut rx = self.avatar_rx.lock().await;
+        tokio::time::timeout(window, rx.recv()).await.ok()?
+    }
+
+    pub async fn close(self) {
+        {
+            let mut send = self.send.lock().await;
+            let _ = send.finish();
+        }
+        self.conn.close(0u32.into(), b"done");
+    }
 }
