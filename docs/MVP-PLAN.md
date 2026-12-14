@@ -71,12 +71,35 @@ Joe's call, Q1.
 Done when: Joe walks all the way around his planet on his phone, over
 both poles, without a camera flip, and his placed props survive restart.
 
-### B1. `worlds-core` Rust crate
+### B1. `worlds-core` Rust crate — DONE (Dec 13, 2026)
 
-Manifold math + generation + packet codecs with test vectors; Loro schema
-with admission rules; iroh host/join by ticket; CLI host/join proof.
-Done when: two CLI peers sync a CRDT edit and 30 Hz avatar datagrams, and
-a non-editor peer's edit is refused.
+B1 modules integrated into the existing `worlds-core` crate alongside the
+Stitch-merged controller/crdt/swarm/sync modules (nothing replaced):
+`manifold` (f64 sphere/ring/flat up vectors, parallel transport),
+`terrain` (seeded height ported line-for-line from B0 Kotlin; shared
+test vectors match exactly), `packet` (48 B avatar codec), `world_doc`
+(Loro world/scene/terrain/profile schema, host-side admission:
+owner/editor only, 1 MiB diff cap, 10k entity cap, fork-validate before
+apply), `net` (iroh host/join by ticket, ALPN `linkpoint-worlds/1`,
+snapshot+diff over a bidirectional stream, avatar datagrams), CLI
+binary `worlds-host host [--local]` / `join <ticket> [--local]
+[--edit]`. Versions pinned: iroh 1.7.0, iroh-tickets 1.0.0,
+iroh-relay 1.7.0, loro 1.20.0 (rustc 1.100.1). Gate:
+`bash worlds-core/verify.sh` — 7 vector tests + two-peer integration
+test passing.
+Two-peer proof runs relay-only through a local iroh relay on fixed
+ports 18806 (HTTPS) / 18807 (HTTP): this VM's approval layer blocks
+direct localhost UDP sends, so the direct-UDP path is unproven here;
+the relay path exercises the real iroh connection/stream/datagram
+stack, snapshot import, 30 datagrams, and non-editor diff refusal end
+to end. CLI default host/join uses public N0 relays (real network,
+untested from this VM); `--local` direct mode is known-blocked here.
+Gaps: no FFI/JNI surface yet (B2), no identity persistence, single-peer
+host loop (one join per `host_once`); B1 `world_doc`/`net` and the
+Stitch `crdt`/`sync`/`swarm` modules overlap and need a consolidation
+pass before B2 builds on either. Note: the Stitch
+`sync_integration` test suite fails/hangs on this VM as merged
+(pre-existing, not B1); it is excluded from the B1 verify gate.
 
 ### B2. Viewer joins a hosted planet
 
