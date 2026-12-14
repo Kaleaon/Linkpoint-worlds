@@ -8,9 +8,14 @@ description = "Linkpoint Worlds core: Loro CRDT schema, direct QUIC stream sync 
 [dependencies]
 anyhow = "1"
 bytes = "1"
-iroh = "1"
+iroh = "=1.7.0"
 iroh-gossip = "0.103"
-iroh-tickets = "1"
-loro = "1"
+iroh-tickets = "=1.0.0"
+loro = "=1.20.0"
 n0-future = "0.1"
 tokio = { version = "1", features = ["full"] }
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
+
+[dev-dependencies]
+iroh-relay = { version = "=1.7.0", features = ["server", "test-utils"] }
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
