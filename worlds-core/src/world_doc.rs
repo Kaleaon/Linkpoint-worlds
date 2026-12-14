@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use loro::{ExportMode, LoroDoc, LoroValue, TreeID};
+use loro::{ExportMode, LoroDoc, LoroValue, TreeID, VersionVector};
 
 use crate::manifold::Manifold;
 use crate::terrain::PlanetParams;
@@ -106,6 +106,38 @@ impl WorldDoc {
         !self.owner.is_empty() && (peer == self.owner || self.editors.contains(peer))
     }
 
+    /// Granted editor ids (host-side admission state; persisted by the
+    /// identity/state layer, never read back from the CRDT itself).
+    pub fn editors(&self) -> Vec<String> {
+        let mut editors: Vec<String> = self.editors.iter().cloned().collect();
+        editors.sort();
+        editors
+    }
+
+    /// Record a peer's display name in the `profile` map, keyed by the
+    /// authenticated endpoint id (self-writable only: the session layer
+    /// passes the connection's key, never a self-asserted one).
+    pub fn set_profile_name(&self, peer: &str, display_name: &str) {
+        let profile = self.doc.get_map("profile");
+        if let Ok(entry) = profile.ensure_mergeable_map(peer) {
+            let _ = entry.insert("display_name", display_name);
+            self.doc.commit();
+        }
+    }
+
+    pub fn profile_name(&self, peer: &str) -> Option<String> {
+        let profile = self.doc.get_map("profile");
+        match profile.get(peer)? {
+            loro::ValueOrContainer::Container(loro::Container::Map(entry)) => {
+                match entry.get("display_name")? {
+                    loro::ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn doc(&self) -> &LoroDoc {
         &self.doc
     }
@@ -138,6 +170,14 @@ impl WorldDoc {
         node
     }
 
+    /// Reparent a scene object (salvaged from the Stitch `crdt` module in
+    /// the D11 consolidation; `world_doc` is otherwise its superset).
+    pub fn reparent_object(&self, node: TreeID, new_parent: Option<TreeID>) {
+        let tree = self.doc.get_tree("scene");
+        let _ = tree.mov(node, new_parent);
+        self.doc.commit();
+    }
+
     pub fn set_position(&self, node: TreeID, pos: [f32; 3]) {
         let tree = self.doc.get_tree("scene");
         if let Ok(meta) = tree.get_meta(node) {
@@ -158,6 +198,23 @@ impl WorldDoc {
             let _ = chunk_map.insert(&idx, packed);
             self.doc.commit();
         }
+    }
+
+    /// Encoded version vector, sent by a rejoining peer so the host can
+    /// answer with a delta instead of a full snapshot (salvaged from the
+    /// Stitch `sync` module's version-vector exchange, D11).
+    pub fn version_vector(&self) -> Vec<u8> {
+        self.doc.oplog_vv().encode()
+    }
+
+    /// Delta export for a peer at `vv_bytes`. `None` when the vector is
+    /// undecodable or empty (fresh peer): caller serves a snapshot.
+    pub fn export_updates_since(&self, vv_bytes: &[u8]) -> Option<Vec<u8>> {
+        let vv = VersionVector::decode(vv_bytes).ok()?;
+        if vv.is_empty() {
+            return None;
+        }
+        self.doc.export(ExportMode::updates(&vv)).ok()
     }
 
     pub fn export_snapshot(&self) -> Vec<u8> {

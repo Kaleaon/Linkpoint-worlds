@@ -51,11 +51,28 @@ SL logins.
 Done when: Joe opens an `.oar`-derived world on his phone in Linkpoint,
 walks around it, and the same world renders in a second shell unchanged.
 
-### A4. Explorer + directory (local/LAN)
+### A4. Explorer + directory (local/LAN) — CLI seed landed Dec 13, 2026
 
 Standalone explorer app v1: local packages, map tiles, search/filter,
 "Open in Linkpoint" handoff; LAN hosting with invite code; grid bookmarks
 (live SL/OpenSim destinations listed beside local worlds).
+Landed: `world-directory/` (catalog model for all four entry kinds —
+local package, LAN invite, live grid bookmark, manifold ticket —
+schema-versioned JSON, search, invite links, local store file, HTTP
+announce/join client) and `explorer/` CLI (list/search, add
+`.lpworld`/`.oar` with loss report, add-grid bookmarks, rename/remove,
+host with invite link, join by invite link, discover). `world-host`
+gained `GET /directory.json` + `POST /directory/join` on its fixed
+port 18805. Verified: `bash world-directory/verify.sh` 27/27 and
+`bash explorer/verify.sh` 19/19, including host-on-one-home /
+join-from-another by invite link (loopback; wrong code refused, code
+never persisted).
+Not yet: explorer GUI (map tiles, preview, "Open in Linkpoint"
+handoff), mDNS zero-config discovery (designed in ARCHITECTURE §4.1;
+build VM blocks localhost UDP, so discovery today is invite link /
+explicit host over HTTP), a second physical device joining over a
+real LAN, and the viewer picker consuming the catalog. Federated
+directory feeds remain B4.
 Done when: a world hosted on one device is joined from another on the LAN
 by invite code, through the picker.
 
@@ -94,12 +111,15 @@ the relay path exercises the real iroh connection/stream/datagram
 stack, snapshot import, 30 datagrams, and non-editor diff refusal end
 to end. CLI default host/join uses public N0 relays (real network,
 untested from this VM); `--local` direct mode is known-blocked here.
-Gaps: no FFI/JNI surface yet (B2), no identity persistence, single-peer
-host loop (one join per `host_once`); B1 `world_doc`/`net` and the
-Stitch `crdt`/`sync`/`swarm` modules overlap and need a consolidation
-pass before B2 builds on either. Note: the Stitch
-`sync_integration` test suite fails/hangs on this VM as merged
-(pre-existing, not B1); it is excluded from the B1 verify gate.
+Consolidation DONE (Dec 13, 2026, DECISIONS D11): one canonical
+implementation — B1 modules kept; Stitch `controller`/`math`/`crdt`/
+`sync`/`swarm`, the second CLI, and `sync_integration` deleted
+(root cause: ephemeral direct-UDP binds, blocked on this VM).
+Salvaged: `reparent_object` and version-vector delta sync (rejoining
+peers now get a delta, not a snapshot). `verify.sh` runs the full
+suite with no exclusions. Gaps at B1 close: no FFI/JNI surface yet
+(B2), no identity persistence, single-peer host loop — the last two
+closed by the B2 core slice below.
 
 ### B2. Viewer joins a hosted planet
 
@@ -118,6 +138,26 @@ or SL identity claims (TPV isolation).
 Done when: two phones on different networks share one planet by ticket,
 talk with smooth 3D tangent-plane spatial attenuation, and degrade cleanly
 to text chat when microphone permission is denied.
+
+Core side DONE (Dec 13, 2026): `identity` module — persistent iroh
+keypair + display name in a state dir (default `~/.linkpoint-worlds`,
+`--state` overrides; secret key mode 0600, never printed; federated
+only, never an SL credential), hosted world snapshot + editor grants
+persisted and restored across restarts, joiner world cache so rejoin
+syncs by version-vector delta. `net` gained a multi-peer host loop
+(`HostSession`, bounded at 16 peers): admission enforced per sender,
+admitted diffs fan out to other peers, avatar datagrams relayed with
+origin stamped from the sender's authenticated connection (80 B
+relayed form), profile display names recorded keyed by endpoint id.
+`PeerSession` is the long-lived joiner. CLI `worlds-host host/join`
+gained `--state`/`--name`/`--grant`. Gate: `bash
+worlds-core/verify.sh` — identity/world persistence unit tests plus a
+three-joiner integration test (editor fan-out, non-editor refusal,
+origin-stamped datagram relay, host restart, delta rejoin smaller than
+snapshot), relay-only on fixed ports 18806/18807 as in B1.
+Still pending for B2 done-when: viewer FFI/JNI surface + Android
+ticket join (waits on the invite-join slice), chat, identity
+backup/export UX, two real phones on different networks.
 
 ### B3. Swarm + assets
 

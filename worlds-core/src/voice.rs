@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
@@ -23,7 +22,25 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::datagram::{AvatarDatagram, AvatarFlags};
-use crate::sync::{read_framed, write_framed};
+use crate::net::BoxError;
+
+type VoiceResult<T> = std::result::Result<T, BoxError>;
+
+fn voice_err(msg: impl Into<String>) -> BoxError {
+    msg.into().into()
+}
+
+macro_rules! bail {
+    ($($arg:tt)*) => {
+        return Err(voice_err(format!($($arg)*)))
+    };
+}
+
+macro_rules! anyhow {
+    ($($arg:tt)*) => {
+        voice_err(format!($($arg)*))
+    };
+}
 
 /// Dedicated ALPN for authenticated bidirectional WebRTC voice signaling control streams.
 pub const VOICE_SIGNAL_ALPN: &[u8] = b"planet-voice-signal/1";
@@ -102,7 +119,7 @@ pub enum VoiceSignalPayload {
 
 impl VoiceSignalPayload {
     /// Encode this signaling payload into a deterministic binary representation.
-    pub fn encode(&self) -> Result<Vec<u8>> {
+    pub fn encode(&self) -> VoiceResult<Vec<u8>> {
         let mut out = Vec::with_capacity(64);
         out.push(SIGNAL_WIRE_VERSION);
         match self {
@@ -151,7 +168,7 @@ impl VoiceSignalPayload {
     }
 
     /// Decode a signaling payload from its binary representation, rejecting malformed input.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &[u8]) -> VoiceResult<Self> {
         if bytes.len() < 2 {
             bail!("voice signal payload too short ({} bytes)", bytes.len());
         }
@@ -213,14 +230,14 @@ impl VoiceSignalPayload {
     }
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str) -> Result<()> {
+fn push_str(out: &mut Vec<u8>, s: &str) -> VoiceResult<()> {
     let len = u32::try_from(s.len()).map_err(|_| anyhow!("string exceeds u32::MAX"))?;
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(s.as_bytes());
     Ok(())
 }
 
-fn take_u8(cursor: &mut &[u8]) -> Result<u8> {
+fn take_u8(cursor: &mut &[u8]) -> VoiceResult<u8> {
     if cursor.is_empty() {
         bail!("unexpected EOF reading u8");
     }
@@ -229,7 +246,7 @@ fn take_u8(cursor: &mut &[u8]) -> Result<u8> {
     Ok(val)
 }
 
-fn take_u16(cursor: &mut &[u8]) -> Result<u16> {
+fn take_u16(cursor: &mut &[u8]) -> VoiceResult<u16> {
     if cursor.len() < 2 {
         bail!("unexpected EOF reading u16");
     }
@@ -238,7 +255,7 @@ fn take_u16(cursor: &mut &[u8]) -> Result<u16> {
     Ok(val)
 }
 
-fn take_str(cursor: &mut &[u8]) -> Result<String> {
+fn take_str(cursor: &mut &[u8]) -> VoiceResult<String> {
     if cursor.len() < 4 {
         bail!("unexpected EOF reading string length");
     }
@@ -359,7 +376,7 @@ impl VoiceSignalingHandler {
         Arc::clone(&self.metrics)
     }
 
-    async fn handle_connection(&self, connection: Connection) -> Result<()> {
+    async fn handle_connection(&self, connection: Connection) -> VoiceResult<()> {
         let remote_id = connection.remote_id();
         if !self.admitted.is_admitted(&remote_id) {
             self.metrics
@@ -454,7 +471,9 @@ impl VoiceSignalingHandler {
     }
 }
 
-async fn read_u32_or_eof<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Option<u32>> {
+async fn read_u32_or_eof<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> VoiceResult<Option<u32>> {
     let mut len_buf = [0u8; 4];
     let mut read_so_far = 0usize;
     while read_so_far < 4 {
@@ -477,6 +496,51 @@ impl ProtocolHandler for VoiceSignalingHandler {
     }
 }
 
+async fn write_framed<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    max_bytes: usize,
+    timeout: Duration,
+) -> VoiceResult<()> {
+    if payload.is_empty() || payload.len() > max_bytes {
+        bail!(
+            "voice signal frame size {} outside allowed 1..={max_bytes}",
+            payload.len()
+        );
+    }
+    let len = u32::try_from(payload.len())
+        .map_err(|_| anyhow!("voice signal frame length exceeds u32::MAX"))?;
+    tokio::time::timeout(timeout, async {
+        writer.write_all(&len.to_be_bytes()).await?;
+        writer.write_all(payload).await?;
+        writer.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("timed out writing voice signal frame"))??;
+    Ok(())
+}
+
+async fn read_framed<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: Duration,
+) -> VoiceResult<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(timeout, reader.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| anyhow!("timed out reading voice signal frame length"))??;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_bytes {
+        bail!("voice signal frame size {len} outside allowed 1..={max_bytes}");
+    }
+    let mut buf = vec![0u8; len];
+    tokio::time::timeout(timeout, reader.read_exact(&mut buf))
+        .await
+        .map_err(|_| anyhow!("timed out reading voice signal payload"))??;
+    Ok(buf)
+}
+
 /// Send one or more WebRTC signaling payloads to an authenticated peer over a bidirectional
 /// `iroh` control stream (`VOICE_SIGNAL_ALPN`).
 pub async fn send_voice_signals(
@@ -484,7 +548,7 @@ pub async fn send_voice_signals(
     peer_id: EndpointId,
     payloads: &[VoiceSignalPayload],
     config: &VoiceConfig,
-) -> Result<()> {
+) -> VoiceResult<()> {
     if payloads.is_empty() {
         return Ok(());
     }
@@ -531,7 +595,7 @@ pub async fn send_voice_signal(
     peer_id: EndpointId,
     payload: &VoiceSignalPayload,
     config: &VoiceConfig,
-) -> Result<()> {
+) -> VoiceResult<()> {
     send_voice_signals(endpoint, peer_id, std::slice::from_ref(payload), config).await
 }
 
@@ -540,7 +604,7 @@ pub async fn read_voice_signal_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
     timeout: Duration,
-) -> Result<VoiceSignalPayload> {
+) -> VoiceResult<VoiceSignalPayload> {
     let raw = read_framed(reader, max_bytes, timeout).await?;
     VoiceSignalPayload::decode(&raw)
 }
@@ -1062,7 +1126,7 @@ impl VoiceSession {
         &self,
         peer_id: EndpointId,
         payload: &VoiceSignalPayload,
-    ) -> Result<()> {
+    ) -> VoiceResult<()> {
         if !self.admitted.is_admitted(&peer_id) {
             bail!("cannot send voice signal to unadmitted peer {peer_id}");
         }
