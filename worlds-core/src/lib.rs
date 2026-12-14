@@ -1,43 +1,26 @@
-//! `worlds-core`: Linkpoint Worlds Rust core runtime.
+//! `worlds-core`: the canonical Track B core for Linkpoint Worlds.
 //!
-//! Provides engine-agnostic manifold locomotion/camera math, the Loro CRDT
-//! schema, direct QUIC stream sync with `iroh-gossip`, and the hybrid
-//! remote-WASM + DID-signed local-fallback script runtime:
-//! - [`controller`]: Engine-agnostic spherical manifold locomotion and camera controller.
-//! - [`crdt`]: Section 5 `WorldCrdt` schema (`world`, `scene`, `terrain`).
-//! - [`math`]: Core vector and quaternion math primitives.
-//! - [`swarm`]: `iroh-gossip` personal planet swarm and avatar frames.
-//! - [`sync`]: Direct QUIC stream CRDT snapshot/delta sync with version vectors.
-//! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
-//! - [`identity`]: `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
-//! - [`sandbox`]: Fuel- and memory-limited `wasmi` local fallback sandbox.
-//! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
-//! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
-//! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
+//! One implementation (DECISIONS D11): f64 manifold math and seeded
+//! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
+//! Loro world document with host-side admission, iroh ticket host/join
+//! transport, and the hybrid remote-WASM + DID-signed local-fallback
+//! script runtime:
+//! - [`manifold`], [`terrain`], [`packet`], [`world_doc`], [`net`]: canonical Track B core.
+//! - [`identity`]: persistent federated identity + on-disk state (B2) and `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
+//! - [`protocol`]: framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
+//! - [`sandbox`]: fuel- and memory-limited `wasmi` local fallback sandbox.
+//! - [`checkpoint`]: compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
+//! - [`health`]: non-blocking degraded item health badges with manual reconnect actions.
+//! - [`runtime`]: hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
 
 pub mod checkpoint;
-pub mod controller;
-pub mod crdt;
 pub mod health;
 pub mod identity;
-pub mod math;
+pub mod manifold;
+pub mod net;
+pub mod packet;
 pub mod protocol;
 pub mod runtime;
 pub mod sandbox;
-pub mod swarm;
-pub mod sync;
-
-pub use controller::{
-    CameraMode, CameraPose, CastHit, ControllerConfig, ControllerInput, LocomotionMode, ManifoldUp,
-    MoveStance, NoPhysics, PhysicsQuery, SphericalController,
-};
-pub use crdt::WorldCrdt;
-pub use math::{Quat, Vec2, Vec3};
-pub use swarm::{
-    start_planet_swarm, AvatarFrame, SwarmHandle, SwarmMetrics, SwarmRole, DEPRECATED_MSG_SYNC_REQ,
-    MSG_AVATAR_POS, MSG_CRDT_DIFF, PLANET_TOPIC,
-};
-pub use sync::{
-    fetch_sync_from_peer, read_framed, sync_with_fallback, write_framed, SyncConfig, SyncMetrics,
-    SyncProtocolHandler, SyncResult, SYNC_ALPN,
-};
+pub mod terrain;
+pub mod world_doc;
