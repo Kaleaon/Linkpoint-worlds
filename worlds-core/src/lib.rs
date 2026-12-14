@@ -1,6 +1,14 @@
-//! `worlds-core`: engine-agnostic manifold locomotion/camera math, Loro CRDT
-//! schema, direct QUIC stream sync with iroh-gossip, identity, deep-link
-//! invite, and passkey DID backup primitives for Linkpoint Worlds.
+//! `worlds-core`: the canonical Track B core for Linkpoint Worlds.
+//!
+//! One implementation (DECISIONS D11): f64 manifold math and seeded
+//! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
+//! Loro world document with host-side admission, and iroh ticket
+//! host/join transport, alongside deep-link world invites and passkey
+//! DID backup primitives. The Stitch-merged f32 controller/math, the
+//! unauthenticated gossip swarm, and the parallel `planet-sync/1`
+//! transport were removed in the Dec 13, 2026 consolidation; their
+//! genuinely-ahead ideas (version-vector delta sync, gossip tiering,
+//! camera/physics-query controller) are recorded in D11 for B2/B3.
 //!
 //! Design invariants:
 //! - Federated DID keys are isolated from Second Life credentials (TPV isolation).
@@ -9,27 +17,12 @@
 //! - User-facing errors and prompts use plain language without protocol jargon.
 
 pub mod backup;
-pub mod controller;
-pub mod crdt;
 pub mod deeplink;
 pub mod identity;
 pub mod invite;
-pub mod math;
+pub mod manifold;
+pub mod net;
+pub mod packet;
 pub mod session;
-pub mod swarm;
-pub mod sync;
-
-pub use controller::{
-    CameraMode, CameraPose, CastHit, ControllerConfig, ControllerInput, LocomotionMode, ManifoldUp,
-    MoveStance, NoPhysics, PhysicsQuery, SphericalController,
-};
-pub use crdt::WorldCrdt;
-pub use math::{Quat, Vec2, Vec3};
-pub use swarm::{
-    start_planet_swarm, AvatarFrame, SwarmHandle, SwarmMetrics, SwarmRole, DEPRECATED_MSG_SYNC_REQ,
-    MSG_AVATAR_POS, MSG_CRDT_DIFF, PLANET_TOPIC,
-};
-pub use sync::{
-    fetch_sync_from_peer, read_framed, sync_with_fallback, write_framed, SyncConfig, SyncMetrics,
-    SyncProtocolHandler, SyncResult, SYNC_ALPN,
-};
+pub mod terrain;
+pub mod world_doc;
