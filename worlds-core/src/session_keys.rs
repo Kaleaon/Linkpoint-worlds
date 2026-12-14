@@ -23,7 +23,8 @@ impl SessionKey {
     /// Timestamp at which proactive renewal begins (75% of lifetime).
     pub fn renewal_at_ms(&self) -> u64 {
         let lifetime = self.lifetime_ms();
-        self.issued_at_ms.saturating_add((lifetime.saturating_mul(3)) / 4)
+        self.issued_at_ms
+            .saturating_add((lifetime.saturating_mul(3)) / 4)
     }
 
     pub fn is_expired(&self, now_ms: u64) -> bool {
@@ -272,6 +273,9 @@ mod tests {
         assert!(notice.can_manual_retry);
 
         // Manual retry triggers immediate request.
-        assert_eq!(mgr.trigger_manual_retry(1_100), KeyPollAction::RequestRenewal);
+        assert_eq!(
+            mgr.trigger_manual_retry(1_100),
+            KeyPollAction::RequestRenewal
+        );
     }
 }

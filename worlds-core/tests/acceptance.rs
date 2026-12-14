@@ -9,7 +9,7 @@ use worlds_core::asset_loader::{AssetRenderState, EncryptedAssetLoader, Placehol
 use worlds_core::blake3;
 use worlds_core::encrypted_cache::{encrypt_asset_for_streaming, EncryptedBlobCache};
 use worlds_core::manifold::{
-    step_kinematics, KinematicParams, KinematicState, Manifold, Quatd, Vec3d, VehicleInput,
+    step_kinematics, KinematicParams, KinematicState, ManifoldSurface, Quatd, Vec3d, VehicleInput,
 };
 use worlds_core::prediction::{AuthoritativeState, ClientPredictor, ReconciliationConfig};
 use worlds_core::session_keys::{KeyPollAction, KeyRetryPolicy, SessionKey, SessionKeyManager};
@@ -24,7 +24,7 @@ use worlds_core::wasm_session::{
 /// control lockups, sudden snapping, or pole-flipping desynchronization.
 #[test]
 fn ac1_150ms_latency_keeps_manifold_steering_responsive_and_smooth() {
-    let planet = Manifold::Sphere {
+    let planet = ManifoldSurface::Sphere {
         center: Vec3d::ZERO,
         radius: 64.0,
     };
@@ -84,7 +84,10 @@ fn ac1_150ms_latency_keeps_manifold_steering_responsive_and_smooth() {
         assert!(rendered.orientation.is_finite());
         // No sudden snapping between consecutive rendered frames.
         let step_dist = prev_pos.distance(rendered.position);
-        assert!(step_dist < 0.5, "unexpected snap of {step_dist} m on frame {frame}");
+        assert!(
+            step_dist < 0.5,
+            "unexpected snap of {step_dist} m on frame {frame}"
+        );
         prev_pos = rendered.position;
 
         // Send input over the 155 ms delayed remote WASM channel.
@@ -98,7 +101,7 @@ fn ac1_150ms_latency_keeps_manifold_steering_responsive_and_smooth() {
                 // Add slight 5 cm authoritative drift perturbation to verify smooth reconciliation.
                 let mut auth_state = remote_state;
                 let right = auth_state.orientation.mul_vec3(Vec3d::X);
-                auth_state.position += right * 0.05;
+                auth_state.position = auth_state.position + right * 0.05;
                 session.on_authoritative_response(now_ms, rtt_ms);
                 let stats = predictor.reconcile(AuthoritativeState {
                     acked_seq: ack_seq,
@@ -129,7 +132,7 @@ fn ac1_150ms_latency_keeps_manifold_steering_responsive_and_smooth() {
 /// dismount, and restores full remote logic upon reconnection.
 #[test]
 fn ac2_creator_disconnect_enters_local_shell_within_500ms_and_recovers() {
-    let planet = Manifold::Sphere {
+    let planet = ManifoldSurface::Sphere {
         center: Vec3d::ZERO,
         radius: 64.0,
     };
@@ -189,10 +192,8 @@ fn ac2_creator_disconnect_enters_local_shell_within_500ms_and_recovers() {
 /// with LRU cap, and writes zero raw `.glb` or `.fbx` files to disk.
 #[test]
 fn ac3_uncached_encrypted_asset_shows_placeholder_and_writes_zero_raw_meshes_to_disk() {
-    let cache_dir = std::env::temp_dir().join(format!(
-        "linkpoint_worlds_ac3_{}",
-        std::process::id()
-    ));
+    let cache_dir =
+        std::env::temp_dir().join(format!("linkpoint_worlds_ac3_{}", std::process::id()));
     let _ = fs::remove_dir_all(&cache_dir);
 
     let key = SessionKey {
@@ -225,7 +226,9 @@ fn ac3_uncached_encrypted_asset_shows_placeholder_and_writes_zero_raw_meshes_to_
             decrypting: false,
         }
     );
-    assert!(!loader.try_load_from_cache(&mut cache, &key_mgr, 10).unwrap());
+    assert!(!loader
+        .try_load_from_cache(&mut cache, &key_mgr, 10)
+        .unwrap());
 
     // Stream ciphertext in chunks (simulating iroh-blobs transfer).
     for chunk in ciphertext.chunks(512) {
@@ -311,7 +314,10 @@ fn ac4_proactive_key_renewal_and_unreachable_server_recovery() {
     assert!(expired_notice.can_manual_retry);
 
     // User clicks Retry -> key server responds -> seamless recovery.
-    assert_eq!(mgr.trigger_manual_retry(5_100), KeyPollAction::RequestRenewal);
+    assert_eq!(
+        mgr.trigger_manual_retry(5_100),
+        KeyPollAction::RequestRenewal
+    );
     mgr.on_renewal_succeeded(SessionKey {
         key_id: "short-k2".to_string(),
         secret: [2u8; 32],

@@ -8,7 +8,7 @@
 //! UI status badges, and runs exponential-backoff reconnect + manual retry.
 
 use crate::blake3::{self, Hash};
-use crate::manifold::{Manifold, Vec3d};
+use crate::manifold::{ManifoldSurface, Vec3d};
 
 /// Explicit latency thresholds for remote WASM Split Execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +118,8 @@ pub struct DefaultShellVerifier;
 
 impl ShellSignatureVerifier for DefaultShellVerifier {
     fn verify(&self, descriptor: &LocalShellDescriptor) -> bool {
-        let expected = blake3::keyed_hash(&descriptor.creator_key_id, &descriptor.canonical_payload());
+        let expected =
+            blake3::keyed_hash(&descriptor.creator_key_id, &descriptor.canonical_payload());
         expected.ct_eq(&descriptor.signature)
     }
 }
@@ -255,7 +256,11 @@ impl WasmResilienceSession {
 
     /// Safely dismounts a seated avatar onto the active manifold surface along
     /// the local up vector. Always allowed, including during creator outages.
-    pub fn safe_dismount(&mut self, vehicle_pos: Vec3d, manifold: &Manifold) -> SafeDismount {
+    pub fn safe_dismount(
+        &mut self,
+        vehicle_pos: Vec3d,
+        manifold: &ManifoldSurface,
+    ) -> SafeDismount {
         self.avatar_seated = false;
         let local_up = manifold.local_up(vehicle_pos);
         let (surface_pos, _) = manifold.clamp_to_surface(vehicle_pos);
@@ -347,7 +352,8 @@ impl WasmResilienceSession {
                 title: "Connection slow — steering locally".to_string(),
                 detail: format!(
                     "Creator host latency is {} ms. Local motion prediction is active.",
-                    self.last_rtt_ms.max(now_ms.saturating_sub(self.last_authoritative_ms))
+                    self.last_rtt_ms
+                        .max(now_ms.saturating_sub(self.last_authoritative_ms))
                 ),
                 can_manual_retry: false,
                 next_retry_in_ms: None,
@@ -367,7 +373,8 @@ impl WasmResilienceSession {
             WasmSessionState::Reconnecting => Some(StatusBadge {
                 severity: BadgeSeverity::Info,
                 title: "Reconnecting to creator host…".to_string(),
-                detail: "Safe local shell remains active until full item logic resumes.".to_string(),
+                detail: "Safe local shell remains active until full item logic resumes."
+                    .to_string(),
                 can_manual_retry: false,
                 next_retry_in_ms: Some(0),
             }),
@@ -454,7 +461,10 @@ mod tests {
         // Failed reconnect backs off to 1000 ms (attempt 2 -> 500 * 2^1 = 1000)
         session.on_reconnect_failed(2_000);
         session.on_reconnect_failed(2_000);
-        assert_eq!(session.status_badge(2_000).unwrap().next_retry_in_ms, Some(1_000));
+        assert_eq!(
+            session.status_badge(2_000).unwrap().next_retry_in_ms,
+            Some(1_000)
+        );
 
         // Manual retry overrides backoff immediately
         assert!(session.trigger_manual_retry(2_100));

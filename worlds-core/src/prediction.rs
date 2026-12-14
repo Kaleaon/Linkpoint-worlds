@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 use crate::manifold::{
-    step_kinematics, KinematicParams, KinematicState, Manifold, Quatd, Vec3d, VehicleInput,
+    step_kinematics, KinematicParams, KinematicState, ManifoldSurface, Quatd, Vec3d, VehicleInput,
 };
 
 /// A recorded client prediction input frame awaiting remote WASM acknowledgment.
@@ -68,7 +68,7 @@ pub struct ReconciliationStats {
 /// Manifold-aware client-side kinematic predictor with smooth reconciliation.
 #[derive(Clone, Debug)]
 pub struct ClientPredictor {
-    manifold: Manifold,
+    manifold: ManifoldSurface,
     params: KinematicParams,
     config: ReconciliationConfig,
     next_seq: u64,
@@ -81,7 +81,7 @@ pub struct ClientPredictor {
 
 impl ClientPredictor {
     pub fn new(
-        manifold: Manifold,
+        manifold: ManifoldSurface,
         initial_state: KinematicState,
         params: KinematicParams,
         config: ReconciliationConfig,
@@ -176,10 +176,12 @@ impl ClientPredictor {
 
         let pos_delta = prev_rendered.position - reconciled.position;
         let pos_err = pos_delta.length();
-        let rot_err = prev_rendered.orientation.angle_between(reconciled.orientation);
+        let rot_err = prev_rendered
+            .orientation
+            .angle_between(reconciled.orientation);
 
-        let hard_snapped = pos_err > self.config.hard_snap_distance_m
-            || rot_err > self.config.hard_snap_angle_rad;
+        let hard_snapped =
+            pos_err > self.config.hard_snap_distance_m || rot_err > self.config.hard_snap_angle_rad;
 
         if hard_snapped {
             self.visual_pos_offset = Vec3d::ZERO;
@@ -226,7 +228,7 @@ impl ClientPredictor {
         self.visual_rot_offset = Quatd::IDENTITY;
     }
 
-    pub fn manifold(&self) -> &Manifold {
+    pub fn manifold(&self) -> &ManifoldSurface {
         &self.manifold
     }
 }
@@ -237,7 +239,7 @@ mod tests {
 
     #[test]
     fn smooth_reconciliation_prevents_snapping_under_150ms_latency() {
-        let planet = Manifold::Sphere {
+        let planet = ManifoldSurface::Sphere {
             center: Vec3d::ZERO,
             radius: 64.0,
         };
@@ -248,7 +250,8 @@ mod tests {
             grounded: true,
         };
         let params = KinematicParams::default();
-        let mut predictor = ClientPredictor::new(planet, initial, params, ReconciliationConfig::default());
+        let mut predictor =
+            ClientPredictor::new(planet, initial, params, ReconciliationConfig::default());
 
         // Simulate 9 frames (150 ms at 60 Hz) of steering before first authoritative ack.
         let dt = 1.0 / 60.0;
@@ -266,7 +269,7 @@ mod tests {
         // Server processes seq 1 with a slight drift (e.g., wind/terrain drag = 0.25m).
         server_state = step_kinematics(&planet, server_state, input, params, dt);
         let mut drifted = server_state;
-        drifted.position += Vec3d::new(0.25, 0.0, 0.0);
+        drifted.position = drifted.position + Vec3d::new(0.25, 0.0, 0.0);
 
         let before = predictor.rendered_state().position;
         let stats = predictor.reconcile(AuthoritativeState {
@@ -289,7 +292,10 @@ mod tests {
             max_frame_jump = max_frame_jump.max(jump);
             prev = cur.position;
         }
-        assert!(max_frame_jump < 0.15, "frame jump too large: {max_frame_jump}");
+        assert!(
+            max_frame_jump < 0.15,
+            "frame jump too large: {max_frame_jump}"
+        );
         assert!(
             predictor
                 .rendered_state()

@@ -1,14 +1,17 @@
-//! Double-precision (`f64`) parallel-transport manifold math.
+//! Manifold math, f64 throughout. Mirrors the B0 Kotlin core
+//! (`core/.../worlds/WorldSession.kt` in the Android scratch) operation for
+//! operation so both implementations agree; shared vectors live in
+//! `tests/vectors.rs`. Camera-relative f32 conversion happens only at render
+//! upload in shells, never here.
 //!
-//! Matches `docs/ARCHITECTURE.md §2, §9` (right-handed, Y-up, `f64` world-space
-//! coordinates) and the parallel-transport equations from the Linkpoint Worlds
-//! design guide so client-side kinematic prediction and authoritative remote
-//! WASM physics agree bit-for-bit without gimbal lock or pole flips.
+//! Also provides parameterized [`ManifoldSurface`] and parallel-transport
+//! kinematic stepping (`step_kinematics`) used by client-side prediction and
+//! safe avatar dismount (`docs/HYBRID-WASM-RESILIENCE.md`).
 
-use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
+use std::ops::{Add, Mul, Neg, Sub};
 
 /// Double-precision 3D vector (`f64` world-space coordinates).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vec3d {
     pub x: f64,
     pub y: f64,
@@ -16,26 +19,26 @@ pub struct Vec3d {
 }
 
 impl Vec3d {
-    pub const ZERO: Self = Self { x: 0.0, y: 0.0, z: 0.0 };
-    pub const X: Self = Self { x: 1.0, y: 0.0, z: 0.0 };
-    pub const Y: Self = Self { x: 0.0, y: 1.0, z: 0.0 };
-    pub const Z: Self = Self { x: 0.0, y: 0.0, z: 1.0 };
-    pub const NEG_Z: Self = Self { x: 0.0, y: 0.0, z: -1.0 };
+    pub const ZERO: Self = Self::new(0.0, 0.0, 0.0);
+    pub const X: Self = Self::new(1.0, 0.0, 0.0);
+    pub const Y: Self = Self::new(0.0, 1.0, 0.0);
+    pub const Z: Self = Self::new(0.0, 0.0, 1.0);
+    pub const NEG_Z: Self = Self::new(0.0, 0.0, -1.0);
 
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Self { x, y, z }
     }
 
-    pub fn dot(self, rhs: Self) -> f64 {
-        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
+    pub fn dot(self, o: Self) -> f64 {
+        self.x * o.x + self.y * o.y + self.z * o.z
     }
 
-    pub fn cross(self, rhs: Self) -> Self {
-        Self {
-            x: self.y * rhs.z - self.z * rhs.y,
-            y: self.z * rhs.x - self.x * rhs.z,
-            z: self.x * rhs.y - self.y * rhs.x,
-        }
+    pub fn cross(self, o: Self) -> Self {
+        Self::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
     }
 
     pub fn length_squared(self) -> f64 {
@@ -43,24 +46,28 @@ impl Vec3d {
     }
 
     pub fn length(self) -> f64 {
-        self.length_squared().sqrt()
+        self.dot(self).sqrt()
     }
 
     pub fn distance(self, rhs: Self) -> f64 {
         (self - rhs).length()
     }
 
-    pub fn normalize_or(self, fallback: Self) -> Self {
-        let len = self.length();
-        if len > 1e-12 {
-            self * (1.0 / len)
+    pub fn normalized(self, fallback: Self) -> Self {
+        let l = self.length();
+        if l > 1e-12 {
+            Self::new(self.x / l, self.y / l, self.z / l)
         } else {
             fallback
         }
     }
 
+    pub fn normalize_or(self, fallback: Self) -> Self {
+        self.normalized(fallback)
+    }
+
     pub fn normalize_or_zero(self) -> Self {
-        self.normalize_or(Self::ZERO)
+        self.normalized(Self::ZERO)
     }
 
     pub fn is_finite(self) -> bool {
@@ -70,38 +77,22 @@ impl Vec3d {
 
 impl Add for Vec3d {
     type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
-    }
-}
-
-impl AddAssign for Vec3d {
-    fn add_assign(&mut self, rhs: Self) {
-        self.x += rhs.x;
-        self.y += rhs.y;
-        self.z += rhs.z;
+    fn add(self, o: Self) -> Self {
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
     }
 }
 
 impl Sub for Vec3d {
     type Output = Self;
-    fn sub(self, rhs: Self) -> Self {
-        Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
-    }
-}
-
-impl SubAssign for Vec3d {
-    fn sub_assign(&mut self, rhs: Self) {
-        self.x -= rhs.x;
-        self.y -= rhs.y;
-        self.z -= rhs.z;
+    fn sub(self, o: Self) -> Self {
+        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
     }
 }
 
 impl Mul<f64> for Vec3d {
     type Output = Self;
-    fn mul(self, rhs: f64) -> Self {
-        Self::new(self.x * rhs, self.y * rhs, self.z * rhs)
+    fn mul(self, s: f64) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
     }
 }
 
@@ -112,8 +103,8 @@ impl Neg for Vec3d {
     }
 }
 
-/// Double-precision unit quaternion `(x, y, z, w)`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// f64 quaternion (x, y, z, w), right-handed Y-up world frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quatd {
     pub x: f64,
     pub y: f64,
@@ -122,49 +113,78 @@ pub struct Quatd {
 }
 
 impl Quatd {
-    pub const IDENTITY: Self = Self { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
 
     pub const fn new(x: f64, y: f64, z: f64, w: f64) -> Self {
         Self { x, y, z, w }
     }
 
-    pub fn from_axis_angle(axis: Vec3d, angle_rad: f64) -> Self {
-        let axis = axis.normalize_or(Vec3d::Y);
-        let half = angle_rad * 0.5;
-        let (s, c) = half.sin_cos();
-        Self::new(axis.x * s, axis.y * s, axis.z * s, c).normalize()
+    pub fn from_axis_angle(axis: Vec3d, angle: f64) -> Self {
+        let a = axis.normalized(Vec3d::Y);
+        let s = (angle / 2.0).sin();
+        Self {
+            x: a.x * s,
+            y: a.y * s,
+            z: a.z * s,
+            w: (angle / 2.0).cos(),
+        }
     }
 
-    /// Shortest-arc quaternion rotating unit vector `from` to unit vector `to`.
-    /// Safely handles parallel and antipodal (`180 deg`) edge cases without NaN.
+    /// Shortest-arc rotation taking unit `from` to unit `to`; antipode-stable.
     pub fn from_rotation_arc(from: Vec3d, to: Vec3d) -> Self {
-        let f = from.normalize_or(Vec3d::Y);
-        let t = to.normalize_or(Vec3d::Y);
-        let dot = f.dot(t).clamp(-1.0, 1.0);
-        if dot > 0.999_999_999 {
+        let d = from.dot(to).clamp(-1.0, 1.0);
+        if d > 1.0 - 1e-12 {
             return Self::IDENTITY;
         }
-        if dot < -0.999_999_999 {
-            let mut ortho = Vec3d::X.cross(f);
-            if ortho.length_squared() < 1e-12 {
-                ortho = Vec3d::Z.cross(f);
-            }
-            let axis = ortho.normalize_or(Vec3d::X);
-            return Self::new(axis.x, axis.y, axis.z, 0.0);
+        if d < -1.0 + 1e-12 {
+            let axis = if from.x.abs() < 0.9 {
+                from.cross(Vec3d::X)
+            } else {
+                from.cross(Vec3d::Y)
+            };
+            return Self::from_axis_angle(axis.normalized(Vec3d::X), std::f64::consts::PI);
         }
-        let cross = f.cross(t);
-        let w = 1.0 + dot;
-        Self::new(cross.x, cross.y, cross.z, w).normalize()
+        let axis = from.cross(to);
+        Self {
+            x: axis.x,
+            y: axis.y,
+            z: axis.z,
+            w: 1.0 + d,
+        }
+        .normalized()
     }
 
-    pub fn normalize(self) -> Self {
-        let len = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
-        if len > 1e-12 {
-            let inv = 1.0 / len;
-            Self::new(self.x * inv, self.y * inv, self.z * inv, self.w * inv)
+    pub fn rotate(self, v: Vec3d) -> Vec3d {
+        let u = Vec3d::new(self.x, self.y, self.z);
+        let t = u.cross(v) * 2.0;
+        v + t * self.w + u.cross(t)
+    }
+
+    pub fn mul_vec3(self, v: Vec3d) -> Vec3d {
+        self.rotate(v)
+    }
+
+    pub fn normalized(self) -> Self {
+        let l = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
+        if l > 1e-12 {
+            Self {
+                x: self.x / l,
+                y: self.y / l,
+                z: self.z / l,
+                w: self.w / l,
+            }
         } else {
             Self::IDENTITY
         }
+    }
+
+    pub fn normalize(self) -> Self {
+        self.normalized()
     }
 
     pub fn conjugate(self) -> Self {
@@ -196,7 +216,7 @@ impl Quatd {
                 self.z + t * (rhs.z - self.z),
                 self.w + t * (rhs.w - self.w),
             )
-            .normalize();
+            .normalized();
         }
         let theta_0 = dot.clamp(-1.0, 1.0).acos();
         let theta = theta_0 * t;
@@ -210,13 +230,7 @@ impl Quatd {
             s0 * self.z + s1 * rhs.z,
             s0 * self.w + s1 * rhs.w,
         )
-        .normalize()
-    }
-
-    pub fn mul_vec3(self, v: Vec3d) -> Vec3d {
-        let qv = Vec3d::new(self.x, self.y, self.z);
-        let t = qv.cross(v) * 2.0;
-        v + t * self.w + qv.cross(t)
+        .normalized()
     }
 
     pub fn is_finite(self) -> bool {
@@ -226,19 +240,70 @@ impl Quatd {
 
 impl Mul for Quatd {
     type Output = Self;
-    fn mul(self, rhs: Self) -> Self {
-        Self::new(
-            self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
-            self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
-            self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
-            self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
-        )
+    fn mul(self, o: Self) -> Self {
+        Self {
+            x: self.w * o.x + self.x * o.w + self.y * o.z - self.z * o.y,
+            y: self.w * o.y - self.x * o.z + self.y * o.w + self.z * o.x,
+            z: self.w * o.z + self.x * o.y - self.y * o.x + self.z * o.w,
+            w: self.w * o.w - self.x * o.x - self.y * o.y - self.z * o.z,
+        }
     }
 }
 
-/// Active world manifold defining local gravity, up vector, and surface projection.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Manifold {
+    Sphere,
+    Ring,
+    Flat,
+}
+
+impl Manifold {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Manifold::Sphere => "sphere",
+            Manifold::Ring => "ring",
+            Manifold::Flat => "flat",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "sphere" => Some(Manifold::Sphere),
+            "ring" => Some(Manifold::Ring),
+            "flat" => Some(Manifold::Flat),
+            _ => None,
+        }
+    }
+
+    /// Local up at a world position (ARCHITECTURE §2).
+    /// Sphere: radial from centre. Ring: inward radial in the ring (XZ)
+    /// plane, so avatars stand on the concave inner deck. Flat: +Y.
+    pub fn up_at(self, pos: Vec3d) -> Vec3d {
+        match self {
+            Manifold::Sphere => pos.normalized(Vec3d::Y),
+            Manifold::Ring => Vec3d::new(-pos.x, 0.0, -pos.z).normalized(Vec3d::X),
+            Manifold::Flat => Vec3d::Y,
+        }
+    }
+}
+
+/// Parallel-transport `orientation` so its up aligns with `target_up`,
+/// then yaw around the new up. No pole flips, no gimbal lock.
+pub fn transport_and_yaw(orientation: Quatd, target_up: Vec3d, yaw_delta: f64) -> Quatd {
+    let current_up = orientation.rotate(Vec3d::Y);
+    let align = Quatd::from_rotation_arc(current_up, target_up);
+    let mut o = (align * orientation).normalized();
+    if yaw_delta != 0.0 {
+        o = (Quatd::from_axis_angle(target_up, yaw_delta) * o).normalized();
+    }
+    o
+}
+
+/// Parameterized world manifold surface defining local gravity, up vector,
+/// and nominal surface clamping for client-side kinematic prediction and safe
+/// avatar dismount.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ManifoldSurface {
     /// Spherical planetoid with center and nominal surface radius (meters).
     Sphere { center: Vec3d, radius: f64 },
     /// Halo-style ring world (inward radial up on the XZ plane).
@@ -247,16 +312,22 @@ pub enum Manifold {
     Flat { ground_y: f64 },
 }
 
-impl Manifold {
+impl ManifoldSurface {
+    /// Returns the canonical [`Manifold`] topology tag.
+    pub fn topology(&self) -> Manifold {
+        match *self {
+            ManifoldSurface::Sphere { .. } => Manifold::Sphere,
+            ManifoldSurface::Ring { .. } => Manifold::Ring,
+            ManifoldSurface::Flat { .. } => Manifold::Flat,
+        }
+    }
+
     /// Computes the unit local up vector at `position`.
     pub fn local_up(&self, position: Vec3d) -> Vec3d {
         match *self {
-            Manifold::Sphere { center, .. } => (position - center).normalize_or(Vec3d::Y),
-            Manifold::Ring { .. } => {
-                let radial_xz = Vec3d::new(position.x, 0.0, position.z);
-                (-radial_xz).normalize_or(Vec3d::X)
-            }
-            Manifold::Flat { .. } => Vec3d::Y,
+            ManifoldSurface::Sphere { center, .. } => (position - center).normalize_or(Vec3d::Y),
+            ManifoldSurface::Ring { .. } => Manifold::Ring.up_at(position),
+            ManifoldSurface::Flat { .. } => Manifold::Flat.up_at(position),
         }
     }
 
@@ -264,7 +335,7 @@ impl Manifold {
     /// `(clamped_position, is_grounded)`.
     pub fn clamp_to_surface(&self, position: Vec3d) -> (Vec3d, bool) {
         match *self {
-            Manifold::Sphere { center, radius } => {
+            ManifoldSurface::Sphere { center, radius } => {
                 let offset = position - center;
                 let dist = offset.length();
                 if dist <= radius {
@@ -274,7 +345,7 @@ impl Manifold {
                     (position, false)
                 }
             }
-            Manifold::Ring { radius } => {
+            ManifoldSurface::Ring { radius } => {
                 let radial_xz = Vec3d::new(position.x, 0.0, position.z);
                 let dist = radial_xz.length();
                 if dist >= radius {
@@ -284,7 +355,7 @@ impl Manifold {
                     (position, false)
                 }
             }
-            Manifold::Flat { ground_y } => {
+            ManifoldSurface::Flat { ground_y } => {
                 if position.y <= ground_y {
                     (Vec3d::new(position.x, ground_y, position.z), true)
                 } else {
@@ -302,11 +373,7 @@ pub fn parallel_transport_orientation(
     target_up: Vec3d,
     yaw_delta_rad: f64,
 ) -> Quatd {
-    let current_up = orientation.mul_vec3(Vec3d::Y);
-    let align_rot = Quatd::from_rotation_arc(current_up, target_up);
-    let base_rot = (align_rot * orientation).normalize();
-    let yaw_rot = Quatd::from_axis_angle(target_up, yaw_delta_rad);
-    (yaw_rot * base_rot).normalize()
+    transport_and_yaw(orientation, target_up, yaw_delta_rad)
 }
 
 /// Kinematic state of a vehicle or interactive shell on a manifold.
@@ -360,7 +427,7 @@ impl Default for KinematicParams {
 
 /// Integrates one kinematic step on `manifold` using parallel transport.
 pub fn step_kinematics(
-    manifold: &Manifold,
+    manifold: &ManifoldSurface,
     state: KinematicState,
     input: VehicleInput,
     params: KinematicParams,
@@ -370,7 +437,8 @@ pub fn step_kinematics(
     let target_up = manifold.local_up(state.position);
 
     // Parallel transport + yaw around local up.
-    let orientation = parallel_transport_orientation(state.orientation, target_up, input.yaw_delta_rad);
+    let orientation =
+        parallel_transport_orientation(state.orientation, target_up, input.yaw_delta_rad);
 
     // Tangent-plane velocity projection (-Z forward, +X right).
     let forward = orientation.mul_vec3(Vec3d::NEG_Z);
@@ -399,7 +467,7 @@ pub fn step_kinematics(
     if grounded {
         let new_radial = velocity.dot(new_up);
         if new_radial < 0.0 {
-            velocity -= new_up * new_radial;
+            velocity = velocity - new_up * new_radial;
         }
     }
 
@@ -417,7 +485,7 @@ mod tests {
 
     #[test]
     fn pole_crossing_has_no_gimbal_flip_or_nan() {
-        let planet = Manifold::Sphere {
+        let planet = ManifoldSurface::Sphere {
             center: Vec3d::ZERO,
             radius: 64.0,
         };
@@ -460,7 +528,7 @@ mod tests {
 
     #[test]
     fn ring_manifold_inward_radial_up() {
-        let ring = Manifold::Ring { radius: 100.0 };
+        let ring = ManifoldSurface::Ring { radius: 100.0 };
         let up = ring.local_up(Vec3d::new(100.0, 5.0, 0.0));
         assert!((up.x + 1.0).abs() < 1e-9);
         assert!(up.y.abs() < 1e-9);
