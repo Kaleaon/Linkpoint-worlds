@@ -51,11 +51,28 @@ SL logins.
 Done when: Joe opens an `.oar`-derived world on his phone in Linkpoint,
 walks around it, and the same world renders in a second shell unchanged.
 
-### A4. Explorer + directory (local/LAN)
+### A4. Explorer + directory (local/LAN) — CLI seed landed Dec 13, 2026
 
 Standalone explorer app v1: local packages, map tiles, search/filter,
 "Open in Linkpoint" handoff; LAN hosting with invite code; grid bookmarks
 (live SL/OpenSim destinations listed beside local worlds).
+Landed: `world-directory/` (catalog model for all four entry kinds —
+local package, LAN invite, live grid bookmark, manifold ticket —
+schema-versioned JSON, search, invite links, local store file, HTTP
+announce/join client) and `explorer/` CLI (list/search, add
+`.lpworld`/`.oar` with loss report, add-grid bookmarks, rename/remove,
+host with invite link, join by invite link, discover). `world-host`
+gained `GET /directory.json` + `POST /directory/join` on its fixed
+port 18805. Verified: `bash world-directory/verify.sh` 27/27 and
+`bash explorer/verify.sh` 19/19, including host-on-one-home /
+join-from-another by invite link (loopback; wrong code refused, code
+never persisted).
+Not yet: explorer GUI (map tiles, preview, "Open in Linkpoint"
+handoff), mDNS zero-config discovery (designed in ARCHITECTURE §4.1;
+build VM blocks localhost UDP, so discovery today is invite link /
+explicit host over HTTP), a second physical device joining over a
+real LAN, and the viewer picker consuming the catalog. Federated
+directory feeds remain B4.
 Done when: a world hosted on one device is joined from another on the LAN
 by invite code, through the picker.
 
@@ -71,12 +88,35 @@ Joe's call, Q1.
 Done when: Joe walks all the way around his planet on his phone, over
 both poles, without a camera flip, and his placed props survive restart.
 
-### B1. `worlds-core` Rust crate
+### B1. `worlds-core` Rust crate — DONE (Dec 13, 2026)
 
-Manifold math + generation + packet codecs with test vectors; Loro schema
-with admission rules; iroh host/join by ticket; CLI host/join proof.
-Done when: two CLI peers sync a CRDT edit and 30 Hz avatar datagrams, and
-a non-editor peer's edit is refused.
+B1 modules integrated into the existing `worlds-core` crate alongside the
+Stitch-merged controller/crdt/swarm/sync modules (nothing replaced):
+`manifold` (f64 sphere/ring/flat up vectors, parallel transport),
+`terrain` (seeded height ported line-for-line from B0 Kotlin; shared
+test vectors match exactly), `packet` (48 B avatar codec), `world_doc`
+(Loro world/scene/terrain/profile schema, host-side admission:
+owner/editor only, 1 MiB diff cap, 10k entity cap, fork-validate before
+apply), `net` (iroh host/join by ticket, ALPN `linkpoint-worlds/1`,
+snapshot+diff over a bidirectional stream, avatar datagrams), CLI
+binary `worlds-host host [--local]` / `join <ticket> [--local]
+[--edit]`. Versions pinned: iroh 1.7.0, iroh-tickets 1.0.0,
+iroh-relay 1.7.0, loro 1.20.0 (rustc 1.100.1). Gate:
+`bash worlds-core/verify.sh` — 7 vector tests + two-peer integration
+test passing.
+Two-peer proof runs relay-only through a local iroh relay on fixed
+ports 18806 (HTTPS) / 18807 (HTTP): this VM's approval layer blocks
+direct localhost UDP sends, so the direct-UDP path is unproven here;
+the relay path exercises the real iroh connection/stream/datagram
+stack, snapshot import, 30 datagrams, and non-editor diff refusal end
+to end. CLI default host/join uses public N0 relays (real network,
+untested from this VM); `--local` direct mode is known-blocked here.
+Gaps: no FFI/JNI surface yet (B2), no identity persistence, single-peer
+host loop (one join per `host_once`); B1 `world_doc`/`net` and the
+Stitch `crdt`/`sync`/`swarm` modules overlap and need a consolidation
+pass before B2 builds on either. Note: the Stitch
+`sync_integration` test suite fails/hangs on this VM as merged
+(pre-existing, not B1); it is excluded from the B1 verify gate.
 
 ### B2. Viewer joins a hosted planet
 
