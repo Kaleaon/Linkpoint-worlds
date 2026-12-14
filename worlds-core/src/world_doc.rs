@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use loro::{ExportMode, LoroDoc, LoroValue, TreeID};
+use loro::{ExportMode, LoroDoc, LoroValue, TreeID, VersionVector};
 
 use crate::manifold::Manifold;
 use crate::terrain::PlanetParams;
@@ -138,6 +138,14 @@ impl WorldDoc {
         node
     }
 
+    /// Reparent a scene object (salvaged from the Stitch `crdt` module in
+    /// the D11 consolidation; `world_doc` is otherwise its superset).
+    pub fn reparent_object(&self, node: TreeID, new_parent: Option<TreeID>) {
+        let tree = self.doc.get_tree("scene");
+        let _ = tree.mov(node, new_parent);
+        self.doc.commit();
+    }
+
     pub fn set_position(&self, node: TreeID, pos: [f32; 3]) {
         let tree = self.doc.get_tree("scene");
         if let Ok(meta) = tree.get_meta(node) {
@@ -158,6 +166,23 @@ impl WorldDoc {
             let _ = chunk_map.insert(&idx, packed);
             self.doc.commit();
         }
+    }
+
+    /// Encoded version vector, sent by a rejoining peer so the host can
+    /// answer with a delta instead of a full snapshot (salvaged from the
+    /// Stitch `sync` module's version-vector exchange, D11).
+    pub fn version_vector(&self) -> Vec<u8> {
+        self.doc.oplog_vv().encode()
+    }
+
+    /// Delta export for a peer at `vv_bytes`. `None` when the vector is
+    /// undecodable or empty (fresh peer): caller serves a snapshot.
+    pub fn export_updates_since(&self, vv_bytes: &[u8]) -> Option<Vec<u8>> {
+        let vv = VersionVector::decode(vv_bytes).ok()?;
+        if vv.is_empty() {
+            return None;
+        }
+        self.doc.export(ExportMode::updates(&vv)).ok()
     }
 
     pub fn export_snapshot(&self) -> Vec<u8> {

@@ -21,6 +21,15 @@ pub const ALPN: &[u8] = b"linkpoint-worlds/1";
 const TAG_SNAPSHOT: u8 = 0x01;
 const TAG_DIFF: u8 = 0x02;
 const TAG_STATUS: u8 = 0x03;
+/// Joiner -> host, first frame: encoded Loro version vector. Host answers
+/// TAG_DELTA when it can diff against it, TAG_SNAPSHOT otherwise
+/// (version-vector exchange salvaged from Stitch `sync`, D11).
+const TAG_VV: u8 = 0x04;
+const TAG_DELTA: u8 = 0x05;
+/// Host -> joiner, empty first frame: makes the host-opened QUIC stream
+/// visible so the joiner can answer with TAG_VV (a stream with no data
+/// is invisible to the peer; waiting for VV first would deadlock).
+const TAG_HELLO: u8 = 0x06;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -90,9 +99,7 @@ async fn write_frame(
     Ok(())
 }
 
-async fn read_frame(
-    recv: &mut iroh::endpoint::RecvStream,
-) -> Result<(u8, Vec<u8>), BoxError> {
+async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, Vec<u8>), BoxError> {
     let tag = recv.read_u8().await?;
     let len = recv.read_u32().await? as usize;
     if len > crate::world_doc::MAX_DIFF_BYTES * 8 {
@@ -126,9 +133,19 @@ pub async fn host_once(
     // until data flows, so joiner-open + host-accept deadlocks on snapshot.
     let (mut send, mut recv) = conn.open_bi().await?;
 
+    write_frame(&mut send, TAG_HELLO, &[]).await?;
+    // Read the joiner's version vector (bounded wait; a peer that sends
+    // nothing gets a snapshot, never a hang).
+    let peer_vv = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
+        Ok(Ok((TAG_VV, bytes))) => Some(bytes),
+        _ => None,
+    };
     {
         let w = world.lock().await;
-        write_frame(&mut send, TAG_SNAPSHOT, &w.export_snapshot()).await?;
+        match peer_vv.as_deref().and_then(|vv| w.export_updates_since(vv)) {
+            Some(delta) => write_frame(&mut send, TAG_DELTA, &delta).await?,
+            None => write_frame(&mut send, TAG_SNAPSHOT, &w.export_snapshot()).await?,
+        }
     }
 
     // Collect datagrams concurrently while waiting for the diff frame.
@@ -172,9 +189,7 @@ pub async fn host_once(
     // Give datagrams a brief tail, then close so the collector ends.
     tokio::time::sleep(Duration::from_millis(300)).await;
     conn.close(0u32.into(), b"done");
-    if let Ok(Ok((count, last))) =
-        tokio::time::timeout(Duration::from_secs(2), dgrams).await
-    {
+    if let Ok(Ok((count, last))) = tokio::time::timeout(Duration::from_secs(2), dgrams).await {
         report.datagrams_received = count;
         report.last_tick = last;
     }
@@ -185,6 +200,8 @@ pub async fn host_once(
 pub struct JoinReport {
     pub host: String,
     pub snapshot_entities: usize,
+    /// True when the host answered with a version-vector delta.
+    pub delta: bool,
     pub diff_status: String,
     pub datagrams_sent: usize,
 }
@@ -220,11 +237,20 @@ pub async fn join_with_endpoint(
     let host = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.accept_bi().await?;
 
-    let (tag, snapshot) = read_frame(&mut recv).await?;
-    if tag != TAG_SNAPSHOT {
-        return Err(format!("expected snapshot frame, got tag {tag}").into());
-    }
+    // Fresh guest doc: its (empty) version vector tells the host to send
+    // a snapshot. A persisted doc (B2 identity/world cache) sends its
+    // real vector here and receives only the delta.
     let guest = WorldDoc::from_doc(loro::LoroDoc::new());
+    let (tag, _) = read_frame(&mut recv).await?;
+    if tag != TAG_HELLO {
+        return Err(format!("expected hello frame, got tag {tag}").into());
+    }
+    write_frame(&mut send, TAG_VV, &guest.version_vector()).await?;
+    let (tag, snapshot) = read_frame(&mut recv).await?;
+    if tag != TAG_SNAPSHOT && tag != TAG_DELTA {
+        return Err(format!("expected snapshot/delta frame, got tag {tag}").into());
+    }
+    let delta = tag == TAG_DELTA;
     guest.import_snapshot_as_guest(&snapshot)?;
     let snapshot_entities = guest.scene_entity_count();
 
@@ -265,6 +291,7 @@ pub async fn join_with_endpoint(
     Ok(JoinReport {
         host,
         snapshot_entities,
+        delta,
         diff_status,
         datagrams_sent: sent,
     })

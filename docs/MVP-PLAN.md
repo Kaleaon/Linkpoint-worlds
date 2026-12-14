@@ -111,12 +111,15 @@ the relay path exercises the real iroh connection/stream/datagram
 stack, snapshot import, 30 datagrams, and non-editor diff refusal end
 to end. CLI default host/join uses public N0 relays (real network,
 untested from this VM); `--local` direct mode is known-blocked here.
-Gaps: no FFI/JNI surface yet (B2), no identity persistence, single-peer
-host loop (one join per `host_once`); B1 `world_doc`/`net` and the
-Stitch `crdt`/`sync`/`swarm` modules overlap and need a consolidation
-pass before B2 builds on either. Note: the Stitch
-`sync_integration` test suite fails/hangs on this VM as merged
-(pre-existing, not B1); it is excluded from the B1 verify gate.
+Consolidation DONE (Dec 13, 2026, DECISIONS D11): one canonical
+implementation — B1 modules kept; Stitch `controller`/`math`/`crdt`/
+`sync`/`swarm`, the second CLI, and `sync_integration` deleted
+(root cause: ephemeral direct-UDP binds, blocked on this VM).
+Salvaged: `reparent_object` and version-vector delta sync (rejoining
+peers now get a delta, not a snapshot). `verify.sh` runs the full
+suite with no exclusions. Gaps: no FFI/JNI surface yet (B2), no
+identity persistence, single-peer host loop (one join per
+`host_once`).
 
 ### B2. Viewer joins a hosted planet
 

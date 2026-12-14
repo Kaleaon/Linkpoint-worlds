@@ -26,7 +26,12 @@ fn seeded_world(owner: &str) -> WorldDoc {
 
 /// A guest's attempted edit: spawn an object in their own copy and export it.
 fn guest_edit_diff() -> Vec<u8> {
-    let guest = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "My World", "guest");
+    let guest = WorldDoc::new(
+        PlanetParams::default(),
+        Manifold::Sphere,
+        "My World",
+        "guest",
+    );
     guest.spawn_object(
         None,
         "blake3:1111111111111111111111111111111111111111111111111111111111111111",
