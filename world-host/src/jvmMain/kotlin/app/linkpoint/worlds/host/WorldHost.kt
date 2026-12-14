@@ -1,0 +1,717 @@
+package app.linkpoint.worlds.host
+
+import app.linkpoint.worlds.format.Json
+import app.linkpoint.worlds.format.LpWorldPackage
+import app.linkpoint.worlds.format.WorldKind
+import app.linkpoint.worlds.format.json
+import app.linkpoint.worlds.format.jsonArr
+import app.linkpoint.worlds.format.jsonObj
+import app.linkpoint.worlds.format.jsonVec
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.SocketAddress
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Serves one classic .lpworld over the Linden/OpenSim contract, promoting
+ * the Linkpoint viewer's MockGrid fixture wire behavior into production
+ * code: XML-RPC login, /get_grid_info, seed capability (EventQueueGet,
+ * GetTexture, GetMesh2, ViewerAsset, ExtEnvironment,
+ * FetchInventoryDescendents2), and a UDP simulator (RegionHandshake,
+ * LayerData terrain from the package heightmap, ObjectUpdate from the
+ * scene graph, chat, name lookup, logout).
+ *
+ * Deliberate v1 limits, stated rather than hidden: interest list is the
+ * whole region (no culling — which also satisfies the blueprint rule to
+ * defer culling until the first post-spawn AgentUpdate; the host records
+ * that moment per client), no economy (balance is honestly 0), no
+ * inventory contents, no scripting, no physics/movement authority (the
+ * viewer's own avatar object is echoed at spawn; other agents are shown
+ * at their spawn), varregions cropped to 256x256 m for LayerData.
+ *
+ * TPV isolation: this host's only credential is its own invite code. It
+ * never receives, stores or forwards Second Life credentials, and its
+ * login/welcome text says so.
+ */
+class WorldHost(
+    val pkg: LpWorldPackage,
+    val config: HostConfig = HostConfig(),
+) : AutoCloseable {
+
+    init {
+        require(pkg.manifest.kind == WorldKind.CLASSIC) {
+            "world-host serves classic worlds; '${pkg.manifest.title}' is ${pkg.manifest.kind} (Track B)"
+        }
+    }
+
+    val regionName: String = pkg.manifest.title.ifBlank { "Linkpoint World" }
+    private val classic = pkg.manifest.classic
+    val waterHeight: Float = (classic?.waterHeight ?: 20.0).toFloat()
+    val terrain: HostTerrain = HostTerrain.fromR32(pkg.entries["terrain/heightmap.r32"], waterHeight)
+        ?: HostTerrain.flat(waterHeight + 2f, waterHeight)
+    val spawn: FloatArray = floatArrayOf(
+        pkg.manifest.spawn.position.getOrElse(0) { 128.0 }.toFloat(),
+        pkg.manifest.spawn.position.getOrElse(1) { 128.0 }.toFloat(),
+        pkg.manifest.spawn.position.getOrElse(2) { 25.0 }.toFloat(),
+    )
+
+    // Scene local ids: objects 1..n in scene order, avatars from 1_000_000.
+    private val localIdByObjectId: Map<String, Long> =
+        pkg.scene.objects.mapIndexed { i, o -> o.id to (i + 1L) }.toMap()
+
+    class Client(
+        val agentId: UUID,
+        val sessionId: UUID,
+        val circuitCode: Int,
+        val firstName: String,
+        val lastName: String,
+        val avatarLocalId: Long,
+    ) {
+        @Volatile var address: SocketAddress? = null
+        @Volatile var scenarioSent: Boolean = false
+        /** Blueprint quirk guard: culling (none in v1) must not start before this. */
+        @Volatile var sawPostSpawnAgentUpdate: Boolean = false
+        @Volatile var eqPolls: Int = 0
+        val name: String get() = "$firstName $lastName"
+    }
+
+    private val clientsByCircuit = ConcurrentHashMap<Int, Client>()
+    private val clientsByAgent = ConcurrentHashMap<UUID, Client>()
+    private val seq = AtomicInteger(0)
+    private val random = SecureRandom()
+    @Volatile private var running = true
+
+    private lateinit var http: HttpServer
+    private lateinit var udp: DatagramSocket
+    val httpPort: Int get() = http.address.port
+    val udpPort: Int get() = udp.localPort
+    val loginUrl: String get() = config.loginUrl()
+
+    /** Observable for tests/diagnostics: packets received, by message id. */
+    val packetsReceived = java.util.concurrent.CopyOnWriteArrayList<Int>()
+    val chatReceived = java.util.concurrent.CopyOnWriteArrayList<String>()
+    /**
+     * Every packet the host tried to send (message id to body), bounded.
+     * Also the test seam on machines where UDP loopback egress is blocked:
+     * drive [handlePacketBytes] in-process and assert on this capture.
+     */
+    val sentPackets = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, ByteArray>>()
+
+    fun start(): WorldHost {
+        val bind = java.net.InetAddress.getByName(config.bindAddress)
+        http = HttpServer.create(InetSocketAddress(bind, config.port), 0)
+        http.executor = Executors.newCachedThreadPool { r -> Thread(r, "world-host-http").apply { isDaemon = true } }
+        http.createContext("/login") { ex -> handleLogin(ex) }
+        // A4 LAN directory (ARCHITECTURE §4.1): announce + invite join on
+        // the same fixed port. The entry shape is the world-directory
+        // schema (WORLD-FORMAT §8); world-host emits it directly rather
+        // than depending on world-directory, and the directory/explorer
+        // harnesses parse this output to prove the contract.
+        http.createContext("/directory.json") { ex ->
+            reply(ex, 200, "application/json", directoryDocumentJson().render().toByteArray())
+        }
+        http.createContext("/directory/join") { ex -> handleDirectoryJoin(ex) }
+        http.createContext("/get_grid_info") { ex -> reply(ex, 200, "application/xml", gridInfoXml().toByteArray()) }
+        http.createContext("/seed") { ex ->
+            ex.requestBody.readBytes()
+            val base = config.baseUrl()
+            val caps = linkedMapOf(
+                "EventQueueGet" to "$base/eq",
+                "GetTexture" to "$base/tex",
+                "GetMesh2" to "$base/mesh",
+                "ViewerAsset" to "$base/asset",
+                "ExtEnvironment" to "$base/env",
+                "FetchInventoryDescendents2" to "$base/inv",
+            )
+            reply(ex, 200, "application/llsd+xml", LlsdXml.render(caps).toByteArray())
+        }
+        http.createContext("/eq") { ex -> handleEventQueue(ex) }
+        http.createContext("/env") { ex -> reply(ex, 200, "application/llsd+xml", LlsdXml.render(environmentBody()).toByteArray()) }
+        http.createContext("/inv") { ex ->
+            ex.requestBody.readBytes()
+            reply(ex, 200, "application/llsd+xml", LlsdXml.render(mapOf("folders" to emptyList<Any>())).toByteArray())
+        }
+        http.createContext("/tex") { ex -> serveAsset(ex, queryParam(ex, "texture_id"), "image/x-j2c") }
+        http.createContext("/mesh") { ex -> serveAsset(ex, queryParam(ex, "mesh_id"), "application/vnd.ll.mesh") }
+        http.createContext("/asset") { ex ->
+            val id = queryParam(ex, "sound_id") ?: queryParam(ex, "notecard_id")
+                ?: queryParam(ex, "texture_id") ?: queryParam(ex, "mesh_id")
+            serveAsset(ex, id, "application/octet-stream")
+        }
+        http.createContext("/") { ex ->
+            if (ex.requestURI.path == "/" || ex.requestURI.path == "/welcome") {
+                reply(ex, 200, "text/html", welcomeHtml().toByteArray())
+            } else {
+                reply(ex, 404, "text/plain", "not found".toByteArray())
+            }
+        }
+        http.start()
+
+        udp = DatagramSocket(config.port, bind).apply { soTimeout = 200 }
+        Thread(::udpLoop, "world-host-udp").apply { isDaemon = true; start() }
+        return this
+    }
+
+    // ---- HTTP: login / grid info / caps ------------------------------------
+
+    private fun handleLogin(ex: HttpExchange) {
+        val body = ex.requestBody.readBytes().decodeToString()
+        val first = xmlMember(body, "first")?.trim().orEmpty().ifBlank { "Resident" }
+        val last = xmlMember(body, "last")?.trim().orEmpty().ifBlank { "Resident" }
+        val passwd = xmlMember(body, "passwd").orEmpty()
+        if (!inviteAccepted(passwd)) {
+            reply(ex, 200, "text/xml", loginFailureXml(
+                "This world requires an invite code. Enter it as the password. " +
+                    "(World-host invite codes are not Second Life credentials.)",
+            ).toByteArray())
+            return
+        }
+        val agentId = UUID.nameUUIDFromBytes("linkpoint-worlds-agent:$first $last".toByteArray())
+        val client = Client(
+            agentId = agentId,
+            sessionId = UUID.randomUUID(),
+            circuitCode = (random.nextInt() and 0x7FFFFFFF).coerceAtLeast(1),
+            firstName = first,
+            lastName = last,
+            avatarLocalId = 1_000_000L + (agentId.leastSignificantBits and 0xFFFFF),
+        )
+        clientsByCircuit[client.circuitCode] = client
+        clientsByAgent[agentId] = client
+        reply(ex, 200, "text/xml", loginSuccessXml(client).toByteArray())
+    }
+
+    private fun inviteAccepted(passwd: String): Boolean {
+        val invite = config.inviteCode ?: return true
+        if (passwd == invite) return true
+        // Viewers send "$1$" + MD5 hex of the typed password.
+        return passwd.equals("\$1\$" + md5Hex(invite), ignoreCase = true)
+    }
+
+    // ---- HTTP: LAN directory announce / join (A4) --------------------------
+
+    /** This hosted world as a world-directory entry (WORLD-FORMAT §8). */
+    fun directoryEntryJson(): Json.Obj {
+        val m = pkg.manifest
+        val nick = regionName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+            .ifBlank { "linkpoint-world" }
+        return jsonObj(
+            "entryId" to "lan:${m.id}".json(),
+            "entryKind" to "lan_invite".json(),
+            "title" to regionName.json(),
+            "description" to m.description.takeIf { it.isNotEmpty() }.json(),
+            "owner" to m.author.name.takeIf { it.isNotEmpty() }.json(),
+            "tags" to m.tags.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "inviteRequired" to (config.inviteCode != null).takeIf { it }?.json(),
+            "version" to 1.json(),
+            "grid" to jsonObj(
+                "gridKey" to nick.json(),
+                "gridName" to "$regionName (Linkpoint World)".json(),
+                "loginUri" to loginUrl.json(),
+                "gridInfoUri" to (config.baseUrl() + "/get_grid_info").json(),
+                "regionName" to regionName.json(),
+                "spawn" to m.spawn.position.jsonVec(),
+            ),
+            "package" to jsonObj(
+                "worldId" to m.id.json(),
+                "kind" to "classic".json(),
+                "hasMapTile" to pkg.entries.containsKey("map.png").takeIf { it }?.json(),
+            ),
+            "verification" to jsonObj(
+                "signed" to false.json(),
+                "authorKey" to m.author.key.json(),
+                "validationStatus" to "unchecked".json(),
+            ),
+            "platformSupport" to jsonObj(
+                "classicViewer" to true.json(),
+                "manifoldViewer" to false.json(),
+                "textClient" to true.json(),
+            ),
+        )
+    }
+
+    fun directoryDocumentJson(): Json.Obj = jsonObj(
+        "schemaVersion" to 1.json(),
+        "entries" to Json.Arr(listOf(directoryEntryJson())),
+    )
+
+    /**
+     * Invite-code join check for the explorer/directory client: same code
+     * as `/login` (raw form; the MD5 viewer form is also accepted). The
+     * code is checked here and never echoed back or stored.
+     */
+    private fun handleDirectoryJoin(ex: HttpExchange) {
+        val body = ex.requestBody.readBytes().decodeToString()
+        val code = runCatching { (Json.parse(body) as? Json.Obj)?.str("code") }.getOrNull() ?: ""
+        if (!inviteAccepted(code)) {
+            reply(
+                ex, 403, "application/json",
+                jsonObj(
+                    "error" to ("invite code refused — this world requires the host's invite code " +
+                        "(not a Second Life credential)").json(),
+                ).render().toByteArray(),
+            )
+            return
+        }
+        reply(
+            ex, 200, "application/json",
+            jsonObj(
+                "entry" to directoryEntryJson(),
+                "loginUri" to loginUrl.json(),
+                "gridName" to "$regionName (Linkpoint World)".json(),
+            ).render().toByteArray(),
+        )
+    }
+
+    private fun loginSuccessXml(c: Client): String {
+        val invRoot = UUID.nameUUIDFromBytes("linkpoint-worlds-inventory:${c.agentId}".toByteArray())
+        fun member(name: String, value: String) =
+            "<member><name>$name</name><value><string>${LlsdXml.escape(value)}</string></value></member>"
+        fun memberInt(name: String, value: Int) =
+            "<member><name>$name</name><value><i4>$value</i4></value></member>"
+        return """<?xml version="1.0"?><methodResponse><params><param><value><struct>
+            ${member("login", "true")}
+            ${member("agent_id", c.agentId.toString())}
+            ${member("session_id", c.sessionId.toString())}
+            ${member("secure_session_id", UUID.randomUUID().toString())}
+            ${memberInt("circuit_code", c.circuitCode)}
+            ${member("sim_ip", config.advertisedHost)}
+            ${memberInt("sim_port", udpPort)}
+            ${member("seed_capability", config.baseUrl() + "/seed")}
+            ${member("first_name", "\"${c.firstName}\"")}
+            ${member("last_name", c.lastName)}
+            ${memberInt("region_x", 256000)}
+            ${memberInt("region_y", 256256)}
+            ${member("message", "Welcome to $regionName — a Linkpoint World (${config.authModeLabel}).")}
+            <member><name>inventory-root</name><value><array><data><value><struct>
+              <member><name>folder_id</name><value><string>$invRoot</string></value></member></struct></value></data></array></value></member>
+            <member><name>inventory-skeleton</name><value><array><data>
+              <value><struct>
+                <member><name>folder_id</name><value><string>$invRoot</string></value></member>
+                <member><name>parent_id</name><value><string>${UUID(0, 0)}</string></value></member>
+                <member><name>name</name><value><string>My Inventory</string></value></member>
+                <member><name>type_default</name><value><i4>8</i4></value></member>
+                <member><name>version</name><value><i4>1</i4></value></member>
+              </struct></value>
+            </data></array></value></member>
+            <member><name>buddy-list</name><value><array><data></data></array></value></member>
+            </struct></value></param></params></methodResponse>"""
+    }
+
+    private fun loginFailureXml(message: String): String =
+        """<?xml version="1.0"?><methodResponse><params><param><value><struct>
+            <member><name>login</name><value><string>false</string></value></member>
+            <member><name>reason</name><value><string>key</string></value></member>
+            <member><name>message</name><value><string>${LlsdXml.escape(message)}</string></value></member>
+            </struct></value></param></params></methodResponse>"""
+
+    private fun gridInfoXml(): String {
+        val nick = regionName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "linkpoint-world" }
+        return """<?xml version="1.0"?><gridinfo>
+            <gridnick>${LlsdXml.escape(nick)}</gridnick>
+            <gridname>${LlsdXml.escape(regionName)} (Linkpoint World)</gridname>
+            <login>${LlsdXml.escape(loginUrl)}</login>
+            <welcome>${LlsdXml.escape(config.baseUrl() + "/welcome")}</welcome>
+            <economy></economy><about>${LlsdXml.escape(pkg.manifest.description)}</about>
+            </gridinfo>"""
+    }
+
+    private fun welcomeHtml(): String =
+        "<!doctype html><title>${LlsdXml.escape(regionName)}</title>" +
+            "<h1>${LlsdXml.escape(regionName)}</h1>" +
+            "<p>${LlsdXml.escape(pkg.manifest.description)}</p>" +
+            "<p>A Linkpoint World served by world-host. Login URI: <code>${LlsdXml.escape(loginUrl)}</code></p>" +
+            "<p>Access: ${LlsdXml.escape(config.authModeLabel)}. " +
+            "This host never asks for or forwards Second Life credentials.</p>"
+
+    private fun handleEventQueue(ex: HttpExchange) {
+        ex.requestBody.readBytes()
+        // First poll from anyone carries arrival events (parcel properties);
+        // later polls long-poll empty. Per-client poll counting needs the
+        // seed-capability session binding v1 doesn't do — documented gap.
+        val first = synchronized(eqLock) { eqFirstPoll.also { eqFirstPoll = false } }
+        if (first) {
+            val parcel = pkg.scene.parcels.firstOrNull()
+            val events = listOf(
+                mapOf(
+                    "message" to "ParcelProperties",
+                    "body" to mapOf(
+                        "ParcelData" to listOf(
+                            mapOf(
+                                "LocalID" to 1,
+                                "Name" to (parcel?.name ?: regionName),
+                                "Desc" to (parcel?.description ?: pkg.manifest.description),
+                                "Area" to 65536,
+                                "OwnerID" to UUID(0, 0),
+                                "MaxPrims" to 15000,
+                                "TotalPrims" to pkg.scene.objects.size,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            reply(ex, 200, "application/llsd+xml", LlsdXml.render(mapOf("id" to 1, "events" to events)).toByteArray())
+        } else {
+            try { Thread.sleep(config.eventQueueTimeoutMs) } catch (_: InterruptedException) { }
+            reply(
+                ex, 200, "application/llsd+xml",
+                LlsdXml.render(mapOf("id" to 2, "events" to emptyList<Any>())).toByteArray(),
+            )
+        }
+    }
+    private val eqLock = Any()
+    @Volatile private var eqFirstPoll = true
+
+    private fun environmentBody(): Map<String, Any> = mapOf(
+        "environment" to mapOf(
+            "day_length" to 14400, "day_offset" to 0,
+            "day_cycle" to mapOf(
+                "tracks" to listOf(
+                    listOf(mapOf("key_keyframe" to 0.0, "key_name" to "w")),
+                    listOf(mapOf("key_keyframe" to 0.0, "key_name" to "s")),
+                ),
+                "frames" to mapOf(
+                    "w" to mapOf(
+                        "type" to "water",
+                        "water_fog_color" to listOf(0.05, 0.2, 0.3),
+                        "water_fog_density" to 2.0,
+                    ),
+                    "s" to mapOf(
+                        "type" to "sky",
+                        "sunlight_color" to listOf(0.73, 0.78, 0.9),
+                        "sun_rotation" to listOf(0.0, -0.5, 0.0, 0.8660254),
+                        "legacy_haze" to mapOf(
+                            "ambient_color" to listOf(0.25, 0.25, 0.25),
+                            "blue_horizon" to listOf(0.5, 0.5, 0.64),
+                            "blue_density" to listOf(0.24, 0.45, 0.76),
+                            "haze_density" to 0.7, "haze_horizon" to 0.19,
+                            "density_multiplier" to 0.0001,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    private fun serveAsset(ex: HttpExchange, id: String?, contentType: String) {
+        val data = id?.let { pkg.entries["assets/$it"] }
+        if (data == null) reply(ex, 404, "text/plain", ByteArray(0))
+        else reply(ex, 200, contentType, data)
+    }
+
+    private fun queryParam(ex: HttpExchange, name: String): String? =
+        ex.requestURI.query?.split('&')?.firstOrNull { it.startsWith("$name=") }
+            ?.substringAfter('=')?.takeIf { it.isNotEmpty() }
+
+    private fun reply(ex: HttpExchange, status: Int, type: String, body: ByteArray) {
+        try {
+            ex.responseHeaders.add("Content-Type", type)
+            ex.sendResponseHeaders(status, if (body.isEmpty()) -1 else body.size.toLong())
+            if (body.isNotEmpty()) ex.responseBody.use { it.write(body) }
+            ex.close()
+        } catch (_: java.io.IOException) { /* client went away */ }
+    }
+
+    // ---- UDP simulator ------------------------------------------------------
+
+    private fun send(client: Client, messageId: Int, body: ByteArray, reliable: Boolean = false) {
+        if (sentPackets.size < 10000) sentPackets += messageId to body
+        val addr = client.address ?: return
+        val bytes = PacketCodec.encode(
+            seq.incrementAndGet(),
+            if (reliable) PacketFlags.RELIABLE else 0,
+            messageId, body,
+        )
+        try { udp.send(DatagramPacket(bytes, bytes.size, addr)) } catch (_: java.io.IOException) { }
+    }
+
+    private fun udpLoop() {
+        val buf = ByteArray(4096)
+        while (running) {
+            val dp = DatagramPacket(buf, buf.size)
+            try {
+                udp.receive(dp)
+            } catch (_: java.net.SocketTimeoutException) {
+                continue
+            } catch (_: java.io.IOException) {
+                if (!running) return else continue
+            }
+            handlePacketBytes(buf.copyOf(dp.length), dp.socketAddress)
+        }
+    }
+
+    /**
+     * One inbound UDP datagram, decoded and dispatched. The socket loop
+     * calls this; tests may call it directly where UDP egress is blocked.
+     */
+    fun handlePacketBytes(bytes: ByteArray, from: SocketAddress) {
+        val packet = runCatching { PacketCodec.decode(bytes, bytes.size) }.getOrNull() ?: return
+        packetsReceived += packet.messageId
+        val client = identify(packet, from) ?: return
+        client.address = from
+        if (packet.reliable) {
+            val ack = WireWriter().u8(1).u32(packet.sequence.toLong() and 0xFFFFFFFFL).toByteArray()
+            send(client, Msg.PacketAck, ack)
+        }
+        runCatching { handleUdp(client, packet) }
+    }
+
+    /** Bind a packet to a logged-in client via circuit code or agent/session ids. */
+    private fun identify(packet: Packet, from: SocketAddress): Client? {
+        // Already-bound address wins (most packets carry no circuit code).
+        clientsByCircuit.values.firstOrNull { it.address == from }?.let { return it }
+        val r = WireReader(packet.body)
+        return when (packet.messageId) {
+            Msg.UseCircuitCode -> {
+                val code = runCatching { r.u32().toInt() }.getOrNull() ?: return null
+                clientsByCircuit[code]
+            }
+            Msg.CompleteAgentMovement -> {
+                val agent = runCatching { r.uuid() }.getOrNull() ?: return null
+                clientsByAgent[agent]
+            }
+            else -> {
+                // AgentData-headed messages: AgentID, SessionID, ...
+                val agent = runCatching { r.uuid() }.getOrNull() ?: return null
+                clientsByAgent[agent]
+            }
+        }
+    }
+
+    private fun handleUdp(client: Client, packet: Packet) {
+        when (packet.messageId) {
+            Msg.UseCircuitCode -> Unit // circuit accepted; movement completes next
+            Msg.CompleteAgentMovement -> if (!client.scenarioSent) {
+                client.scenarioSent = true
+                Thread({ sendScenario(client) }, "world-host-scenario").apply { isDaemon = true; start() }
+            }
+            Msg.RegionHandshakeReply -> Unit
+            Msg.AgentThrottle -> Unit
+            Msg.AgentUpdate -> {
+                // Record the first post-spawn AgentUpdate. Interest culling
+                // is whole-region in v1, so nothing is culled before or
+                // after it — the blueprint's empty-world trap cannot occur.
+                if (client.scenarioSent) client.sawPostSpawnAgentUpdate = true
+            }
+            Msg.ChatFromViewer -> {
+                val r = WireReader(packet.body)
+                r.uuid(); r.uuid()
+                val text = r.str2()
+                chatReceived += text
+                val body = WireWriter().str1(client.name).uuid(client.agentId).uuid(client.agentId)
+                    .u8(1).u8(1).u8(1).vec3(spawn[0], spawn[1], spawn[2]).str2(text).toByteArray()
+                for (other in clientsByCircuit.values) send(other, Msg.ChatFromSimulator, body)
+            }
+            Msg.UUIDNameRequest -> {
+                val r = WireReader(packet.body)
+                val n = r.u8()
+                val ids = List(n) { r.uuid() }
+                val w = WireWriter().u8(n)
+                for (id in ids) {
+                    val known = clientsByAgent[id]
+                    if (known != null) w.uuid(id).str1(known.firstName).str1(known.lastName)
+                    else w.uuid(id).str1("Unknown").str1("Resident")
+                }
+                send(client, Msg.UUIDNameReply, w.toByteArray())
+            }
+            Msg.MoneyBalanceRequest -> send(
+                client, Msg.MoneyBalanceReply,
+                WireWriter().uuid(client.agentId).uuid(UUID(0, 0)).bool(true).s32(0).s32(0).s32(0)
+                    .str1("").s32(0).uuid(UUID(0, 0)).bool(false).uuid(UUID(0, 0)).bool(false)
+                    .s32(0).str1("").toByteArray(),
+            )
+            Msg.ObjectSelect -> {
+                val r = WireReader(packet.body)
+                r.uuid(); r.uuid()
+                val n = r.u8()
+                val localIds = List(n) { r.u32() }
+                sendObjectProperties(client, localIds)
+            }
+            Msg.RequestObjectPropertiesFamily -> {
+                val r = WireReader(packet.body)
+                r.uuid(); r.uuid()
+                val flags = r.u32()
+                val objectId = r.uuid()
+                val obj = pkg.scene.objects.firstOrNull { it.id == objectId.toString() }
+                val w = WireWriter().u32(flags).uuid(objectId).uuid(UUID(0, 0)).uuid(UUID(0, 0))
+                repeat(5) { w.u32(0x7FFFFFFFL) }
+                w.s32(0).u8(0).s32(0).u32(0).uuid(UUID(0, 0))
+                    .str1(obj?.name ?: "").str1(obj?.text ?: "")
+                send(client, Msg.ObjectPropertiesFamily, w.toByteArray())
+            }
+            Msg.StartPingCheck -> {
+                val pingId = if (packet.body.isNotEmpty()) packet.body[0].toInt() and 0xFF else 0
+                send(client, Msg.CompletePingCheck, WireWriter().u8(pingId).toByteArray())
+            }
+            Msg.LogoutRequest -> {
+                send(
+                    client, Msg.LogoutReply,
+                    WireWriter().uuid(client.agentId).uuid(client.sessionId).u8(1).uuid(UUID(0, 0)).toByteArray(),
+                )
+                clientsByCircuit.remove(client.circuitCode)
+                clientsByAgent.remove(client.agentId)
+            }
+        }
+    }
+
+    private fun sendScenario(client: Client) {
+        val groundZ = terrain.heightAt(spawn[0], spawn[1])
+        val spawnZ = maxOf(spawn[2], groundZ + 1f)
+        send(
+            client, Msg.AgentMovementComplete,
+            WireWriter().uuid(client.agentId).uuid(client.sessionId)
+                .vec3(spawn[0], spawn[1], spawnZ).vec3(1f, 0f, 0f)
+                .u64((1000L * 256 shl 32) or (1001L * 256)).u32(0).u16(0).toByteArray(),
+            reliable = true,
+        )
+        // RegionHandshake: flags, sim access, name, sim owner, is estate
+        // manager, water height, billable factor, cache id, terrain texture
+        // ids (4 base + 4 detail), terrain start heights, height ranges.
+        val w = WireWriter().u32(0).u8(13).str1(regionName).uuid(UUID(0, 0)).bool(false)
+            .f32(waterHeight).f32(1f).uuid(UUID.nameUUIDFromBytes("world-host-cache:${pkg.manifest.id}".toByteArray()))
+        repeat(4) { w.uuid(UUID(0, 0)) }
+        repeat(4) { w.uuid(UUID(0, 0)) } // detail textures: none in package v1
+        listOf(16f, 16f, 18f, 18f).forEach { w.f32(it) }
+        listOf(24f, 24f, 24f, 24f).forEach { w.f32(it) }
+        send(client, Msg.RegionHandshake, w.toByteArray(), reliable = true)
+        send(client, Msg.OnlineNotification, WireWriter().u8(0).toByteArray())
+        sleep(30)
+
+        for (chunk in terrain.patchChunks()) {
+            val body = WireWriter().u8(TerrainCodec.LAYER_LAND)
+                .bin2(TerrainCodec.encodeLayer(chunk)).toByteArray()
+            send(client, Msg.LayerData, body)
+            sleep(2)
+        }
+
+        for (obj in pkg.scene.objects) {
+            val localId = localIdByObjectId[obj.id] ?: continue
+            val parentLocalId = if (obj.parentId.isEmpty()) 0L else (localIdByObjectId[obj.parentId] ?: 0L)
+            send(client, Msg.ObjectUpdate, ObjectUpdateEncoder.fromWorldObject(obj, localId, parentLocalId))
+            sleep(1)
+        }
+        // Own avatar, then any other connected agents at their spawn.
+        sendAvatar(client, client, spawnZ)
+        for (other in clientsByCircuit.values) {
+            if (other !== client && other.address != null) sendAvatar(client, other, spawnZ)
+        }
+        val agents = clientsByCircuit.values.filter { it.address != null }
+        val coarse = WireWriter().u8(agents.size.coerceAtMost(255))
+        for (a in agents.take(255)) {
+            coarse.u8(spawn[0].toInt().coerceIn(0, 255)).u8(spawn[1].toInt().coerceIn(0, 255))
+                .u8((spawnZ / 4).toInt().coerceIn(0, 255))
+        }
+        coarse.u16(0).u16(0xFFFF).u8(agents.size.coerceAtMost(255))
+        for (a in agents.take(255)) coarse.uuid(a.agentId)
+        send(client, Msg.CoarseLocationUpdate, coarse.toByteArray())
+        send(
+            client, Msg.ChatFromSimulator,
+            WireWriter().str1(regionName).uuid(UUID(0, 0)).uuid(UUID(0, 0)).u8(1).u8(1).u8(1)
+                .vec3(spawn[0], spawn[1], spawnZ)
+                .str2("Welcome to $regionName (${pkg.scene.objects.size} objects).").toByteArray(),
+        )
+    }
+
+    private fun sendAvatar(to: Client, who: Client, spawnZ: Float) {
+        send(
+            to, Msg.ObjectUpdate,
+            ObjectUpdateEncoder.full(
+                localId = who.avatarLocalId,
+                fullId = who.agentId,
+                parentLocalId = 0,
+                pcode = ObjectUpdateEncoder.PCODE_AVATAR,
+                position = floatArrayOf(spawn[0], spawn[1], spawnZ),
+                rotationXyzw = doubleArrayOf(0.0, 0.0, 0.0, 1.0),
+                scale = floatArrayOf(0.45f, 0.6f, 1.9f),
+            ),
+        )
+    }
+
+    private fun sendObjectProperties(client: Client, localIds: List<Long>) {
+        if (localIds.isEmpty()) return
+        val byLocal = pkg.scene.objects.associateBy { localIdByObjectId[it.id] }
+        val w = WireWriter().u8(localIds.size.coerceAtMost(255))
+        for (localId in localIds.take(255)) {
+            val obj = byLocal[localId]
+            val objectId = obj?.let { runCatching { UUID.fromString(it.id) }.getOrNull() } ?: UUID(0, localId)
+            w.uuid(objectId).uuid(UUID(0, 0)).uuid(UUID(0, 0)).uuid(UUID(0, 0))
+                .u64(1_700_000_000_000_000L)
+                .u32(0x7FFFFFFFL).u32(0x7FFFFFFFL).u32(0L).u32(0L).u32(0x0008E000L)
+                .s32(0).u8(0).s32(0).u8(0).u8(0).u8(0).u32(0L).u16(0)
+                .uuid(UUID(0, 0)).uuid(UUID(0, 0)).uuid(UUID(0, 0)).uuid(UUID(0, 0))
+                .str1(obj?.name ?: "").str1(obj?.text ?: "").str1("Touch").str1("Sit")
+                .bin1(ByteArray(0))
+        }
+        send(client, Msg.ObjectProperties, w.toByteArray())
+    }
+
+    private fun sleep(ms: Long) { try { Thread.sleep(ms) } catch (_: InterruptedException) { } }
+
+    override fun close() {
+        running = false
+        runCatching { udp.close() }
+        runCatching { http.stop(0) }
+    }
+
+    companion object {
+        fun md5Hex(s: String): String =
+            MessageDigest.getInstance("MD5").digest(s.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+
+        /** Extract an XML-RPC struct member's string value (machine-generated input). */
+        fun xmlMember(xml: String, name: String): String? {
+            val m = Regex(
+                "<name>${Regex.escape(name)}</name>\\s*<value>\\s*(?:<string>)?(.*?)(?:</string>)?\\s*</value>",
+                RegexOption.DOT_MATCHES_ALL,
+            ).find(xml) ?: return null
+            return m.groupValues[1]
+                .replace(Regex("<[^>]+>"), "")
+                .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+                .trim()
+        }
+    }
+}
+
+/**
+ * CLI: `world-host <file.lpworld> [--port 18805] [--host 127.0.0.1]
+ * [--bind 127.0.0.1] [--invite CODE]`
+ * Prints the login URI to add as a grid destination in Linkpoint.
+ */
+fun main(args: Array<String>) {
+    val file = args.firstOrNull { !it.startsWith("--") }
+        ?: run {
+            System.err.println("usage: world-host <file.lpworld> [--port N] [--host ADDR] [--bind ADDR] [--invite CODE]")
+            return
+        }
+    fun opt(name: String): String? {
+        val i = args.indexOf(name)
+        return if (i >= 0 && i + 1 < args.size) args[i + 1] else null
+    }
+    val pkg = LpWorldPackage.fromBytes(File(file).readBytes())
+    val report = pkg.validate()
+    if (!report.ok) {
+        System.err.println("warning: package validation problems:")
+        System.err.println(report.render())
+    }
+    val config = HostConfig(
+        port = opt("--port")?.toIntOrNull() ?: 18805,
+        advertisedHost = opt("--host") ?: "127.0.0.1",
+        bindAddress = opt("--bind") ?: "127.0.0.1",
+        inviteCode = opt("--invite"),
+    )
+    val host = WorldHost(pkg, config).start()
+    println("Serving '${host.regionName}' (${pkg.scene.objects.size} objects)")
+    println("  login URI : ${host.loginUrl}")
+    println("  access    : ${config.authModeLabel}")
+    println("Add the login URI as a custom grid in Linkpoint and log in with any name.")
+    Runtime.getRuntime().addShutdownHook(Thread { host.close() })
+    Thread.currentThread().join()
+}
