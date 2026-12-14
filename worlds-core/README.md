@@ -22,7 +22,7 @@ Implements the dual-channel P2P architecture for 1–30 peer serverless personal
 
 ## Layout
 
-- `src/packet.rs` — 32-byte `AvatarPacket` codec, `TickFilter`, and `GossipMessage` framing.
+- `src/mesh_packet.rs` — 32-byte `AvatarPacket` codec, `TickFilter`, and `GossipMessage` framing.
 - `src/aoi.rs` — pairwise distance calculation, hysteresis tiering, `K`-peer cap, and grace-period teardown.
 - `src/mesh.rs` — live `AvatarMeshNode` wiring `iroh`, `iroh-gossip`, `AVATAR_DATAGRAM_ALPN`, and `LoroDoc`.
 - `src/sim.rs` — multi-peer bandwidth scaling model and lossy-link jitter/HOL simulator.

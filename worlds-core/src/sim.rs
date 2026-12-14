@@ -10,7 +10,7 @@ use std::f32::consts::PI;
 use std::time::Instant;
 
 use crate::aoi::{AoiConfig, AoiManager, AoiTier};
-use crate::packet::{AvatarPacket, PresenceHeartbeat, TickFilter};
+use crate::mesh_packet::{AvatarPacket, PresenceHeartbeat, TickFilter};
 
 /// Legacy global `iroh-gossip` avatar frame wire size (1B tag + 64B AvatarFrame).
 pub const BASELINE_GOSSIP_FRAME_BYTES: usize = 65;
