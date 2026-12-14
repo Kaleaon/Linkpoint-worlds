@@ -56,9 +56,15 @@
 - **Q3. Default planet:** radius ~64 m working assumption — smaller and
   cozier, or bigger? One starter biome or varied?
 - **Q4. Relays:** iroh public relays to start, or run a Linkpoint relay
-  from day one (cost/privacy/reliability)?
+  from day one (cost/privacy/reliability)? — *Answered Dec 14, 2026
+  (D17): public relays for development/invites, self-hosted relay
+  required before any public directory launch, relay hints in entries
+  and invites, defaults labeled replaceable.*
 - **Q5. Directory trust:** curated-only listings at first, or open
-  federated listings with reporting/moderation from the start?
+  federated listings with reporting/moderation from the start? —
+  *Answered Dec 14, 2026 (D15): neither gate; listing is
+  permissionless signed entries in untrusted indexes, visibility is
+  curated through separate signed curation/block lists.*
 - **D10. Blueprint amendments adopted** (ARCHITECTURE §9): TPV isolation,
   f64 positions, gossip-cliff tiering, Jolt as physics candidate,
   shallow snapshots, portal technique, optional tangent-plane gateway.
@@ -107,7 +113,71 @@
     `planet-gossip-mvp` (own swarm/avatar frame) and the root crate's
     glam `controller`. They are separate crates, not `worlds-core`;
     folding them in is a later call.
-- **D12. Hybrid client prediction with signed read-only local shell fallback**
+- **D12. Keep iroh + Loro; admission envelope is the security core
+  (Dec 14, 2026 research, [RESEARCH-2026-12-14.md](RESEARCH-2026-12-14.md)).**
+  Nothing surveyed beats Rust `worlds-core` + iroh + Loro for Track B,
+  and official iroh FFI covering QUIC streams only confirms D2. iroh
+  core is 1.0; gossip/blobs/docs are pre-1.0 (gossip has a planned
+  wire-breaking 1.0 with authorized topics and per-sender trees), so
+  versions stay pinned, gossip is wrapped behind an internal trait,
+  topic IDs are rotatable secrets, and Linkpoint keeps its own
+  snapshot bytes. Loro merges whatever it is handed and its peer ID
+  is not an identity, so every update is admitted through a signed
+  envelope (author, membership epoch, version-vector span, hash;
+  editor-at-epoch, size/rate/op caps, quarantine-fork import) before
+  merge, and unadmitted updates are never relayed. Avatar datagrams
+  ride direct QUIC to interest-filtered neighbors, never gossip.
+  Automerge, iroh-docs, and Holepunch Autobase are watch-list
+  fallbacks; libp2p, Gun, Matrix-as-system, and a Bevy dependency
+  are avoided.
+- **D13. No JVM in the viewer or embedded host.** Soulshale's
+  embedded-JVM Bukkit layer buys legacy plugin compatibility at
+  hundreds of MB and mobile/sandbox costs Linkpoint has no equivalent
+  ecosystem to justify. If OpenSim/LSL compatibility is ever pursued,
+  it lives in an optional host-side sidecar process with resource
+  limits, never in a viewer shell.
+- **D14. Plugin tiering, world code untrusted by default.**
+  Declarative behaviors in the manifest first; then a Lua-like
+  sandbox (instruction/memory/time budgets, no filesystem or network
+  except host-mediated APIs, declared permissions); then signed,
+  permissioned, hot-unloadable WASM components (standalone/desktop
+  first, iOS runtime constraints planned for); a stable versioned C
+  ABI only at the `worlds-core` FFI boundary. Native code is
+  first-party/trusted only and is never loaded from a world package.
+  Plugin API licensing stays separable from host licensing (Pumpkin's
+  split); mod/script security is never disabled (Luanti).
+- **D15. Directory listing vs curation are separate layers (answers
+  Q5).** Entries are owner-signed, sequence-numbered, expiring, and
+  tombstone-able, served by untrusted indexes that cannot forge them;
+  multiple directories merge by `(world_id, seq)`, none canonical.
+  Listing is permissionless; visibility is curated via separate
+  signed curation/block lists. Directory acceptance never gates
+  world existence — invite tickets work with no directory — and
+  listing is opt-in over sovereign worlds. Identity records are
+  signed and sequence-numbered; `did:key` is an encoding, not the
+  identity system. Social graph (friends, presence, blocklists)
+  rides the keypair identity layer, separate from any world host.
+- **D16. Permission bits are not DRM.** Anything rendered can be
+  extracted; a visiting host or client can copy what it can reach
+  (Hypergrid's documented property). Format and host docs state this
+  honestly, offer outbound-permission switches, and never sell
+  permission flags as enforcement. Assets that must not be copied
+  must not be sent in usable form.
+- **D17. Relay strategy (answers Q4).** Public iroh relays for
+  development and invites; a self-hosted `iroh-relay` before any
+  public directory launch (public limits are unpublished); entries
+  and invites carry multiple relay hints; any shipped default
+  directory/relay is labeled replaceable in protocol and UI from day
+  one. No hosted tunnel is ever the only internet path.
+- **D18. Portals are link objects; tickets bind versions.** A portal
+  is a placed, walk-through link object on both tracks with
+  pre-traversal preview, resolving directory → invite → ticket
+  (JanusXR); see-through stencil rendering is a later layer. Join
+  tickets bind seed + generator version + world-document schema
+  version so incompatible peers refuse cleanly (Croquet). Role
+  ladder (owner/editor/builder/visitor/banned) is owner-signed
+  state with epochs, resolved before content.
+- **D19. Hybrid client prediction with signed read-only local shell fallback**
   (HYBRID-WASM-RESILIENCE.md): Interactive UGC keeps proprietary WASM
   logic strictly on creator/host nodes (no replication to untrusted peers)
   while clients run f64 parallel-transport kinematic prediction, enforce

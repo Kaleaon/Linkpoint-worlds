@@ -3,7 +3,7 @@ name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, iroh ticket host/join (canonical Track B core, DECISIONS D11), plus hybrid client prediction, resilient remote WASM fallback, bounded encrypted ciphertext cache, and proactive session key management (DECISIONS D12)."
+description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, iroh ticket host/join (canonical Track B core, DECISIONS D11), plus hybrid client prediction, resilient remote WASM fallback, bounded encrypted ciphertext cache, and proactive session key management (DECISIONS D19)."
 
 [dependencies]
 bytes = "1"
