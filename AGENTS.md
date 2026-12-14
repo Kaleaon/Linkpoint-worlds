@@ -51,10 +51,16 @@ cargo test --workspace
 
 ## Kotlin `world-format` verification
 
-Run the `world-format` verification harness before committing changes to `world-format/`:
+Run the `world-format` verification harness before committing changes to `world-format/` (resolves `java` and `kotlinc` from `PATH`, or honors explicit `JAVA_HOME` / `KOTLINC` overrides):
 
 ```sh
 bash world-format/verify.sh
+```
+
+Or run the self-contained Gradle build and `verifyFormat` task (JDK 21):
+
+```sh
+(cd world-format && ./gradlew check)
 ```
 
 ## Release Workflow & Security Guardrails
