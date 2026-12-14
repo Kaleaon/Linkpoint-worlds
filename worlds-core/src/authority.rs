@@ -7,9 +7,8 @@ use crate::crdt::{CrdtError, SpawnObjectParams, WorldCrdt, REMOTE_ORIGIN_PREFIX}
 use crate::identity::IdentityKeypair;
 use crate::permissions::{PermissionFlags, Role, WorldPolicy};
 use crate::protocol::{
-    BuildIntent, DelegationScope, DelegationToken, IntentResult, ObjectReturnNotice,
-    ProtocolError, RejectionReason, ReturnedObjectRecord, SceneNodeId, SignedDiffEnvelope,
-    SignedIntentEnvelope,
+    BuildIntent, DelegationScope, DelegationToken, IntentResult, ObjectReturnNotice, ProtocolError,
+    RejectionReason, ReturnedObjectRecord, SceneNodeId, SignedDiffEnvelope, SignedIntentEnvelope,
 };
 
 /// Visitor count above which a personal world escalates to an SFU or community server node
@@ -163,11 +162,9 @@ impl HostAuthority {
 
     /// Exports the full `WorldCrdt` snapshot wrapped in a host-signed (or delegated) `SignedDiffEnvelope`.
     pub fn export_signed_snapshot(&mut self) -> Result<SignedDiffEnvelope, ProtocolError> {
-        let snap = self
-            .crdt
-            .doc
-            .export(ExportMode::Snapshot)
-            .map_err(|_| ProtocolError::Identity(crate::identity::IdentityError::VerificationFailed))?;
+        let snap = self.crdt.doc.export(ExportMode::Snapshot).map_err(|_| {
+            ProtocolError::Identity(crate::identity::IdentityError::VerificationFailed)
+        })?;
         self.sign_diff(true, snap)
     }
 
@@ -180,7 +177,9 @@ impl HostAuthority {
             .crdt
             .doc
             .export(ExportMode::updates(before_vv))
-            .map_err(|_| ProtocolError::Identity(crate::identity::IdentityError::VerificationFailed))?;
+            .map_err(|_| {
+                ProtocolError::Identity(crate::identity::IdentityError::VerificationFailed)
+            })?;
         self.sign_diff(false, update)
     }
 
@@ -351,10 +350,14 @@ impl HostAuthority {
         let origin = format!("{REMOTE_ORIGIN_PREFIX}moderation:return");
         self.crdt
             .delete_objects_batch(&tree_ids, Some(&origin))
-            .map_err(|_| ProtocolError::Identity(crate::identity::IdentityError::VerificationFailed))?;
+            .map_err(|_| {
+                ProtocolError::Identity(crate::identity::IdentityError::VerificationFailed)
+            })?;
         self.crdt
             .record_return_notice(&notice, Some(&origin))
-            .map_err(|_| ProtocolError::Identity(crate::identity::IdentityError::VerificationFailed))?;
+            .map_err(|_| {
+                ProtocolError::Identity(crate::identity::IdentityError::VerificationFailed)
+            })?;
 
         let signed_diff = self.export_signed_update(&before_vv)?;
         Ok(ObjectReturnOutcome {

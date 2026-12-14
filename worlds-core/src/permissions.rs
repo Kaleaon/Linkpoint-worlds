@@ -218,7 +218,12 @@ impl WorldPolicy {
     }
 
     /// Checks whether `did` is allowed to sculpt voxels in `chunk`.
-    pub fn can_sculpt_chunk(&self, did: &str, host_did: &str, chunk: [i32; 3]) -> Result<(), String> {
+    pub fn can_sculpt_chunk(
+        &self,
+        did: &str,
+        host_did: &str,
+        chunk: [i32; 3],
+    ) -> Result<(), String> {
         let role = self.role_of(did, host_did);
         if role == Role::Banned {
             return Err("peer is banned from this world".to_string());

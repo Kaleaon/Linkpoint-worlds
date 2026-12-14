@@ -188,7 +188,8 @@ where
             MSG_BUILD_INTENT => {
                 if let PeerRole::Host { authority } = &role {
                     if let Ok(intent_env) = SignedIntentEnvelope::from_payload(payload) {
-                        let (result, maybe_diff) = authority.lock().await.process_intent(&intent_env);
+                        let (result, maybe_diff) =
+                            authority.lock().await.process_intent(&intent_env);
                         match &result {
                             IntentResult::Accepted { .. } => {
                                 stats.lock().await.intents_accepted += 1;
@@ -266,7 +267,12 @@ impl InMemorySwarmHub {
         Self { tx }
     }
 
-    pub fn subscribe(&self) -> (broadcast::Sender<SwarmMessage>, broadcast::Receiver<SwarmMessage>) {
+    pub fn subscribe(
+        &self,
+    ) -> (
+        broadcast::Sender<SwarmMessage>,
+        broadcast::Receiver<SwarmMessage>,
+    ) {
         (self.tx.clone(), self.tx.subscribe())
     }
 

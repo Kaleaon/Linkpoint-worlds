@@ -10,8 +10,8 @@ use worlds_core::{
     ClientBuildSession, DatagramChannel, DelegationScope, DelegationToken, DiffVerifier,
     HostAuthority, IdentityKeypair, InMemorySwarmHub, IntentResult, ParcelBounds, ParcelRule,
     PeerRole, PermissionFlags, RejectionReason, Role, SceneNodeId, SignedDiffEnvelope,
-    SignedIntentEnvelope, SpawnObjectParams, TerrainEditPolicy, VisitorRules,
-    WorldCrdt, WorldPolicy, MSG_CRDT_DIFF, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY,
+    SignedIntentEnvelope, SpawnObjectParams, TerrainEditPolicy, VisitorRules, WorldCrdt,
+    WorldPolicy, MSG_CRDT_DIFF, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY,
     PERM_TRANSFER,
 };
 
@@ -232,7 +232,9 @@ async fn builder_spawns_moves_and_reparents_object_with_convergence() {
     let host_did = host_kp.did().to_string();
 
     let mut policy = WorldPolicy::default();
-    policy.roles.insert(friend_kp.did().to_string(), Role::Builder);
+    policy
+        .roles
+        .insert(friend_kp.did().to_string(), Role::Builder);
 
     let authority = Arc::new(Mutex::new(
         HostAuthority::new(host_kp.clone(), 77, 64.0, policy).unwrap(),
@@ -431,7 +433,9 @@ async fn builder_spawns_moves_and_reparents_object_with_convergence() {
     };
 
     for crdt in [host_crdt, &friend_crdt, &observer_crdt] {
-        let obj = crdt.get_object(TreeID::from(prop_id)).expect("lantern exists");
+        let obj = crdt
+            .get_object(TreeID::from(prop_id))
+            .expect("lantern exists");
         assert_eq!(obj.asset_hash, "blake3:lantern");
         assert_eq!(obj.creator_did, friend_kp.did());
         assert_eq!(obj.owner_did, friend_kp.did());
@@ -512,7 +516,9 @@ fn visitor_blocked_from_locked_object_and_host_only_parcel_with_preview_rollback
 
     // 1. Visitor optimistically drags the locked monument.
     visitor.begin_gesture().unwrap();
-    visitor.preview_move_object(locked_id, [99.0, 64.0, 99.0]).unwrap();
+    visitor
+        .preview_move_object(locked_id, [99.0, 64.0, 99.0])
+        .unwrap();
     assert_eq!(
         visitor.preview.get_object(locked_node).unwrap().pos,
         [99.0, 64.0, 99.0]
@@ -542,8 +548,13 @@ fn visitor_blocked_from_locked_object_and_host_only_parcel_with_preview_rollback
 
     // 2. Visitor tries to sculpt voxels inside host-only parcel [1, 1, 1].
     visitor.begin_gesture().unwrap();
-    visitor.preview_set_voxel([1, 1, 1], [3, 4, 5], 7, 255).unwrap();
-    assert_eq!(visitor.preview.get_voxel([1, 1, 1], [3, 4, 5]), Some((7, 255)));
+    visitor
+        .preview_set_voxel([1, 1, 1], [3, 4, 5], 7, 255)
+        .unwrap();
+    assert_eq!(
+        visitor.preview.get_voxel([1, 1, 1], [3, 4, 5]),
+        Some((7, 255))
+    );
     let sculpt_intent = visitor.end_gesture(1_020).unwrap().unwrap();
 
     let (res2, diff2) = host.process_intent(&sculpt_intent);
@@ -562,9 +573,14 @@ fn visitor_blocked_from_locked_object_and_host_only_parcel_with_preview_rollback
 
     // 3. Timeout rollback: visitor makes an optimistic edit that never gets a host reply.
     visitor.begin_gesture().unwrap();
-    visitor.preview_set_voxel([9, 9, 9], [1, 1, 1], 3, 100).unwrap();
+    visitor
+        .preview_set_voxel([9, 9, 9], [1, 1, 1], 3, 100)
+        .unwrap();
     let _dropped_intent = visitor.end_gesture(2_000).unwrap().unwrap();
-    assert_eq!(visitor.preview.get_voxel([9, 9, 9], [1, 1, 1]), Some((3, 100)));
+    assert_eq!(
+        visitor.preview.get_voxel([9, 9, 9], [1, 1, 1]),
+        Some((3, 100))
+    );
     assert_eq!(visitor.pending_count(), 1);
 
     let expired = visitor.expire_pending_intents(7_500, 5_000).unwrap();
@@ -626,7 +642,9 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
     let host_did = host_kp.did().to_string();
 
     let mut policy = WorldPolicy::default();
-    policy.roles.insert(alice_kp.did().to_string(), Role::Builder);
+    policy
+        .roles
+        .insert(alice_kp.did().to_string(), Role::Builder);
     policy.roles.insert(bob_kp.did().to_string(), Role::Builder);
 
     let mut host = HostAuthority::new(host_kp.clone(), 55, 64.0, policy).unwrap();
@@ -659,7 +677,10 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
             .unwrap();
     }
     host_undo.end_gesture().unwrap();
-    assert_eq!(host.crdt.get_object(house_node).unwrap().pos, [5.0, 64.0, 0.0]);
+    assert_eq!(
+        host.crdt.get_object(house_node).unwrap().pos,
+        [5.0, 64.0, 0.0]
+    );
 
     // Meanwhile, Bob spawns a tree via signed intent (committed with `remote:` origin).
     let bob_spawn = SignedIntentEnvelope::sign(
@@ -689,12 +710,18 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
 
     // Host hits undo ONCE -> entire 5-tick drag reverts to [0, 64, 0], Bob's tree remains!
     assert!(host_undo.undo().unwrap());
-    assert_eq!(host.crdt.get_object(house_node).unwrap().pos, [0.0, 64.0, 0.0]);
+    assert_eq!(
+        host.crdt.get_object(house_node).unwrap().pos,
+        [0.0, 64.0, 0.0]
+    );
     assert!(host.crdt.get_object(TreeID::from(bob_tree_id)).is_some());
 
     // Host hits redo ONCE -> restores [5, 64, 0].
     assert!(host_undo.redo().unwrap());
-    assert_eq!(host.crdt.get_object(house_node).unwrap().pos, [5.0, 64.0, 0.0]);
+    assert_eq!(
+        host.crdt.get_object(house_node).unwrap().pos,
+        [5.0, 64.0, 0.0]
+    );
 
     // --- Part B: Non-host builder (Alice) multi-tick drag + multi-voxel brush stroke + signed inverse undo ---
     let mut alice = ClientBuildSession::new(alice_kp.clone(), &host_did);
@@ -708,7 +735,9 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
     // Gesture 1: Alice drags the house across 4 ticks from [5, 64, 0] to [9, 64, 0].
     alice.begin_gesture().unwrap();
     for x in 6..=9 {
-        alice.preview_move_object(house_id, [x as f32, 64.0, 0.0]).unwrap();
+        alice
+            .preview_move_object(house_id, [x as f32, 64.0, 0.0])
+            .unwrap();
     }
     let drag_intent = alice.end_gesture(2_010).unwrap().unwrap();
     let (res_drag, diff_drag) = host.process_intent(&drag_intent);
@@ -717,12 +746,17 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
     alice
         .apply_verified_diff(&bincode::serialize(&diff_drag.unwrap()).unwrap(), 2_011)
         .unwrap();
-    assert_eq!(host.crdt.get_object(house_node).unwrap().pos, [9.0, 64.0, 0.0]);
+    assert_eq!(
+        host.crdt.get_object(house_node).unwrap().pos,
+        [9.0, 64.0, 0.0]
+    );
 
     // Gesture 2: Alice paints a 6-voxel brush stroke in chunk [0, 0, 0].
     alice.begin_gesture().unwrap();
     for i in 0..6u8 {
-        alice.preview_set_voxel([0, 0, 0], [i, 0, 0], 12, 250).unwrap();
+        alice
+            .preview_set_voxel([0, 0, 0], [i, 0, 0], 12, 250)
+            .unwrap();
     }
     let stroke_intent = alice.end_gesture(2_020).unwrap().unwrap();
     let (res_stroke, diff_stroke) = host.process_intent(&stroke_intent);
@@ -766,7 +800,10 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
     for i in 0..6u8 {
         assert_eq!(host.crdt.get_voxel([0, 0, 0], [i, 0, 0]), Some((0, 0)));
     }
-    assert_eq!(host.crdt.get_voxel([0, 0, 0], [15, 15, 15]), Some((99, 128)));
+    assert_eq!(
+        host.crdt.get_voxel([0, 0, 0], [15, 15, 15]),
+        Some((99, 128))
+    );
     assert_eq!(
         alice.preview.get_voxel([0, 0, 0], [15, 15, 15]),
         Some((99, 128))
@@ -780,11 +817,20 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
         .apply_verified_diff(&bincode::serialize(&u2_diff.unwrap()).unwrap(), 2_051)
         .unwrap();
 
-    assert_eq!(host.crdt.get_object(house_node).unwrap().pos, [5.0, 64.0, 0.0]);
-    assert_eq!(alice.preview.get_object(house_node).unwrap().pos, [5.0, 64.0, 0.0]);
+    assert_eq!(
+        host.crdt.get_object(house_node).unwrap().pos,
+        [5.0, 64.0, 0.0]
+    );
+    assert_eq!(
+        alice.preview.get_object(house_node).unwrap().pos,
+        [5.0, 64.0, 0.0]
+    );
     // Bob's edits are still untouched.
     assert!(host.crdt.get_object(TreeID::from(bob_tree_id)).is_some());
-    assert_eq!(host.crdt.get_voxel([0, 0, 0], [15, 15, 15]), Some((99, 128)));
+    assert_eq!(
+        host.crdt.get_voxel([0, 0, 0], [15, 15, 15]),
+        Some((99, 128))
+    );
 
     // Alice invokes redo ONCE -> restores house drag to [9, 64, 0].
     let redo_drag_intent = alice.redo(2_060).unwrap().unwrap();
@@ -793,7 +839,10 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
     alice
         .apply_verified_diff(&bincode::serialize(&r1_diff.unwrap()).unwrap(), 2_061)
         .unwrap();
-    assert_eq!(host.crdt.get_object(house_node).unwrap().pos, [9.0, 64.0, 0.0]);
+    assert_eq!(
+        host.crdt.get_object(house_node).unwrap().pos,
+        [9.0, 64.0, 0.0]
+    );
 }
 
 /// Acceptance Criterion 5:
@@ -807,8 +856,12 @@ async fn host_bulk_returns_all_objects_for_target_visitor_across_swarm() {
     let host_did = host_kp.did().to_string();
 
     let mut policy = WorldPolicy::default();
-    policy.roles.insert(disruptive_kp.did().to_string(), Role::Builder);
-    policy.roles.insert(friend_kp.did().to_string(), Role::Builder);
+    policy
+        .roles
+        .insert(disruptive_kp.did().to_string(), Role::Builder);
+    policy
+        .roles
+        .insert(friend_kp.did().to_string(), Role::Builder);
 
     let authority = Arc::new(Mutex::new(
         HostAuthority::new(host_kp.clone(), 88, 64.0, policy).unwrap(),
@@ -986,7 +1039,9 @@ fn sfu_escalation_delegation_token_verification() {
     let host_did = host_kp.did().to_string();
 
     let mut policy = WorldPolicy::default();
-    policy.roles.insert(builder_kp.did().to_string(), Role::Builder);
+    policy
+        .roles
+        .insert(builder_kp.did().to_string(), Role::Builder);
 
     let mut host = HostAuthority::new(host_kp.clone(), 99, 64.0, policy).unwrap();
     let token = host
@@ -1003,7 +1058,8 @@ fn sfu_escalation_delegation_token_verification() {
     let snap = host.export_signed_snapshot().unwrap();
     DiffVerifier::verify_envelope_and_import(&sfu_crdt.doc, &snap, &host_did, 10_000).unwrap();
 
-    let mut sfu = HostAuthority::as_delegate(sfu_kp.clone(), token.clone(), sfu_crdt, 10_001).unwrap();
+    let mut sfu =
+        HostAuthority::as_delegate(sfu_kp.clone(), token.clone(), sfu_crdt, 10_001).unwrap();
 
     // Builder sends a signed spawn intent to the escalated SFU node.
     let spawn = SignedIntentEnvelope::sign(
@@ -1033,14 +1089,20 @@ fn sfu_escalation_delegation_token_verification() {
     DiffVerifier::verify_envelope_and_import(&peer_crdt.doc, &snap, &host_did, 10_010).unwrap();
     DiffVerifier::verify_envelope_and_import(&peer_crdt.doc, &sfu_diff, &host_did, 20_000).unwrap();
     assert_eq!(peer_crdt.list_objects().len(), 1);
-    assert_eq!(peer_crdt.list_objects()[0].asset_hash, "blake3:concert_stage");
+    assert_eq!(
+        peer_crdt.list_objects()[0].asset_hash,
+        "blake3:concert_stage"
+    );
 
     // Expired delegation token (now_ms = 80_000 > 70_000) MUST be rejected!
     let peer_expired = WorldCrdt::empty();
-    assert!(
-        DiffVerifier::verify_envelope_and_import(&peer_expired.doc, &sfu_diff, &host_did, 80_000)
-            .is_err()
-    );
+    assert!(DiffVerifier::verify_envelope_and_import(
+        &peer_expired.doc,
+        &sfu_diff,
+        &host_did,
+        80_000
+    )
+    .is_err());
     assert!(peer_expired.list_objects().is_empty());
 
     // Forged delegation token signed by attacker MUST be rejected!
@@ -1062,10 +1124,13 @@ fn sfu_escalation_delegation_token_verification() {
     )
     .unwrap();
     let peer_forged = WorldCrdt::empty();
-    assert!(
-        DiffVerifier::verify_envelope_and_import(&peer_forged.doc, &fake_diff, &host_did, 20_000)
-            .is_err()
-    );
+    assert!(DiffVerifier::verify_envelope_and_import(
+        &peer_forged.doc,
+        &fake_diff,
+        &host_did,
+        20_000
+    )
+    .is_err());
     assert!(peer_forged.list_objects().is_empty());
 }
 

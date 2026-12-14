@@ -507,7 +507,11 @@ impl SignedDiffEnvelope {
         })
     }
 
-    pub fn verify_signature(&self, expected_host_did: &str, now_ms: u64) -> Result<(), ProtocolError> {
+    pub fn verify_signature(
+        &self,
+        expected_host_did: &str,
+        now_ms: u64,
+    ) -> Result<(), ProtocolError> {
         if self.payload.len() > MAX_DIFF_PAYLOAD_BYTES {
             return Err(ProtocolError::PayloadTooLarge {
                 size: self.payload.len(),

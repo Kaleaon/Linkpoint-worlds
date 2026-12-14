@@ -418,7 +418,10 @@ impl WorldCrdt {
         }
         let tree = self.doc.get_tree("scene");
         let meta = tree.get_meta(node).ok()?;
-        let parent = tree.parent(node).and_then(|p| p.tree_id()).map(SceneNodeId::from);
+        let parent = tree
+            .parent(node)
+            .and_then(|p| p.tree_id())
+            .map(SceneNodeId::from);
 
         let asset_hash = extract_string(meta.get("asset_hash").and_then(|v| v.into_value().ok()))?;
         let pos = unpack_f32_3(meta.get("pos").and_then(|v| v.into_value().ok()))?;
@@ -428,7 +431,8 @@ impl WorldCrdt {
             extract_string(meta.get("creator_did").and_then(|v| v.into_value().ok()))?;
         let owner_did = extract_string(meta.get("owner_did").and_then(|v| v.into_value().ok()))?;
         let group_id = extract_string(meta.get("group_id").and_then(|v| v.into_value().ok()));
-        let perm_bits = extract_i64(meta.get("permissions").and_then(|v| v.into_value().ok()))? as u32;
+        let perm_bits =
+            extract_i64(meta.get("permissions").and_then(|v| v.into_value().ok()))? as u32;
 
         Some(SceneNodeMeta {
             id: SceneNodeId::from(node),
@@ -516,7 +520,8 @@ impl WorldCrdt {
         let container = terrain.get(&chunk_key)?;
         let chunk_map = container.into_container().ok()?.into_map().ok()?;
         let voxel_idx = Self::voxel_index_key(local);
-        let packed = extract_i64(chunk_map.get(&voxel_idx).and_then(|v| v.into_value().ok()))? as u32;
+        let packed =
+            extract_i64(chunk_map.get(&voxel_idx).and_then(|v| v.into_value().ok()))? as u32;
         let material = (packed >> 16) as u16;
         let density = (packed & 0xFFFF) as u16;
         Some((material, density))
@@ -531,7 +536,10 @@ impl WorldCrdt {
         let notices = self.doc.get_map("return_notices");
         let encoded = bincode::serialize(notice)?;
         notices
-            .insert(&notice.notice_id.to_string(), LoroValue::Binary(encoded.into()))
+            .insert(
+                &notice.notice_id.to_string(),
+                LoroValue::Binary(encoded.into()),
+            )
             .map_err(|e| CrdtError::Loro(e.to_string()))?;
         self.commit_with_origin(origin);
         Ok(())

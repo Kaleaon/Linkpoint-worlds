@@ -213,7 +213,11 @@ impl ClientBuildSession {
     }
 
     /// Optimistically moves an object in `preview` as one tick of the active gesture.
-    pub fn preview_move_object(&mut self, node: SceneNodeId, pos: [f32; 3]) -> Result<(), UndoError> {
+    pub fn preview_move_object(
+        &mut self,
+        node: SceneNodeId,
+        pos: [f32; 3],
+    ) -> Result<(), UndoError> {
         let rec = self
             .active_gesture
             .as_mut()
@@ -320,10 +324,7 @@ impl ClientBuildSession {
 
     /// Ends the active gesture, closes the `UndoManager` transaction group, and produces
     /// a single signed `SignedIntentEnvelope` for the host.
-    pub fn end_gesture(
-        &mut self,
-        now_ms: u64,
-    ) -> Result<Option<SignedIntentEnvelope>, UndoError> {
+    pub fn end_gesture(&mut self, now_ms: u64) -> Result<Option<SignedIntentEnvelope>, UndoError> {
         self.undo_ctrl.end_gesture()?;
         let rec = self
             .active_gesture
@@ -427,8 +428,10 @@ impl ClientBuildSession {
                     let mut pending = self.pending_intents.remove(pos);
                     // If the host spawned a node, bind the authoritative node ID for undo deletion.
                     if let Some(node) = created_node {
-                        if matches!(pending.gesture.forward_intent, BuildIntent::SpawnObject { .. })
-                        {
+                        if matches!(
+                            pending.gesture.forward_intent,
+                            BuildIntent::SpawnObject { .. }
+                        ) {
                             pending.gesture.inverse_intent =
                                 BuildIntent::DeleteObject { node: *node };
                         }
