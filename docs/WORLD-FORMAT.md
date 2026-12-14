@@ -38,6 +38,8 @@ A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compre
 │   │                           #          J2K/PNG/KTX2 textures, Ogg Vorbis audio)
 │   ├── <uuid>.meta.json        # Optional: asset MIME/type, original format, source provenance
 │   └── <blake3-hex>.glb        # Manifold: BLAKE3 content-addressed glTF/GLB + provenance manifest
+├── plugins/                    # Optional: plugin bundles (Section 10.3); declarative/Lua/WASM only,
+│   └── <bundle>/plugin.json    #          signed manifest with declared permissions; never native/JVM
 └── signatures/
     └── manifest.sig.json       # Optional: Ed25519 signature over canonical world.json + digest table
 ```
@@ -307,9 +309,79 @@ Live Second Life and OpenSimulator grids are represented in `world-directory` us
 
 - **Deep-Link / SLURL Handoff**: Selecting a live grid entry in the standalone explorer or directory invokes the platform URI handler (`secondlife://`, `hop://`, or `linkpoint://open?uri=...`) to launch Linkpoint Viewer directly to the grid and region without storing or proxying user credentials.
 - **Listing Honesty**: Every directory entry carries `verification` and `platformSupport` metadata. Worlds that fail `WorldValidator` or exceed a device tier's capabilities can still be *listed* with their issues shown, never silently stripped or misrepresented.
+- **Signed federated entries** (Dec 14, 2026 research; D15): Federated listings are owner-signed entries — `{world_id (owner pubkey), seq, issued_at, expires_at, name/description (capped), manifold params + seed hash, host endpoint(s), relay hints, snapshot blob hash, membership policy, tags}` — served by untrusted indexes that cannot forge them. Monotonic `seq`, expiry, and tombstones (`revoked: true` at a higher `seq`) are part of the entry contract; curation/block lists are separate signed documents, never edits to someone else's entry. A place names a destination (world + spawn), transferable by owner signature. Invite tickets remain valid with no directory entry at all.
 
 ---
 
 ## 9. Compatibility Validator Summary
 
 `world-format` ships `WorldValidator` (run on import, on save, and in CI). It enforces the authoritative Linkpoint Viewer limits detailed in [VIEWER-COMPATIBILITY.md](VIEWER-COMPATIBILITY.md) (manifest completeness, spawn bounds, region size & heightmap sample count, `MAX_FACES_PER_OBJECT = 45`, `ViewerLimits` scale/vertex/material/linkset/asset-size caps, normalized quaternions, parent integrity, and asset reference integrity). See [VIEWER-COMPATIBILITY.md §6](VIEWER-COMPATIBILITY.md#6-automated-compatibility-validator-checklist) for the full enforced-vs-planned checklist.
+
+## 10. Portals, References, Plugin Bundles & Extraction Honesty
+
+Added Dec 14, 2026 from [RESEARCH-2026-12-14.md](RESEARCH-2026-12-14.md)
+(D14, D16, D18). All of this section is **planned** unless a slice in
+[MVP-PLAN.md](MVP-PLAN.md) lands it; unknown fields are ignored by
+current readers per Section 2 versioning.
+
+### 10.1 Portal objects
+
+A portal is a placed scene object (classic `scene.json` object or
+manifold CRDT object) whose payload is a link, not geometry alone:
+
+```json
+{
+  "portal": {
+    "target": "directory-entry | invite-link | grid-address | manifold-ticket",
+    "destination": "linkpoint-world://join/...",
+    "preview": {
+      "title": "Harbor Sanctuary",
+      "thumbnail": "assets/<uuid-or-blake3-hex>",
+      "ownerKey": "ed25519:...",
+      "verification": "verified | unsigned | invalid"
+    },
+    "spawn": [128.0, 128.0, 25.0]
+  }
+}
+```
+
+Traversal resolves directory entry → invite → ticket, shows the
+preview and verification state before joining, and never carries
+Second Life credentials or assets across (D6, D7). See-through
+stencil rendering is a later layer; the link object ships first.
+
+### 10.2 Manifest and assets by reference
+
+The manifest stays small and mostly links: assets are referenced by
+UUID (classic) or BLAKE3 hash (manifold) and may live outside the
+bundle (`externalAssets`, Section 3) or be fetched by hash from the
+host or a media mirror, so a world package can be served from static
+hosting or a blob ticket with presence/join handled separately
+(JanusXR). Referenced assets carry provenance (creator key, hash,
+license) and are verified against their hash before use; a dangling
+reference is a validator finding, never a silent hole. Hosted
+storage is not permanence: every hosted world exports to a complete
+`.lpworld` on demand, with autosave snapshots (Soulshale/Eaglercraft
+export lesson).
+
+### 10.3 Plugin bundles
+
+World-supplied behavior ships as a bundle under `plugins/<bundle>/`
+with a `plugin.json` manifest: name, version, entrypoint, declared
+permissions, author key, and signature over the bundle digest.
+Tiers (D14): declarative behaviors (data only), Lua-like sandboxed
+scripts (budgets, no filesystem/network except host-mediated APIs),
+and signed WASM components. Native binaries and JVM bytecode are
+never valid bundle contents and validators reject them. World code
+is untrusted by default, including from friends; permissions are
+confirmed at load, and script security is never disabled.
+
+### 10.4 Extraction honesty
+
+Permission flags in this format are etiquette and UI policy, not
+enforcement (D16): anything a client renders can be extracted by
+that client, and a host can copy what it can reach. Creators are
+told this at export/publish time, outbound-permission switches let
+hosts refuse asset export, and content that must not be copied must
+not be sent in usable form. No Second Life assets enter Worlds in
+either direction (D7); `.oar` content carries its own terms.
