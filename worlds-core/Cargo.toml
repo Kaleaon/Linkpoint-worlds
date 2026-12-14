@@ -3,7 +3,7 @@ name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Linkpoint Worlds core runtime: Loro CRDT schema, direct QUIC stream sync with iroh-gossip, and hybrid remote WASM with DID-signed local fallback."
+description = "Linkpoint Worlds core runtime: Loro CRDT schema, direct QUIC stream sync with iroh-gossip, engine-agnostic manifold locomotion/camera controller, and hybrid remote WASM with DID-signed local fallback."
 
 [dependencies]
 anyhow = "1"

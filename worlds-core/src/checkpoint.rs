@@ -198,12 +198,19 @@ impl LoroCheckpointStore {
     }
 
     /// Reads and integrity-checks the last checkpoint for `item_id` from `LoroDoc`.
-    pub fn load_checkpoint(&self, item_id: &str) -> Result<Option<ItemCheckpoint>, CheckpointError> {
+    pub fn load_checkpoint(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<ItemCheckpoint>, CheckpointError> {
         let scene = self.doc.get_map(SCENE_ROOT);
         let Some(item_container) = scene.get(item_id) else {
             return Ok(None);
         };
-        let Some(item_map) = item_container.into_container().ok().and_then(|c| c.into_map().ok()) else {
+        let Some(item_map) = item_container
+            .into_container()
+            .ok()
+            .and_then(|c| c.into_map().ok())
+        else {
             return Ok(None);
         };
         let Some(raw) = item_map.get(CHECKPOINT_KEY) else {

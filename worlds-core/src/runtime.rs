@@ -10,9 +10,13 @@
 //!   and spatial cell handoffs (never writing 30 Hz script ticks).
 //! - DID-verified escrow archival activation upon permanent creator retirement.
 
-use crate::checkpoint::{CheckpointError, CheckpointPolicy, CheckpointReason, ItemCheckpoint, LoroCheckpointStore};
+use crate::checkpoint::{
+    CheckpointError, CheckpointPolicy, CheckpointReason, ItemCheckpoint, LoroCheckpointStore,
+};
 use crate::health::{FallbackCause, ItemHealthBadge};
-use crate::identity::{EscrowBundle, IdentityError, InteractiveItemPackage, SignedWasmModule, WasmModuleKind};
+use crate::identity::{
+    EscrowBundle, IdentityError, InteractiveItemPackage, SignedWasmModule, WasmModuleKind,
+};
 use crate::protocol::{ProtocolError, ScriptRpcMessage, ScriptRpcTransport, WireFrame};
 use crate::sandbox::{LocalWasmSandbox, SandboxError, SandboxLimits};
 use serde::{Deserialize, Serialize};
@@ -142,13 +146,32 @@ pub struct ActionResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryOutcome {
     NotDegraded,
-    BackoffNotElapsed { retry_in_ms: u64 },
-    StillUnreachable { next_retry_in_ms: u64, reason: String },
-    LatencyStillHigh { rtt_ms: u64, next_retry_in_ms: u64 },
-    HealthyProbeRecorded { consecutive_healthy: u32, needed: u32 },
-    ReconciledAndResumed { new_state_version: u64, rtt_ms: u64 },
-    ReconcileRejected { reason: String, next_retry_in_ms: u64 },
-    EscrowActivated { reason: String },
+    BackoffNotElapsed {
+        retry_in_ms: u64,
+    },
+    StillUnreachable {
+        next_retry_in_ms: u64,
+        reason: String,
+    },
+    LatencyStillHigh {
+        rtt_ms: u64,
+        next_retry_in_ms: u64,
+    },
+    HealthyProbeRecorded {
+        consecutive_healthy: u32,
+        needed: u32,
+    },
+    ReconciledAndResumed {
+        new_state_version: u64,
+        rtt_ms: u64,
+    },
+    ReconcileRejected {
+        reason: String,
+        next_retry_in_ms: u64,
+    },
+    EscrowActivated {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -216,11 +239,7 @@ pub struct HybridScriptRuntime<T: ScriptRpcTransport> {
 }
 
 impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
-    pub fn new(
-        config: ScriptRuntimeConfig,
-        transport: Arc<T>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
+    pub fn new(config: ScriptRuntimeConfig, transport: Arc<T>, clock: Arc<dyn Clock>) -> Self {
         let sandbox = LocalWasmSandbox::new(config.sandbox_limits);
         let checkpoints = LoroCheckpointStore::new(config.checkpoint_policy);
         Self {
@@ -431,8 +450,7 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
                                     state_version: remote_ver,
                                     ..
                                 })) => {
-                                    let rtt_ceiling_ms =
-                                        self.config.rtt_ceiling.as_millis() as u64;
+                                    let rtt_ceiling_ms = self.config.rtt_ceiling.as_millis() as u64;
                                     let switched_due_to_rtt = {
                                         let item = self.items.get_mut(item_id).unwrap();
                                         item.last_rtt_ms = Some(elapsed_ms);
@@ -776,14 +794,15 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
                     };
                     let checkpoint_hash = *blake3::hash(&local_state).as_bytes();
                     let req_id = self.alloc_request_id();
-                    let reconcile_frame = WireFrame::ScriptRpc(ScriptRpcMessage::ReconcileRequest {
-                        request_id: req_id,
-                        item_id: item_id.to_string(),
-                        local_state,
-                        state_version: local_version,
-                        checkpoint_hash,
-                    })
-                    .encode()?;
+                    let reconcile_frame =
+                        WireFrame::ScriptRpc(ScriptRpcMessage::ReconcileRequest {
+                            request_id: req_id,
+                            item_id: item_id.to_string(),
+                            local_state,
+                            state_version: local_version,
+                            checkpoint_hash,
+                        })
+                        .encode()?;
 
                     let rec_res = tokio::time::timeout(
                         self.config.rpc_timeout,
@@ -831,7 +850,8 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
                                 reason,
                                 ..
                             })) => {
-                                let msg = reason.unwrap_or_else(|| "reconciliation rejected".into());
+                                let msg =
+                                    reason.unwrap_or_else(|| "reconciliation rejected".into());
                                 self.restore_degraded_after_failed_reconcile(
                                     item_id,
                                     FallbackCause::RemoteDisconnected {

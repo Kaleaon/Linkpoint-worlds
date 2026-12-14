@@ -80,8 +80,7 @@ impl WireFrame {
             return Err(ProtocolError::FrameTooShort(bytes.len()));
         }
         let msg_type = bytes[0];
-        let declared_len =
-            u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+        let declared_len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
         if declared_len > MAX_FRAME_BYTES {
             return Err(ProtocolError::FrameTooLarge {
                 actual: declared_len,
