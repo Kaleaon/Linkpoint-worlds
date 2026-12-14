@@ -3,18 +3,20 @@ name = "worlds-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Linkpoint Worlds core: Loro CRDT schema, host-signed capability ACLs, direct QUIC stream sync with iroh-gossip, and engine-agnostic manifold locomotion/camera controller"
+description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, host-signed capability ACLs, and iroh ticket host/join (canonical Track B core, DECISIONS D11)"
 
 [dependencies]
-anyhow.workspace = true
 blake3.workspace = true
-bytes.workspace = true
-iroh.workspace = true
-iroh-gossip.workspace = true
-iroh-tickets.workspace = true
-loro.workspace = true
-n0-future.workspace = true
+bytes = "1"
+iroh = "=1.7.0"
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
+iroh-tickets = "=1.0.0"
+loro = "=1.20.0"
 postcard.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+iroh-relay = { version = "=1.7.0", features = ["server", "test-utils"] }
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
