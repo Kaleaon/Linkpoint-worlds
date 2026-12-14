@@ -1,28 +1,29 @@
-//! `worlds-core`: engine-agnostic manifold locomotion/camera math, Loro CRDT
-//! schema, direct QUIC stream sync with iroh-gossip, encrypted blob distribution,
-//! per-viewer key envelopes, and 3D forensic watermarking for Linkpoint Worlds.
+//! `worlds-core`: the canonical Track B core for Linkpoint Worlds.
+//!
+//! One implementation (DECISIONS D11): f64 manifold math and seeded
+//! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
+//! Loro world document with host-side admission, iroh ticket host/join
+//! transport, encrypted blob distribution, per-viewer key envelopes, and
+//! 3D forensic watermarking.
 
 pub mod blob;
-pub mod controller;
 pub mod crdt;
 pub mod envelope;
 pub mod error;
 pub mod glb;
 pub mod identity;
 pub mod loader;
-pub mod math;
+pub mod manifold;
+pub mod net;
 pub mod p2p_blobs;
-pub mod swarm;
-pub mod sync;
+pub mod packet;
+pub mod terrain;
 pub mod watermark;
+pub mod world_doc;
 
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
-};
-pub use controller::{
-    CameraMode, CameraPose, CastHit, ControllerConfig, ControllerInput, LocomotionMode, ManifoldUp,
-    MoveStance, NoPhysics, PhysicsQuery, SphericalController,
 };
 pub use crdt::{IntoAssetHash, WorldCrdt};
 pub use envelope::{
@@ -36,17 +37,8 @@ pub use identity::{
     ViewerSessionKeypair,
 };
 pub use loader::{ClientAssetLoader, LoadedAsset};
-pub use math::{Quat, Vec2, Vec3};
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
-};
-pub use swarm::{
-    start_planet_swarm, AvatarFrame, SwarmHandle, SwarmMetrics, SwarmRole, DEPRECATED_MSG_SYNC_REQ,
-    MSG_AVATAR_POS, MSG_CRDT_DIFF, PLANET_TOPIC,
-};
-pub use sync::{
-    fetch_sync_from_peer, read_framed, sync_with_fallback, write_framed, SyncConfig, SyncMetrics,
-    SyncProtocolHandler, SyncResult, SYNC_ALPN,
 };
 pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
