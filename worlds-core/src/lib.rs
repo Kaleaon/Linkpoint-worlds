@@ -12,11 +12,12 @@
 //! Also provides hybrid client prediction with resilient remote WASM
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
 //! ciphertext LRU caching, and proactive session key management
-//! (DECISIONS D12, `docs/HYBRID-WASM-RESILIENCE.md`).
+//! (DECISIONS D19, `docs/HYBRID-WASM-RESILIENCE.md`).
 
 pub mod asset_loader;
 pub mod blake3;
 pub mod encrypted_cache;
+pub mod identity;
 pub mod manifold;
 pub mod net;
 pub mod packet;

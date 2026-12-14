@@ -106,6 +106,38 @@ impl WorldDoc {
         !self.owner.is_empty() && (peer == self.owner || self.editors.contains(peer))
     }
 
+    /// Granted editor ids (host-side admission state; persisted by the
+    /// identity/state layer, never read back from the CRDT itself).
+    pub fn editors(&self) -> Vec<String> {
+        let mut editors: Vec<String> = self.editors.iter().cloned().collect();
+        editors.sort();
+        editors
+    }
+
+    /// Record a peer's display name in the `profile` map, keyed by the
+    /// authenticated endpoint id (self-writable only: the session layer
+    /// passes the connection's key, never a self-asserted one).
+    pub fn set_profile_name(&self, peer: &str, display_name: &str) {
+        let profile = self.doc.get_map("profile");
+        if let Ok(entry) = profile.ensure_mergeable_map(peer) {
+            let _ = entry.insert("display_name", display_name);
+            self.doc.commit();
+        }
+    }
+
+    pub fn profile_name(&self, peer: &str) -> Option<String> {
+        let profile = self.doc.get_map("profile");
+        match profile.get(peer)? {
+            loro::ValueOrContainer::Container(loro::Container::Map(entry)) => {
+                match entry.get("display_name")? {
+                    loro::ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn doc(&self) -> &LoroDoc {
         &self.doc
     }
