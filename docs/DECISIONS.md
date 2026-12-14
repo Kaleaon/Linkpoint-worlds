@@ -64,7 +64,50 @@
   shallow snapshots, portal technique, optional tangent-plane gateway.
   The blueprint's React/Rust/Tauri Linkpoint audit is React-Linkpoint,
   not this family — recorded so nobody re-derives scope from it.
-- **D11. Root DID separated from delegated device & creator subkeys**
+- **D11. One canonical `worlds-core` (consolidation, Dec 13, 2026).**
+  The crate carried two overlapping implementations: B1
+  (`manifold`/`terrain`/`packet`/`world_doc`/`net` + `worlds-host`,
+  verified against B0 vectors and a two-peer relay proof) and
+  Stitch-merged (`controller`/`math`/`crdt`/`sync`/`swarm` + a second
+  CLI). Canonical is B1. Keep/delete, module by module:
+  - `manifold`/`terrain`/`packet`/`world_doc`/`net` — **keep**. f64
+    throughout (D10), admission-enforced, sender-attributed.
+  - `crdt` — **delete**: same Loro schema as `world_doc` minus
+    admission/owner/profile; its one extra, `reparent_object`, was
+    salvaged into `world_doc`.
+  - `math`/`controller` — **delete**: f32 duplicates of the f64
+    manifold + `LocalPlanet` tick. Their camera-mode and
+    `PhysicsQuery` ideas are B2 input, to be rebuilt on f64, not kept
+    as a second movement implementation.
+  - `sync` (`planet-sync/1`) — **delete as transport, salvage the
+    idea**: its version-vector delta exchange was genuinely ahead of
+    `net`'s snapshot-only join, so `world_doc` gained
+    `version_vector`/`export_updates_since` and `net` now answers a
+    rejoining peer with a delta. Its concurrency caps/metrics/
+    fallback-peer logic is B3 input. It served snapshots to anyone
+    who connected — no admission — so it could not stay as-is (D5).
+  - `swarm` (iroh-gossip) — **delete, rebuild at B3**: it imported
+    gossip CRDT diffs with no admission check and trusted a
+    self-asserted avatar origin, both D5 violations. B3 gossip must
+    route diffs through `world_doc` admission bound to the
+    authenticated sender, carry `packet::AvatarPacket` (not a second
+    frame format), and use per-sender trees + authorized topics
+    (gossip-cliff tiering, ARCHITECTURE §3.2).
+  - Second CLI (`src/main.rs`) — **delete**; `worlds-host` is the CLI.
+  - `sync_integration` tests — **delete with the modules they
+    tested**. Root cause of the VM fail/hang: peers bound ephemeral
+    direct-UDP endpoints (`presets::Minimal`, no relay), and this
+    VM's approval layer blocks direct localhost UDP sends (proven
+    during B1), so connections never landed and tests hung to their
+    timeouts; the 30-peer case also cannot run under the fixed-port
+    rule. The canonical suite runs relay-only on fixed ports
+    18806/18807 and is fully inside `worlds-core/verify.sh` — no
+    exclusions.
+  - Out of scope, still duplicated elsewhere in the repo:
+    `planet-gossip-mvp` (own swarm/avatar frame) and the root crate's
+    glam `controller`. They are separate crates, not `worlds-core`;
+    folding them in is a later call.
+- **D12. Root DID separated from delegated device & creator subkeys**
   ([IDENTITY-RECOVERY.md](IDENTITY-RECOVERY.md)): players back up one
   recoverable Root DID via a 24-word BIP-39 phrase and an encrypted vault
   (`lpvault/v1`, Argon2id / Passkey PRF + XChaCha20-Poly1305); devices pair
