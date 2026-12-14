@@ -12,6 +12,66 @@ const state = {
 const fmtUsd = (cents) => `$${(cents / 100).toFixed(2)}`;
 const shortDid = (did) => (did ? `${did.slice(0, 16)}…${did.slice(-8)}` : '—');
 
+const HTML_ESCAPE_MAP = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+export function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
+}
+
+function clearChildren(node) {
+  while (node.firstChild) {
+    node.removeChild(node.firstChild);
+  }
+}
+
+function appendChildren(parent, children) {
+  for (const child of children) {
+    if (child === null || child === undefined || child === false) continue;
+    if (Array.isArray(child)) {
+      appendChildren(parent, child);
+    } else if (typeof child === 'string' || typeof child === 'number') {
+      parent.appendChild(document.createTextNode(String(child)));
+    } else {
+      parent.appendChild(child);
+    }
+  }
+}
+
+function el(tag, options = {}, ...children) {
+  const node = document.createElement(tag);
+  if (options.className) node.className = options.className;
+  if (options.text !== undefined) node.textContent = String(options.text);
+  if (options.value !== undefined) node.value = String(options.value);
+  if (options.style) {
+    for (const [prop, val] of Object.entries(options.style)) {
+      node.style[prop] = val;
+    }
+  }
+  if (options.dataset) {
+    for (const [key, val] of Object.entries(options.dataset)) {
+      node.dataset[key] = String(val);
+    }
+  }
+  if (options.onClick) {
+    node.addEventListener('click', options.onClick);
+  }
+  appendChildren(node, children);
+  return node;
+}
+
+function createOption(value, label) {
+  const opt = document.createElement('option');
+  opt.value = String(value ?? '');
+  opt.textContent = String(label ?? '');
+  return opt;
+}
+
 async function api(path, options = {}) {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
@@ -25,12 +85,12 @@ async function api(path, options = {}) {
 }
 
 function showToast(msg, isError = false) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.style.borderColor = isError ? '#ef4444' : '#38bdf8';
-  el.classList.remove('hidden');
-  clearTimeout(el._timer);
-  el._timer = setTimeout(() => el.classList.add('hidden'), 4200);
+  const toastEl = document.getElementById('toast');
+  toastEl.textContent = msg;
+  toastEl.style.borderColor = isError ? '#ef4444' : '#38bdf8';
+  toastEl.classList.remove('hidden');
+  clearTimeout(toastEl._timer);
+  toastEl._timer = setTimeout(() => toastEl.classList.add('hidden'), 4200);
 }
 
 function switchTab(tabId) {
@@ -56,9 +116,9 @@ async function init() {
   const pubSelect = document.getElementById('pubCreatorDid');
   const ledSelect = document.getElementById('ledgerCreatorSelect');
   for (const c of state.bootstrap.actors.creators) {
-    sfSelect.insertAdjacentHTML('beforeend', `<option value="${c.slug}">${c.label}</option>`);
-    pubSelect.insertAdjacentHTML('beforeend', `<option value="${c.did}">${c.label}</option>`);
-    ledSelect.insertAdjacentHTML('beforeend', `<option value="${c.did}">${c.label}</option>`);
+    sfSelect.appendChild(createOption(c.slug, c.label));
+    pubSelect.appendChild(createOption(c.did, c.label));
+    ledSelect.appendChild(createOption(c.did, c.label));
   }
 
   document.querySelectorAll('.tab').forEach((btn) => {
@@ -105,57 +165,88 @@ async function loadCatalog() {
   const data = await api(`/api/listings?${params.toString()}`);
   state.listings = data.listings;
   const grid = document.getElementById('catalogGrid');
+  clearChildren(grid);
+
   if (!state.listings.length) {
-    grid.innerHTML = `<div class="card muted">No creator-signed listings match your filters.</div>`;
+    grid.appendChild(
+      el('div', {
+        className: 'card muted',
+        text: 'No creator-signed listings match your filters.',
+      }),
+    );
     return;
   }
 
-  grid.innerHTML = state.listings
-    .map((l) => {
-      const perms = [
-        l.permissions.copy ? 'Copy' : 'No-Copy',
-        l.permissions.modify ? 'Modify' : 'No-Mod',
-        l.permissions.transfer ? 'Transfer' : 'No-Trans',
-      ];
-      const ratingText = l.averageRating ? `★ ${l.averageRating} (${l.reviewCount})` : 'No reviews yet';
-      return `
-        <article class="listing-card">
-          <div>
-            <div class="listing-header">
-              <h3 class="listing-title">${l.title}</h3>
-              <span class="price">${fmtUsd(l.priceCents)}</span>
-            </div>
-            <p class="muted">By <strong>${l.storefrontName}</strong> • ${l.category} • ${ratingText}</p>
-            <p class="muted">${l.description}</p>
-            <div class="tags" style="margin-top:8px;">
-              <span class="badge">${l.maturityRating}</span>
-              ${perms.map((p) => `<span class="badge purple">${p}</span>`).join('')}
-              ${l.wasmScriptId ? `<span class="badge amber">Remote WASM</span>` : ''}
-              <span class="badge green">DID Signed + Pinned</span>
-            </div>
-            <p class="muted" style="margin-top:8px;font-size:0.78rem;">
-              BLAKE3: <code>${l.assetHash.slice(0, 18)}…</code>
-            </p>
-          </div>
-          <div class="card-actions">
-            ${l.demoEnabled ? `<button class="btn secondary" data-demo="${l.listingId}">Try-On RAM Demo</button>` : `<span class="muted">Demo disabled</span>`}
-            <button class="btn primary" data-add="${l.listingId}">Add to Cart</button>
-            <button class="btn" data-gift="${l.listingId}">Gift to Friend DID</button>
-          </div>
-        </article>
-      `;
-    })
-    .join('');
+  for (const l of state.listings) {
+    const perms = [
+      l.permissions.copy ? 'Copy' : 'No-Copy',
+      l.permissions.modify ? 'Modify' : 'No-Mod',
+      l.permissions.transfer ? 'Transfer' : 'No-Trans',
+    ];
+    const ratingText = l.averageRating ? `★ ${l.averageRating} (${l.reviewCount})` : 'No reviews yet';
 
-  grid.querySelectorAll('[data-demo]').forEach((b) =>
-    b.addEventListener('click', () => openDemoModal(b.dataset.demo)),
-  );
-  grid.querySelectorAll('[data-add]').forEach((b) =>
-    b.addEventListener('click', () => addToCart(b.dataset.add, null)),
-  );
-  grid.querySelectorAll('[data-gift]').forEach((b) =>
-    b.addEventListener('click', () => addToCart(b.dataset.gift, state.bootstrap.actors.friend.did)),
-  );
+    const card = el(
+      'article',
+      { className: 'listing-card' },
+      el(
+        'div',
+        {},
+        el(
+          'div',
+          { className: 'listing-header' },
+          el('h3', { className: 'listing-title', text: l.title }),
+          el('span', { className: 'price', text: fmtUsd(l.priceCents) }),
+        ),
+        el(
+          'p',
+          { className: 'muted' },
+          'By ',
+          el('strong', { text: l.storefrontName }),
+          ` • ${l.category} • ${ratingText}`,
+        ),
+        el('p', { className: 'muted', text: l.description }),
+        el(
+          'div',
+          { className: 'tags', style: { marginTop: '8px' } },
+          el('span', { className: 'badge', text: l.maturityRating }),
+          perms.map((p) => el('span', { className: 'badge purple', text: p })),
+          l.wasmScriptId ? el('span', { className: 'badge amber', text: 'Remote WASM' }) : null,
+          el('span', { className: 'badge green', text: 'DID Signed + Pinned' }),
+        ),
+        el(
+          'p',
+          { className: 'muted', style: { marginTop: '8px', fontSize: '0.78rem' } },
+          'BLAKE3: ',
+          el('code', { text: `${String(l.assetHash || '').slice(0, 18)}…` }),
+        ),
+      ),
+      el(
+        'div',
+        { className: 'card-actions' },
+        l.demoEnabled
+          ? el('button', {
+              className: 'btn secondary',
+              dataset: { demo: l.listingId },
+              text: 'Try-On RAM Demo',
+              onClick: () => openDemoModal(l.listingId),
+            })
+          : el('span', { className: 'muted', text: 'Demo disabled' }),
+        el('button', {
+          className: 'btn primary',
+          dataset: { add: l.listingId },
+          text: 'Add to Cart',
+          onClick: () => addToCart(l.listingId, null),
+        }),
+        el('button', {
+          className: 'btn',
+          dataset: { gift: l.listingId },
+          text: 'Gift to Friend DID',
+          onClick: () => addToCart(l.listingId, state.bootstrap.actors.friend.did),
+        }),
+      ),
+    );
+    grid.appendChild(card);
+  }
 }
 
 async function openDemoModal(listingId) {
@@ -173,12 +264,28 @@ async function openDemoModal(listingId) {
     document.getElementById('demoModalTitle').textContent = `RAM Try-On Demo — ${listing?.title || listingId}`;
     document.getElementById('demoModalMeta').textContent = `Session ${session.sessionId} • Expires ${new Date(session.token.expiresAt).toLocaleTimeString()} • Cache-Control: no-store`;
     document.getElementById('demoWatermarkOverlay').textContent = stream.watermarkText;
-    document.getElementById('demoTokenDetails').innerHTML = `
-      <div><strong>Policy:</strong> <code>volatile-ram-only</code></div>
-      <div><strong>Disk Save:</strong> <code>false</code> (Blocked)</div>
-      <div><strong>Cipher:</strong> <code>${stream.encryptedStream.algorithm}</code></div>
-      <div><strong>Ephemeral Key:</strong> <code>${stream.encryptedStream.ephemeralRamKeyBase64Url.slice(0, 14)}…</code></div>
-    `;
+
+    const detailsEl = document.getElementById('demoTokenDetails');
+    clearChildren(detailsEl);
+    appendChildren(detailsEl, [
+      el('div', {}, el('strong', { text: 'Policy:' }), ' ', el('code', { text: 'volatile-ram-only' })),
+      el('div', {}, el('strong', { text: 'Disk Save:' }), ' ', el('code', { text: 'false' }), ' (Blocked)'),
+      el(
+        'div',
+        {},
+        el('strong', { text: 'Cipher:' }),
+        ' ',
+        el('code', { text: stream.encryptedStream.algorithm }),
+      ),
+      el(
+        'div',
+        {},
+        el('strong', { text: 'Ephemeral Key:' }),
+        ' ',
+        el('code', { text: `${String(stream.encryptedStream.ephemeralRamKeyBase64Url || '').slice(0, 14)}…` }),
+      ),
+    ]);
+
     document.getElementById('demoModal').classList.remove('hidden');
     startDemoCanvas(listing?.previewMeshSpec?.accentColor || '#38bdf8');
   } catch (err) {
@@ -262,52 +369,92 @@ function renderCart() {
   document.getElementById('cartCountBadge').textContent = String(state.cart.itemCount || 0);
   const listEl = document.getElementById('cartItemsList');
   const totalsEl = document.getElementById('checkoutTotals');
+  clearChildren(listEl);
+  clearChildren(totalsEl);
+
   if (!state.cart.items.length) {
-    listEl.innerHTML = `<p class="muted">Your cart is empty. Browse the Marketplace Catalog to try a RAM demo or add items.</p>`;
-    totalsEl.innerHTML = `<strong>Total: $0.00</strong>`;
+    listEl.appendChild(
+      el('p', {
+        className: 'muted',
+        text: 'Your cart is empty. Browse the Marketplace Catalog to try a RAM demo or add items.',
+      }),
+    );
+    totalsEl.appendChild(el('strong', { text: 'Total: $0.00' }));
     return;
   }
 
-  listEl.innerHTML = state.cart.items
-    .map(
-      (i) => `
-      <div class="status-card" style="margin-bottom:10px;">
-        <div class="row-between">
-          <div>
-            <strong>${i.title}</strong>
-            <div class="muted">${i.storefrontName} • Recipient: <code>${shortDid(i.recipientDid)}</code> ${i.giftToDid ? '<span class="badge purple">Gift-to-DID</span>' : ''}</div>
-          </div>
-          <div style="display:flex;align-items:center;gap:10px;">
-            <span class="price">${fmtUsd(i.priceCents)}</span>
-            <button class="btn danger" data-remove-cart="${i.cartItemId}">Remove</button>
-          </div>
-        </div>
-      </div>
-    `,
-    )
-    .join('');
-
-  listEl.querySelectorAll('[data-remove-cart]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      const { cart } = await api(
-        `/api/cart/items/${b.dataset.removeCart}?buyerDid=${encodeURIComponent(state.bootstrap.actors.buyer.did)}`,
-        { method: 'DELETE' },
-      );
-      state.cart = cart;
-      renderCart();
-    }),
-  );
+  for (const i of state.cart.items) {
+    const card = el(
+      'div',
+      { className: 'status-card', style: { marginBottom: '10px' } },
+      el(
+        'div',
+        { className: 'row-between' },
+        el(
+          'div',
+          {},
+          el('strong', { text: i.title }),
+          el(
+            'div',
+            { className: 'muted' },
+            `${i.storefrontName} • Recipient: `,
+            el('code', { text: shortDid(i.recipientDid) }),
+            i.giftToDid ? [' ', el('span', { className: 'badge purple', text: 'Gift-to-DID' })] : null,
+          ),
+        ),
+        el(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+          el('span', { className: 'price', text: fmtUsd(i.priceCents) }),
+          el('button', {
+            className: 'btn danger',
+            dataset: { removeCart: i.cartItemId },
+            text: 'Remove',
+            onClick: async () => {
+              const { cart } = await api(
+                `/api/cart/items/${encodeURIComponent(i.cartItemId)}?buyerDid=${encodeURIComponent(state.bootstrap.actors.buyer.did)}`,
+                { method: 'DELETE' },
+              );
+              state.cart = cart;
+              renderCart();
+            },
+          }),
+        ),
+      ),
+    );
+    listEl.appendChild(card);
+  }
 
   const platformFees = state.cart.items.reduce((s, i) => s + i.feeBreakdown.platformFeeCents, 0);
   const procFees = state.cart.items.reduce((s, i) => s + i.feeBreakdown.processorFeeCents, 0);
   const creatorNet = state.cart.items.reduce((s, i) => s + i.feeBreakdown.creatorNetCents, 0);
 
-  totalsEl.innerHTML = `
-    <div class="row-between"><span>Items (${state.cart.itemCount})</span><strong>${fmtUsd(state.cart.totalCents)}</strong></div>
-    <div class="row-between muted"><span>Hub Commission (10%)</span><span>${fmtUsd(platformFees)}</span></div>
-    <div class="row-between muted"><span>Delegated Processor Fee</span><span>${fmtUsd(procFees)}</span></div>
-    <div class="row-between muted"><span>Creator Net (7d Escrow)</span><span>${fmtUsd(creatorNet)}</span></div>
-  `;
+  appendChildren(totalsEl, [
+    el(
+      'div',
+      { className: 'row-between' },
+      el('span', { text: `Items (${state.cart.itemCount})` }),
+      el('strong', { text: fmtUsd(state.cart.totalCents) }),
+    ),
+    el(
+      'div',
+      { className: 'row-between muted' },
+      el('span', { text: 'Hub Commission (10%)' }),
+      el('span', { text: fmtUsd(platformFees) }),
+    ),
+    el(
+      'div',
+      { className: 'row-between muted' },
+      el('span', { text: 'Delegated Processor Fee' }),
+      el('span', { text: fmtUsd(procFees) }),
+    ),
+    el(
+      'div',
+      { className: 'row-between muted' },
+      el('span', { text: 'Creator Net (7d Escrow)' }),
+      el('span', { text: fmtUsd(creatorNet) }),
+    ),
+  ]);
 }
 
 async function handleCheckout() {
@@ -322,16 +469,29 @@ async function handleCheckout() {
       }),
     });
     resultBox.classList.remove('hidden');
-    resultBox.innerHTML = `
-      <div class="badge green">Payment Settled (${data.settlement.settlementRef})</div>
-      <p class="muted" style="margin-top:8px;">Atomically minted <strong>${data.licenses.length}</strong> Ed25519-signed DID License Receipt(s):</p>
-      <pre class="code-block">${JSON.stringify(data.licenses[0].receipt, null, 2)}</pre>
-    `;
+    clearChildren(resultBox);
+    const receiptPre = el('pre', { className: 'code-block' });
+    receiptPre.textContent = JSON.stringify(data.licenses[0].receipt, null, 2);
+    appendChildren(resultBox, [
+      el('div', { className: 'badge green', text: `Payment Settled (${data.settlement.settlementRef})` }),
+      el(
+        'p',
+        { className: 'muted', style: { marginTop: '8px' } },
+        'Atomically minted ',
+        el('strong', { text: String(data.licenses.length) }),
+        ' Ed25519-signed DID License Receipt(s):',
+      ),
+      receiptPre,
+    ]);
     showToast(`Order ${data.order.orderId} settled and DID licenses minted!`);
     await Promise.all([loadCart(), loadOrders(), loadVerifierView()]);
   } catch (err) {
     resultBox.classList.remove('hidden');
-    resultBox.innerHTML = `<div class="badge red">Checkout Declined — Atomic Rollback</div><p class="muted">${err.message}. Zero DID licenses were minted.</p>`;
+    clearChildren(resultBox);
+    appendChildren(resultBox, [
+      el('div', { className: 'badge red', text: 'Checkout Declined — Atomic Rollback' }),
+      el('p', { className: 'muted', text: `${err.message}. Zero DID licenses were minted.` }),
+    ]);
     showToast(err.message, true);
   }
 }
@@ -344,98 +504,159 @@ async function loadOrders() {
   // Render creator node online/offline toggles
   const bootstrapFresh = await api('/api/bootstrap');
   const toggleEl = document.getElementById('creatorNodeToggles');
-  toggleEl.innerHTML = bootstrapFresh.storefronts
-    .map(
-      (sf) => `
-      <button class="btn" data-toggle-node="${sf.creatorDid}" data-online="${sf.creatorNodeOnline}">
-        <span class="dot ${sf.creatorNodeOnline ? 'online' : 'offline'}"></span>
-        ${sf.name} Node: <strong>${sf.creatorNodeOnline ? 'ONLINE' : 'OFFLINE'}</strong>
-      </button>
-    `,
-    )
-    .join('');
+  clearChildren(toggleEl);
 
-  toggleEl.querySelectorAll('[data-toggle-node]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      const nextOnline = b.dataset.online !== 'true';
-      await api('/api/creators/node-status', {
-        method: 'POST',
-        body: JSON.stringify({ creatorDid: b.dataset.toggleNode, online: nextOnline }),
-      });
-      showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
-      await loadOrders();
-    }),
-  );
+  for (const sf of bootstrapFresh.storefronts) {
+    const btn = el(
+      'button',
+      {
+        className: 'btn',
+        dataset: { toggleNode: sf.creatorDid, online: String(sf.creatorNodeOnline) },
+        onClick: async () => {
+          const nextOnline = btn.dataset.online !== 'true';
+          await api('/api/creators/node-status', {
+            method: 'POST',
+            body: JSON.stringify({ creatorDid: btn.dataset.toggleNode, online: nextOnline }),
+          });
+          showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
+          await loadOrders();
+        },
+      },
+      el('span', { className: `dot ${sf.creatorNodeOnline ? 'online' : 'offline'}` }),
+      ` ${sf.name} Node: `,
+      el('strong', { text: sf.creatorNodeOnline ? 'ONLINE' : 'OFFLINE' }),
+    );
+    toggleEl.appendChild(btn);
+  }
 
   const listEl = document.getElementById('inventoryList');
+  clearChildren(listEl);
+
   if (!state.inventory.length) {
-    listEl.innerHTML = `<div class="card muted">No purchased DID licenses yet. Complete checkout in Tab 2 to test redelivery and refunds.</div>`;
+    listEl.appendChild(
+      el('div', {
+        className: 'card muted',
+        text: 'No purchased DID licenses yet. Complete checkout in Tab 2 to test redelivery and refunds.',
+      }),
+    );
     return;
   }
 
-  listEl.innerHTML = state.inventory
-    .map(
-      (lic) => `
-      <div class="card">
-        <div class="row-between">
-          <div>
-            <h3 style="margin:0;">${lic.listingTitle}
-              <span class="badge ${lic.revoked ? 'red' : 'green'}">${lic.revoked ? 'REVOKED (REFUNDED)' : 'ACTIVE DID LICENSE'}</span>
-              ${lic.isGift ? '<span class="badge purple">GIFT</span>' : ''}
-            </h3>
-            <p class="muted">
-              License: <code>${lic.licenseId}</code> • Order: <code>${lic.orderId}</code> •
-              Owner DID: <code>${shortDid(lic.buyerDid)}</code> •
-              Creator Node: <strong>${lic.creatorNodeOnline ? 'Online' : 'Offline (Hub Mirror Active)'}</strong>
-            </p>
-          </div>
-          <div class="card-actions">
-            <button class="btn primary" data-redeliver="${lic.licenseId}">Self-Service Redelivery</button>
-            ${!lic.revoked ? `<button class="btn danger" data-refund="${lic.licenseId}">Request Refund (Escrow)</button>` : ''}
-          </div>
-        </div>
-        <details style="margin-top:10px;">
-          <summary>View Signed DID License Receipt (<code>linkpoint.worlds/license/v1</code>)</summary>
-          <pre class="code-block">${JSON.stringify(lic.receipt, null, 2)}</pre>
-        </details>
-      </div>
-    `,
-    )
-    .join('');
+  for (const lic of state.inventory) {
+    const receiptPre = el('pre', { className: 'code-block' });
+    receiptPre.textContent = JSON.stringify(lic.receipt, null, 2);
 
-  listEl.querySelectorAll('[data-redeliver]').forEach((b) =>
-    b.addEventListener('click', () => handleRedelivery(b.dataset.redeliver)),
-  );
-  listEl.querySelectorAll('[data-refund]').forEach((b) =>
-    b.addEventListener('click', () => handleRefund(b.dataset.refund)),
-  );
+    const card = el(
+      'div',
+      { className: 'card' },
+      el(
+        'div',
+        { className: 'row-between' },
+        el(
+          'div',
+          {},
+          el(
+            'h3',
+            { style: { margin: '0' } },
+            `${lic.listingTitle} `,
+            el('span', {
+              className: `badge ${lic.revoked ? 'red' : 'green'}`,
+              text: lic.revoked ? 'REVOKED (REFUNDED)' : 'ACTIVE DID LICENSE',
+            }),
+            lic.isGift ? [' ', el('span', { className: 'badge purple', text: 'GIFT' })] : null,
+          ),
+          el(
+            'p',
+            { className: 'muted' },
+            'License: ',
+            el('code', { text: lic.licenseId }),
+            ' • Order: ',
+            el('code', { text: lic.orderId }),
+            ' • Owner DID: ',
+            el('code', { text: shortDid(lic.buyerDid) }),
+            ' • Creator Node: ',
+            el('strong', { text: lic.creatorNodeOnline ? 'Online' : 'Offline (Hub Mirror Active)' }),
+          ),
+        ),
+        el(
+          'div',
+          { className: 'card-actions' },
+          el('button', {
+            className: 'btn primary',
+            dataset: { redeliver: lic.licenseId },
+            text: 'Self-Service Redelivery',
+            onClick: () => handleRedelivery(lic.licenseId),
+          }),
+          !lic.revoked
+            ? el('button', {
+                className: 'btn danger',
+                dataset: { refund: lic.licenseId },
+                text: 'Request Refund (Escrow)',
+                onClick: () => handleRefund(lic.licenseId),
+              })
+            : null,
+        ),
+      ),
+      el(
+        'details',
+        { style: { marginTop: '10px' } },
+        el(
+          'summary',
+          {},
+          'View Signed DID License Receipt (',
+          el('code', { text: 'linkpoint.worlds/license/v1' }),
+          ')',
+        ),
+        receiptPre,
+      ),
+    );
+    listEl.appendChild(card);
+  }
 }
 
 async function handleRedelivery(licenseId) {
   const out = document.getElementById('redeliveryOutput');
   try {
-    const res = await api(`/api/licenses/${licenseId}/redeliver`, {
+    const res = await api(`/api/licenses/${encodeURIComponent(licenseId)}/redeliver`, {
       method: 'POST',
       body: JSON.stringify({ requesterDid: state.bootstrap.actors.buyer.did }),
     });
     out.classList.remove('hidden');
-    out.innerHTML = `
-      <div class="badge green">Encrypted Stream Delivered from Pinned Mirror</div>
-      <h3 style="margin:8px 0 4px;">${res.listingTitle} (Redelivery #${res.redeliveryCount})</h3>
-      <p class="muted">Source: <strong>${res.servedFrom}</strong> • Cipher: <code>${res.encryptedStream.algorithm}</code> • BLAKE3: <code>${res.encryptedStream.blake3Hash.slice(0, 24)}…</code> • Size: ${res.encryptedStream.sizeBytes} bytes</p>
-    `;
+    clearChildren(out);
+    appendChildren(out, [
+      el('div', { className: 'badge green', text: 'Encrypted Stream Delivered from Pinned Mirror' }),
+      el('h3', {
+        style: { margin: '8px 0 4px' },
+        text: `${res.listingTitle} (Redelivery #${res.redeliveryCount})`,
+      }),
+      el(
+        'p',
+        { className: 'muted' },
+        'Source: ',
+        el('strong', { text: res.servedFrom }),
+        ' • Cipher: ',
+        el('code', { text: res.encryptedStream.algorithm }),
+        ' • BLAKE3: ',
+        el('code', { text: `${String(res.encryptedStream.blake3Hash || '').slice(0, 24)}…` }),
+        ` • Size: ${res.encryptedStream.sizeBytes} bytes`,
+      ),
+    ]);
     showToast(`Redelivered encrypted asset from ${res.servedFrom}`);
     await loadOrders();
   } catch (err) {
     out.classList.remove('hidden');
-    out.innerHTML = `<div class="badge red">Redelivery Blocked</div><p class="muted">${err.message}</p>`;
+    clearChildren(out);
+    appendChildren(out, [
+      el('div', { className: 'badge red', text: 'Redelivery Blocked' }),
+      el('p', { className: 'muted', text: err.message }),
+    ]);
     showToast(err.message, true);
   }
 }
 
 async function handleRefund(licenseId) {
   try {
-    const res = await api(`/api/licenses/${licenseId}/refund`, {
+    const res = await api(`/api/licenses/${encodeURIComponent(licenseId)}/refund`, {
       method: 'POST',
       body: JSON.stringify({
         requesterDid: state.bootstrap.actors.buyer.did,
@@ -455,11 +676,13 @@ function updateLiveFeePreview() {
   const platformFee = Math.round(cents * 0.1);
   const procFee = Math.round(cents * 0.029) + 30;
   const net = Math.max(0, cents - platformFee - procFee);
-  document.getElementById('liveFeeSplit').innerHTML = `
-    <strong>Published Fee Split Preview:</strong>
-    Gross ${fmtUsd(cents)} → Hub Fee (10%): ${fmtUsd(platformFee)} • Processor (2.9%+$0.30): ${fmtUsd(procFee)} •
-    <strong>Creator Net: ${fmtUsd(net)}</strong>
-  `;
+  const feeEl = document.getElementById('liveFeeSplit');
+  clearChildren(feeEl);
+  appendChildren(feeEl, [
+    el('strong', { text: 'Published Fee Split Preview:' }),
+    ` Gross ${fmtUsd(cents)} → Hub Fee (10%): ${fmtUsd(platformFee)} • Processor (2.9%+$0.30): ${fmtUsd(procFee)} • `,
+    el('strong', { text: `Creator Net: ${fmtUsd(net)}` }),
+  ]);
 }
 
 async function handlePublishListing(e) {
@@ -494,33 +717,85 @@ async function loadCreatorPayouts() {
   const creatorDid = document.getElementById('ledgerCreatorSelect').value;
   if (!creatorDid) return;
   const summary = await api(`/api/creators/payouts?creatorDid=${encodeURIComponent(creatorDid)}`);
-  document.getElementById('feeScheduleBox').innerHTML = `
-    <strong>Commission Schedule (${summary.schedule.version}):</strong> ${summary.schedule.description}<br/>
-    <span class="muted">Connected Processor Account: <code>${summary.connectedAccount.processorAccountId}</code> (${summary.connectedAccount.kycStatus} • ${summary.connectedAccount.taxFormDelegated})</span>
-  `;
-  document.getElementById('creatorBalances').innerHTML = `
-    <div class="kpi"><div class="label">Escrow Held (7d Window)</div><div class="val">${fmtUsd(summary.balances.escrowHeldCents)}</div></div>
-    <div class="kpi"><div class="label">Paid Out via Processor</div><div class="val" style="color:#4ade80;">${fmtUsd(summary.balances.paidOutCents)}</div></div>
-    <div class="kpi"><div class="label">Cleared Ready</div><div class="val">${fmtUsd(summary.balances.clearedReadyCents)}</div></div>
-    <div class="kpi"><div class="label">Refunded / Reversed</div><div class="val" style="color:#f87171;">${fmtUsd(summary.balances.refundedCents)}</div></div>
-  `;
+
+  const feeScheduleBox = document.getElementById('feeScheduleBox');
+  clearChildren(feeScheduleBox);
+  appendChildren(feeScheduleBox, [
+    el('strong', { text: `Commission Schedule (${summary.schedule.version}):` }),
+    ` ${summary.schedule.description}`,
+    el('br'),
+    el(
+      'span',
+      { className: 'muted' },
+      'Connected Processor Account: ',
+      el('code', { text: summary.connectedAccount.processorAccountId }),
+      ` (${summary.connectedAccount.kycStatus} • ${summary.connectedAccount.taxFormDelegated})`,
+    ),
+  ]);
+
+  const balancesEl = document.getElementById('creatorBalances');
+  clearChildren(balancesEl);
+  appendChildren(balancesEl, [
+    el(
+      'div',
+      { className: 'kpi' },
+      el('div', { className: 'label', text: 'Escrow Held (7d Window)' }),
+      el('div', { className: 'val', text: fmtUsd(summary.balances.escrowHeldCents) }),
+    ),
+    el(
+      'div',
+      { className: 'kpi' },
+      el('div', { className: 'label', text: 'Paid Out via Processor' }),
+      el('div', {
+        className: 'val',
+        style: { color: '#4ade80' },
+        text: fmtUsd(summary.balances.paidOutCents),
+      }),
+    ),
+    el(
+      'div',
+      { className: 'kpi' },
+      el('div', { className: 'label', text: 'Cleared Ready' }),
+      el('div', { className: 'val', text: fmtUsd(summary.balances.clearedReadyCents) }),
+    ),
+    el(
+      'div',
+      { className: 'kpi' },
+      el('div', { className: 'label', text: 'Refunded / Reversed' }),
+      el('div', {
+        className: 'val',
+        style: { color: '#f87171' },
+        text: fmtUsd(summary.balances.refundedCents),
+      }),
+    ),
+  ]);
+
   const listEl = document.getElementById('creatorLedgerList');
+  clearChildren(listEl);
   if (!summary.ledger.length) {
-    listEl.innerHTML = `<p class="muted">No sales recorded for this creator yet.</p>`;
+    listEl.appendChild(el('p', { className: 'muted', text: 'No sales recorded for this creator yet.' }));
   } else {
-    listEl.innerHTML = summary.ledger
-      .map(
-        (e) => `
-        <div class="status-card">
-          <div class="row-between">
-            <strong>${e.listingTitle}</strong>
-            <span class="badge ${e.status === 'paid_out' ? 'green' : e.status === 'refunded' ? 'red' : 'amber'}">${e.status.toUpperCase()}</span>
-          </div>
-          <div class="muted">Gross ${fmtUsd(e.grossAmountCents)} • Net ${fmtUsd(e.creatorNetCents)} • License <code>${e.licenseId}</code></div>
-        </div>
-      `,
-      )
-      .join('');
+    for (const e of summary.ledger) {
+      const badgeTone = e.status === 'paid_out' ? 'green' : e.status === 'refunded' ? 'red' : 'amber';
+      listEl.appendChild(
+        el(
+          'div',
+          { className: 'status-card' },
+          el(
+            'div',
+            { className: 'row-between' },
+            el('strong', { text: e.listingTitle }),
+            el('span', { className: `badge ${badgeTone}`, text: String(e.status || '').toUpperCase() }),
+          ),
+          el(
+            'div',
+            { className: 'muted' },
+            `Gross ${fmtUsd(e.grossAmountCents)} • Net ${fmtUsd(e.creatorNetCents)} • License `,
+            el('code', { text: e.licenseId }),
+          ),
+        ),
+      );
+    }
   }
 }
 
@@ -550,31 +825,48 @@ async function loadVerifierView() {
   document.getElementById('crlRawJson').textContent = JSON.stringify(revocationList, null, 2);
 
   const crlList = document.getElementById('crlEntriesList');
+  clearChildren(crlList);
   if (!revocationList.entries.length) {
-    crlList.innerHTML = `<p class="muted">No revoked licenses yet. Process a refund in Tab 3 to append to the signed CRL.</p>`;
+    crlList.appendChild(
+      el('p', {
+        className: 'muted',
+        text: 'No revoked licenses yet. Process a refund in Tab 3 to append to the signed CRL.',
+      }),
+    );
   } else {
-    crlList.innerHTML = revocationList.entries
-      .map(
-        (e) => `
-        <div class="status-card blocked">
-          <strong>Revoked License: <code>${e.licenseId}</code></strong>
-          <div class="muted">Reason: <strong>${e.reason}</strong> • Revoked at ${new Date(e.revokedAt).toLocaleTimeString()}</div>
-        </div>
-      `,
-      )
-      .join('');
+    for (const e of revocationList.entries) {
+      crlList.appendChild(
+        el(
+          'div',
+          { className: 'status-card blocked' },
+          el('strong', {}, 'Revoked License: ', el('code', { text: e.licenseId })),
+          el(
+            'div',
+            { className: 'muted' },
+            'Reason: ',
+            el('strong', { text: e.reason }),
+            ` • Revoked at ${new Date(e.revokedAt).toLocaleTimeString()}`,
+          ),
+        ),
+      );
+    }
   }
 
   const sel = document.getElementById('verifyLicenseSelect');
   const prev = sel.value;
-  sel.innerHTML = inventory.length
-    ? inventory
-        .map(
-          (l) =>
-            `<option value="${l.licenseId}">${l.listingTitle} (${l.licenseId}) — ${l.revoked ? 'REVOKED' : 'ACTIVE'}</option>`,
-        )
-        .join('')
-    : `<option value="">(Purchase an item first to test verification)</option>`;
+  clearChildren(sel);
+  if (inventory.length) {
+    for (const l of inventory) {
+      sel.appendChild(
+        createOption(
+          l.licenseId,
+          `${l.listingTitle} (${l.licenseId}) — ${l.revoked ? 'REVOKED' : 'ACTIVE'}`,
+        ),
+      );
+    }
+  } else {
+    sel.appendChild(createOption('', '(Purchase an item first to test verification)'));
+  }
   if (prev && inventory.some((l) => l.licenseId === prev)) sel.value = prev;
 }
 
@@ -588,22 +880,34 @@ async function handleWorldVerify() {
 
   const k = data.decryptionKeyCheck;
   const w = data.remoteWasmCheck;
-  document.getElementById('verifierResults').innerHTML = `
-    <div class="status-card ${k.allowed ? 'ok' : 'blocked'}">
-      <div class="row-between">
-        <strong>Decryption Key Request (${data.worldName})</strong>
-        <span class="badge ${k.allowed ? 'green' : 'red'}">${k.code}</span>
-      </div>
-      <p class="muted">${k.reason}</p>
-    </div>
-    <div class="status-card ${w.executed ? 'ok' : 'blocked'}">
-      <div class="row-between">
-        <strong>Remote WASM Script Execution (<code>${w.scriptId}</code>)</strong>
-        <span class="badge ${w.executed ? 'green' : 'red'}">${w.code}</span>
-      </div>
-      <p class="muted">${w.executed ? w.output.effect : w.reason}</p>
-    </div>
-  `;
+  const resultsEl = document.getElementById('verifierResults');
+  clearChildren(resultsEl);
+  appendChildren(resultsEl, [
+    el(
+      'div',
+      { className: `status-card ${k.allowed ? 'ok' : 'blocked'}` },
+      el(
+        'div',
+        { className: 'row-between' },
+        el('strong', { text: `Decryption Key Request (${data.worldName})` }),
+        el('span', { className: `badge ${k.allowed ? 'green' : 'red'}`, text: k.code }),
+      ),
+      el('p', { className: 'muted', text: k.reason }),
+    ),
+    el(
+      'div',
+      { className: `status-card ${w.executed ? 'ok' : 'blocked'}` },
+      el(
+        'div',
+        { className: 'row-between' },
+        el('strong', {}, 'Remote WASM Script Execution (', el('code', { text: w.scriptId }), ')'),
+        el('span', { className: `badge ${w.executed ? 'green' : 'red'}`, text: w.code }),
+      ),
+      el('p', { className: 'muted', text: w.executed ? w.output.effect : w.reason }),
+    ),
+  ]);
 }
 
-init();
+if (typeof document !== 'undefined') {
+  init();
+}

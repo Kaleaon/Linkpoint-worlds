@@ -20,6 +20,12 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
 };
 
+const STATIC_SECURITY_HEADERS = {
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'",
+  'X-Content-Type-Options': 'nosniff',
+};
+
 function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data, null, 2);
   res.writeHead(status, {
@@ -336,6 +342,7 @@ export function createHubServer(seeded = createSeededHub()) {
           res.writeHead(200, {
             'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
             'Content-Length': content.length,
+            ...STATIC_SECURITY_HEADERS,
           });
           return res.end(content);
         }
