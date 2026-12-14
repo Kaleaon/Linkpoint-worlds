@@ -32,9 +32,10 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 
 - [**`docs/VIEWER-INTEGRATION.md`**](docs/VIEWER-INTEGRATION.md) — How classic and manifold worlds appear in Linkpoint Viewer's grid picker, what code is reused, and exact UI/session seams.
 - [**`docs/MVP-PLAN.md`**](docs/MVP-PLAN.md) — Sequenced Track A (`A1`–`A4`) and Track B (`B0`–`B4`) build slices with checkable acceptance criteria.
-- [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D10`), and open questions.
+- [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D18`), and open questions (Q4 relays and Q5 directory trust answered Dec 14, 2026).
 - [**`docs/INVITE-LINKS.md`**](docs/INVITE-LINKS.md) — Custom `linkpoint://join` URI deep links, fragment-only HTTPS fallback (`web/invite/`), single-instance IPC, and the built-in Starter Lobby (`worlds-core` + `worlds-lobby`).
 - [**`docs/MARKETPLACE-HUB.md`**](docs/MARKETPLACE-HUB.md) — Managed reference marketplace hub with federated revocable DID licenses ([`marketplace-hub/`](marketplace-hub/)).
+- [**`docs/RESEARCH-2026-12-14.md`**](docs/RESEARCH-2026-12-14.md) — Federated-world research sweep (Soulshale, Reddit, Hypergrid/Third Room/Overte/Janus precedents, iroh/Loro state, lightweight hosts) with adopt/watch/avoid verdicts; distilled into D12–D18, ARCHITECTURE §4–§5, WORLD-FORMAT §10, and the MVP-PLAN next-build queue.
 
 ## Family Rules Followed
 

@@ -12,6 +12,7 @@
 
 pub mod crypto;
 pub mod history;
+pub mod identity;
 pub mod invite;
 pub mod ipc;
 pub mod json;
