@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 
 use loro::{ExportMode, LoroDoc, LoroValue};
 use tokio::sync::mpsc;
-use worlds_core::crdt_worker::{CrdtWorker, CrdtWorkerConfig, TryImportError};
-use worlds_core::swarm::SyncCoalescer;
+use worlds_core::crdt_worker::{CrdtWorker, CrdtWorkerConfig, SyncCoalescer, TryImportError};
 
 fn make_diff_with_prop(key: &str, val: i64) -> Vec<u8> {
     let doc = LoroDoc::new();

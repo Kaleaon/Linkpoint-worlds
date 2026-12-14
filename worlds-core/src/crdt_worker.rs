@@ -5,10 +5,12 @@
 //! never stall on synchronous `LoroDoc` work.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use loro::{ExportMode, LoroDoc, LoroValue};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -317,5 +319,54 @@ impl CrdtWorker {
         });
 
         (CrdtHandle { tx: cmd_tx }, diff_rx, join_handle)
+    }
+}
+
+/// Coalesces overlapping snapshot sync request bursts so at most one snapshot
+/// export and broadcast is in flight at any time, preventing snapshot floods
+/// from saturating the bounded [`CrdtWorker`] channel or worker thread.
+#[derive(Clone, Default)]
+pub struct SyncCoalescer {
+    in_flight: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+/// RAII guard that releases [`SyncCoalescer`] when an in-flight snapshot
+/// operation completes or is cancelled.
+pub struct SyncGuard {
+    in_flight: Arc<AtomicBool>,
+}
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+impl SyncCoalescer {
+    /// Creates a new [`SyncCoalescer`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests a snapshot export. Returns `true` if a new export was scheduled
+    /// or `false` if this request was coalesced into an already in-flight
+    /// snapshot export.
+    pub fn request(&self) -> bool {
+        if !self.in_flight.swap(true, Ordering::AcqRel) {
+            self.notify.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Waits for the next coalesced sync request and returns an RAII
+    /// [`SyncGuard`] that clears the in-flight flag when dropped.
+    pub async fn wait_for_request(&self) -> SyncGuard {
+        self.notify.notified().await;
+        SyncGuard {
+            in_flight: Arc::clone(&self.in_flight),
+        }
     }
 }
