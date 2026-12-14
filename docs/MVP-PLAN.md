@@ -71,8 +71,10 @@ Not yet: explorer GUI (map tiles, preview, "Open in Linkpoint"
 handoff), mDNS zero-config discovery (designed in ARCHITECTURE §4.1;
 build VM blocks localhost UDP, so discovery today is invite link /
 explicit host over HTTP), a second physical device joining over a
-real LAN, and the viewer picker consuming the catalog. Federated
-directory feeds remain B4.
+real LAN, and the viewer picker consuming the catalog. Detailed GUI,
+mDNS, and deep-link handoff contracts live in
+[SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §4. Federated directory feeds
+remain B4.
 Done when: a world hosted on one device is joined from another on the LAN
 by invite code, through the picker.
 
@@ -145,18 +147,24 @@ origin-stamped datagram relay, host restart, delta rejoin smaller than
 snapshot), relay-only on fixed ports 18806/18807 as in B1.
 Still pending for B2 done-when: viewer FFI/JNI surface + Android
 ticket join (waits on the invite-join slice), chat, identity
-backup/export UX, two real phones on different networks.
+backup/export UX, two real phones on different networks. Full FFI/JNI,
+`TAG_CHAT`, and identity backup contracts are specified in
+[SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1.
 
 ### B3. Swarm + assets
 
 iroh-gossip tier (8+), saved worlds in the picker, glTF props via
-iroh-blobs with signed provenance, profile/avatar choice.
+iroh-blobs with signed provenance, profile/avatar choice. See
+[SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §2 for the full gossip,
+admission, avatar-frame, and signed-blob specification.
 Done when: 8 peers hold one world with edits merging and no central server.
 
 ### B4. Ring world, hosted node, moderation
 
 Ring manifold; `linkpoint-worlds-host` always-on node; kick/ban by key,
-editor grants; federated directory listings for both tracks.
+editor grants; federated directory listings for both tracks. See
+[SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3 for ring manifold math,
+daemon config, signed moderation log, and federated directory schemas.
 Done when: a ring world is listed in the directory, joined from the
 picker, and its owner can remove a griefer by key.
 
