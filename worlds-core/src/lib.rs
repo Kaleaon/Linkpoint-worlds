@@ -11,7 +11,7 @@
 //!
 //! Also provides the deterministic 30–60 Hz local prediction, unreliable
 //! QUIC datagram transform reconciliation, and asynchronous rate-limited
-//! remote WASM RPC runtime for interactive UGC items (DECISIONS D12).
+//! remote WASM RPC runtime for interactive UGC items (DECISIONS D19).
 
 pub mod identity;
 pub mod manifold;

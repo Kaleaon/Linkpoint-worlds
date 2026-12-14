@@ -3,7 +3,7 @@ name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, iroh ticket host/join (canonical Track B core, DECISIONS D11), plus deterministic 30-60 Hz local prediction, QUIC datagram reconciliation, and async remote WASM RPC scheduling (DECISIONS D12)"
+description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, iroh ticket host/join (canonical Track B core, DECISIONS D11), plus deterministic 30-60 Hz local prediction, QUIC datagram reconciliation, and async remote WASM RPC scheduling (DECISIONS D19)"
 
 [dependencies]
 bytes = "1"
