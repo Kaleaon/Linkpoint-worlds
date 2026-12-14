@@ -93,10 +93,74 @@
     `planet-gossip-mvp` (own swarm/avatar frame) and the root crate's
     glam `controller`. They are separate crates, not `worlds-core`;
     folding them in is a later call.
+- **D12. Keep iroh + Loro; admission envelope is the security core
+  (Dec 14, 2026 research, [RESEARCH-2026-12-14.md](RESEARCH-2026-12-14.md)).**
+  Nothing surveyed beats Rust `worlds-core` + iroh + Loro for Track B,
+  and official iroh FFI covering QUIC streams only confirms D2. iroh
+  core is 1.0; gossip/blobs/docs are pre-1.0 (gossip has a planned
+  wire-breaking 1.0 with authorized topics and per-sender trees), so
+  versions stay pinned, gossip is wrapped behind an internal trait,
+  topic IDs are rotatable secrets, and Linkpoint keeps its own
+  snapshot bytes. Loro merges whatever it is handed and its peer ID
+  is not an identity, so every update is admitted through a signed
+  envelope (author, membership epoch, version-vector span, hash;
+  editor-at-epoch, size/rate/op caps, quarantine-fork import) before
+  merge, and unadmitted updates are never relayed. Avatar datagrams
+  ride direct QUIC to interest-filtered neighbors, never gossip.
+  Automerge, iroh-docs, and Holepunch Autobase are watch-list
+  fallbacks; libp2p, Gun, Matrix-as-system, and a Bevy dependency
+  are avoided.
+- **D13. No JVM in the viewer or embedded host.** Soulshale's
+  embedded-JVM Bukkit layer buys legacy plugin compatibility at
+  hundreds of MB and mobile/sandbox costs Linkpoint has no equivalent
+  ecosystem to justify. If OpenSim/LSL compatibility is ever pursued,
+  it lives in an optional host-side sidecar process with resource
+  limits, never in a viewer shell.
+- **D14. Plugin tiering, world code untrusted by default.**
+  Declarative behaviors in the manifest first; then a Lua-like
+  sandbox (instruction/memory/time budgets, no filesystem or network
+  except host-mediated APIs, declared permissions); then signed,
+  permissioned, hot-unloadable WASM components (standalone/desktop
+  first, iOS runtime constraints planned for); a stable versioned C
+  ABI only at the `worlds-core` FFI boundary. Native code is
+  first-party/trusted only and is never loaded from a world package.
+  Plugin API licensing stays separable from host licensing (Pumpkin's
+  split); mod/script security is never disabled (Luanti).
+- **D15. Directory listing vs curation are separate layers (answers
+  Q5).** Entries are owner-signed, sequence-numbered, expiring, and
+  tombstone-able, served by untrusted indexes that cannot forge them;
+  multiple directories merge by `(world_id, seq)`, none canonical.
+  Listing is permissionless; visibility is curated via separate
+  signed curation/block lists. Directory acceptance never gates
+  world existence — invite tickets work with no directory — and
+  listing is opt-in over sovereign worlds. Identity records are
+  signed and sequence-numbered; `did:key` is an encoding, not the
+  identity system. Social graph (friends, presence, blocklists)
+  rides the keypair identity layer, separate from any world host.
+- **D16. Permission bits are not DRM.** Anything rendered can be
+  extracted; a visiting host or client can copy what it can reach
+  (Hypergrid's documented property). Format and host docs state this
+  honestly, offer outbound-permission switches, and never sell
+  permission flags as enforcement. Assets that must not be copied
+  must not be sent in usable form.
+- **D17. Relay strategy (answers Q4).** Public iroh relays for
+  development and invites; a self-hosted `iroh-relay` before any
+  public directory launch (public limits are unpublished); entries
+  and invites carry multiple relay hints; any shipped default
+  directory/relay is labeled replaceable in protocol and UI from day
+  one. No hosted tunnel is ever the only internet path.
+- **D18. Portals are link objects; tickets bind versions.** A portal
+  is a placed, walk-through link object on both tracks with
+  pre-traversal preview, resolving directory → invite → ticket
+  (JanusXR); see-through stencil rendering is a later layer. Join
+  tickets bind seed + generator version + world-document schema
+  version so incompatible peers refuse cleanly (Croquet). Role
+  ladder (owner/editor/builder/visitor/banned) is owner-signed
+  state with epochs, resolved before content.
 
 ## Open questions for Joe
 
-> Each item below remains open for Joe's final sign-off. The **Recommended Default** records the working engineering default used by [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) so implementation is unblocked until Joe confirms or overrides.
+> Q1–Q3 remain open for Joe's final sign-off; each carries a **Recommended Default** used by [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) so implementation is unblocked until Joe confirms or overrides. Q4 and Q5 were answered on Dec 14, 2026 (D17 and D15).
 
 - **Q1. Build order:** A2/A3 first (open an `.oar` world in the viewer
   soonest), B0 first (walk your own planet soonest), or both tracks in
@@ -112,10 +176,14 @@
   - **Recommended Default:** **Radius `64 m` default** (~402 m equator walk, ~60–90 s jog; configurable per world from `32 m` cozy asteroid to `512 m+` world via `PlanetParams.radius`) with **one deterministic starter biome** ("Temperate Meadow" height/slope-driven grass/rock/sand shading) in `gen_version = 1`, reserving multi-biome climate noise for `gen_version = 2`.
   - **Rationale:** `64 m` is already locked in `worlds-core/src/terrain.rs` (`PlanetParams::default()`) and shared B0/B1 vectors; deferring multi-biome climate noise to `gen_version = 2` guarantees existing worlds never reshape when new generators ship.
 - **Q4. Relays:** iroh public relays to start, or run a Linkpoint relay
-  from day one (cost/privacy/reliability)?
-  - **Recommended Default:** **Start with iroh public N0 relays by default with configurable `RelayMap` from day one**, and deploy a **Linkpoint-operated fallback/primary relay** ahead of public beta (B4) for reliability and privacy — never hardcode relay URLs.
-  - **Rationale:** `worlds-core/src/net.rs` already supports both `presets::N0` and custom `iroh::RelayMap` (`bind_relay_with_key`); keeping relays configurable avoids day-one ops overhead while guaranteeing clean cutover to Linkpoint infrastructure before public beta.
+  from day one (cost/privacy/reliability)? — *Answered Dec 14, 2026
+  (D17): public relays for development/invites, self-hosted relay
+  required before any public directory launch, relay hints in entries
+  and invites, defaults labeled replaceable.*
+  - **Implementation Note:** `worlds-core/src/net.rs` already supports both `presets::N0` and custom `iroh::RelayMap` (`bind_relay_with_key`), matching D17's requirement to never hardcode relay URLs (see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3.2).
 - **Q5. Directory trust:** curated-only listings at first, or open
-  federated listings with reporting/moderation from the start?
-  - **Recommended Default:** **Curated default directory + opt-in open federated feeds**, with Ed25519 manifest/listing signature verification (`Verified` / `Unsigned` / `Invalid Signature`), maturity ratings, client-side mute/block safety shield, and signed abuse reporting from day one.
-  - **Rationale:** A curated default gives new users a safe first-run experience without creating a central monopoly, while shipping cryptographic verification, client-side blocking, and signed abuse reports from day one prevents retroactive trust retrofits (see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3.4).
+  federated listings with reporting/moderation from the start? —
+  *Answered Dec 14, 2026 (D15): neither gate; listing is
+  permissionless signed entries in untrusted indexes, visibility is
+  curated through separate signed curation/block lists.*
+  - **Implementation Note:** Paired with Ed25519 manifest/listing signature verification (`Verified` / `Unsigned` / `Invalid Signature`), maturity ratings, client-side mute/block safety shield, and signed abuse reporting from day one (see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3.4).
