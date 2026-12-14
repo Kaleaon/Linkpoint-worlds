@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 use crate::manifold::{
-    step_kinematics, KinematicParams, KinematicState, Manifold, Quatd, Vec3d, VehicleInput,
+    step_kinematics, KinematicParams, KinematicState, ManifoldSurface, Quatd, Vec3d, VehicleInput,
 };
 
 /// A recorded client prediction input frame awaiting remote WASM acknowledgment.
@@ -68,7 +68,7 @@ pub struct ReconciliationStats {
 /// Manifold-aware client-side kinematic predictor with smooth reconciliation.
 #[derive(Clone, Debug)]
 pub struct ClientPredictor {
-    manifold: Manifold,
+    manifold: ManifoldSurface,
     params: KinematicParams,
     config: ReconciliationConfig,
     next_seq: u64,
@@ -81,7 +81,7 @@ pub struct ClientPredictor {
 
 impl ClientPredictor {
     pub fn new(
-        manifold: Manifold,
+        manifold: ManifoldSurface,
         initial_state: KinematicState,
         params: KinematicParams,
         config: ReconciliationConfig,
@@ -228,7 +228,7 @@ impl ClientPredictor {
         self.visual_rot_offset = Quatd::IDENTITY;
     }
 
-    pub fn manifold(&self) -> &Manifold {
+    pub fn manifold(&self) -> &ManifoldSurface {
         &self.manifold
     }
 }
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn smooth_reconciliation_prevents_snapping_under_150ms_latency() {
-        let planet = Manifold::Sphere {
+        let planet = ManifoldSurface::Sphere {
             center: Vec3d::ZERO,
             radius: 64.0,
         };
@@ -269,7 +269,7 @@ mod tests {
         // Server processes seq 1 with a slight drift (e.g., wind/terrain drag = 0.25m).
         server_state = step_kinematics(&planet, server_state, input, params, dt);
         let mut drifted = server_state;
-        drifted.position += Vec3d::new(0.25, 0.0, 0.0);
+        drifted.position = drifted.position + Vec3d::new(0.25, 0.0, 0.0);
 
         let before = predictor.rendered_state().position;
         let stats = predictor.reconcile(AuthoritativeState {

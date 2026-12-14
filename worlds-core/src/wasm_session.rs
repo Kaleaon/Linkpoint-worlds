@@ -8,7 +8,7 @@
 //! UI status badges, and runs exponential-backoff reconnect + manual retry.
 
 use crate::blake3::{self, Hash};
-use crate::manifold::{Manifold, Vec3d};
+use crate::manifold::{ManifoldSurface, Vec3d};
 
 /// Explicit latency thresholds for remote WASM Split Execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +256,11 @@ impl WasmResilienceSession {
 
     /// Safely dismounts a seated avatar onto the active manifold surface along
     /// the local up vector. Always allowed, including during creator outages.
-    pub fn safe_dismount(&mut self, vehicle_pos: Vec3d, manifold: &Manifold) -> SafeDismount {
+    pub fn safe_dismount(
+        &mut self,
+        vehicle_pos: Vec3d,
+        manifold: &ManifoldSurface,
+    ) -> SafeDismount {
         self.avatar_seated = false;
         let local_up = manifold.local_up(vehicle_pos);
         let (surface_pos, _) = manifold.clamp_to_surface(vehicle_pos);

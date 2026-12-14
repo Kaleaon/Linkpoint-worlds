@@ -9,7 +9,7 @@ use worlds_core::asset_loader::{AssetRenderState, EncryptedAssetLoader, Placehol
 use worlds_core::blake3;
 use worlds_core::encrypted_cache::{encrypt_asset_for_streaming, EncryptedBlobCache};
 use worlds_core::manifold::{
-    step_kinematics, KinematicParams, KinematicState, Manifold, Quatd, Vec3d, VehicleInput,
+    step_kinematics, KinematicParams, KinematicState, ManifoldSurface, Quatd, Vec3d, VehicleInput,
 };
 use worlds_core::prediction::{AuthoritativeState, ClientPredictor, ReconciliationConfig};
 use worlds_core::session_keys::{KeyPollAction, KeyRetryPolicy, SessionKey, SessionKeyManager};
@@ -24,7 +24,7 @@ use worlds_core::wasm_session::{
 /// control lockups, sudden snapping, or pole-flipping desynchronization.
 #[test]
 fn ac1_150ms_latency_keeps_manifold_steering_responsive_and_smooth() {
-    let planet = Manifold::Sphere {
+    let planet = ManifoldSurface::Sphere {
         center: Vec3d::ZERO,
         radius: 64.0,
     };
@@ -101,7 +101,7 @@ fn ac1_150ms_latency_keeps_manifold_steering_responsive_and_smooth() {
                 // Add slight 5 cm authoritative drift perturbation to verify smooth reconciliation.
                 let mut auth_state = remote_state;
                 let right = auth_state.orientation.mul_vec3(Vec3d::X);
-                auth_state.position += right * 0.05;
+                auth_state.position = auth_state.position + right * 0.05;
                 session.on_authoritative_response(now_ms, rtt_ms);
                 let stats = predictor.reconcile(AuthoritativeState {
                     acked_seq: ack_seq,
@@ -132,7 +132,7 @@ fn ac1_150ms_latency_keeps_manifold_steering_responsive_and_smooth() {
 /// dismount, and restores full remote logic upon reconnection.
 #[test]
 fn ac2_creator_disconnect_enters_local_shell_within_500ms_and_recovers() {
-    let planet = Manifold::Sphere {
+    let planet = ManifoldSurface::Sphere {
         center: Vec3d::ZERO,
         radius: 64.0,
     };
