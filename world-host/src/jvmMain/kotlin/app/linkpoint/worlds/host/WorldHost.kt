@@ -1,7 +1,12 @@
 package app.linkpoint.worlds.host
 
+import app.linkpoint.worlds.format.Json
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.WorldKind
+import app.linkpoint.worlds.format.json
+import app.linkpoint.worlds.format.jsonArr
+import app.linkpoint.worlds.format.jsonObj
+import app.linkpoint.worlds.format.jsonVec
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.io.File
@@ -106,6 +111,15 @@ class WorldHost(
         http = HttpServer.create(InetSocketAddress(bind, config.port), 0)
         http.executor = Executors.newCachedThreadPool { r -> Thread(r, "world-host-http").apply { isDaemon = true } }
         http.createContext("/login") { ex -> handleLogin(ex) }
+        // A4 LAN directory (ARCHITECTURE §4.1): announce + invite join on
+        // the same fixed port. The entry shape is the world-directory
+        // schema (WORLD-FORMAT §8); world-host emits it directly rather
+        // than depending on world-directory, and the directory/explorer
+        // harnesses parse this output to prove the contract.
+        http.createContext("/directory.json") { ex ->
+            reply(ex, 200, "application/json", directoryDocumentJson().render().toByteArray())
+        }
+        http.createContext("/directory/join") { ex -> handleDirectoryJoin(ex) }
         http.createContext("/get_grid_info") { ex -> reply(ex, 200, "application/xml", gridInfoXml().toByteArray()) }
         http.createContext("/seed") { ex ->
             ex.requestBody.readBytes()
@@ -180,6 +194,81 @@ class WorldHost(
         if (passwd == invite) return true
         // Viewers send "$1$" + MD5 hex of the typed password.
         return passwd.equals("\$1\$" + md5Hex(invite), ignoreCase = true)
+    }
+
+    // ---- HTTP: LAN directory announce / join (A4) --------------------------
+
+    /** This hosted world as a world-directory entry (WORLD-FORMAT §8). */
+    fun directoryEntryJson(): Json.Obj {
+        val m = pkg.manifest
+        val nick = regionName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+            .ifBlank { "linkpoint-world" }
+        return jsonObj(
+            "entryId" to "lan:${m.id}".json(),
+            "entryKind" to "lan_invite".json(),
+            "title" to regionName.json(),
+            "description" to m.description.takeIf { it.isNotEmpty() }.json(),
+            "owner" to m.author.name.takeIf { it.isNotEmpty() }.json(),
+            "tags" to m.tags.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "inviteRequired" to (config.inviteCode != null).takeIf { it }?.json(),
+            "version" to 1.json(),
+            "grid" to jsonObj(
+                "gridKey" to nick.json(),
+                "gridName" to "$regionName (Linkpoint World)".json(),
+                "loginUri" to loginUrl.json(),
+                "gridInfoUri" to (config.baseUrl() + "/get_grid_info").json(),
+                "regionName" to regionName.json(),
+                "spawn" to m.spawn.position.jsonVec(),
+            ),
+            "package" to jsonObj(
+                "worldId" to m.id.json(),
+                "kind" to "classic".json(),
+                "hasMapTile" to pkg.entries.containsKey("map.png").takeIf { it }?.json(),
+            ),
+            "verification" to jsonObj(
+                "signed" to false.json(),
+                "authorKey" to m.author.key.json(),
+                "validationStatus" to "unchecked".json(),
+            ),
+            "platformSupport" to jsonObj(
+                "classicViewer" to true.json(),
+                "manifoldViewer" to false.json(),
+                "textClient" to true.json(),
+            ),
+        )
+    }
+
+    fun directoryDocumentJson(): Json.Obj = jsonObj(
+        "schemaVersion" to 1.json(),
+        "entries" to Json.Arr(listOf(directoryEntryJson())),
+    )
+
+    /**
+     * Invite-code join check for the explorer/directory client: same code
+     * as `/login` (raw form; the MD5 viewer form is also accepted). The
+     * code is checked here and never echoed back or stored.
+     */
+    private fun handleDirectoryJoin(ex: HttpExchange) {
+        val body = ex.requestBody.readBytes().decodeToString()
+        val code = runCatching { (Json.parse(body) as? Json.Obj)?.str("code") }.getOrNull() ?: ""
+        if (!inviteAccepted(code)) {
+            reply(
+                ex, 403, "application/json",
+                jsonObj(
+                    "error" to ("invite code refused — this world requires the host's invite code " +
+                        "(not a Second Life credential)").json(),
+                ).render().toByteArray(),
+            )
+            return
+        }
+        reply(
+            ex, 200, "application/json",
+            jsonObj(
+                "entry" to directoryEntryJson(),
+                "loginUri" to loginUrl.json(),
+                "gridName" to "$regionName (Linkpoint World)".json(),
+            ).render().toByteArray(),
+        )
     }
 
     private fun loginSuccessXml(c: Client): String {
