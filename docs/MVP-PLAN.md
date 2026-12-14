@@ -51,11 +51,28 @@ SL logins.
 Done when: Joe opens an `.oar`-derived world on his phone in Linkpoint,
 walks around it, and the same world renders in a second shell unchanged.
 
-### A4. Explorer + directory (local/LAN)
+### A4. Explorer + directory (local/LAN) — CLI seed landed Dec 13, 2026
 
 Standalone explorer app v1: local packages, map tiles, search/filter,
 "Open in Linkpoint" handoff; LAN hosting with invite code; grid bookmarks
 (live SL/OpenSim destinations listed beside local worlds).
+Landed: `world-directory/` (catalog model for all four entry kinds —
+local package, LAN invite, live grid bookmark, manifold ticket —
+schema-versioned JSON, search, invite links, local store file, HTTP
+announce/join client) and `explorer/` CLI (list/search, add
+`.lpworld`/`.oar` with loss report, add-grid bookmarks, rename/remove,
+host with invite link, join by invite link, discover). `world-host`
+gained `GET /directory.json` + `POST /directory/join` on its fixed
+port 18805. Verified: `bash world-directory/verify.sh` 27/27 and
+`bash explorer/verify.sh` 19/19, including host-on-one-home /
+join-from-another by invite link (loopback; wrong code refused, code
+never persisted).
+Not yet: explorer GUI (map tiles, preview, "Open in Linkpoint"
+handoff), mDNS zero-config discovery (designed in ARCHITECTURE §4.1;
+build VM blocks localhost UDP, so discovery today is invite link /
+explicit host over HTTP), a second physical device joining over a
+real LAN, and the viewer picker consuming the catalog. Federated
+directory feeds remain B4.
 Done when: a world hosted on one device is joined from another on the LAN
 by invite code, through the picker.
 
