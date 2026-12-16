@@ -109,6 +109,12 @@ fun main() {
     checkThrows("manifest: non-object spawn rejected", "spawn") {
         WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":[1,2,3]}"""))
     }
+    val missingSpawn = WorldManifest.fromJson(Json.parse("""{"format":1,"id":"s1","kind":"classic","title":"NoSpawn"}"""))
+    check(
+        "manifest: missing spawn uses default vectors",
+        missingSpawn.spawn == Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
+        "${missingSpawn.spawn}",
+    )
     val partialSpawn = WorldManifest.fromJson(Json.parse("""{"kind":"classic","spawn":{"position":[1,2,3]}}"""))
     check(
         "manifest: omitted spawn.lookAt keeps default",
@@ -130,6 +136,47 @@ fun main() {
     check("manifest: valid manifold.shape 'ring' parses", ringShape.manifold?.shape == ManifoldShape.RING)
     val flatShape = WorldManifest.fromJson(Json.parse("""{"kind":"manifold","manifold":{"shape":"flat"}}"""))
     check("manifest: valid manifold.shape 'flat' parses", flatShape.manifold?.shape == ManifoldShape.FLAT)
+
+    // 1d. Mixed-type string arrays skip non-strings; WorldObject wrong-length/non-numeric vectors fall back to defaults.
+    val mixedStringsManifest = WorldManifest.fromJson(
+        Json.parse(
+            """{
+                "format": 1,
+                "id": "m2",
+                "kind": "classic",
+                "title": "MixedStrings",
+                "tags": ["alpha", 42, true, null, "beta"],
+                "externalAssets": [123, "ext-a", {"k": "v"}, "ext-b"]
+            }""",
+        ),
+    )
+    check("manifest mixed-type tags filtered", mixedStringsManifest.tags == listOf("alpha", "beta"), "${mixedStringsManifest.tags}")
+    check(
+        "manifest mixed-type externalAssets filtered",
+        mixedStringsManifest.externalAssets == listOf("ext-a", "ext-b"),
+        "${mixedStringsManifest.externalAssets}",
+    )
+
+    val malformedObj = WorldObject.fromJson(
+        Json.parse(
+            """{
+                "id": "bad-obj",
+                "name": "BadObj",
+                "position": [1.0, 2.0, 3.0, 4.0],
+                "rotation": [0.0, 0.0, 1.0],
+                "scale": [2.0, "x", 2.0],
+                "assetRefs": ["ref-1", 99, false, null, "ref-2"]
+            }""",
+        ) as Json.Obj,
+    )
+    check(
+        "object wrong-length/non-numeric vectors fall back to defaults",
+        malformedObj.position == listOf(0.0, 0.0, 0.0) &&
+            malformedObj.rotation == listOf(0.0, 0.0, 0.0, 1.0) &&
+            malformedObj.scale == listOf(1.0, 1.0, 1.0),
+        "$malformedObj",
+    )
+    check("object mixed-type assetRefs filtered", malformedObj.assetRefs == listOf("ref-1", "ref-2"), "${malformedObj.assetRefs}")
 
     // 2. .lpworld write -> read -> validate.
     val texId = UUID.randomUUID().toString()
@@ -327,7 +374,359 @@ fun main() {
     }
     check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
 
-    // 6. JSON \uXXXX escape decoding (ASCII, BMP, surrogates, malformed signed).
+    // 6. Unsigned 64-bit seed helper + sealed Destination round-trips.
+    check("seed helper accepts 0", WorldSeeds.isValid("0") && WorldSeeds.parseOrNull("0") == 0UL)
+    check(
+        "seed helper accepts values above signed Long max",
+        WorldSeeds.isValid("9223372036854775808") && WorldSeeds.isValid("18446744073709551615"),
+    )
+    check("seed helper rejects negative seed", !WorldSeeds.isValid("-1"))
+    check("seed helper rejects u64 overflow", !WorldSeeds.isValid("18446744073709551616"))
+    check("seed helper rejects non-numeric seed", !WorldSeeds.isValid("abc") && !WorldSeeds.isValid("") && !WorldSeeds.isValid("+42"))
+
+    val lindenDest = Destination.LindenGrid(
+        key = "osgrid",
+        label = "OSgrid",
+        loginUrl = "http://login.osgrid.org/",
+        gridInfoUrl = "http://login.osgrid.org/get_grid_info",
+        regionName = "Wright Plaza",
+        slurl = "hop://login.osgrid.org:80/Wright%20Plaza/128/128/25",
+        mapTileUri = "https://map.osgrid.org/tile.jpg",
+        description = "Public OpenSim grid",
+    )
+    check(
+        "destination round-trip: LindenGrid",
+        Destination.fromJson(Json.parse(lindenDest.toJson().render())) == lindenDest,
+    )
+
+    // Legacy stored grid JSON without a kind field defaults to LindenGrid.
+    val legacyGrid = Destination.fromJson(Json.parse("""{"key":"agni","label":"Second Life","loginUrl":"https://login.agni.lindenlab.com/cgi-bin/login.cgi","extraLegacyField":true}"""))
+    check(
+        "legacy grid JSON defaults to LindenGrid and ignores unknown keys",
+        legacyGrid is Destination.LindenGrid && legacyGrid.key == "agni",
+    )
+
+    val classicDest = Destination.ClassicPackage.fromManifest(
+        key = "classic:harbor",
+        packageUri = "/worlds/harbor.oar",
+        manifest = imported.pkg.manifest.copy(
+            classic = imported.pkg.manifest.classic?.copy(remoteGrid = "hop://login.osgrid.org:80/Harbor/128/128/25"),
+        ),
+        report = importReport,
+        sourceFormat = ClassicSourceFormat.OAR,
+        mapTileUri = "file:///worlds/harbor-map.png",
+        importLossSummaries = imported.loss.userSummaries(),
+    )
+    check(
+        "destination round-trip: ClassicPackage with metadata and loss summaries",
+        Destination.fromJson(Json.parse(classicDest.toJson().render())) == classicDest &&
+            classicDest.remoteGrid.startsWith("hop://") &&
+            classicDest.importLossSummaries.isNotEmpty(),
+    )
+
+    val failingClassicDest = Destination.ClassicPackage.fromManifest(
+        key = "classic:broken",
+        packageUri = "/worlds/broken.lpworld",
+        manifest = bad.manifest,
+        report = badReport,
+    )
+    check(
+        "failing ClassicPackage still lists visibly with NEEDS_FIXES badge and summary",
+        failingClassicDest.tierBadge == PlatformTierBadge.NEEDS_FIXES &&
+            failingClassicDest.validationSummary?.ok == false &&
+            (failingClassicDest.validationSummary?.errorCount ?: 0) > 0 &&
+            Destination.fromJson(Json.parse(failingClassicDest.toJson().render())) == failingClassicDest,
+    )
+
+    val manifoldZero = Destination.ManifoldWorld(
+        key = "world:origin",
+        label = "Origin Planet",
+        seed = "0",
+        ticket = "iroh:ticket-example",
+        shape = ManifoldShape.SPHERE,
+        radius = 64.0,
+        ownerKey = "ed25519:owner",
+    )
+    val manifoldMax = Destination.ManifoldWorld(
+        key = "world:max-u64",
+        label = "Max Seed Planet",
+        seed = "18446744073709551615",
+        shape = ManifoldShape.RING,
+        radius = 128.0,
+    )
+    check(
+        "destination round-trip: ManifoldWorld (seed 0 + ticket)",
+        Destination.fromJson(Json.parse(manifoldZero.toJson().render())) == manifoldZero,
+    )
+    check(
+        "destination round-trip: ManifoldWorld (max u64 seed)",
+        Destination.fromJson(Json.parse(manifoldMax.toJson().render())) == manifoldMax,
+    )
+
+    fun rejectsManifoldSeed(badSeed: String): Boolean = try {
+        Destination.ManifoldWorld(key = "world:bad", label = "Bad", seed = badSeed)
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("ManifoldWorld rejects negative seed", rejectsManifoldSeed("-5"))
+    check("ManifoldWorld rejects non-numeric seed", rejectsManifoldSeed("seed-xyz"))
+    check("ManifoldWorld rejects overflowing u64 seed", rejectsManifoldSeed("18446744073709551616"))
+    val rejectsNumericJsonSeed = try {
+        Destination.fromJson(Json.parse("""{"kind":"manifold_world","key":"world:num","label":"Num","seed":42}"""))
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("ManifoldWorld JSON rejects numeric seed (requires string)", rejectsNumericJsonSeed)
+
+    // 7. Platform-tier classification (FLIP_PHONE, PHONE, DESKTOP) + plain-language validator feedback.
+    fun reportForSize(bytes: Long): ValidationReport {
+        val chunkSize = 32L * 1024 * 1024
+        val sizes = LinkedHashMap<String, Long>()
+        var remaining = bytes
+        var idx = 0
+        while (remaining > 0L) {
+            val part = minOf(remaining, chunkSize)
+            sizes["assets/blob-${idx++}"] = part
+            remaining -= part
+        }
+        return WorldValidator.validate(
+            PackageContents(
+                manifest = classic,
+                scene = WorldScene(listOf(WorldObject("o1", "Box", listOf(128.0, 128.0, 25.0)))),
+                entrySizes = sizes,
+                hasMapTile = true,
+            ),
+        )
+    }
+    val flipReport = reportForSize(4L * 1024 * 1024)
+    check(
+        "tier classification: <=16 MiB is FLIP_PHONE_READY",
+        flipReport.tierSummary.badge == PlatformTierBadge.FLIP_PHONE_READY &&
+            flipReport.tierSummary.statusFor(PlatformTier.FLIP_PHONE).status == TierStatus.COMPATIBLE &&
+            flipReport.tierSummary.statusFor(PlatformTier.PHONE).status == TierStatus.COMPATIBLE &&
+            flipReport.tierSummary.statusFor(PlatformTier.DESKTOP).status == TierStatus.COMPATIBLE,
+    )
+    val phoneReport = reportForSize(32L * 1024 * 1024)
+    check(
+        "tier classification: 32 MiB is PHONE_READY (flip-phone over budget)",
+        phoneReport.tierSummary.badge == PlatformTierBadge.PHONE_READY &&
+            phoneReport.tierSummary.statusFor(PlatformTier.FLIP_PHONE).status == TierStatus.OVER_BUDGET &&
+            phoneReport.tierSummary.statusFor(PlatformTier.PHONE).status == TierStatus.COMPATIBLE &&
+            phoneReport.tierSummary.statusFor(PlatformTier.DESKTOP).status == TierStatus.COMPATIBLE,
+    )
+    val desktopReport = reportForSize(256L * 1024 * 1024)
+    check(
+        "tier classification: 256 MiB is DESKTOP_ONLY",
+        desktopReport.tierSummary.badge == PlatformTierBadge.DESKTOP_ONLY &&
+            desktopReport.tierSummary.statusFor(PlatformTier.FLIP_PHONE).status == TierStatus.OVER_BUDGET &&
+            desktopReport.tierSummary.statusFor(PlatformTier.PHONE).status == TierStatus.OVER_BUDGET &&
+            desktopReport.tierSummary.statusFor(PlatformTier.DESKTOP).status == TierStatus.COMPATIBLE,
+    )
+    val oversizedReport = reportForSize(600L * 1024 * 1024)
+    check(
+        "tier classification: >512 MiB is EXCEEDS_DESKTOP with size warning",
+        oversizedReport.tierSummary.badge == PlatformTierBadge.EXCEEDS_DESKTOP &&
+            oversizedReport.warnings.any { it.code == "size" } &&
+            oversizedReport.tierSummary.tiers.all { it.status == TierStatus.OVER_BUDGET },
+    )
+    check(
+        "tier classification: validation errors block all tiers",
+        badReport.tierSummary.badge == PlatformTierBadge.NEEDS_FIXES &&
+            badReport.tierSummary.tiers.all { it.status == TierStatus.BLOCKED },
+    )
+
+    check(
+        "validator plain-language: every issue has userMessage and actionHint",
+        badReport.issues.all { it.userMessage.isNotBlank() && it.actionHint.isNotBlank() },
+    )
+    val rotationIssue = badReport.errors.first { it.code == "rotation" }
+    check(
+        "validator plain-language: rotation userMessage avoids raw quaternion math",
+        !rotationIssue.userMessage.contains("|q|=") && rotationIssue.actionHint.isNotBlank(),
+        rotationIssue.userMessage,
+    )
+    val userRendered = badReport.renderUserFacing()
+    check(
+        "validator renderUserFacing includes readiness and next steps",
+        userRendered.contains("Platform readiness: Needs fixes") && userRendered.contains("Next step:"),
+        userRendered,
+    )
+
+    // 8. Structured OAR LossReport covering parcel fields, settings, missing terrain, and task inventory.
+    val lossyOar = syntheticLossyOar()
+    val lossyImported = OarImporter.importOar(lossyOar, title = "Lossy OAR", id = "oar-lossy")
+    val lossCategories = lossyImported.loss.items.map { it.category }.toSet()
+    check(
+        "oar structured loss: covers parcel, settings, missing terrain, and task inventory",
+        LossCategory.PARCEL_FIELD in lossCategories &&
+            LossCategory.REGION_SETTINGS in lossCategories &&
+            LossCategory.MISSING_TERRAIN in lossCategories &&
+            LossCategory.TASK_INVENTORY in lossCategories,
+        lossyImported.loss.render(),
+    )
+    check(
+        "oar structured loss: every LossEntry has subject, userMessage, guidance, technicalDetail",
+        lossyImported.loss.items.all {
+            it.subject.isNotBlank() &&
+                it.userMessage.isNotBlank() &&
+                it.guidance.isNotBlank() &&
+                it.technicalDetail.isNotBlank()
+        },
+    )
+    val lossUserRendered = lossyImported.loss.renderUserFacing()
+    check(
+        "oar structured loss: renderUserFacing shows plain-language copy and guidance",
+        lossUserRendered.contains("Next step:") &&
+            lossUserRendered.contains("terrain heightmap") &&
+            lossUserRendered.contains("Scripts and stored contents"),
+        lossUserRendered,
+    )
+    check(
+        "oar structured loss: compatibility entries list matches diagnostic items",
+        lossyImported.loss.entries.size == lossyImported.loss.items.size &&
+            lossyImported.loss.entries.any { it.contains("MediaURL") } &&
+            lossyImported.loss.entries.any { it.contains("TaskInventory") || it.contains("task inventory") },
+    )
+
+    // 9. Shared field asset ref extraction (sculptTexture / soundId) in helper, validation, and OAR import.
+    val sculptId = UUID.randomUUID().toString()
+    val soundId = UUID.randomUUID().toString()
+    check(
+        "extractFieldAssetRefs: excludes empty and ZERO_UUID",
+        WorldObject.extractFieldAssetRefs("", "").isEmpty() &&
+            WorldObject.extractFieldAssetRefs(WorldValidator.ZERO_UUID, WorldValidator.ZERO_UUID).isEmpty() &&
+            WorldObject.extractFieldAssetRefs("", WorldValidator.ZERO_UUID).isEmpty() &&
+            WorldObject.extractFieldAssetRefs(WorldValidator.ZERO_UUID, "").isEmpty(),
+    )
+    check(
+        "extractFieldAssetRefs: keeps non-zero sculptTexture and soundId in order",
+        WorldObject.extractFieldAssetRefs(sculptId, "") == listOf(sculptId) &&
+            WorldObject.extractFieldAssetRefs(WorldValidator.ZERO_UUID, soundId) == listOf(soundId) &&
+            WorldObject.extractFieldAssetRefs(sculptId, soundId) == listOf(sculptId, soundId) &&
+            WorldObject.extractFieldAssetRefs(sculptId, sculptId) == listOf(sculptId, sculptId),
+    )
+
+    val fieldRefsMissingPkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject("f1", "EmptyAndZero", listOf(10.0, 10.0, 25.0), sculptTexture = "", soundId = WorldValidator.ZERO_UUID),
+                WorldObject("f2", "ZeroAndEmpty", listOf(11.0, 10.0, 25.0), sculptTexture = WorldValidator.ZERO_UUID, soundId = ""),
+                WorldObject("f3", "NonZeroBoth", listOf(12.0, 10.0, 25.0), sculptTexture = sculptId, soundId = soundId),
+                WorldObject("f4", "DupNonZero", listOf(13.0, 10.0, 25.0), sculptTexture = sculptId, soundId = sculptId),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val missingFieldRefErrors = fieldRefsMissingPkg.validate().errors.filter { it.code == "asset-ref" }
+    check(
+        "validator: reports missing non-zero sculptTexture/soundId once each and ignores empty/ZERO_UUID",
+        missingFieldRefErrors.size == 2 &&
+            missingFieldRefErrors.any { it.message.contains(sculptId) } &&
+            missingFieldRefErrors.any { it.message.contains(soundId) },
+        missingFieldRefErrors.toString(),
+    )
+
+    val fieldRefsPresentPkg = LpWorldPackage(
+        classic,
+        fieldRefsMissingPkg.scene,
+        fieldRefsMissingPkg.entries + mapOf(
+            "assets/$sculptId" to byteArrayOf(1),
+            "assets/$soundId" to byteArrayOf(2),
+        ),
+    )
+    val presentFieldRefReport = fieldRefsPresentPkg.validate()
+    check("validator: resolved sculptTexture/soundId validates clean", presentFieldRefReport.ok, presentFieldRefReport.render())
+
+    val assetRefOarPresent = syntheticAssetRefOar(sculptId, soundId, includeAssets = true)
+    val importedWithAssets = OarImporter.importOar(assetRefOarPresent, title = "Asset Ref OAR", id = "oar-refs-1")
+    val byName = importedWithAssets.pkg.scene.objects.associateBy { it.name }
+    check(
+        "oar import: non-zero sculptTexture and soundId populate assetRefs in order",
+        byName["BothNonZero"]?.assetRefs == listOf(sculptId, soundId),
+        "${byName["BothNonZero"]?.assetRefs}",
+    )
+    check(
+        "oar import: duplicate non-zero sculptTexture and soundId preserve list order",
+        byName["DupNonZero"]?.assetRefs == listOf(sculptId, sculptId),
+        "${byName["DupNonZero"]?.assetRefs}",
+    )
+    check(
+        "oar import: ZERO_UUID sculptTexture and soundId excluded from assetRefs",
+        byName["ZeroBoth"]?.assetRefs == emptyList<String>(),
+        "${byName["ZeroBoth"]?.assetRefs}",
+    )
+    check(
+        "oar import: empty/omitted sculptTexture and soundId excluded from assetRefs",
+        byName["EmptyBoth"]?.assetRefs == emptyList<String>(),
+        "${byName["EmptyBoth"]?.assetRefs}",
+    )
+    check(
+        "oar import: non-zero sculptTexture/soundId with assets present validates clean",
+        importedWithAssets.pkg.validate().ok,
+        importedWithAssets.pkg.validate().render(),
+    )
+
+    val assetRefOarMissing = syntheticAssetRefOar(sculptId, soundId, includeAssets = false)
+    val importedMissingAssets = OarImporter.importOar(assetRefOarMissing, title = "Asset Ref OAR Missing", id = "oar-refs-2")
+    val oarMissingErrors = importedMissingAssets.pkg.validate().errors.filter { it.code == "asset-ref" }
+    check(
+        "oar import: missing non-zero sculptTexture/soundId fail validation",
+        oarMissingErrors.size == 2 &&
+            oarMissingErrors.any { it.message.contains(sculptId) } &&
+            oarMissingErrors.any { it.message.contains(soundId) },
+        oarMissingErrors.toString(),
+    )
+
+    // 7. Malformed tar entry sizes in .oar fail fast with IllegalArgumentException (no infinite loop).
+    fun checkInvalidOar(label: String, bytes: ByteArray) {
+        val startMs = System.currentTimeMillis()
+        val thrown = try {
+            OarImporter.importOar(bytes, title = "test-world", id = "00000000-0000-0000-0000-000000000001")
+            null
+        } catch (e: Throwable) {
+            e
+        }
+        val elapsedMs = System.currentTimeMillis() - startMs
+        check(
+            "oar rejects $label (${elapsedMs}ms)",
+            thrown is IllegalArgumentException && elapsedMs < 2000L,
+            "thrown=${thrown?.javaClass?.simpleName}: ${thrown?.message}, elapsed=${elapsedMs}ms",
+        )
+    }
+
+    checkInvalidOar("negative octal size (-2000)", customTarGz(name = "dir/", type = '5', sizeField = "-2000"))
+    checkInvalidOar("overflowing unsigned octal size (37777776000)", customTarGz(name = "dir/", type = '5', sizeField = "37777776000"))
+    checkInvalidOar("Int.MAX_VALUE octal size (17777777777)", customTarGz(name = "big.bin", type = '0', sizeField = "17777777777"))
+    checkInvalidOar("non-octal size field (00000000089)", customTarGz(name = "bad.bin", type = '0', sizeField = "00000000089"))
+    checkInvalidOar(
+        "truncated entry data past tar.size",
+        customTarGz(name = "trunc.bin", type = '0', sizeField = "%011o".format(1024), data = ByteArray(10), eofBlocks = false),
+    )
+
+    // Empty size field on directory header advances by 512 bytes and allows following entries to import.
+    val dirThenFile = run {
+        val out = ByteArrayOutputStream()
+        out.write(rawTarHeader(name = "objects/", type = '5', sizeField = ""))
+        val content = "<archive major_version=\"0\" minor_version=\"8\"/>".toByteArray()
+        out.write(rawTarHeader(name = "archive.xml", type = '0', sizeField = "%011o".format(content.size)))
+        out.write(content)
+        out.write(ByteArray((512 - content.size % 512) % 512))
+        out.write(ByteArray(1024))
+        val gz = ByteArrayOutputStream()
+        GZIPOutputStream(gz).use { it.write(out.toByteArray()) }
+        gz.toByteArray()
+    }
+    val dirEntries = OarImporter.readTarGz(dirThenFile)
+    check(
+        "oar empty size on directory advances to next entry",
+        dirEntries.size == 1 && dirEntries[0].first == "archive.xml",
+        "${dirEntries.map { it.first }}",
+    )
+
+    // 10. JSON \uXXXX escape decoding (ASCII, BMP, surrogates, malformed signed).
     val unicodeObj = Json.parse("""{"ascii":"\u0041\u0000","bmp":"\u00e9\u2603\uFFFF","surrogate":"\uD83D\uDE00"}""") as Json.Obj
     check("json \\uXXXX ASCII escape", unicodeObj.str("ascii") == "A\u0000", "${unicodeObj.str("ascii")}")
     check("json \\uXXXX BMP escape", unicodeObj.str("bmp") == "\u00e9\u2603\uFFFF", "${unicodeObj.str("bmp")}")
@@ -340,7 +739,7 @@ fun main() {
     }
     check("json \\uXXXX rejects malformed negative escape", badSignedEscapeThrew)
 
-    // 7. Tar header typeflags (normal '0', null '\u0000', non-file '5', high-bit signed bytes).
+    // 11. Tar header typeflags (normal '0', null '\u0000', non-file '5', high-bit signed bytes).
     val tarEntries = OarImporter.readTarGz(
         syntheticTarGz(
             listOf(
@@ -387,6 +786,115 @@ private fun syntheticTarGz(entries: List<Triple<String, Byte, ByteArray>>): Byte
     val out = ByteArrayOutputStream()
     GZIPOutputStream(out).use { it.write(tar.toByteArray()) }
     return out.toByteArray()
+}
+
+/** A synthetic .oar omitting terrain and containing scripts/parcel media/estate settings. */
+private fun syntheticLossyOar(): ByteArray {
+    val tar = OarImporter.TarWriter()
+    tar.add(
+        "archive.xml",
+        "<archive major_version=\"0\" minor_version=\"8\"><region_info><size_x>256</size_x><size_y>256</size_y></region_info></archive>".toByteArray(),
+    )
+    val objId = UUID.randomUUID().toString()
+    tar.add(
+        "objects/Scripted_Box_128-128-25__$objId.xml",
+        ("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart><SceneObjectPart>" +
+            "<UUID><Guid>$objId</Guid></UUID><Name>Scripted Box</Name>" +
+            "<GroupPosition><X>128</X><Y>128</Y><Z>25</Z></GroupPosition>" +
+            "<OffsetPosition><X>128</X><Y>128</Y><Z>25</Z></OffsetPosition>" +
+            "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+            "<Scale><X>1</X><Y>1</Y><Z>1</Z></Scale>" +
+            "<TaskInventory><TaskInventoryItem><Name>greeter.lsl</Name></TaskInventoryItem></TaskInventory>" +
+            "</SceneObjectPart></RootPart><OtherParts /></SceneObjectGroup>").toByteArray(),
+    )
+    tar.add(
+        "landdata/${UUID.randomUUID()}.xml",
+        ("<?xml version=\"1.0\"?><LandData><GlobalID>${UUID.randomUUID()}</GlobalID><Name>Plaza</Name>" +
+            "<MediaURL>https://example.invalid/stream.mp4</MediaURL></LandData>").toByteArray(),
+    )
+    tar.add("estates/estate.xml", "<EstateSettings/>".toByteArray())
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.finish()) }
+    return out.toByteArray()
+}
+
+private fun syntheticAssetRefOar(sculptId: String, soundId: String, includeAssets: Boolean): ByteArray {
+    val tar = OarImporter.TarWriter()
+    tar.add(
+        "archive.xml",
+        "<archive major_version=\"0\" minor_version=\"8\"><creation_info><datetime>1700000000</datetime><id>x</id></creation_info><region_info><is_megaregion>false</is_megaregion></region_info></archive>".toByteArray(),
+    )
+    fun groupXml(name: String, uuid: String, sculptTag: String, soundTag: String) =
+        "<?xml version=\"1.0\"?><SceneObjectGroup><RootPart><SceneObjectPart>" +
+            "<UUID><Guid>$uuid</Guid></UUID><Name>$name</Name>" +
+            "<GroupPosition><X>128.0</X><Y>128.0</Y><Z>25.0</Z></GroupPosition>" +
+            "<OffsetPosition><X>128.0</X><Y>128.0</Y><Z>25.0</Z></OffsetPosition>" +
+            "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+            "<LinkNum>0</LinkNum><Shape><ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>" +
+            "$sculptTag<SculptType>0</SculptType></Shape>" +
+            "<Scale><X>2</X><Y>2</Y><Z>2</Z></Scale>$soundTag</SceneObjectPart>" +
+            "</RootPart><OtherParts /></SceneObjectGroup>"
+
+    val id1 = UUID.randomUUID().toString()
+    val id2 = UUID.randomUUID().toString()
+    val id3 = UUID.randomUUID().toString()
+    val id4 = UUID.randomUUID().toString()
+    tar.add(
+        "objects/BothNonZero__$id1.xml",
+        groupXml("BothNonZero", id1, "<SculptTexture><Guid>$sculptId</Guid></SculptTexture>", "<SoundID><Guid>$soundId</Guid></SoundID>").toByteArray(),
+    )
+    tar.add(
+        "objects/DupNonZero__$id2.xml",
+        groupXml("DupNonZero", id2, "<SculptTexture><Guid>$sculptId</Guid></SculptTexture>", "<SoundID><Guid>$sculptId</Guid></SoundID>").toByteArray(),
+    )
+    tar.add(
+        "objects/ZeroBoth__$id3.xml",
+        groupXml("ZeroBoth", id3, "<SculptTexture><Guid>${WorldValidator.ZERO_UUID}</Guid></SculptTexture>", "<SoundID><Guid>${WorldValidator.ZERO_UUID}</Guid></SoundID>").toByteArray(),
+    )
+    tar.add(
+        "objects/EmptyBoth__$id4.xml",
+        groupXml("EmptyBoth", id4, "<SculptTexture></SculptTexture>", "").toByteArray(),
+    )
+    if (includeAssets) {
+        tar.add("assets/${sculptId}_texture.jp2", byteArrayOf(1, 2, 3))
+        tar.add("assets/${soundId}_sound.ogg", byteArrayOf(4, 5, 6))
+    }
+    tar.add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.finish()) }
+    return out.toByteArray()
+}
+
+private fun rawTarHeader(name: String, type: Char, sizeField: String): ByteArray {
+    val h = ByteArray(512)
+    fun put(off: Int, s: String) { s.toByteArray().copyInto(h, off) }
+    put(0, name)
+    put(100, "0000755\u0000")
+    put(108, "0000000\u0000")
+    put(116, "0000000\u0000")
+    put(124, sizeField)
+    put(136, "00000000000\u0000")
+    h[156] = type.code.toByte()
+    put(257, "ustar\u000000")
+    for (i in 148 until 156) h[i] = ' '.code.toByte()
+    put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+    return h
+}
+
+private fun customTarGz(
+    name: String,
+    type: Char,
+    sizeField: String,
+    data: ByteArray = ByteArray(0),
+    eofBlocks: Boolean = true,
+): ByteArray {
+    val raw = ByteArrayOutputStream()
+    raw.write(rawTarHeader(name, type, sizeField))
+    if (data.isNotEmpty()) raw.write(data)
+    if (eofBlocks) raw.write(ByteArray(1024))
+    val gz = ByteArrayOutputStream()
+    GZIPOutputStream(gz).use { it.write(raw.toByteArray()) }
+    return gz.toByteArray()
 }
 
 /** A small but structurally real .oar, built in-test (no downloads). */
