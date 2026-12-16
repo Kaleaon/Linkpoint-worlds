@@ -94,7 +94,7 @@ PY
 
 ### 2. Rust Cargo Checks (run whenever `Cargo.toml` exists at the repository root)
 
-Matches the conditional `rust-ci` job in `.github/workflows/ci.yml`:
+Matches the conditional Rust CI jobs (`lint`, `test-cross-platform`, and `uniffi-kotlin-and-android`) in `.github/workflows/ci.yml`:
 
 ```bash
 cargo fmt --all -- --check
@@ -105,7 +105,7 @@ cargo test --workspace
 
 ## CI Guardrails
 
-- **Required check**: `CI Gate` (`ci-gate`) is the single stable required status check for branch protection. It passes when `repo-checks` succeeds and `rust-ci` succeeds or skips (when `Cargo.toml` is absent).
+- **Required check**: `CI Gate` (`ci-gate`) is the single stable required status check for branch protection. It passes when `repo-checks` succeeds and the conditional Rust jobs (`lint`, `test-cross-platform`, and `uniffi-kotlin-and-android`) succeed or skip (when `Cargo.toml` is absent).
 - **No top-level `paths` filters**: Do not add top-level `paths` or `paths-ignore` filters to `.github/workflows/ci.yml`; skipped workflows stall required branch protection checks.
 - **Strict lint enforcement**: Do not ignore non-zero exit codes or weaken `-D warnings` in `cargo clippy`.
 - **Least privilege**: Keep top-level workflow `permissions` restricted to `contents: read`.

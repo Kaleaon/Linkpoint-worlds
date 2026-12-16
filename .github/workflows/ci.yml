@@ -2,8 +2,6 @@ name: CI
 
 on:
   pull_request:
-    branches:
-      - main
   push:
     branches:
       - main
@@ -14,6 +12,9 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   repo-checks:
@@ -62,46 +63,83 @@ jobs:
             echo "Detected Cargo.toml at repository root."
           else
             echo "has_cargo=false" >> "$GITHUB_OUTPUT"
-            echo "No Cargo.toml found at repository root; rust-ci will be skipped."
+            echo "No Cargo.toml found at repository root; Rust CI jobs will be skipped."
           fi
 
-  rust-ci:
-    name: Rust CI
+  lint:
+    name: Format & Clippy
     needs:
       - repo-checks
     if: ${{ needs.repo-checks.outputs.has_cargo == 'true' }}
     runs-on: ubuntu-latest
-    env:
-      CARGO_TERM_COLOR: always
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Cache Cargo dependencies and build outputs
-        uses: Swatinem/rust-cache@v2
-
+      - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-
-      - name: Run Clippy
+      - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run Cargo check
+      - name: Run cargo check
         run: cargo check --workspace --all-targets
 
-      - name: Run Cargo tests
+  test-cross-platform:
+    name: Test Workspace (${{ matrix.os }})
+    needs:
+      - repo-checks
+    if: ${{ needs.repo-checks.outputs.has_cargo == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit and P2P integration tests
         run: cargo test --workspace
+      - name: Build Godot 4 GDExtension
+        run: cargo build -p linkpoint-gdext
+
+  uniffi-kotlin-and-android:
+    name: UniFFI Kotlin Bindings & Android ARM64 Check
+    needs:
+      - repo-checks
+    if: ${{ needs.repo-checks.outputs.has_cargo == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Build linkpoint-uniffi host library & bindgen CLI
+        run: cargo build -p linkpoint-uniffi --features bindgen-cli
+      - name: Generate Kotlin bindings for Linkpoint-Android
+        run: |
+          cargo run -p linkpoint-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library target/debug/liblinkpoint_uniffi.so \
+            --language kotlin --out-dir target/uniffi-kotlin
+          test -f target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
+      - name: Build Android ARM64 shared library (linkpoint-core & linkpoint-uniffi)
+        run: |
+          NDK_TOOLCHAIN="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="${NDK_TOOLCHAIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+          cargo build -p linkpoint-core -p linkpoint-uniffi --target aarch64-linux-android
+          test -f target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
 
   ci-gate:
     name: CI Gate
     needs:
       - repo-checks
-      - rust-ci
+      - lint
+      - test-cross-platform
+      - uniffi-kotlin-and-android
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -109,19 +147,30 @@ jobs:
         shell: bash
         env:
           REPO_CHECKS_RESULT: ${{ needs.repo-checks.result }}
-          RUST_CI_RESULT: ${{ needs.rust-ci.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TEST_CROSS_PLATFORM_RESULT: ${{ needs.test-cross-platform.result }}
+          UNIFFI_ANDROID_RESULT: ${{ needs.uniffi-kotlin-and-android.result }}
         run: |
           echo "repo-checks: ${REPO_CHECKS_RESULT}"
-          echo "rust-ci: ${RUST_CI_RESULT}"
+          echo "lint: ${LINT_RESULT}"
+          echo "test-cross-platform: ${TEST_CROSS_PLATFORM_RESULT}"
+          echo "uniffi-kotlin-and-android: ${UNIFFI_ANDROID_RESULT}"
 
           if [[ "${REPO_CHECKS_RESULT}" != "success" ]]; then
             echo "::error::repo-checks did not succeed (result: ${REPO_CHECKS_RESULT})."
             exit 1
           fi
 
-          if [[ "${RUST_CI_RESULT}" != "success" && "${RUST_CI_RESULT}" != "skipped" ]]; then
-            echo "::error::rust-ci did not succeed or skip (result: ${RUST_CI_RESULT})."
-            exit 1
-          fi
+          for job_entry in \
+            "lint:${LINT_RESULT}" \
+            "test-cross-platform:${TEST_CROSS_PLATFORM_RESULT}" \
+            "uniffi-kotlin-and-android:${UNIFFI_ANDROID_RESULT}"; do
+            job_name="${job_entry%%:*}"
+            job_result="${job_entry#*:}"
+            if [[ "${job_result}" != "success" && "${job_result}" != "skipped" ]]; then
+              echo "::error::${job_name} did not succeed or skip (result: ${job_result})."
+              exit 1
+            fi
+          done
 
           echo "All required CI checks passed."
