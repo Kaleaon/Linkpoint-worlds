@@ -2,11 +2,12 @@
 //!
 //! One implementation (DECISIONS D11): f64 manifold math and seeded
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
-//! Loro world document with host-side admission, iroh ticket host/join
-//! transport, encrypted blob distribution, per-viewer key envelopes,
-//! 3D forensic watermarking, and the hybrid remote-WASM + DID-signed
-//! local-fallback script runtime:
-//! - [`manifold`], [`terrain`], [`packet`], [`world_doc`], [`net`]: canonical Track B core.
+//! Loro world document with host-side admission, bounded
+//! [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join transport,
+//! encrypted blob distribution, per-viewer key envelopes, 3D forensic
+//! watermarking, and the hybrid remote-WASM + DID-signed local-fallback
+//! script runtime:
+//! - [`manifold`], [`terrain`], [`packet`], [`world_doc`], [`net`], [`session`], [`crdt_worker`]: canonical Track B core.
 //! - [`identity`]: persistent federated identity + on-disk state (B2), Ed25519/X25519 DID/receipt primitives, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`protocol`]: framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
 //! - [`sandbox`]: fuel- and memory-limited `wasmi` local fallback sandbox.
@@ -17,6 +18,7 @@
 pub mod blob;
 pub mod checkpoint;
 pub mod crdt;
+pub mod crdt_worker;
 pub mod envelope;
 pub mod error;
 pub mod glb;
@@ -30,6 +32,7 @@ pub mod packet;
 pub mod protocol;
 pub mod runtime;
 pub mod sandbox;
+pub mod session;
 pub mod terrain;
 pub mod watermark;
 pub mod world_doc;
@@ -39,6 +42,10 @@ pub use blob::{
     PublishedAsset,
 };
 pub use crdt::{IntoAssetHash, WorldCrdt};
+pub use crdt_worker::{
+    CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
+    DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
+};
 pub use envelope::{
     LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, WatermarkIssuanceRecord,
     MAX_ENVELOPE_BYTES,
