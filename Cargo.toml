@@ -12,6 +12,16 @@ glam = "0.29"
 [workspace]
 resolver = "2"
 members = [
+    ".",
+    "crates/linkpoint-core",
+    "crates/linkpoint-gdext",
+    "crates/linkpoint-uniffi",
+    "planet-mvp",
+    "planet-gossip-mvp",
+    "worlds-core",
+]
+default-members = [
+    ".",
     "crates/linkpoint-core",
     "crates/linkpoint-gdext",
     "crates/linkpoint-uniffi",
