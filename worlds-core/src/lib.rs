@@ -9,6 +9,7 @@
 //! genuinely-ahead ideas (version-vector delta sync, gossip tiering,
 //! camera/physics-query controller) are recorded in D11 for B2/B3.
 
+pub mod identity;
 pub mod manifold;
 pub mod net;
 pub mod packet;
