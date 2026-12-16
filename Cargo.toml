@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Playable Bevy + Rapier + Loro + iroh spherical planetoid vertical slice and curved-manifold controller for Linkpoint Worlds"
 license = "MIT"
+repository = "https://github.com/Kaleaon/Linkpoint-worlds"
 
 [dependencies]
 anyhow = "1"
@@ -42,12 +43,24 @@ wayland = ["bevy/wayland"]
 [workspace]
 resolver = "2"
 members = [
+    ".",
     "crates/linkpoint-core",
     "crates/linkpoint-gdext",
     "crates/linkpoint-uniffi",
     "planet-mvp",
     "planet-gossip-mvp",
     "worlds-core",
+    "worlds-identity",
+]
+default-members = [
+    ".",
+    "crates/linkpoint-core",
+    "crates/linkpoint-gdext",
+    "crates/linkpoint-uniffi",
+    "planet-mvp",
+    "planet-gossip-mvp",
+    "worlds-core",
+    "worlds-identity",
 ]
 
 [workspace.package]
