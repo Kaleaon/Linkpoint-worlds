@@ -7,13 +7,17 @@
 //! encrypted blob distribution, per-viewer key envelopes, 3D forensic
 //! watermarking, and the hybrid remote-WASM + DID-signed local-fallback
 //! script runtime:
-//! - [`manifold`], [`terrain`], [`packet`], [`world_doc`], [`net`], [`session`], [`crdt_worker`]: canonical Track B core.
-//! - [`identity`]: persistent federated identity + on-disk state (B2), Ed25519/X25519 DID/receipt primitives, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
-//! - [`protocol`]: framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
-//! - [`sandbox`]: fuel- and memory-limited `wasmi` local fallback sandbox.
-//! - [`checkpoint`]: compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
-//! - [`health`]: non-blocking degraded item health badges with manual reconnect actions.
-//! - [`runtime`]: hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
+//! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
+//! - [`manifold`]: Curved-manifold geometry and surface frame math.
+//! - [`net`]: `iroh` ticket host/join transport.
+//! - [`packet`]: 48 B avatar state packet codec.
+//! - [`terrain`]: Deterministic seeded planetary terrain.
+//! - [`world_doc`]: Loro world document with host-side admission.
+//! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
+//! - [`sandbox`]: Fuel- and memory-limited `wasmi` local fallback sandbox.
+//! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
+//! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
+//! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
 
 pub mod blob;
 pub mod checkpoint;

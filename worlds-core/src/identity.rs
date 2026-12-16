@@ -416,7 +416,8 @@ fn set_owner_only(_path: &Path) -> Result<(), BoxError> {
 }
 
 // ---------------------------------------------------------------------------
-// Creator DID identity (`did:key` over Ed25519) and signed WASM packages
+// Creator DID identity (did:key over Ed25519), BLAKE3 content hashing,
+// signed local fallback WASM modules, ownership receipts, and escrow bundles.
 // ---------------------------------------------------------------------------
 
 const DID_KEY_PREFIX: &str = "did:key:z";
