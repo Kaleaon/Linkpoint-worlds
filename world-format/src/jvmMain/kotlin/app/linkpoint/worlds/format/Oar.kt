@@ -19,14 +19,60 @@ import org.xml.sax.ErrorHandler
 import org.xml.sax.InputSource
 import org.xml.sax.SAXParseException
 
+enum class LossCategory(val label: String) {
+    PARCEL_FIELD("Parcel setting"),
+    REGION_SETTINGS("Region or estate setting"),
+    MISSING_TERRAIN("Missing terrain"),
+    TASK_INVENTORY("Object scripts or inventory"),
+    ASSET_METADATA("Asset naming"),
+    UNRECOGNIZED_ENTRY("Unrecognized archive file"),
+    OBJECT_PARSE("Object import"),
+    EXPORT_OMISSION("Export difference"),
+}
+
+/**
+ * Structured record for a field, file, or capability that could not be carried
+ * losslessly between OpenSim `.oar` and `.lpworld`.
+ */
+data class LossEntry(
+    val category: LossCategory,
+    val subject: String,
+    val userMessage: String,
+    val guidance: String,
+    val technicalDetail: String,
+)
+
 /**
  * Explicit account of everything an import/export could not carry.
  * The rule from docs/WORLD-FORMAT.md: never silent drops.
  */
-data class LossReport(val entries: List<String>) {
+data class LossReport(val items: List<LossEntry>) {
+    /** Backwards-compatible diagnostic text entries for CI logs and scripts. */
+    val entries: List<String> get() = items.map { it.technicalDetail }
+
+    /** Plain-language single-item summaries for picker cards and import dialogs. */
+    fun userSummaries(): List<String> = items.map { item ->
+        if (item.guidance.isNotBlank()) "${item.userMessage} ${item.guidance}"
+        else item.userMessage
+    }
+
+    /** Machine/diagnostic rendering matching previous log output. */
     fun render(): String =
-        if (entries.isEmpty()) "loss report: nothing dropped"
-        else entries.joinToString("\n", prefix = "loss report (${entries.size}):\n") { "  - $it" }
+        if (items.isEmpty()) "loss report: nothing dropped"
+        else items.joinToString("\n", prefix = "loss report (${items.size}):\n") { "  - ${it.technicalDetail}" }
+
+    /** Plain-language rendering with next-step guidance for UI dialogs. */
+    fun renderUserFacing(): String =
+        if (items.isEmpty()) "Everything in this archive carried over cleanly."
+        else buildString {
+            append("Import/export notes (${items.size} item(s) not carried verbatim):")
+            for (item in items) {
+                append("\n  - [${item.category.label}] ${item.userMessage}")
+                if (item.guidance.isNotBlank()) {
+                    append("\n    Next step: ${item.guidance}")
+                }
+            }
+        }
 }
 
 data class OarImportResult(val pkg: LpWorldPackage, val loss: LossReport)
@@ -60,7 +106,7 @@ object OarImporter {
     )
 
     fun importOar(bytes: ByteArray, title: String, id: String = UUID.randomUUID().toString()): OarImportResult {
-        val loss = mutableListOf<String>()
+        val loss = mutableListOf<LossEntry>()
         val files = readTarGz(bytes)
         val objects = mutableListOf<WorldObject>()
         val parcels = mutableListOf<Parcel>()
@@ -76,7 +122,13 @@ object OarImporter {
             when {
                 path == "archive.xml" -> {
                     val doc = runCatching { parseXml(data.decodeToString()) }.getOrElse { e ->
-                        loss += "archive.xml: failed to parse XML (${e.message})"
+                        loss += LossEntry(
+                            category = LossCategory.REGION_SETTINGS,
+                            subject = "archive.xml",
+                            userMessage = "Region metadata in 'archive.xml' could not be parsed and default region dimensions were used.",
+                            guidance = "Verify region size in world.json after import.",
+                            technicalDetail = "archive.xml: failed to parse XML (${e.message})",
+                        )
                         null
                     }
                     if (doc != null) {
@@ -104,12 +156,24 @@ object OarImporter {
                     } else {
                         val assetId = file.substringBefore('_')
                         entries["assets/$assetId"] = data
-                        loss += "asset '$file' has no <uuid>_<type> name; stored under '$assetId'"
+                        loss += LossEntry(
+                            category = LossCategory.ASSET_METADATA,
+                            subject = file,
+                            userMessage = "Asset '$file' did not include a standard type label and was stored under '$assetId'.",
+                            guidance = "Preview the world to confirm the asset still loads as expected.",
+                            technicalDetail = "asset '$file' has no <uuid>_<type> name; stored under '$assetId'",
+                        )
                     }
                 }
                 path.startsWith("terrains/") && (lower.endsWith(".r32") || lower.endsWith(".f32")) -> {
                     if (data.isEmpty() || data.size % 4 != 0) {
-                        loss += "$path: invalid float32 terrain byte size (${data.size}); terrain not carried"
+                        loss += LossEntry(
+                            category = LossCategory.MISSING_TERRAIN,
+                            subject = path,
+                            userMessage = "Terrain file '$path' has an invalid size and was skipped.",
+                            guidance = "Provide a valid float32 .r32 or .f32 heightmap if you want sculpted terrain.",
+                            technicalDetail = "$path: invalid float32 terrain byte size (${data.size}); terrain not carried",
+                        )
                     } else {
                         entries["terrain/heightmap.r32"] = data
                         terrainSamples = data.size / 4
@@ -122,19 +186,37 @@ object OarImporter {
                 path.startsWith("terrains/") && lower.endsWith(".raw") -> {
                     val decoded = decodeRawTerrain(data, if (hasArchiveRegionSize) regionSize else null)
                     if (decoded == null) {
-                        loss += "$path: invalid 13-channel LLRAW terrain (${data.size} bytes); terrain not carried"
+                        loss += LossEntry(
+                            category = LossCategory.MISSING_TERRAIN,
+                            subject = path,
+                            userMessage = "Terrain file '$path' could not be decoded as a 13-channel LLRAW heightmap and was skipped.",
+                            guidance = "Export terrain as .r32 or a valid 13-channel LLRAW .raw file and re-import.",
+                            technicalDetail = "$path: invalid 13-channel LLRAW terrain (${data.size} bytes); terrain not carried",
+                        )
                     } else {
                         val (r32Bytes, width, height) = decoded
                         entries["terrain/heightmap.r32"] = r32Bytes
                         terrainSamples = width * height
                         if (!hasArchiveRegionSize) regionSize = listOf(width, height)
-                        loss += "$path: LLRAW channels 2-12 (water/parcel/permission flags) not carried into terrain/heightmap.r32"
+                        loss += LossEntry(
+                            category = LossCategory.REGION_SETTINGS,
+                            subject = path,
+                            userMessage = "Terrain height was imported from '$path', but extra LLRAW channels (water, parcel, and permission flags) are not carried into terrain/heightmap.r32.",
+                            guidance = "Adjust water height and parcel permissions in world.json or your host if needed.",
+                            technicalDetail = "$path: LLRAW channels 2-12 (water/parcel/permission flags) not carried into terrain/heightmap.r32",
+                        )
                     }
                 }
                 path.startsWith("terrains/") && (lower.endsWith(".png") || lower.endsWith(".bmp")) -> {
                     val decoded = decodeImageTerrain(data)
                     if (decoded == null) {
-                        loss += "$path: failed to decode image terrain; terrain not carried"
+                        loss += LossEntry(
+                            category = LossCategory.MISSING_TERRAIN,
+                            subject = path,
+                            userMessage = "Image terrain file '$path' could not be decoded and was skipped.",
+                            guidance = "Provide a valid PNG, BMP, or .r32 terrain file if you want sculpted terrain.",
+                            technicalDetail = "$path: failed to decode image terrain; terrain not carried",
+                        )
                     } else {
                         val (r32Bytes, width, height) = decoded
                         entries["terrain/heightmap.r32"] = r32Bytes
@@ -143,16 +225,30 @@ object OarImporter {
                     }
                 }
                 path.startsWith("terrains/") -> {
-                    loss += "$path: unsupported terrain format, not carried"
+                    loss += LossEntry(
+                        category = LossCategory.MISSING_TERRAIN,
+                        subject = path,
+                        userMessage = "Terrain file '$path' uses an unsupported format and was skipped.",
+                        guidance = "Convert the terrain to .r32, .f32, .raw, .png, or .bmp and re-import.",
+                        technicalDetail = "$path: unsupported terrain format, not carried",
+                    )
                 }
                 path.startsWith("landdata/") && lower.endsWith(".xml") -> {
                     val doc = runCatching { parseXml(data.decodeToString()) }.getOrElse { e ->
-                        loss += "$path: failed to parse parcel XML (${e.message})"
+                        loss += LossEntry(
+                            category = LossCategory.PARCEL_FIELD,
+                            subject = path,
+                            userMessage = "Parcel file '$path' could not be parsed and was skipped.",
+                            guidance = "Inspect the parcel XML in the source .oar archive if land metadata is missing.",
+                            technicalDetail = "$path: failed to parse parcel XML (${e.message})",
+                        )
                         null
                     }
                     if (doc != null) {
                         val root = doc.documentElement
                         val parcelName = childText(root, "Name") ?: ""
+                        val displayParcel = parcelName.ifBlank { path }
+                        val rawParcel = parcelName.ifEmpty { path }
                         parcels += Parcel(
                             id = guid(root, "GlobalID") ?: path,
                             name = parcelName,
@@ -163,23 +259,46 @@ object OarImporter {
                         for (dropped in reportedKnown) {
                             val child = firstChild(root, dropped)
                             if (child != null && !isDefaultElement(child)) {
-                                loss += "parcel ${parcelName.ifEmpty { path }}: $dropped not carried into .lpworld v1"
+                                loss += parcelFieldLoss(displayParcel, rawParcel, dropped)
                             }
                         }
                         for (child in childElements(root)) {
                             if (child.tagName in mappedParcelTags || child.tagName in reportedKnown) continue
                             if (!isDefaultElement(child)) {
-                                loss += "parcel ${parcelName.ifEmpty { path }}: ${child.tagName} not carried into .lpworld v1"
+                                loss += parcelFieldLoss(displayParcel, rawParcel, child.tagName)
                             }
                         }
                     }
                 }
-                path.startsWith("settings/") || path.startsWith("estates/") ->
-                    loss += "$path: region/estate settings not carried into .lpworld v1"
-                else -> loss += "$path: unrecognized .oar entry, not carried"
+                path.startsWith("settings/") || path.startsWith("estates/") -> {
+                    loss += LossEntry(
+                        category = LossCategory.REGION_SETTINGS,
+                        subject = path,
+                        userMessage = "Region or estate settings from '$path' are not carried into .lpworld v1.",
+                        guidance = "Review water height, environment preset, and region options in world.json after import.",
+                        technicalDetail = "$path: region/estate settings not carried into .lpworld v1",
+                    )
+                }
+                else -> {
+                    loss += LossEntry(
+                        category = LossCategory.UNRECOGNIZED_ENTRY,
+                        subject = path,
+                        userMessage = "Archive file '$path' is not recognized and was skipped during import.",
+                        guidance = "No action is needed unless this file holds custom data you want to keep separately.",
+                        technicalDetail = "$path: unrecognized .oar entry, not carried",
+                    )
+                }
             }
         }
-        if (terrainSamples == null) loss += "no supported terrain in archive; world has no heightmap (host will use flat terrain)"
+        if (terrainSamples == null) {
+            loss += LossEntry(
+                category = LossCategory.MISSING_TERRAIN,
+                subject = "terrains/*.r32",
+                userMessage = "This archive did not include a terrain heightmap, so the world will start with flat ground.",
+                guidance = "Include a terrains/*.r32 file in the .oar or add terrain/heightmap.r32 if you want sculpted terrain.",
+                technicalDetail = "no supported terrain in archive; world has no heightmap (host will use flat terrain)",
+            )
+        }
 
         val manifest = WorldManifest(
             id = id,
@@ -199,7 +318,7 @@ object OarImporter {
     /** Export a classic package back to .oar; losses named, never silent. */
     fun exportOar(pkg: LpWorldPackage): Pair<ByteArray, LossReport> {
         require(pkg.manifest.kind == WorldKind.CLASSIC) { "only classic worlds export to .oar" }
-        val loss = mutableListOf<String>()
+        val loss = mutableListOf<LossEntry>()
         val tar = TarWriter()
         val c = pkg.manifest.classic ?: ClassicSpec()
         tar.add(
@@ -227,41 +346,116 @@ object OarImporter {
                 }
                 append("</SceneObjectGroup>")
             }
-            val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_")
-            tar.add(
-                "objects/${safe}_${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}__${root.id}.xml",
-                group.toByteArray(Charsets.UTF_8),
-            )
+            validateTarId("object id", root.id)
+            val pos = "${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}"
+            val suffix = "_${pos}__${root.id}.xml"
+            val maxSafeBytes = TarWriter.MAX_NAME_BYTES - "objects/".length - suffix.toByteArray(Charsets.UTF_8).size
+            require(maxSafeBytes >= 0) {
+                "object id '${root.id}' exceeds ustar 100-byte entry name limit"
+            }
+            val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_").take(minOf(MAX_OBJECT_NAME_PREFIX, maxSafeBytes))
+            tar.add("objects/$safe$suffix", group.toByteArray(Charsets.UTF_8))
         }
         for ((path, data) in pkg.entries) {
             when {
                 path.startsWith("assets/") -> {
                     val assetId = path.removePrefix("assets/")
+                    validateTarId("asset id", assetId)
                     val suffix = pkg.manifest.assetTypes[assetId]
                     if (!suffix.isNullOrEmpty()) {
+                        validateTarId("asset suffix", suffix)
                         tar.add("assets/${assetId}_$suffix", data)
                     } else {
-                        tar.add("assets/${assetId}_asset.bin", data)
-                        loss += "asset $assetId exported as ${assetId}_asset.bin (original type suffix not recorded in manifest.assetTypes)"
+                        val entryPath = "assets/${assetId}_asset.bin"
+                        require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
+                            "asset id '$assetId' exceeds ustar 100-byte entry name limit"
+                        }
+                        tar.add(entryPath, data)
+                        loss += LossEntry(
+                            category = LossCategory.ASSET_METADATA,
+                            subject = assetId,
+                            userMessage = "Asset '$assetId' was exported with a generic filename because its original .oar type suffix was not recorded.",
+                            guidance = "OpenSim matches assets by UUID, so this usually loads fine; verify custom asset types if needed.",
+                            technicalDetail = "asset $assetId exported as ${assetId}_asset.bin (original type suffix not recorded in manifest.assetTypes)",
+                        )
                     }
                 }
                 path == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
-                path == "map.png" -> loss += "map.png has no .oar equivalent; not exported"
-                else -> loss += "$path not exported to .oar"
+                path == "map.png" -> {
+                    loss += LossEntry(
+                        category = LossCategory.EXPORT_OMISSION,
+                        subject = "map.png",
+                        userMessage = "The map.png preview image was not exported because OpenSim .oar archives have no map tile slot.",
+                        guidance = "Keep the .lpworld package if you want to preserve the custom picker map tile.",
+                        technicalDetail = "map.png has no .oar equivalent; not exported",
+                    )
+                }
+                else -> {
+                    loss += LossEntry(
+                        category = LossCategory.EXPORT_OMISSION,
+                        subject = path,
+                        userMessage = "Package file '$path' has no OpenSim .oar equivalent and was not exported.",
+                        guidance = "Keep the original .lpworld file if you need '$path' preserved.",
+                        technicalDetail = "$path not exported to .oar",
+                    )
+                }
             }
         }
         for (p in pkg.scene.parcels) {
+            validateTarId("parcel id", p.id)
+            val entryPath = "landdata/${p.id}.xml"
+            require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
+                "parcel id '${p.id}' exceeds ustar 100-byte entry name limit"
+            }
             tar.add(
-                "landdata/${p.id}.xml",
+                entryPath,
                 ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>${escape(p.id)}</GlobalID>" +
                     "<Name>${escape(p.name)}</Name><Description>${escape(p.description)}</Description></LandData>")
                     .toByteArray(Charsets.UTF_8),
             )
-            loss += "parcel '${p.name}' exported with name/description only (bitmap, media, owner were not in .lpworld v1)"
+            loss += LossEntry(
+                category = LossCategory.PARCEL_FIELD,
+                subject = p.name.ifBlank { p.id },
+                userMessage = "Parcel '${p.name.ifBlank { p.id }}' was exported with its name and description only.",
+                guidance = "Reconfigure parcel media, music, land boundaries, and ownership after loading the .oar in OpenSim.",
+                technicalDetail = "parcel '${p.name}' exported with name/description only (bitmap, media, owner were not in .lpworld v1)",
+            )
         }
         val out = ByteArrayOutputStream()
         GZIPOutputStream(out).use { it.write(tar.finish()) }
         return out.toByteArray() to LossReport(loss)
+    }
+
+    private fun parcelFieldLoss(displayParcel: String, rawParcel: String, field: String): LossEntry {
+        val (userMessage, guidance) = when (field) {
+            "MediaURL" -> (
+                "Parcel '$displayParcel' had a media stream URL that is not carried into .lpworld v1." to
+                    "Set the parcel media stream again in your host or viewer if you need web or video playback."
+                )
+            "MusicURL" -> (
+                "Parcel '$displayParcel' had a music stream URL that is not carried into .lpworld v1." to
+                    "Configure the parcel audio stream again on your host if you want background music."
+                )
+            "Bitmap" -> (
+                "Parcel '$displayParcel' had custom land-boundary data that is not carried into .lpworld v1." to
+                    "Parcel name and description were preserved; recreate parcel subdivisions later if needed."
+                )
+            "OwnerID" -> (
+                "Parcel '$displayParcel' had an OpenSim owner ID that is not carried into .lpworld v1." to
+                    "Local and federated world ownership is managed by your host or Ed25519 key instead."
+                )
+            else -> (
+                "Parcel '$displayParcel' had setting '$field' that is not carried into .lpworld v1." to
+                    "Review parcel settings after opening the world."
+                )
+        }
+        return LossEntry(
+            category = LossCategory.PARCEL_FIELD,
+            subject = displayParcel,
+            userMessage = userMessage,
+            guidance = guidance,
+            technicalDetail = "parcel $rawParcel: $field not carried into .lpworld v1",
+        )
     }
 
     // --- SceneObjectGroup XML (DOM with XXE protections) ---
@@ -286,9 +480,15 @@ object OarImporter {
         return builder.parse(InputSource(StringReader(cleaned)))
     }
 
-    private fun parseObjectGroup(xml: String, path: String, loss: MutableList<String>): List<WorldObject> {
+    private fun parseObjectGroup(xml: String, path: String, loss: MutableList<LossEntry>): List<WorldObject> {
         val doc = runCatching { parseXml(xml) }.getOrElse { e ->
-            loss += "$path: failed to parse XML (${e.message}); object not imported"
+            loss += LossEntry(
+                category = LossCategory.OBJECT_PARSE,
+                subject = path,
+                userMessage = "Object file '$path' could not be parsed as valid XML and was skipped.",
+                guidance = "Inspect the source .oar archive if an expected object is missing from the scene.",
+                technicalDetail = "$path: failed to parse XML (${e.message}); object not imported",
+            )
             return emptyList()
         }
         val root = doc.documentElement
@@ -319,13 +519,20 @@ object OarImporter {
         }
 
         if (parts.isEmpty()) {
-            loss += "$path: no SceneObjectPart found; object not imported"
+            loss += LossEntry(
+                category = LossCategory.OBJECT_PARSE,
+                subject = path,
+                userMessage = "Object file '$path' did not contain any valid object parts and was skipped.",
+                guidance = "Inspect the source .oar archive if an expected object is missing from the scene.",
+                technicalDetail = "$path: no SceneObjectPart found; object not imported",
+            )
             return emptyList()
         }
 
         val rootId = guid(parts.first().first, "UUID") ?: ""
         return parts.map { (part, isRoot) ->
             val name = childText(part, "Name") ?: ""
+            val displayName = name.ifBlank { path }
             val shape = firstChild(part, "Shape")
 
             // Audit unmapped non-default fields on SceneObjectPart (no silent drops).
@@ -333,11 +540,23 @@ object OarImporter {
                 val tagName = child.tagName
                 if (tagName == "TaskInventory") {
                     if (childElements(child).isNotEmpty() || child.textContent.isNotBlank()) {
-                        loss += "object '$name': task inventory (scripts/contents) not carried into .lpworld v1"
+                        loss += LossEntry(
+                            category = LossCategory.TASK_INVENTORY,
+                            subject = displayName,
+                            userMessage = "Scripts and stored contents inside object '$displayName' are not carried into .lpworld v1.",
+                            guidance = "The object's appearance was imported, but LSL scripts and object inventory do not run in .lpworld v1.",
+                            technicalDetail = "object '$name': task inventory (scripts/contents) not carried into .lpworld v1",
+                        )
                     }
                 } else if (tagName !in MAPPED_PART_TAGS) {
                     if (!isDefaultElement(child)) {
-                        loss += "object '$name': SceneObjectPart.$tagName not carried into .lpworld v1"
+                        loss += LossEntry(
+                            category = LossCategory.OBJECT_PARSE,
+                            subject = displayName,
+                            userMessage = "Field '$tagName' on object '$displayName' is not carried into .lpworld v1.",
+                            guidance = "Preview the object after import to confirm its appearance matches expectations.",
+                            technicalDetail = "object '$name': SceneObjectPart.$tagName not carried into .lpworld v1",
+                        )
                     }
                 }
             }
@@ -354,7 +573,13 @@ object OarImporter {
                         continue
                     }
                     if (!isDefaultElement(child)) {
-                        loss += "object '$name': Shape.$tagName not carried into .lpworld v1"
+                        loss += LossEntry(
+                            category = LossCategory.OBJECT_PARSE,
+                            subject = displayName,
+                            userMessage = "Shape field '$tagName' on object '$displayName' is not carried into .lpworld v1.",
+                            guidance = "Preview the object after import to confirm its shape matches expectations.",
+                            technicalDetail = "object '$name': Shape.$tagName not carried into .lpworld v1",
+                        )
                     }
                 }
             }
@@ -603,22 +828,37 @@ object OarImporter {
         var nextPax: Map<String, String>? = null
         var gnuLongName: String? = null
         var off = 0
-        while (off + 512 <= tar.size) {
+        while (off <= tar.size - 512) {
             val header = tar.copyOfRange(off, off + 512)
             if (header.all { it == 0.toByte() }) break
-            val headerSize = parseTarSize(header, 124, 12)
+            val rawName = readNullTerminatedUtf8(header, 0, 100)
+            val headerSize = parseTarSize(header, 124, 12, rawName)
             val type = header[156].toInt().toChar()
             val dataStart = off + 512
-            val effectiveSize = if (type == '0' || type == '\u0000') {
-                (nextPax?.get("size")?.toLongOrNull() ?: globalPax["size"]?.toLongOrNull() ?: headerSize).toInt()
+            val effectiveSizeLong = if (type == '0' || type == '\u0000') {
+                val paxSizeText = nextPax?.get("size") ?: globalPax["size"]
+                if (paxSizeText != null) {
+                    val parsed = paxSizeText.toLongOrNull()
+                    require(parsed != null && parsed >= 0L && parsed <= Int.MAX_VALUE.toLong()) {
+                        "Invalid PAX tar entry size for '$rawName': '$paxSizeText'"
+                    }
+                    parsed
+                } else {
+                    headerSize
+                }
             } else {
-                headerSize.toInt()
+                headerSize
             }
-            val dataEnd = minOf(dataStart + effectiveSize, tar.size)
+            val remaining = (tar.size - dataStart).toLong()
+            require(effectiveSizeLong <= remaining) {
+                "Tar entry '$rawName' size $effectiveSizeLong exceeds remaining archive bytes ($remaining)"
+            }
+            val effectiveSize = effectiveSizeLong.toInt()
+            val dataEnd = dataStart + effectiveSize
 
             when (type) {
                 'L' -> {
-                    gnuLongName = readNullTerminatedUtf8(tar, dataStart, dataEnd - dataStart)
+                    gnuLongName = readNullTerminatedUtf8(tar, dataStart, effectiveSize)
                 }
                 'x' -> {
                     nextPax = parsePaxHeaders(tar.copyOfRange(dataStart, dataEnd))
@@ -627,10 +867,9 @@ object OarImporter {
                     globalPax.putAll(parsePaxHeaders(tar.copyOfRange(dataStart, dataEnd)))
                 }
                 '0', '\u0000' -> {
-                    val name = readNullTerminatedUtf8(header, 0, 100)
                     val magic = readNullTerminatedUtf8(header, 257, 6)
                     val prefix = if (magic.startsWith("ustar")) readNullTerminatedUtf8(header, 345, 155) else ""
-                    val ustarFull = if (prefix.isNotEmpty()) "$prefix/$name" else name
+                    val ustarFull = if (prefix.isNotEmpty()) "$prefix/$rawName" else rawName
                     val full = nextPax?.get("path") ?: gnuLongName ?: globalPax["path"] ?: ustarFull
                     if (full.isNotEmpty()) {
                         out += full to tar.copyOfRange(dataStart, dataEnd)
@@ -644,8 +883,13 @@ object OarImporter {
                     gnuLongName = null
                 }
             }
-            val blocks = (effectiveSize + 511) / 512
-            off = dataStart + blocks * 512
+            val padded = ((effectiveSizeLong + 511L) / 512L) * 512L
+            val nextOff = dataStart.toLong() + padded
+            require(nextOff > off.toLong()) {
+                "Tar parser failed to advance offset at $off for '$rawName'"
+            }
+            if (nextOff > tar.size.toLong()) break
+            off = nextOff.toInt()
         }
         return out
     }
@@ -657,18 +901,34 @@ object OarImporter {
         return String(buf, offset, i - offset, Charsets.UTF_8)
     }
 
-    private fun parseTarSize(header: ByteArray, offset: Int, len: Int): Long {
+    private fun parseTarSize(header: ByteArray, offset: Int, len: Int, entryName: String): Long {
         val first = header[offset].toInt() and 0xFF
         // GNU/POSIX base-256 binary size when high bit is set.
         if ((first and 0x80) != 0) {
+            require((first and 0x40) == 0) {
+                "Negative base-256 tar entry size for '$entryName'"
+            }
             var v = (first and 0x7F).toLong()
             for (i in 1 until len) {
+                require(v <= (Long.MAX_VALUE ushr 8)) {
+                    "Tar entry size out of range for '$entryName'"
+                }
                 v = (v shl 8) or (header[offset + i].toLong() and 0xFFL)
+            }
+            require(v >= 0L && v <= Int.MAX_VALUE.toLong()) {
+                "Tar entry size out of range for '$entryName': $v"
             }
             return v
         }
-        val text = readNullTerminatedUtf8(header, offset, len).trim()
-        return text.toLongOrNull(8) ?: 0L
+        val sizeText = header.copyOfRange(offset, offset + len).decodeToString().trimEnd('\u0000', ' ').trimStart(' ')
+        require(sizeText.all { it in '0'..'7' }) {
+            "Invalid octal tar entry size for '$entryName': '$sizeText'"
+        }
+        val sizeLong = if (sizeText.isEmpty()) 0L else sizeText.toLong(8)
+        require(sizeLong >= 0L && sizeLong <= Int.MAX_VALUE.toLong()) {
+            "Tar entry size out of range for '$entryName': $sizeLong"
+        }
+        return sizeLong
     }
 
     private fun parsePaxHeaders(data: ByteArray): Map<String, String> {
@@ -692,12 +952,32 @@ object OarImporter {
         return result
     }
 
+    private const val MAX_OBJECT_NAME_PREFIX = 32
+
+    private fun validateTarId(label: String, id: String) {
+        require(id.isNotBlank()) { "$label must not be blank" }
+        require(id != "." && id != "..") { "$label must not be '.' or '..': '$id'" }
+        require('/' !in id && '\\' !in id) { "$label must not contain path separators: '$id'" }
+        require(id.none { it == '\u0000' || it.isISOControl() }) {
+            "$label must not contain control characters or null bytes"
+        }
+    }
+
     internal class TarWriter {
+        companion object {
+            const val MAX_NAME_BYTES = 100
+            const val MAX_PREFIX_BYTES = 155
+        }
+
         private val out = ByteArrayOutputStream()
 
         fun add(name: String, data: ByteArray) {
+            require(name.isNotEmpty()) { "tar entry name must not be empty" }
+            require(name.none { it == '\u0000' || it.isISOControl() }) {
+                "tar entry name must not contain control characters or null bytes"
+            }
             val nameBytes = name.toByteArray(Charsets.UTF_8)
-            if (nameBytes.size <= 100) {
+            if (nameBytes.size <= MAX_NAME_BYTES) {
                 writeEntry(name = name, prefix = "", typeFlag = '0', data = data)
                 return
             }
@@ -709,30 +989,37 @@ object OarImporter {
             }
             // Fall back to POSIX PAX extended header ('x') for arbitrarily long paths (> 255 / > 512 bytes).
             val paxPayload = paxRecord("path", name)
-            val fallbackName = truncateUtf8(name, 100)
-            val paxHeaderName = truncateUtf8("PaxHeaders/${name.substringAfterLast('/')}", 100)
+            val fallbackName = truncateUtf8(name, MAX_NAME_BYTES)
+            val paxHeaderName = truncateUtf8("PaxHeaders/${name.substringAfterLast('/')}", MAX_NAME_BYTES)
             writeEntry(name = paxHeaderName, prefix = "", typeFlag = 'x', data = paxPayload)
             writeEntry(name = fallbackName, prefix = "", typeFlag = '0', data = data)
         }
 
         private fun writeEntry(name: String, prefix: String, typeFlag: Char, data: ByteArray) {
             val h = ByteArray(512)
-            fun putBounded(off: Int, maxLen: Int, s: String) {
-                val b = s.toByteArray(Charsets.UTF_8)
-                b.copyInto(h, off, 0, minOf(b.size, maxLen))
+            fun put(off: Int, maxLen: Int, s: String) {
+                val bytes = s.toByteArray(Charsets.UTF_8)
+                require(off >= 0 && maxLen >= 0 && off + maxLen <= h.size) {
+                    "tar header field out of bounds: off=$off maxLen=$maxLen"
+                }
+                require(bytes.size <= maxLen) {
+                    "tar header field at offset $off exceeds $maxLen UTF-8 bytes (${bytes.size})"
+                }
+                bytes.copyInto(h, off)
             }
-            putBounded(0, 100, name)
-            putBounded(100, 8, "0000644\u0000")
-            putBounded(108, 8, "0000000\u0000")
-            putBounded(116, 8, "0000000\u0000")
-            putBounded(124, 12, String.format(Locale.ROOT, "%011o\u0000", data.size))
-            putBounded(136, 12, String.format(Locale.ROOT, "%011o\u0000", System.currentTimeMillis() / 1000))
+            put(0, MAX_NAME_BYTES, name)
+            put(100, 8, "0000644\u0000")
+            put(108, 8, "0000000\u0000")
+            put(116, 8, "0000000\u0000")
+            put(124, 12, String.format(Locale.ROOT, "%011o\u0000", data.size))
+            val mtime = (System.currentTimeMillis() / 1000L).coerceAtLeast(0L)
+            put(136, 12, String.format(Locale.ROOT, "%011o\u0000", mtime))
             h[156] = typeFlag.code.toByte()
-            putBounded(257, 8, "ustar\u000000")
-            if (prefix.isNotEmpty()) putBounded(345, 155, prefix)
+            put(257, 8, "ustar\u000000")
+            if (prefix.isNotEmpty()) put(345, MAX_PREFIX_BYTES, prefix)
             for (i in 148 until 156) h[i] = ' '.code.toByte()
             val checksum = h.sumOf { it.toInt() and 0xFF }
-            putBounded(148, 8, String.format(Locale.ROOT, "%06o\u0000 ", checksum))
+            put(148, 8, String.format(Locale.ROOT, "%06o\u0000 ", checksum))
             out.write(h)
             out.write(data)
             val pad = (512 - data.size % 512) % 512
@@ -746,7 +1033,7 @@ object OarImporter {
                 val shortName = path.substring(idx + 1)
                 val prefixLen = prefix.toByteArray(Charsets.UTF_8).size
                 val nameLen = shortName.toByteArray(Charsets.UTF_8).size
-                if (prefixLen in 1..155 && nameLen in 1..100) {
+                if (prefixLen in 1..MAX_PREFIX_BYTES && nameLen in 1..MAX_NAME_BYTES) {
                     return prefix to shortName
                 }
                 idx = path.lastIndexOf('/', idx - 1)
