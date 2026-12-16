@@ -327,7 +327,97 @@ fun main() {
     }
     check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
 
-    // 6. Malformed tar entry sizes in .oar fail fast with IllegalArgumentException (no infinite loop).
+    // 6. Shared field asset ref extraction (sculptTexture / soundId) in helper, validation, and OAR import.
+    val sculptId = UUID.randomUUID().toString()
+    val soundId = UUID.randomUUID().toString()
+    check(
+        "extractFieldAssetRefs: excludes empty and ZERO_UUID",
+        WorldObject.extractFieldAssetRefs("", "").isEmpty() &&
+            WorldObject.extractFieldAssetRefs(WorldValidator.ZERO_UUID, WorldValidator.ZERO_UUID).isEmpty() &&
+            WorldObject.extractFieldAssetRefs("", WorldValidator.ZERO_UUID).isEmpty() &&
+            WorldObject.extractFieldAssetRefs(WorldValidator.ZERO_UUID, "").isEmpty(),
+    )
+    check(
+        "extractFieldAssetRefs: keeps non-zero sculptTexture and soundId in order",
+        WorldObject.extractFieldAssetRefs(sculptId, "") == listOf(sculptId) &&
+            WorldObject.extractFieldAssetRefs(WorldValidator.ZERO_UUID, soundId) == listOf(soundId) &&
+            WorldObject.extractFieldAssetRefs(sculptId, soundId) == listOf(sculptId, soundId) &&
+            WorldObject.extractFieldAssetRefs(sculptId, sculptId) == listOf(sculptId, sculptId),
+    )
+
+    val fieldRefsMissingPkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject("f1", "EmptyAndZero", listOf(10.0, 10.0, 25.0), sculptTexture = "", soundId = WorldValidator.ZERO_UUID),
+                WorldObject("f2", "ZeroAndEmpty", listOf(11.0, 10.0, 25.0), sculptTexture = WorldValidator.ZERO_UUID, soundId = ""),
+                WorldObject("f3", "NonZeroBoth", listOf(12.0, 10.0, 25.0), sculptTexture = sculptId, soundId = soundId),
+                WorldObject("f4", "DupNonZero", listOf(13.0, 10.0, 25.0), sculptTexture = sculptId, soundId = sculptId),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val missingFieldRefErrors = fieldRefsMissingPkg.validate().errors.filter { it.code == "asset-ref" }
+    check(
+        "validator: reports missing non-zero sculptTexture/soundId once each and ignores empty/ZERO_UUID",
+        missingFieldRefErrors.size == 2 &&
+            missingFieldRefErrors.any { it.message.contains(sculptId) } &&
+            missingFieldRefErrors.any { it.message.contains(soundId) },
+        missingFieldRefErrors.toString(),
+    )
+
+    val fieldRefsPresentPkg = LpWorldPackage(
+        classic,
+        fieldRefsMissingPkg.scene,
+        fieldRefsMissingPkg.entries + mapOf(
+            "assets/$sculptId" to byteArrayOf(1),
+            "assets/$soundId" to byteArrayOf(2),
+        ),
+    )
+    val presentFieldRefReport = fieldRefsPresentPkg.validate()
+    check("validator: resolved sculptTexture/soundId validates clean", presentFieldRefReport.ok, presentFieldRefReport.render())
+
+    val assetRefOarPresent = syntheticAssetRefOar(sculptId, soundId, includeAssets = true)
+    val importedWithAssets = OarImporter.importOar(assetRefOarPresent, title = "Asset Ref OAR", id = "oar-refs-1")
+    val byName = importedWithAssets.pkg.scene.objects.associateBy { it.name }
+    check(
+        "oar import: non-zero sculptTexture and soundId populate assetRefs in order",
+        byName["BothNonZero"]?.assetRefs == listOf(sculptId, soundId),
+        "${byName["BothNonZero"]?.assetRefs}",
+    )
+    check(
+        "oar import: duplicate non-zero sculptTexture and soundId preserve list order",
+        byName["DupNonZero"]?.assetRefs == listOf(sculptId, sculptId),
+        "${byName["DupNonZero"]?.assetRefs}",
+    )
+    check(
+        "oar import: ZERO_UUID sculptTexture and soundId excluded from assetRefs",
+        byName["ZeroBoth"]?.assetRefs == emptyList<String>(),
+        "${byName["ZeroBoth"]?.assetRefs}",
+    )
+    check(
+        "oar import: empty/omitted sculptTexture and soundId excluded from assetRefs",
+        byName["EmptyBoth"]?.assetRefs == emptyList<String>(),
+        "${byName["EmptyBoth"]?.assetRefs}",
+    )
+    check(
+        "oar import: non-zero sculptTexture/soundId with assets present validates clean",
+        importedWithAssets.pkg.validate().ok,
+        importedWithAssets.pkg.validate().render(),
+    )
+
+    val assetRefOarMissing = syntheticAssetRefOar(sculptId, soundId, includeAssets = false)
+    val importedMissingAssets = OarImporter.importOar(assetRefOarMissing, title = "Asset Ref OAR Missing", id = "oar-refs-2")
+    val oarMissingErrors = importedMissingAssets.pkg.validate().errors.filter { it.code == "asset-ref" }
+    check(
+        "oar import: missing non-zero sculptTexture/soundId fail validation",
+        oarMissingErrors.size == 2 &&
+            oarMissingErrors.any { it.message.contains(sculptId) } &&
+            oarMissingErrors.any { it.message.contains(soundId) },
+        oarMissingErrors.toString(),
+    )
+
+    // 7. Malformed tar entry sizes in .oar fail fast with IllegalArgumentException (no infinite loop).
     fun checkInvalidOar(label: String, bytes: ByteArray) {
         val startMs = System.currentTimeMillis()
         val thrown = try {
@@ -375,6 +465,53 @@ fun main() {
 
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+private fun syntheticAssetRefOar(sculptId: String, soundId: String, includeAssets: Boolean): ByteArray {
+    val tar = OarImporter.TarWriter()
+    tar.add(
+        "archive.xml",
+        "<archive major_version=\"0\" minor_version=\"8\"><creation_info><datetime>1700000000</datetime><id>x</id></creation_info><region_info><is_megaregion>false</is_megaregion></region_info></archive>".toByteArray(),
+    )
+    fun groupXml(name: String, uuid: String, sculptTag: String, soundTag: String) =
+        "<?xml version=\"1.0\"?><SceneObjectGroup><RootPart><SceneObjectPart>" +
+            "<UUID><Guid>$uuid</Guid></UUID><Name>$name</Name>" +
+            "<GroupPosition><X>128.0</X><Y>128.0</Y><Z>25.0</Z></GroupPosition>" +
+            "<OffsetPosition><X>128.0</X><Y>128.0</Y><Z>25.0</Z></OffsetPosition>" +
+            "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+            "<LinkNum>0</LinkNum><Shape><ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>" +
+            "$sculptTag<SculptType>0</SculptType></Shape>" +
+            "<Scale><X>2</X><Y>2</Y><Z>2</Z></Scale>$soundTag</SceneObjectPart>" +
+            "</RootPart><OtherParts /></SceneObjectGroup>"
+
+    val id1 = UUID.randomUUID().toString()
+    val id2 = UUID.randomUUID().toString()
+    val id3 = UUID.randomUUID().toString()
+    val id4 = UUID.randomUUID().toString()
+    tar.add(
+        "objects/BothNonZero__$id1.xml",
+        groupXml("BothNonZero", id1, "<SculptTexture><Guid>$sculptId</Guid></SculptTexture>", "<SoundID><Guid>$soundId</Guid></SoundID>").toByteArray(),
+    )
+    tar.add(
+        "objects/DupNonZero__$id2.xml",
+        groupXml("DupNonZero", id2, "<SculptTexture><Guid>$sculptId</Guid></SculptTexture>", "<SoundID><Guid>$sculptId</Guid></SoundID>").toByteArray(),
+    )
+    tar.add(
+        "objects/ZeroBoth__$id3.xml",
+        groupXml("ZeroBoth", id3, "<SculptTexture><Guid>${WorldValidator.ZERO_UUID}</Guid></SculptTexture>", "<SoundID><Guid>${WorldValidator.ZERO_UUID}</Guid></SoundID>").toByteArray(),
+    )
+    tar.add(
+        "objects/EmptyBoth__$id4.xml",
+        groupXml("EmptyBoth", id4, "<SculptTexture></SculptTexture>", "").toByteArray(),
+    )
+    if (includeAssets) {
+        tar.add("assets/${sculptId}_texture.jp2", byteArrayOf(1, 2, 3))
+        tar.add("assets/${soundId}_sound.ogg", byteArrayOf(4, 5, 6))
+    }
+    tar.add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.finish()) }
+    return out.toByteArray()
 }
 
 private fun rawTarHeader(name: String, type: Char, sizeField: String): ByteArray {
