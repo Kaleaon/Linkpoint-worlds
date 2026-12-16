@@ -13,6 +13,8 @@ export NO_PROXY="localhost,127.0.0.1,::1"
 # Lean build for the shared cell.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 df -h "$HOME" | tail -1
-# B1 gate only: the Stitch-merged sync_integration suite currently fails /
-# hangs on this VM (pre-existing, Dec 13 2026) and is not part of this gate.
-cargo test --locked --lib --bins --test vectors --test two_peer
+# D11 consolidation gate: the whole worlds-core suite, no exclusions.
+# (The Stitch sync_integration suite was deleted with the modules it
+# tested; see DECISIONS D11 for the root cause.)
+cargo fmt -- --check
+cargo test --locked

@@ -26,7 +26,12 @@ impl AvatarPacket {
     pub fn encode(&self) -> [u8; AVATAR_PACKET_LEN] {
         let mut buf = [0u8; AVATAR_PACKET_LEN];
         let mut off = 0;
-        for v in self.pos.iter().chain(self.rot.iter()).chain(self.vel.iter()) {
+        for v in self
+            .pos
+            .iter()
+            .chain(self.rot.iter())
+            .chain(self.vel.iter())
+        {
             buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
             off += 4;
         }
