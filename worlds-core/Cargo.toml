@@ -3,16 +3,13 @@ name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Linkpoint Worlds core: Loro CRDT schema, direct QUIC stream sync with iroh-gossip, and engine-agnostic manifold locomotion/camera controller"
+description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, iroh ticket host/join (canonical Track B core, DECISIONS D11)"
 
 [dependencies]
-anyhow = "1"
 bytes = "1"
 iroh = "=1.7.0"
-iroh-gossip = "0.103"
 iroh-tickets = "=1.0.0"
 loro = "=1.20.0"
-n0-future = "0.1"
 tokio = { version = "1", features = ["full"] }
 iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 
