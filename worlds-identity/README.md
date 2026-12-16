@@ -14,7 +14,7 @@ pairing for Linkpoint Worlds. Spec:
   - `argon2id.rs` — Argon2id (RFC 9106) memory-hard KDF
   - `chacha20poly1305.rs` — ChaCha20-Poly1305 & XChaCha20-Poly1305 AEAD (RFC 8439)
   - `ed25519.rs` — Ed25519 signatures (RFC 8032) & `did:key:z6Mk...` codec
-  - `rng.rs` — OS CSPRNG (`/dev/urandom`)
+  - `rng.rs` — OS CSPRNG (`/dev/urandom` on Unix, `BCryptGenRandom` on Windows)
 - `src/mnemonic.rs` — 24-word BIP-39 recovery phrase generation, checksum
   validation, and deterministic Root DID derivation.
 - `src/vault.rs` — `lpvault/v1` client-side encrypted vault (Argon2id passphrase
