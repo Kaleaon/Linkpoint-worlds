@@ -57,19 +57,99 @@ Run the `world-format` verification harness before committing changes to `world-
 bash world-format/verify.sh
 ```
 
+## CI Parity Checks
+
+The repository CI workflow lives in `.github/workflows/ci.yml` and runs on every pull request targeting `main` and every push to `main`. Before pushing changes, run the matching local checks below.
+
+### 1. Workflow YAML Validation (always run when editing `.github/workflows/`)
+
+Matches the `repo-checks` job in `.github/workflows/ci.yml` (requires Python 3 with `PyYAML`):
+
+```bash
+python3 - <<'PY'
+import glob
+import sys
+import yaml
+
+files = sorted(
+    glob.glob(".github/workflows/*.yml")
+    + glob.glob(".github/workflows/*.yaml")
+)
+if not files:
+    sys.exit("No workflow files found under .github/workflows/")
+
+for path in files:
+    with open(path, "r", encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh)
+    if not isinstance(doc, dict):
+        sys.exit(f"{path}: expected a YAML mapping at document root")
+    if True not in doc and "on" not in doc:
+        sys.exit(f"{path}: missing required top-level 'on' trigger")
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        sys.exit(f"{path}: missing or empty top-level 'jobs' mapping")
+    print(f"OK: {path}")
+PY
+```
+
+### 2. Rust Cargo Checks (run whenever `Cargo.toml` exists at the repository root)
+
+Matches the conditional `rust-ci` job in `.github/workflows/ci.yml`:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace --all-targets
+cargo test --workspace
+```
+
+## CI Guardrails
+
+- **Required check**: `CI Gate` (`ci-gate`) is the single stable required status check for branch protection. It passes when `repo-checks` succeeds and the conditional Cargo jobs (`rust-ci`, `test-cross-platform`, and `uniffi-kotlin-and-android`) succeed or skip (when `Cargo.toml` is absent).
+- **No top-level `paths` filters**: Do not add top-level `paths` or `paths-ignore` filters to `.github/workflows/ci.yml`; skipped workflows stall required branch protection checks.
+- **Strict lint enforcement**: Do not ignore non-zero exit codes or weaken `-D warnings` in `cargo clippy`.
+- **Least privilege**: Keep top-level workflow `permissions` restricted to `contents: read`.
+
 ## Release Workflow & Security Guardrails
 
-Releases are managed by `.github/workflows/release.yml`:
+Releases are managed by `.github/workflows/release.yml` via three isolated per-package build jobs on `ubuntu-latest`:
 
-- **Triggers**: Pushed semantic version tags (`v*`) publish a GitHub Release; manual `workflow_dispatch` runs perform dry-run archive and checksum verification without publishing.
-- **Least-privilege permissions**: Top-level `permissions` is `contents: read`. Write scopes (`contents: write`, `id-token: write`, `attestations: write`) are isolated to the `publish` job.
+- **`worlds-core-linux-x86_64`** (`build-worlds-core`): runs `cargo test --locked` and `cargo build --release --locked` in `worlds-core/`, packaging `bin/worlds-host`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-worlds-core-linux-x86_64-<version>.tar.gz`.
+- **`world-format-jvm`** (`build-world-format`): runs `world-format/verify.sh` on JDK 21 + pinned `kotlinc`, compiles `commonMain` and `jvmMain` into a reproducible `lib/world-format-<version>.jar` (excluding `jvmTest`), and packages `lib/world-format-<version>.jar`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-world-format-jvm-<version>.tar.gz`.
+- **`crate`** (`build-linkpoint-worlds-crate`): runs `cargo test --locked -p linkpoint-worlds` and `cargo package --locked -p linkpoint-worlds` at the repository root, packaging `crate/linkpoint-worlds-<crate-version>.crate`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-crate-<version>.tar.gz`.
+
+Security and reliability guardrails:
+
+- **Triggers**: Pushed semantic version tags (`v*`) publish a GitHub Release; manual `workflow_dispatch` runs perform dry-run build, test, archive, payload, and checksum verification without publishing.
+- **Least-privilege permissions**: Top-level `permissions` and every build job keep `contents: read`. Write scopes (`contents: write`, `id-token: write`, `attestations: write`) are isolated to the `publish` job.
 - **Action pinning**: Pin every GitHub Action in `.github/workflows/` to a full 40-character commit SHA with a version comment (for example, `# v4.4.0`).
 - **Injection safety**: Never interpolate `${{ github.ref_name }}`, `${{ github.event.* }}`, or `${{ inputs.* }}` directly inside `run:` shell scripts. Pass dynamic values through step `env:` variables and double-quote them.
-- **Unique matrix artifacts**: When adding a new build target to `jobs.build.strategy.matrix.include`, assign a unique `target` identifier so uploaded artifacts (`linkpoint-worlds-${{ matrix.target }}`) never collide across parallel jobs.
+- **Unique job artifacts**: Each build job uploads a unique artifact name (`linkpoint-worlds-worlds-core-linux-x86_64`, `linkpoint-worlds-world-format-jvm`, `linkpoint-worlds-crate`) so parallel uploads never collide.
+- **Fail-closed payload verification**: Each build job and the `publish` job extract every archive and verify that `release-manifest.json` lists non-empty `artifacts` entries whose files exist, are non-empty, and match their recorded SHA-256 digests.
+
+### Local Build & Packaging Verification
+
+Verify each release target locally before tagging:
+
+```sh
+# 1. worlds-core Linux x86_64 binary
+(cd worlds-core && cargo test --locked && cargo build --release --locked)
+./target/release/worlds-host
+
+# 2. world-format JVM library (set JAVA_HOME to JDK 21 and KOTLINC to kotlinc 2.4.21)
+JAVA_HOME="$JAVA_HOME" KOTLINC="$KOTLINC" bash world-format/verify.sh
+"$KOTLINC" $(find world-format/src/commonMain world-format/src/jvmMain -name '*.kt' | LC_ALL=C sort) -d /tmp/world-format-classes
+jar --create --file /tmp/world-format.jar --date "$(date -u -d "@$(git log -1 --format=%ct)" +%Y-%m-%dT%H:%M:%SZ)" -C /tmp/world-format-classes .
+jar tf /tmp/world-format.jar | grep '^app/linkpoint/worlds/format/.*\.class$'
+
+# 3. linkpoint-worlds Rust crate
+cargo test --locked -p linkpoint-worlds
+cargo package --locked -p linkpoint-worlds
+```
 
 ## Verifying Published Releases Locally
 
-After downloading one or more release archives (`linkpoint-worlds-<target>-<version>.tar.gz`) and `SHA256SUMS.txt` into the same directory:
+After downloading one or more release archives (`linkpoint-worlds-worlds-core-linux-x86_64-<version>.tar.gz`, `linkpoint-worlds-world-format-jvm-<version>.tar.gz`, or `linkpoint-worlds-crate-<version>.tar.gz`) and `SHA256SUMS.txt` into the same directory:
 
 ### 1. Verify SHA-256 Checksums
 

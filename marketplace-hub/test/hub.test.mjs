@@ -305,3 +305,56 @@ test('Requirement 4: Escrow hold clears after refund window and automated payout
   assert.equal(laterPayouts[0].status, 'paid');
   assert.ok(laterPayouts[0].amountCents > 0);
 });
+
+test('Security guards: hub.identities omits privateKey, chargeback requires privileged role, worldVerifier requires presenterDid', () => {
+  const { hub, actors, listings } = createSeededHub();
+
+  // Guardrail: hub.identities must never store or expose private keys
+  for (const entry of hub.identities.values()) {
+    assert.equal('privateKey' in entry, false);
+    assert.ok(entry.did);
+    assert.ok(entry.publicKey);
+  }
+
+  hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: listings[0].listingId,
+  });
+  const { licenses } = hub.checkoutService.checkoutCart({
+    buyerDid: actors.buyerMaya.did,
+    paymentMethodToken: 'pm_tok_visa_4242',
+  });
+  const license = licenses[0];
+
+  // World verifier must reject decryption key request without presenterDid
+  const noPresenter = hub.worldVerifier.requestDecryptionKey({
+    licenseReceipt: license.receipt,
+    signedCrl: hub.revocationService.getSignedRevocationList(),
+    presenterDid: null,
+    assetHash: license.assetHash,
+  });
+  assert.equal(noPresenter.allowed, false);
+  assert.equal(noPresenter.code, 'PRESENTER_DID_REQUIRED');
+  assert.equal(noPresenter.decryptionKey, null);
+
+  // Revocation service must reject chargeback without operator or payment_processor role
+  assert.throws(
+    () =>
+      hub.revocationService.processRefundOrChargeback({
+        licenseId: license.licenseId,
+        requesterDid: actors.friendDevon.did,
+        reason: 'chargeback',
+        actorRole: 'user',
+      }),
+    (err) => err.code === 'UNAUTHORIZED_CHARGEBACK',
+  );
+
+  // Authorized payment_processor role can process chargeback
+  const cbRes = hub.revocationService.processRefundOrChargeback({
+    licenseId: license.licenseId,
+    requesterDid: 'payment-processor-webhook',
+    reason: 'chargeback',
+    actorRole: 'payment_processor',
+  });
+  assert.equal(cbRes.revocationEntry.reason, 'chargeback');
+});
