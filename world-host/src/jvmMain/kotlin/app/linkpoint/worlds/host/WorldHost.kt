@@ -1,7 +1,12 @@
 package app.linkpoint.worlds.host
 
+import app.linkpoint.worlds.format.Json
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.WorldKind
+import app.linkpoint.worlds.format.json
+import app.linkpoint.worlds.format.jsonArr
+import app.linkpoint.worlds.format.jsonObj
+import app.linkpoint.worlds.format.jsonVec
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.io.File
@@ -106,6 +111,15 @@ class WorldHost(
         http = HttpServer.create(InetSocketAddress(bind, config.port), 0)
         http.executor = Executors.newCachedThreadPool { r -> Thread(r, "world-host-http").apply { isDaemon = true } }
         http.createContext("/login") { ex -> handleLogin(ex) }
+        // A4 LAN directory (ARCHITECTURE §4.1): announce + invite join on
+        // the same fixed port. The entry shape is the world-directory
+        // schema (WORLD-FORMAT §8); world-host emits it directly rather
+        // than depending on world-directory, and the directory/explorer
+        // harnesses parse this output to prove the contract.
+        http.createContext("/directory.json") { ex ->
+            reply(ex, 200, "application/json", directoryDocumentJson().render().toByteArray())
+        }
+        http.createContext("/directory/join") { ex -> handleDirectoryJoin(ex) }
         http.createContext("/get_grid_info") { ex -> reply(ex, 200, "application/xml", gridInfoXml().toByteArray()) }
         http.createContext("/seed") { ex ->
             ex.requestBody.readBytes()
@@ -170,8 +184,11 @@ class WorldHost(
             lastName = last,
             avatarLocalId = 1_000_000L + (agentId.leastSignificantBits and 0xFFFFF),
         )
-        clientsByCircuit[client.circuitCode] = client
-        clientsByAgent[agentId] = client
+        clientsByAgent.compute(agentId) { _, prior ->
+            if (prior != null) clientsByCircuit.remove(prior.circuitCode, prior)
+            clientsByCircuit[client.circuitCode] = client
+            client
+        }
         reply(ex, 200, "text/xml", loginSuccessXml(client).toByteArray())
     }
 
@@ -180,6 +197,81 @@ class WorldHost(
         if (passwd == invite) return true
         // Viewers send "$1$" + MD5 hex of the typed password.
         return passwd.equals("\$1\$" + md5Hex(invite), ignoreCase = true)
+    }
+
+    // ---- HTTP: LAN directory announce / join (A4) --------------------------
+
+    /** This hosted world as a world-directory entry (WORLD-FORMAT §8). */
+    fun directoryEntryJson(): Json.Obj {
+        val m = pkg.manifest
+        val nick = regionName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+            .ifBlank { "linkpoint-world" }
+        return jsonObj(
+            "entryId" to "lan:${m.id}".json(),
+            "entryKind" to "lan_invite".json(),
+            "title" to regionName.json(),
+            "description" to m.description.takeIf { it.isNotEmpty() }.json(),
+            "owner" to m.author.name.takeIf { it.isNotEmpty() }.json(),
+            "tags" to m.tags.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "inviteRequired" to (config.inviteCode != null).takeIf { it }?.json(),
+            "version" to 1.json(),
+            "grid" to jsonObj(
+                "gridKey" to nick.json(),
+                "gridName" to "$regionName (Linkpoint World)".json(),
+                "loginUri" to loginUrl.json(),
+                "gridInfoUri" to (config.baseUrl() + "/get_grid_info").json(),
+                "regionName" to regionName.json(),
+                "spawn" to m.spawn.position.jsonVec(),
+            ),
+            "package" to jsonObj(
+                "worldId" to m.id.json(),
+                "kind" to "classic".json(),
+                "hasMapTile" to pkg.entries.containsKey("map.png").takeIf { it }?.json(),
+            ),
+            "verification" to jsonObj(
+                "signed" to false.json(),
+                "authorKey" to m.author.key.json(),
+                "validationStatus" to "unchecked".json(),
+            ),
+            "platformSupport" to jsonObj(
+                "classicViewer" to true.json(),
+                "manifoldViewer" to false.json(),
+                "textClient" to true.json(),
+            ),
+        )
+    }
+
+    fun directoryDocumentJson(): Json.Obj = jsonObj(
+        "schemaVersion" to 1.json(),
+        "entries" to Json.Arr(listOf(directoryEntryJson())),
+    )
+
+    /**
+     * Invite-code join check for the explorer/directory client: same code
+     * as `/login` (raw form; the MD5 viewer form is also accepted). The
+     * code is checked here and never echoed back or stored.
+     */
+    private fun handleDirectoryJoin(ex: HttpExchange) {
+        val body = ex.requestBody.readBytes().decodeToString()
+        val code = runCatching { (Json.parse(body) as? Json.Obj)?.str("code") }.getOrNull() ?: ""
+        if (!inviteAccepted(code)) {
+            reply(
+                ex, 403, "application/json",
+                jsonObj(
+                    "error" to ("invite code refused — this world requires the host's invite code " +
+                        "(not a Second Life credential)").json(),
+                ).render().toByteArray(),
+            )
+            return
+        }
+        reply(
+            ex, 200, "application/json",
+            jsonObj(
+                "entry" to directoryEntryJson(),
+                "loginUri" to loginUrl.json(),
+                "gridName" to "$regionName (Linkpoint World)".json(),
+            ).render().toByteArray(),
+        )
     }
 
     private fun loginSuccessXml(c: Client): String {
@@ -367,7 +459,6 @@ class WorldHost(
         val packet = runCatching { PacketCodec.decode(bytes, bytes.size) }.getOrNull() ?: return
         packetsReceived += packet.messageId
         val client = identify(packet, from) ?: return
-        client.address = from
         if (packet.reliable) {
             val ack = WireWriter().u8(1).u32(packet.sequence.toLong() and 0xFFFFFFFFL).toByteArray()
             send(client, Msg.PacketAck, ack)
@@ -375,26 +466,51 @@ class WorldHost(
         runCatching { handleUdp(client, packet) }
     }
 
-    /** Bind a packet to a logged-in client via circuit code or agent/session ids. */
+    /**
+     * Identify a logged-in client for an inbound UDP packet.
+     *
+     * Handshake messages (UseCircuitCode, CompleteAgentMovement) must present
+     * matching circuitCode, sessionId, and agentId, and may only bind a client
+     * whose address is unbound or already matches [from]. All other messages
+     * require an already-bound source address.
+     */
     private fun identify(packet: Packet, from: SocketAddress): Client? {
-        // Already-bound address wins (most packets carry no circuit code).
-        clientsByCircuit.values.firstOrNull { it.address == from }?.let { return it }
         val r = WireReader(packet.body)
         return when (packet.messageId) {
             Msg.UseCircuitCode -> {
                 val code = runCatching { r.u32().toInt() }.getOrNull() ?: return null
-                clientsByCircuit[code]
+                val session = runCatching { r.uuid() }.getOrNull() ?: return null
+                val agent = runCatching { r.uuid() }.getOrNull() ?: return null
+                val client = clientsByCircuit[code] ?: return null
+                if (client.sessionId != session || client.agentId != agent) return null
+                bindHandshake(client, from)
             }
             Msg.CompleteAgentMovement -> {
                 val agent = runCatching { r.uuid() }.getOrNull() ?: return null
-                clientsByAgent[agent]
+                val session = runCatching { r.uuid() }.getOrNull() ?: return null
+                val code = runCatching { r.u32().toInt() }.getOrNull() ?: return null
+                val client = clientsByCircuit[code] ?: return null
+                if (client.agentId != agent || client.sessionId != session || client.circuitCode != code) return null
+                bindHandshake(client, from)
             }
-            else -> {
-                // AgentData-headed messages: AgentID, SessionID, ...
-                val agent = runCatching { r.uuid() }.getOrNull() ?: return null
-                clientsByAgent[agent]
-            }
+            else -> clientsByCircuit.values.firstOrNull { it.address == from }
         }
+    }
+
+    private fun bindHandshake(client: Client, from: SocketAddress): Client? {
+        if (clientsByCircuit.values.any { it !== client && it.address == from }) return null
+        synchronized(client) {
+            val current = client.address
+            if (current != null && current != from) return null
+            client.address = from
+        }
+        return client
+    }
+
+    private fun matchesAgentData(r: WireReader, client: Client): Boolean {
+        val agent = runCatching { r.uuid() }.getOrNull() ?: return false
+        val session = runCatching { r.uuid() }.getOrNull() ?: return false
+        return agent == client.agentId && session == client.sessionId
     }
 
     private fun handleUdp(client: Client, packet: Packet) {
@@ -407,6 +523,8 @@ class WorldHost(
             Msg.RegionHandshakeReply -> Unit
             Msg.AgentThrottle -> Unit
             Msg.AgentUpdate -> {
+                val r = WireReader(packet.body)
+                if (!matchesAgentData(r, client)) return
                 // Record the first post-spawn AgentUpdate. Interest culling
                 // is whole-region in v1, so nothing is culled before or
                 // after it — the blueprint's empty-world trap cannot occur.
@@ -414,7 +532,7 @@ class WorldHost(
             }
             Msg.ChatFromViewer -> {
                 val r = WireReader(packet.body)
-                r.uuid(); r.uuid()
+                if (!matchesAgentData(r, client)) return
                 val text = r.str2()
                 chatReceived += text
                 val body = WireWriter().str1(client.name).uuid(client.agentId).uuid(client.agentId)
@@ -441,14 +559,14 @@ class WorldHost(
             )
             Msg.ObjectSelect -> {
                 val r = WireReader(packet.body)
-                r.uuid(); r.uuid()
+                if (!matchesAgentData(r, client)) return
                 val n = r.u8()
                 val localIds = List(n) { r.u32() }
                 sendObjectProperties(client, localIds)
             }
             Msg.RequestObjectPropertiesFamily -> {
                 val r = WireReader(packet.body)
-                r.uuid(); r.uuid()
+                if (!matchesAgentData(r, client)) return
                 val flags = r.u32()
                 val objectId = r.uuid()
                 val obj = pkg.scene.objects.firstOrNull { it.id == objectId.toString() }
@@ -463,12 +581,14 @@ class WorldHost(
                 send(client, Msg.CompletePingCheck, WireWriter().u8(pingId).toByteArray())
             }
             Msg.LogoutRequest -> {
+                val r = WireReader(packet.body)
+                if (!matchesAgentData(r, client)) return
                 send(
                     client, Msg.LogoutReply,
                     WireWriter().uuid(client.agentId).uuid(client.sessionId).u8(1).uuid(UUID(0, 0)).toByteArray(),
                 )
-                clientsByCircuit.remove(client.circuitCode)
-                clientsByAgent.remove(client.agentId)
+                clientsByCircuit.remove(client.circuitCode, client)
+                clientsByAgent.remove(client.agentId, client)
             }
         }
     }

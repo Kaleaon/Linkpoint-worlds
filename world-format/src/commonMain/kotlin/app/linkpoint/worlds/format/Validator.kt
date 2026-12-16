@@ -274,8 +274,7 @@ object WorldValidator {
         val refs = mutableSetOf<String>()
         for (o in pkg.scene.objects) {
             refs += o.assetRefs
-            if (o.sculptTexture.isNotEmpty() && o.sculptTexture != ZERO_UUID) refs += o.sculptTexture
-            if (o.soundId.isNotEmpty() && o.soundId != ZERO_UUID) refs += o.soundId
+            refs += WorldObject.extractFieldAssetRefs(o.sculptTexture, o.soundId)
         }
         m.classic?.environment?.takeIf { UUID_RE.matches(it) }?.let { refs += it }
         for (ref in refs.sorted()) {

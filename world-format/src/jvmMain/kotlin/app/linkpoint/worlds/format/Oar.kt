@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -206,16 +207,28 @@ object OarImporter {
                 }
                 append("</SceneObjectGroup>")
             }
-            val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_")
-            tar.add("objects/${safe}_${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}__${root.id}.xml", group.toByteArray())
+            validateTarId("object id", root.id)
+            val pos = "${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}"
+            val suffix = "_${pos}__${root.id}.xml"
+            val maxSafeBytes = TarWriter.MAX_NAME_BYTES - "objects/".length - suffix.toByteArray(Charsets.UTF_8).size
+            require(maxSafeBytes >= 0) {
+                "object id '${root.id}' exceeds ustar 100-byte entry name limit"
+            }
+            val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_").take(minOf(MAX_OBJECT_NAME_PREFIX, maxSafeBytes))
+            tar.add("objects/$safe$suffix", group.toByteArray())
         }
         for ((path, data) in pkg.entries) {
             when {
                 path.startsWith("assets/") -> {
                     val assetId = path.removePrefix("assets/")
+                    validateTarId("asset id", assetId)
+                    val entryPath = "assets/${assetId}_asset.bin"
+                    require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
+                        "asset id '$assetId' exceeds ustar 100-byte entry name limit"
+                    }
                     // Type/extension were normalized away on import; OpenSim
                     // keys assets by UUID, the suffix is advisory.
-                    tar.add("assets/${assetId}_asset.bin", data)
+                    tar.add(entryPath, data)
                     loss += LossEntry(
                         category = LossCategory.ASSET_METADATA,
                         subject = assetId,
@@ -246,8 +259,13 @@ object OarImporter {
             }
         }
         for (p in pkg.scene.parcels) {
+            validateTarId("parcel id", p.id)
+            val entryPath = "landdata/${p.id}.xml"
+            require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
+                "parcel id '${p.id}' exceeds ustar 100-byte entry name limit"
+            }
             tar.add(
-                "landdata/${p.id}.xml",
+                entryPath,
                 ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>${p.id}</GlobalID>" +
                     "<Name>${escape(p.name)}</Name><Description>${escape(p.description)}</Description></LandData>")
                     .toByteArray(),
@@ -335,9 +353,6 @@ object OarImporter {
             }
             val sculptTex = guid(part, "SculptTexture") ?: ""
             val sound = guid(part, "SoundID") ?: ""
-            val refs = mutableListOf<String>()
-            if (sculptTex.isNotEmpty() && sculptTex != WorldValidator.ZERO_UUID) refs += sculptTex
-            if (sound.isNotEmpty() && sound != WorldValidator.ZERO_UUID) refs += sound
             // TextureEntry asset UUIDs are inside the opaque blob; the blob
             // is preserved verbatim and the host resolves them at serve time.
             WorldObject(
@@ -357,7 +372,7 @@ object OarImporter {
                 particleSystem = tag(part, "ParticleSystem") ?: "",
                 text = unescape(tag(part, "Text") ?: ""),
                 soundId = sound,
-                assetRefs = refs,
+                assetRefs = WorldObject.extractFieldAssetRefs(sculptTex, sound),
             )
         }
     }
@@ -423,37 +438,114 @@ object OarImporter {
         val tar = GZIPInputStream(ByteArrayInputStream(bytes)).readBytes()
         val out = mutableListOf<Pair<String, ByteArray>>()
         var off = 0
-        while (off + 512 <= tar.size) {
+        while (off <= tar.size - 512) {
             val header = tar.copyOfRange(off, off + 512)
             if (header.all { it == 0.toByte() }) break
             val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
             val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
-            val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000').trim()
-            val size = sizeText.toLongOrNull(8)?.toInt() ?: 0
+            val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000', ' ').trimStart(' ')
+            require(sizeText.all { it in '0'..'7' }) {
+                "Invalid octal tar entry size for '$name': '$sizeText'"
+            }
+            val sizeLong = if (sizeText.isEmpty()) 0L else sizeText.toLong(8)
+            require(sizeLong >= 0L && sizeLong <= Int.MAX_VALUE.toLong()) {
+                "Tar entry size out of range for '$name': $sizeLong"
+            }
             val type = header[156].toInt().toChar()
             val dataStart = off + 512
+            val remaining = (tar.size - dataStart).toLong()
+            require(sizeLong <= remaining) {
+                "Tar entry '$name' size $sizeLong exceeds remaining archive bytes ($remaining)"
+            }
+            val size = sizeLong.toInt()
             if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
                 val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
-                out += full to tar.copyOfRange(dataStart, minOf(dataStart + size, tar.size))
+                out += full to tar.copyOfRange(dataStart, dataStart + size)
             }
-            off = dataStart + ((size + 511) / 512) * 512
+            val padded = ((sizeLong + 511L) / 512L) * 512L
+            val nextOff = dataStart.toLong() + padded
+            require(nextOff > off.toLong()) {
+                "Tar parser failed to advance offset at $off for '$name'"
+            }
+            if (nextOff > tar.size.toLong()) break
+            off = nextOff.toInt()
         }
         return out
     }
 
+    private const val MAX_OBJECT_NAME_PREFIX = 32
+
+    private fun validateTarId(label: String, id: String) {
+        require(id.isNotBlank()) { "$label must not be blank" }
+        require(id != "." && id != "..") { "$label must not be '.' or '..': '$id'" }
+        require('/' !in id && '\\' !in id) { "$label must not contain path separators: '$id'" }
+        require(id.none { it == '\u0000' || it.isISOControl() }) {
+            "$label must not contain control characters or null bytes"
+        }
+    }
+
     internal class TarWriter {
+        companion object {
+            const val MAX_NAME_BYTES = 100
+            const val MAX_PREFIX_BYTES = 155
+        }
+
         private val out = ByteArrayOutputStream()
+
         fun add(name: String, data: ByteArray) {
+            require(name.isNotEmpty()) { "tar entry name must not be empty" }
+            require(name.none { it == '\u0000' || it.isISOControl() }) {
+                "tar entry name must not contain control characters or null bytes"
+            }
+            val (prefix, entryName) = splitUstarPath(name)
             val h = ByteArray(512)
-            fun put(off: Int, s: String) { s.toByteArray().copyInto(h, off) }
-            put(0, name); put(100, "0000644\u0000"); put(108, "0000000\u0000"); put(116, "0000000\u0000")
-            put(124, "%011o\u0000".format(data.size)); put(136, "%011o\u0000".format(System.currentTimeMillis() / 1000))
-            h[156] = '0'.code.toByte(); put(257, "ustar\u000000")
+            fun put(off: Int, maxLen: Int, s: String) {
+                val bytes = s.toByteArray(Charsets.UTF_8)
+                require(off >= 0 && maxLen >= 0 && off + maxLen <= h.size) {
+                    "tar header field out of bounds: off=$off maxLen=$maxLen"
+                }
+                require(bytes.size <= maxLen) {
+                    "tar header field at offset $off exceeds $maxLen UTF-8 bytes (${bytes.size})"
+                }
+                bytes.copyInto(h, off)
+            }
+            put(0, MAX_NAME_BYTES, entryName)
+            put(100, 8, "0000644\u0000")
+            put(108, 8, "0000000\u0000")
+            put(116, 8, "0000000\u0000")
+            put(124, 12, String.format(Locale.ROOT, "%011o\u0000", data.size))
+            val mtime = (System.currentTimeMillis() / 1000L).coerceAtLeast(0L)
+            put(136, 12, String.format(Locale.ROOT, "%011o\u0000", mtime))
+            h[156] = '0'.code.toByte()
+            put(257, 8, "ustar\u000000")
+            if (prefix.isNotEmpty()) {
+                put(345, MAX_PREFIX_BYTES, prefix)
+            }
             for (i in 148 until 156) h[i] = ' '.code.toByte()
-            put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+            put(148, 8, String.format(Locale.ROOT, "%06o\u0000 ", h.sumOf { it.toInt() and 0xFF }))
             out.write(h); out.write(data)
             out.write(ByteArray((512 - data.size % 512) % 512))
         }
+
+        private fun splitUstarPath(path: String): Pair<String, String> {
+            if (path.toByteArray(Charsets.UTF_8).size <= MAX_NAME_BYTES) return "" to path
+            var idx = path.lastIndexOf('/')
+            while (idx > 0) {
+                val prefix = path.substring(0, idx)
+                val entryName = path.substring(idx + 1)
+                if (entryName.isNotEmpty()) {
+                    val nameBytes = entryName.toByteArray(Charsets.UTF_8).size
+                    if (nameBytes > MAX_NAME_BYTES) break
+                    val prefixBytes = prefix.toByteArray(Charsets.UTF_8).size
+                    if (prefixBytes <= MAX_PREFIX_BYTES) return prefix to entryName
+                }
+                idx = path.lastIndexOf('/', idx - 1)
+            }
+            throw IllegalArgumentException(
+                "tar entry name cannot fit in ustar prefix ($MAX_PREFIX_BYTES) / name ($MAX_NAME_BYTES) UTF-8 bytes: $path",
+            )
+        }
+
         fun finish(): ByteArray { out.write(ByteArray(1024)); return out.toByteArray() }
     }
 
