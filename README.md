@@ -38,6 +38,10 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 - [**`docs/MARKETPLACE-HUB.md`**](docs/MARKETPLACE-HUB.md) — Managed reference marketplace hub with federated revocable DID licenses ([`marketplace-hub/`](marketplace-hub/)).
 - [**`docs/RESEARCH-2026-12-14.md`**](docs/RESEARCH-2026-12-14.md) — Federated-world research sweep (Soulshale, Reddit, Hypergrid/Third Room/Overte/Janus precedents, iroh/Loro state, lightweight hosts) with adopt/watch/avoid verdicts; distilled into D12–D18, ARCHITECTURE §4–§5, WORLD-FORMAT §10, and the MVP-PLAN next-build queue.
 
+- [**`docs/adr/ADR-0001-shared-rust-core-godot4-jolt.md`**](docs/adr/ADR-0001-shared-rust-core-godot4-jolt.md) — Approved ADR locking the shared Rust core (`linkpoint-core`), Godot 4 (GDExtension), Jolt Physics (double-precision), and UniFFI Kotlin bindings for `Linkpoint-Android`.
+- [**`docs/LINKPOINT-COMPATIBILITY-CONTRACT.md`**](docs/LINKPOINT-COMPATIBILITY-CONTRACT.md) — Versioned (`schema_version: 1`) interoperability contract mapping DIDs, portable avatars, inventory receipts, and `EndpointTicket` deep links to `Linkpoint-Android`.
+- [**`docs/DESIGN-DOC.md`**](docs/DESIGN-DOC.md) — Architecture & MVP blueprint (Sections 1.2, 2.1, 2.2 locked to Godot 4, Jolt Physics, and `Linkpoint-Android` compatibility, plus touch/mobile/desktop/XR controls and Android performance budgets).
+
 ## Family Rules Followed
 
 - **Single-responsibility repo**: `Linkpoint-worlds` owns the world format, host, directory, preview renderer, and manifold core; viewer shells consume published artifacts rather than copying sources.
