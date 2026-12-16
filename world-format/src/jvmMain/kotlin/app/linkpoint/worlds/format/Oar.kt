@@ -183,12 +183,12 @@ object OarImporter {
             val sculptTex = guid(part, "SculptTexture") ?: ""
             val sound = guid(part, "SoundID") ?: ""
             val textureEntry = tag(part, "TextureEntry") ?: ""
-            val refs = LinkedHashSet<String>()
-            if (sculptTex.isNotEmpty() && sculptTex != WorldValidator.ZERO_UUID) refs += sculptTex
-            if (sound.isNotEmpty() && sound != WorldValidator.ZERO_UUID) refs += sound
+            val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
             val decodedTextures = TextureEntryDecoder.extractTextureIds(textureEntry)
             if (decodedTextures is TextureEntryResult.Ok) {
-                refs += decodedTextures.textureIds
+                for (texId in decodedTextures.textureIds) {
+                    if (texId !in refs) refs += texId
+                }
             }
             WorldObject(
                 id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
@@ -207,7 +207,7 @@ object OarImporter {
                 particleSystem = tag(part, "ParticleSystem") ?: "",
                 text = unescape(tag(part, "Text") ?: ""),
                 soundId = sound,
-                assetRefs = refs.toList(),
+                assetRefs = refs,
             )
         }
     }

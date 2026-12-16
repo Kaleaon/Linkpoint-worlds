@@ -81,8 +81,7 @@ object WorldValidator {
         val refs = mutableSetOf<String>()
         for (o in pkg.scene.objects) {
             refs += o.assetRefs
-            if (o.sculptTexture.isNotEmpty() && o.sculptTexture != ZERO_UUID) refs += o.sculptTexture
-            if (o.soundId.isNotEmpty() && o.soundId != ZERO_UUID) refs += o.soundId
+            refs += WorldObject.extractFieldAssetRefs(o.sculptTexture, o.soundId)
             if (o.textureEntry.isNotBlank()) {
                 when (val decoded = TextureEntryDecoder.extractTextureIds(o.textureEntry)) {
                     is TextureEntryResult.Ok -> refs += decoded.textureIds
