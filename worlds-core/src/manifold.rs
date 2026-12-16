@@ -9,8 +9,8 @@ use std::ops::{Add, Mul, Sub};
 use glam::{DQuat, DVec3, Quat, Vec3};
 
 pub use crate::controller::{
-    safe_rotation_arc, ManifoldKind, RingCollider, SphereCollider, SphericalController,
-    WorldCollider,
+    safe_rotation_arc, FlatCollider, ManifoldKind, MoveInput, RingCollider, SphereCollider,
+    SphericalController, WorldCollider,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
