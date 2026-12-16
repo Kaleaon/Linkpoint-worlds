@@ -20,9 +20,15 @@ fn height_vectors_match_b0() {
     ];
     for (dir, expected) in cases {
         let h = p.height_at(dir);
-        assert!((h - expected).abs() < 1e-12, "dir {dir:?}: {h} != {expected}");
+        assert!(
+            (h - expected).abs() < 1e-12,
+            "dir {dir:?}: {h} != {expected}"
+        );
     }
-    let p7 = PlanetParams { seed: 7, ..Default::default() };
+    let p7 = PlanetParams {
+        seed: 7,
+        ..Default::default()
+    };
     assert!((p7.height_at(Vec3d::Y) - 0.12228987268336744).abs() < 1e-12);
 }
 
@@ -51,7 +57,10 @@ fn pole_crossing_walk_no_flip() {
     let mut max_heading_step = 0.0f64;
     for _ in 0..(80 * 60) {
         let s = planet.tick(
-            MoveInput { forward: 1.0, ..Default::default() },
+            MoveInput {
+                forward: 1.0,
+                ..Default::default()
+            },
             1.0 / 60.0,
         );
         let up = s.position.normalized(Vec3d::Y);
@@ -64,7 +73,10 @@ fn pole_crossing_walk_no_flip() {
         assert!(s.position.length() > 60.0 && s.position.length() < 70.0);
     }
     assert!(min_up_dot > 0.999, "up alignment {min_up_dot}");
-    assert!(max_heading_step < 0.2, "heading step {max_heading_step} rad (flip?)");
+    assert!(
+        max_heading_step < 0.2,
+        "heading step {max_heading_step} rad (flip?)"
+    );
     // After >1 circumference we have passed near spawn again at some point;
     // at minimum the walk must not have stalled at a pole.
     let _ = spawn;
@@ -83,7 +95,12 @@ fn ring_and_flat_up_vectors() {
 fn packet_round_trip_and_rejects() {
     let pkt = AvatarPacket {
         pos: [1.5, -2.25, 64.0],
-        rot: [0.0, 0.70710678, 0.0, 0.70710678],
+        rot: [
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ],
         vel: [0.0, 6.0, -0.5],
         tick: 123_456,
         flags: flags::GROUNDED | flags::TYPING,
@@ -101,11 +118,30 @@ fn packet_round_trip_and_rejects() {
 fn admission_refuses_non_editor_accepts_editor() {
     let owner = "owner-key";
     let host = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "My World", owner);
-    host.spawn_object(None, "blake3:aa", [0.0, 65.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3], owner);
+    host.spawn_object(
+        None,
+        "blake3:aa",
+        [0.0, 65.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0; 3],
+        owner,
+    );
 
     // Guest copy attempts an edit.
-    let guest = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "My World", "guest-key");
-    guest.spawn_object(None, "blake3:bb", [1.0, 65.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3], "guest-key");
+    let guest = WorldDoc::new(
+        PlanetParams::default(),
+        Manifold::Sphere,
+        "My World",
+        "guest-key",
+    );
+    guest.spawn_object(
+        None,
+        "blake3:bb",
+        [1.0, 65.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0; 3],
+        "guest-key",
+    );
     let diff = guest.export_snapshot();
 
     let err = host.import_diff("guest-key", &diff).unwrap_err();
@@ -122,7 +158,8 @@ fn admission_refuses_non_editor_accepts_editor() {
     // Granted editor: same bytes now admitted and merged.
     let mut host = host;
     host.grant_editor("guest-key");
-    host.import_diff("guest-key", &diff).expect("editor diff admitted");
+    host.import_diff("guest-key", &diff)
+        .expect("editor diff admitted");
     assert_eq!(host.scene_entity_count(), 2);
 }
 
@@ -131,4 +168,57 @@ fn quat_arc_antipode() {
     let q = Quatd::from_rotation_arc(Vec3d::Y, Vec3d::new(0.0, -1.0, 0.0));
     let rotated = q.rotate(Vec3d::Y);
     assert!((rotated.y + 1.0).abs() < 1e-12, "{rotated:?}");
+}
+
+#[test]
+fn version_vector_delta_and_reparent() {
+    // Salvaged Stitch ideas on the canonical doc (D11): reparenting and
+    // version-vector delta export for rejoining peers.
+    let owner = "owner-key";
+    let host = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "My World", owner);
+    let parent = host.spawn_object(
+        None,
+        "blake3:aa",
+        [0.0, 65.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0; 3],
+        owner,
+    );
+    let child = host.spawn_object(
+        None,
+        "blake3:bb",
+        [1.0, 65.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0; 3],
+        owner,
+    );
+    host.reparent_object(child, Some(parent));
+    assert_eq!(host.scene_entity_count(), 2);
+
+    // Guest syncs fully, then host edits; delta against guest VV is
+    // smaller than a snapshot and brings the guest current.
+    let guest = WorldDoc::from_doc(loro::LoroDoc::new());
+    guest
+        .import_snapshot_as_guest(&host.export_snapshot())
+        .unwrap();
+    assert_eq!(guest.scene_entity_count(), 2);
+    host.spawn_object(
+        None,
+        "blake3:cc",
+        [2.0, 65.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0; 3],
+        owner,
+    );
+    let delta = host
+        .export_updates_since(&guest.version_vector())
+        .expect("delta for known VV");
+    assert!(delta.len() < host.export_snapshot().len());
+    guest.import_snapshot_as_guest(&delta).unwrap();
+    assert_eq!(guest.scene_entity_count(), 3);
+
+    // Fresh/garbage vectors fall back to snapshot (None).
+    let fresh = WorldDoc::from_doc(loro::LoroDoc::new());
+    assert!(host.export_updates_since(&fresh.version_vector()).is_none());
+    assert!(host.export_updates_since(&[0xff, 0x00]).is_none());
 }
