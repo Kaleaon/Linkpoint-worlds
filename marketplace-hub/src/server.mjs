@@ -11,11 +11,13 @@ import { assertNoRawCardData } from './services/paymentGateway.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const CRYPTO_DIR = path.join(__dirname, 'crypto');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
 };
@@ -36,12 +38,16 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.end(body);
 }
 
-async function readJsonBody(req) {
+async function readRawBody(req) {
   const chunks = [];
   for await (const chunk of req) {
     chunks.push(chunk);
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks);
+}
+
+function parseJsonBuffer(rawBuf) {
+  const raw = rawBuf.toString('utf8').trim();
   if (!raw) return {};
   try {
     return JSON.parse(raw);
@@ -52,9 +58,46 @@ async function readJsonBody(req) {
   }
 }
 
+async function readJsonBody(req) {
+  const rawBuf = await readRawBody(req);
+  return parseJsonBuffer(rawBuf);
+}
+
+function extractBearerToken(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return null;
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
+
+function assertDidMatchesAuth(suppliedDid, auth, { allowOperator = false } = {}) {
+  if (suppliedDid && suppliedDid !== auth.did) {
+    if (allowOperator && auth.role === 'operator') {
+      return suppliedDid;
+    }
+    const err = new Error('Authenticated DID does not match requested identity');
+    err.code = 'FORBIDDEN_DID_MISMATCH';
+    err.statusCode = 403;
+    throw err;
+  }
+  return suppliedDid || auth.did;
+}
+
 function errorStatus(err) {
   if (err.statusCode) return err.statusCode;
   const map = {
+    UNAUTHORIZED: 401,
+    INVALID_CHALLENGE: 401,
+    FORBIDDEN: 403,
+    FORBIDDEN_DID_MISMATCH: 403,
+    FORBIDDEN_CREATOR_MISMATCH: 403,
+    FORBIDDEN_CHARGEBACK_ROLE: 403,
+    FORBIDDEN_OPERATOR_ONLY: 403,
+    FORBIDDEN_LICENSE_ACCESS: 403,
+    SANDBOX_SIGNING_DISABLED: 403,
+    UNAUTHORIZED_CHARGEBACK: 403,
+    INVALID_REFUND_REASON: 400,
+    PRESENTER_DID_REQUIRED: 400,
     RAW_UNENCRYPTED_ASSET_REJECTED: 400,
     INVALID_ENCRYPTED_ENVELOPE: 400,
     INVALID_PROVENANCE_SIGNATURE: 400,
@@ -83,8 +126,34 @@ function errorStatus(err) {
   return map[err.code] || 500;
 }
 
-export function createHubServer(seeded = createSeededHub()) {
+export function createHubServer(seeded = createSeededHub(), options = {}) {
   const { hub, actors } = seeded;
+  const allowSandboxSigning =
+    options.allowSandboxSigning === true ||
+    process.env.LINKPOINT_ALLOW_SANDBOX_SIGNING === 'true';
+
+  // Opt-in local-only sandbox signing lookup (empty when allowSandboxSigning is false)
+  const sandboxIdentities = new Map();
+  if (allowSandboxSigning && actors) {
+    for (const actor of Object.values(actors)) {
+      if (actor && actor.did && actor.privateKey) {
+        sandboxIdentities.set(actor.did, actor);
+      }
+    }
+  }
+
+  function authenticateRequest(req) {
+    const token = extractBearerToken(req);
+    if (!token) {
+      return { valid: false, reason: 'Missing Authorization Bearer token' };
+    }
+    const result = hub.authService.verifyBearerToken(token);
+    if (!result.valid) {
+      return result;
+    }
+    req.auth = result.auth;
+    return result;
+  }
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -92,7 +161,62 @@ export function createHubServer(seeded = createSeededHub()) {
       const pathname = url.pathname;
       const method = req.method || 'GET';
 
-      // --- API Routes ---
+      // --- Public Auth Routes ---
+      if (pathname === '/api/auth/challenge' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const challenge = hub.authService.issueChallenge(body.did);
+        return sendJson(res, 200, challenge);
+      }
+
+      if (pathname === '/api/auth/verify' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const signedChallenge = body.signedChallenge || body;
+        const session = hub.authService.verifyChallengeAndIssueToken(signedChallenge);
+        return sendJson(res, 200, session);
+      }
+
+      // --- Payment Processor Webhook / Operator Chargeback Route ---
+      if (pathname === '/api/webhooks/chargeback' && method === 'POST') {
+        const rawBuf = await readRawBody(req);
+        const sigHeader = req.headers['x-payment-webhook-signature'];
+        let actorRole = null;
+        let requesterDid = null;
+
+        if (typeof sigHeader === 'string' && hub.authService.verifyWebhookSignature(rawBuf, sigHeader)) {
+          actorRole = 'payment_processor';
+          requesterDid = 'payment-processor-webhook';
+        } else {
+          const authCheck = authenticateRequest(req);
+          if (!authCheck.valid) {
+            return sendJson(
+              res,
+              401,
+              { error: 'Valid webhook HMAC signature or operator bearer token required', code: 'UNAUTHORIZED' },
+              { 'WWW-Authenticate': 'Bearer' },
+            );
+          }
+          if (req.auth.role !== 'operator') {
+            return sendJson(res, 403, {
+              error: 'Chargeback webhook requires payment processor signature or operator role',
+              code: 'FORBIDDEN_CHARGEBACK_ROLE',
+            });
+          }
+          actorRole = 'operator';
+          requesterDid = req.auth.did;
+        }
+
+        const body = parseJsonBuffer(rawBuf);
+        const result = hub.revocationService.processRefundOrChargeback({
+          licenseId: body.licenseId,
+          requesterDid,
+          reason: 'chargeback',
+          notes: body.notes || 'Payment processor chargeback',
+          actorRole,
+        });
+        return sendJson(res, 200, result);
+      }
+
+      // --- Public Read-Only API Routes ---
       if (pathname === '/api/bootstrap' && method === 'GET') {
         return sendJson(res, 200, {
           hubDid: hub.hubIdentity.did,
@@ -118,7 +242,7 @@ export function createHubServer(seeded = createSeededHub()) {
         });
       }
 
-      // Catalog search & listings
+      // Catalog search & listings (public read-only)
       if (pathname === '/api/listings' && method === 'GET') {
         const filters = {
           q: url.searchParams.get('q') || undefined,
@@ -136,10 +260,43 @@ export function createHubServer(seeded = createSeededHub()) {
         });
       }
 
+      // Public Signed Cryptographic Revocation List (CRL)
+      if (pathname === '/api/revocations' && method === 'GET') {
+        return sendJson(res, 200, {
+          revocationList: hub.revocationService.getSignedRevocationList(),
+        });
+      }
+
+      // --- Shared Authentication Middleware for all remaining /api/* routes ---
+      if (pathname.startsWith('/api/')) {
+        const authCheck = authenticateRequest(req);
+        if (!authCheck.valid) {
+          return sendJson(
+            res,
+            401,
+            { error: authCheck.reason || 'Authentication required', code: 'UNAUTHORIZED' },
+            { 'WWW-Authenticate': 'Bearer' },
+          );
+        }
+      }
+
+      // --- Protected API Routes (req.auth is verified) ---
       if (pathname === '/api/listings' && method === 'POST') {
         const body = await readJsonBody(req);
         if (body.signWithSandboxCreatorDid) {
-          const creatorIdentity = hub.identities.get(body.signWithSandboxCreatorDid);
+          if (!allowSandboxSigning) {
+            return sendJson(res, 403, {
+              error: 'Server-side sandbox signing is disabled; submit a client-signed provenanceManifest',
+              code: 'SANDBOX_SIGNING_DISABLED',
+            });
+          }
+          if (body.signWithSandboxCreatorDid !== req.auth.did) {
+            return sendJson(res, 403, {
+              error: 'Cannot publish a listing under another creator DID',
+              code: 'FORBIDDEN_DID_MISMATCH',
+            });
+          }
+          const creatorIdentity = sandboxIdentities.get(body.signWithSandboxCreatorDid);
           if (!creatorIdentity) {
             return sendJson(res, 404, { error: 'Unknown sandbox creator DID' });
           }
@@ -164,7 +321,27 @@ export function createHubServer(seeded = createSeededHub()) {
           return sendJson(res, 201, { listing });
         }
 
-        // Direct signed upload path (validates provenance signature & encrypted blob)
+        // Direct signed upload path: enforce signer & creator match authenticated DID
+        const manifest = body.provenanceManifest;
+        if (manifest && typeof manifest === 'object') {
+          const signerDid = manifest.signature?.signerDid;
+          if (
+            (signerDid && signerDid !== req.auth.did) ||
+            (manifest.creatorDid && manifest.creatorDid !== req.auth.did)
+          ) {
+            return sendJson(res, 403, {
+              error: 'Provenance manifest signerDid and creatorDid must match authenticated DID',
+              code: 'FORBIDDEN_CREATOR_MISMATCH',
+            });
+          }
+          if (!signerDid) {
+            return sendJson(res, 400, {
+              error: 'Provenance manifest signature.signerDid is required',
+              code: 'INVALID_PROVENANCE_SIGNATURE',
+            });
+          }
+        }
+
         const listing = hub.catalogService.publishListing({
           ...body,
           encryptedBlobBytes: Buffer.from(body.encryptedBlobBase64 || '', 'base64'),
@@ -177,12 +354,12 @@ export function createHubServer(seeded = createSeededHub()) {
       if (reviewMatch && method === 'POST') {
         const listingId = reviewMatch[1];
         const body = await readJsonBody(req);
-        const buyerDid = body.buyerDid || actors.buyerMaya.did;
+        const buyerDid = assertDidMatchesAuth(body.buyerDid, req.auth);
         const verifiedPurchase = hub.checkoutService.hasActivePurchase(buyerDid, listingId);
         const review = hub.catalogService.addReview({
           listingId,
           buyerDid,
-          buyerName: body.buyerName || 'Maya Explorer',
+          buyerName: body.buyerName || buyerDid.slice(-10),
           rating: Number(body.rating),
           comment: body.comment,
           verifiedPurchase,
@@ -193,9 +370,10 @@ export function createHubServer(seeded = createSeededHub()) {
       // RAM-only Demo session & stream
       if (pathname === '/api/demos/session' && method === 'POST') {
         const body = await readJsonBody(req);
+        const viewerDid = assertDidMatchesAuth(body.viewerDid, req.auth);
         const session = hub.demoService.createDemoSession({
           listingId: body.listingId,
-          viewerDid: body.viewerDid || actors.buyerMaya.did,
+          viewerDid,
           ttlSeconds: body.ttlSeconds ? Number(body.ttlSeconds) : 300,
         });
         const stream = hub.demoService.streamDemoAsset(session.token);
@@ -204,13 +382,14 @@ export function createHubServer(seeded = createSeededHub()) {
 
       // Cart
       if (pathname === '/api/cart' && method === 'GET') {
-        const buyerDid = url.searchParams.get('buyerDid') || actors.buyerMaya.did;
+        const buyerDid = assertDidMatchesAuth(url.searchParams.get('buyerDid'), req.auth);
         return sendJson(res, 200, { cart: hub.checkoutService.getCart(buyerDid) });
       }
       if (pathname === '/api/cart/items' && method === 'POST') {
         const body = await readJsonBody(req);
+        const buyerDid = assertDidMatchesAuth(body.buyerDid, req.auth);
         const cart = hub.checkoutService.addToCart({
-          buyerDid: body.buyerDid || actors.buyerMaya.did,
+          buyerDid,
           listingId: body.listingId,
           giftToDid: body.giftToDid || null,
         });
@@ -218,7 +397,7 @@ export function createHubServer(seeded = createSeededHub()) {
       }
       const cartItemMatch = pathname.match(/^\/api\/cart\/items\/([^/]+)$/);
       if (cartItemMatch && method === 'DELETE') {
-        const buyerDid = url.searchParams.get('buyerDid') || actors.buyerMaya.did;
+        const buyerDid = assertDidMatchesAuth(url.searchParams.get('buyerDid'), req.auth);
         const cart = hub.checkoutService.removeFromCart({
           buyerDid,
           cartItemId: cartItemMatch[1],
@@ -229,9 +408,10 @@ export function createHubServer(seeded = createSeededHub()) {
       // Checkout
       if (pathname === '/api/checkout' && method === 'POST') {
         const body = await readJsonBody(req);
+        const buyerDid = assertDidMatchesAuth(body.buyerDid, req.auth);
         assertNoRawCardData(body);
         const result = hub.checkoutService.checkoutCart({
-          buyerDid: body.buyerDid || actors.buyerMaya.did,
+          buyerDid,
           paymentMethodToken: body.paymentMethodToken || 'pm_tok_visa_4242',
           rawRequestPayload: body,
         });
@@ -240,7 +420,9 @@ export function createHubServer(seeded = createSeededHub()) {
 
       // Orders & Inventory
       if (pathname === '/api/orders' && method === 'GET') {
-        const buyerDid = url.searchParams.get('buyerDid') || actors.buyerMaya.did;
+        const buyerDid = assertDidMatchesAuth(url.searchParams.get('buyerDid'), req.auth, {
+          allowOperator: true,
+        });
         return sendJson(res, 200, {
           orders: hub.checkoutService.getOrdersForBuyer(buyerDid),
           inventory: hub.checkoutService.getInventoryForDid(buyerDid),
@@ -251,55 +433,67 @@ export function createHubServer(seeded = createSeededHub()) {
       const redeliveryMatch = pathname.match(/^\/api\/licenses\/([^/]+)\/redeliver$/);
       if (redeliveryMatch && method === 'POST') {
         const body = await readJsonBody(req);
+        const requesterDid = assertDidMatchesAuth(body.requesterDid, req.auth);
         const delivery = hub.checkoutService.requestRedelivery({
           licenseId: redeliveryMatch[1],
-          requesterDid: body.requesterDid || actors.buyerMaya.did,
+          requesterDid,
         });
         return sendJson(res, 200, delivery, delivery.encryptedStream.headers);
       }
 
-      // Refund & Revocation
+      // Buyer-facing Refund endpoint (strictly reason='refund' for authenticated owner/purchaser)
       const refundMatch = pathname.match(/^\/api\/licenses\/([^/]+)\/refund$/);
       if (refundMatch && method === 'POST') {
         const body = await readJsonBody(req);
+        if (body.reason && body.reason !== 'refund') {
+          return sendJson(res, 403, {
+            error: 'Chargeback revocations are not permitted on buyer refund endpoints',
+            code: 'FORBIDDEN_CHARGEBACK_ROLE',
+          });
+        }
+        const requesterDid = assertDidMatchesAuth(body.requesterDid, req.auth);
         const result = hub.revocationService.processRefundOrChargeback({
           licenseId: refundMatch[1],
-          requesterDid: body.requesterDid || actors.buyerMaya.did,
-          reason: body.reason === 'chargeback' ? 'chargeback' : 'refund',
+          requesterDid,
+          reason: 'refund',
           notes: body.notes || 'Buyer requested refund within escrow window',
+          actorRole: 'user',
         });
         return sendJson(res, 200, result);
       }
 
-      // Public Signed Cryptographic Revocation List (CRL)
-      if (pathname === '/api/revocations' && method === 'GET') {
-        return sendJson(res, 200, {
-          revocationList: hub.revocationService.getSignedRevocationList(),
-        });
-      }
-
-      // Creator Node Online/Offline Toggle (demonstrates pinned mirror resilience)
+      // Creator Node Online/Offline Toggle (only creator themselves or operator)
       if (pathname === '/api/creators/node-status' && method === 'POST') {
         const body = await readJsonBody(req);
-        hub.blobStore.setCreatorNodeStatus(body.creatorDid, Boolean(body.online));
+        const creatorDid = assertDidMatchesAuth(body.creatorDid, req.auth, {
+          allowOperator: true,
+        });
+        hub.blobStore.setCreatorNodeStatus(creatorDid, Boolean(body.online));
         return sendJson(res, 200, {
-          creatorDid: body.creatorDid,
-          online: hub.blobStore.isCreatorNodeOnline(body.creatorDid),
+          creatorDid,
+          online: hub.blobStore.isCreatorNodeOnline(creatorDid),
         });
       }
 
       // Creator Payouts & Fee Schedule
       if (pathname === '/api/creators/payouts' && method === 'GET') {
-        const creatorDid = url.searchParams.get('creatorDid') || actors.creatorNova.did;
+        const creatorDid = assertDidMatchesAuth(url.searchParams.get('creatorDid'), req.auth, {
+          allowOperator: true,
+        });
         return sendJson(res, 200, hub.payoutService.getCreatorSummary(creatorDid));
       }
       if (pathname === '/api/creators/payouts/run' && method === 'POST') {
+        if (req.auth.role !== 'operator') {
+          return sendJson(res, 403, {
+            error: 'Operator role required to execute automated payouts',
+            code: 'FORBIDDEN_OPERATOR_ONLY',
+          });
+        }
         const body = await readJsonBody(req);
-        // Optional fastForwardDays lets operators/demos clear escrow window on demand
-        const offsetMs = Number(body.fastForwardDays || 0) * 24 * 3600 * 1000;
+        // Always use real server wall-clock time; ignore any caller-supplied fastForwardDays
         const executed = hub.payoutService.runAutomatedPayouts({
           creatorDid: body.creatorDid || null,
-          nowMs: Date.now() + offsetMs,
+          nowMs: Date.now(),
         });
         return sendJson(res, 200, { executed });
       }
@@ -310,7 +504,31 @@ export function createHubServer(seeded = createSeededHub()) {
         const licRecord = body.licenseId ? hub.checkoutService.getLicense(body.licenseId) : null;
         const receipt = body.licenseReceipt || licRecord?.receipt;
         const signedCrl = body.signedCrl || hub.revocationService.getSignedRevocationList();
-        const presenterDid = body.presenterDid || receipt?.buyerDid;
+
+        let presenterDid;
+        if (req.auth.role === 'world_host' || req.auth.role === 'operator') {
+          if (typeof body.presenterDid !== 'string' || !body.presenterDid.trim()) {
+            return sendJson(res, 400, {
+              error: 'presenterDid is required for world host license verification',
+              code: 'PRESENTER_DID_REQUIRED',
+            });
+          }
+          presenterDid = body.presenterDid;
+        } else {
+          presenterDid = assertDidMatchesAuth(body.presenterDid, req.auth);
+          if (receipt && receipt.buyerDid !== presenterDid) {
+            return sendJson(res, 403, {
+              error: 'Authenticated DID does not match license receipt buyerDid',
+              code: 'FORBIDDEN_LICENSE_ACCESS',
+              decryptionKeyCheck: {
+                allowed: false,
+                worldName: hub.worldVerifier.worldName,
+                code: 'DID_OWNERSHIP_MISMATCH',
+                decryptionKey: null,
+              },
+            });
+          }
+        }
 
         const keyResult = hub.worldVerifier.requestDecryptionKey({
           licenseReceipt: receipt,
@@ -330,6 +548,18 @@ export function createHubServer(seeded = createSeededHub()) {
           decryptionKeyCheck: keyResult,
           remoteWasmCheck: wasmResult,
         });
+      }
+
+      // --- Browser-compatible pure-JS BLAKE3 helper ---
+      if (pathname === '/crypto/blake3.mjs' && method === 'GET') {
+        const blake3Path = path.join(CRYPTO_DIR, 'blake3.mjs');
+        const content = fs.readFileSync(blake3Path);
+        res.writeHead(200, {
+          'Content-Type': MIME_TYPES['.mjs'],
+          'Content-Length': content.length,
+          ...STATIC_SECURITY_HEADERS,
+        });
+        return res.end(content);
       }
 
       // --- Static Web UI ---

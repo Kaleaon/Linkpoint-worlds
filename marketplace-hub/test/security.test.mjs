@@ -5,6 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createHubServer } from '../src/server.mjs';
+import { blake3Hex } from '../src/crypto/blake3.mjs';
 import { escapeHtml } from '../src/public/app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -88,7 +89,7 @@ function createMockDom() {
 
     appendChild(child) {
       this.children.push(child);
-      if (this.tagName === 'SELECT' && child.tagName === 'OPTION' && this.value === '') {
+      if (this.tagName === 'SELECT' && child.tagName === 'OPTION' && this.children.length === 1) {
         this.value = child.value;
       }
       return child;
@@ -169,7 +170,11 @@ function createMockDom() {
   register('toast');
   register('activeBuyerDid', 'code');
   register('crlHubDid', 'code');
-  register('filterStorefront', 'select', { value: '' });
+  const filterStorefront = register('filterStorefront', 'select', { value: '' });
+  const allStorefrontsOpt = new ElementNode('option');
+  allStorefrontsOpt.value = '';
+  allStorefrontsOpt.textContent = 'All Storefronts';
+  filterStorefront.appendChild(allStorefrontsOpt);
   register('pubCreatorDid', 'select', { value: '' });
   register('ledgerCreatorSelect', 'select', { value: '' });
   register('searchQuery', 'input', { value: '' });
@@ -250,7 +255,7 @@ test('GET / and static UI assets return a strict Content-Security-Policy header'
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    for (const staticPath of ['/', '/app.js', '/styles.css']) {
+    for (const staticPath of ['/', '/app.js', '/styles.css', '/crypto/blake3.mjs']) {
       const res = await fetch(`${base}${staticPath}`);
       assert.equal(res.status, 200);
       const csp = res.headers.get('content-security-policy');
@@ -269,7 +274,7 @@ test('GET / and static UI assets return a strict Content-Security-Policy header'
 });
 
 test('Inert HTML canaries submitted via POST /api/listings render safely across catalog, cart, checkout, orders, payouts, and verifier views', async () => {
-  const { server, actors } = createHubServer();
+  const { server } = createHubServer();
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
@@ -279,30 +284,22 @@ test('Inert HTML canaries submitted via POST /api/listings render safely across 
   const SCRIPT_CANARY = 'wasm_<img src=x onerror=alert(1)>';
 
   try {
-    const publishRes = await fetch(`${base}/api/listings`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        signWithSandboxCreatorDid: actors.creatorNova.did,
-        title: TITLE_CANARY,
-        description: DESC_CANARY,
-        category: 'Wearables',
-        maturityRating: 'General',
-        priceCents: 1299,
-        wasmScriptId: SCRIPT_CANARY,
-      }),
-    });
-    assert.equal(publishRes.status, 201);
-    const { listing } = await publishRes.json();
-
     const appJsRes = await fetch(`${base}/app.js`);
     assert.equal(appJsRes.status, 200);
-    const appJsSource = (await appJsRes.text()).replace(/^export\s+/gm, '');
+    const appJsSource = (await appJsRes.text())
+      .replace(/^import\s+.*?;\s*$/gm, '')
+      .replace(/^export\s+/gm, '');
 
     const { document, elementsById } = createMockDom();
     const context = vm.createContext({
       document,
       fetch: (url, opts) => fetch(url.startsWith('http') ? url : `${base}${url}`, opts),
+      blake3Hex,
+      crypto: globalThis.crypto,
+      btoa: globalThis.btoa,
+      TextEncoder,
+      Uint8Array,
+      BigInt,
       URLSearchParams,
       Date,
       Math,
@@ -319,13 +316,54 @@ test('Inert HTML canaries submitted via POST /api/listings render safely across 
     // Execute app.js without top-level auto-init, then drive each view explicitly
     const runnableSource = appJsSource.replace(
       /if \(typeof document !== 'undefined'\)\s*\{\s*init\(\);\s*\}/,
-      'globalThis.__app = { init, loadCatalog, addToCart, renderCart, handleCheckout, loadOrders, handleRedelivery, loadCreatorPayouts, loadVerifierView, handleWorldVerify };',
+      'globalThis.__app = { state, api, encryptAssetInBrowser, signObjectInBrowser, init, loadCatalog, addToCart, renderCart, handleCheckout, loadOrders, handleRedelivery, loadCreatorPayouts, loadVerifierView, handleWorldVerify };',
     );
     vm.runInContext(runnableSource, context);
     const app = context.__app;
 
-    // 1. Catalog view
+    // Authenticate browser session via Ed25519 DID challenge-response
     await app.init();
+
+    // Publish inert HTML canary listing signed by the authenticated browser DID
+    const rawMeshBytes = new TextEncoder().encode(`synthetic-mesh:${TITLE_CANARY}`);
+    const encrypted = await app.encryptAssetInBrowser(rawMeshBytes);
+    const provenanceManifest = await app.signObjectInBrowser(
+      {
+        schema: 'linkpoint.worlds/provenance/v1',
+        creatorDid: app.state.identity.did,
+        assetHash: encrypted.blake3Hash,
+        assetFormat: 'glb',
+        encrypted: true,
+        encryptedSizeBytes: encrypted.sizeBytes,
+        title: TITLE_CANARY,
+        permissions: { copy: true, modify: false, transfer: false },
+        demoEnabled: true,
+        wasmScriptId: SCRIPT_CANARY,
+        createdAt: new Date().toISOString(),
+      },
+      app.state.identity,
+    );
+    const { listing } = await app.api('/api/listings', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: TITLE_CANARY,
+        description: DESC_CANARY,
+        category: 'Wearables',
+        maturityRating: 'General',
+        priceCents: 1299,
+        permissions: { copy: true, modify: false, transfer: false },
+        demoEnabled: true,
+        wasmScriptId: SCRIPT_CANARY,
+        assetFormat: 'glb',
+        encryptedBlobBase64: encrypted.encryptedBlobBase64,
+        contentKeyBase64Url: encrypted.keyBase64Url,
+        provenanceManifest,
+      }),
+    });
+    assert.ok(listing.listingId);
+
+    // 1. Catalog view
+    await app.loadCatalog();
     const catalogGrid = elementsById.get('catalogGrid');
     assert.equal(catalogGrid.innerHTML.includes('<b data-xss-canary="1">bold</b>'), false);
     assert.equal(catalogGrid.innerHTML.includes('<i data-xss-canary="desc">italic</i>'), false);
@@ -357,8 +395,7 @@ test('Inert HTML canaries submitted via POST /api/listings render safely across 
     assert.equal(redeliveryOut.innerHTML.includes('<b data-xss-canary="1">bold</b>'), false);
     assert.ok(redeliveryOut.textContent.includes(TITLE_CANARY));
 
-    // 5. Creator payouts ledger view
-    elementsById.get('ledgerCreatorSelect').value = actors.creatorNova.did;
+    // 5. Creator payouts ledger view (authenticated creator DID)
     await app.loadCreatorPayouts();
     const ledgerList = elementsById.get('creatorLedgerList');
     assert.equal(ledgerList.innerHTML.includes('<b data-xss-canary="1">bold</b>'), false);

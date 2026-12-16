@@ -1,5 +1,108 @@
+import { blake3Hex } from '../crypto/blake3.mjs';
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+function base58Encode(bytes) {
+  let num = 0n;
+  for (const b of bytes) {
+    num = (num << 8n) + BigInt(b);
+  }
+  let encoded = '';
+  while (num > 0n) {
+    const rem = num % 58n;
+    num = num / 58n;
+    encoded = BASE58_ALPHABET[Number(rem)] + encoded;
+  }
+  for (const b of bytes) {
+    if (b === 0) encoded = '1' + encoded;
+    else break;
+  }
+  return encoded || '1';
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
+function bytesToBase64Url(bytes) {
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return '[' + value.map((item) => canonicalJson(item)).join(',') + ']';
+  }
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort();
+  return '{' + keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',') + '}';
+}
+
+async function generateBrowserDidIdentity() {
+  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
+  const multicodec = new Uint8Array(2 + rawPub.length);
+  multicodec[0] = 0xed;
+  multicodec[1] = 0x01;
+  multicodec.set(rawPub, 2);
+  const did = `did:key:z${base58Encode(multicodec)}`;
+  return { did, keyPair };
+}
+
+async function signObjectInBrowser(payload, identity) {
+  const unsigned = { ...payload };
+  delete unsigned.signature;
+  const message = new TextEncoder().encode(canonicalJson(unsigned));
+  const sigBuf = await crypto.subtle.sign('Ed25519', identity.keyPair.privateKey, message);
+  return {
+    ...unsigned,
+    signature: {
+      alg: 'Ed25519',
+      signerDid: identity.did,
+      value: bytesToBase64Url(new Uint8Array(sigBuf)),
+    },
+  };
+}
+
+async function encryptAssetInBrowser(rawBytes, aad = 'linkpoint-worlds-asset-v1') {
+  const rawKey = crypto.getRandomValues(new Uint8Array(32));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aesKey = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['encrypt']);
+  const encryptedBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(aad), tagLength: 128 },
+    aesKey,
+    rawBytes,
+  );
+  const combined = new Uint8Array(encryptedBuf);
+  const ciphertext = combined.subarray(0, combined.length - 16);
+  const authTag = combined.subarray(combined.length - 16);
+
+  // Wire envelope matches src/crypto/encryption.mjs: [version:1][iv:12][authTag:16][ciphertext:N]
+  const blobBytes = new Uint8Array(1 + 12 + 16 + ciphertext.length);
+  blobBytes[0] = 0x01;
+  blobBytes.set(iv, 1);
+  blobBytes.set(authTag, 13);
+  blobBytes.set(ciphertext, 29);
+
+  return {
+    blobBytes,
+    blake3Hash: blake3Hex(blobBytes),
+    sizeBytes: blobBytes.length,
+    keyBase64Url: bytesToBase64Url(rawKey),
+    encryptedBlobBase64: bytesToBase64(blobBytes),
+  };
+}
+
 const state = {
   bootstrap: null,
+  identity: null,
+  authToken: null,
+  authRole: null,
   listings: [],
   cart: { items: [], totalCents: 0 },
   inventory: [],
@@ -73,15 +176,35 @@ function createOption(value, label) {
 }
 
 async function api(path, options = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(state.authToken ? { Authorization: `Bearer ${state.authToken}` } : {}),
+    ...(options.headers || {}),
+  };
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
+    headers,
   });
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data.error || `HTTP ${res.status}`);
   }
   return data;
+}
+
+async function authenticateBrowserSession() {
+  state.identity = await generateBrowserDidIdentity();
+  const challenge = await api('/api/auth/challenge', {
+    method: 'POST',
+    body: JSON.stringify({ did: state.identity.did }),
+  });
+  const signedChallenge = await signObjectInBrowser(challenge, state.identity);
+  const session = await api('/api/auth/verify', {
+    method: 'POST',
+    body: JSON.stringify({ signedChallenge }),
+  });
+  state.authToken = session.token;
+  state.authRole = session.role;
 }
 
 function showToast(msg, isError = false) {
@@ -108,18 +231,25 @@ function switchTab(tabId) {
 
 async function init() {
   state.bootstrap = await api('/api/bootstrap');
-  document.getElementById('activeBuyerDid').textContent = shortDid(state.bootstrap.actors.buyer.did);
+  await authenticateBrowserSession();
+  document.getElementById('activeBuyerDid').textContent = shortDid(state.identity.did);
   document.getElementById('crlHubDid').textContent = state.bootstrap.hubDid;
 
-  // Populate storefront & creator selects
+  // Populate storefront filter and authenticated creator selects
   const sfSelect = document.getElementById('filterStorefront');
   const pubSelect = document.getElementById('pubCreatorDid');
   const ledSelect = document.getElementById('ledgerCreatorSelect');
   for (const c of state.bootstrap.actors.creators) {
     sfSelect.appendChild(createOption(c.slug, c.label));
-    pubSelect.appendChild(createOption(c.did, c.label));
-    ledSelect.appendChild(createOption(c.did, c.label));
   }
+  clearChildren(pubSelect);
+  pubSelect.appendChild(
+    createOption(state.identity.did, `My Authenticated DID (${shortDid(state.identity.did)})`),
+  );
+  clearChildren(ledSelect);
+  ledSelect.appendChild(
+    createOption(state.identity.did, `My Creator Ledger (${shortDid(state.identity.did)})`),
+  );
 
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -255,7 +385,6 @@ async function openDemoModal(listingId) {
       method: 'POST',
       body: JSON.stringify({
         listingId,
-        viewerDid: state.bootstrap.actors.buyer.did,
         ttlSeconds: 300,
       }),
     });
@@ -346,7 +475,6 @@ async function addToCart(listingId, giftToDid) {
     const { cart } = await api('/api/cart/items', {
       method: 'POST',
       body: JSON.stringify({
-        buyerDid: state.bootstrap.actors.buyer.did,
         listingId,
         giftToDid,
       }),
@@ -360,7 +488,7 @@ async function addToCart(listingId, giftToDid) {
 }
 
 async function loadCart() {
-  const { cart } = await api(`/api/cart?buyerDid=${encodeURIComponent(state.bootstrap.actors.buyer.did)}`);
+  const { cart } = await api('/api/cart');
   state.cart = cart;
   renderCart();
 }
@@ -412,7 +540,7 @@ function renderCart() {
             text: 'Remove',
             onClick: async () => {
               const { cart } = await api(
-                `/api/cart/items/${encodeURIComponent(i.cartItemId)}?buyerDid=${encodeURIComponent(state.bootstrap.actors.buyer.did)}`,
+                `/api/cart/items/${encodeURIComponent(i.cartItemId)}`,
                 { method: 'DELETE' },
               );
               state.cart = cart;
@@ -464,7 +592,6 @@ async function handleCheckout() {
     const data = await api('/api/checkout', {
       method: 'POST',
       body: JSON.stringify({
-        buyerDid: state.bootstrap.actors.buyer.did,
         paymentMethodToken: token,
       }),
     });
@@ -497,7 +624,7 @@ async function handleCheckout() {
 }
 
 async function loadOrders() {
-  const data = await api(`/api/orders?buyerDid=${encodeURIComponent(state.bootstrap.actors.buyer.did)}`);
+  const data = await api('/api/orders');
   state.orders = data.orders;
   state.inventory = data.inventory;
 
@@ -513,13 +640,17 @@ async function loadOrders() {
         className: 'btn',
         dataset: { toggleNode: sf.creatorDid, online: String(sf.creatorNodeOnline) },
         onClick: async () => {
-          const nextOnline = btn.dataset.online !== 'true';
-          await api('/api/creators/node-status', {
-            method: 'POST',
-            body: JSON.stringify({ creatorDid: btn.dataset.toggleNode, online: nextOnline }),
-          });
-          showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
-          await loadOrders();
+          try {
+            const nextOnline = btn.dataset.online !== 'true';
+            await api('/api/creators/node-status', {
+              method: 'POST',
+              body: JSON.stringify({ creatorDid: btn.dataset.toggleNode, online: nextOnline }),
+            });
+            showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
+            await loadOrders();
+          } catch (err) {
+            showToast(err.message, true);
+          }
         },
       },
       el('span', { className: `dot ${sf.creatorNodeOnline ? 'online' : 'offline'}` }),
@@ -619,7 +750,7 @@ async function handleRedelivery(licenseId) {
   try {
     const res = await api(`/api/licenses/${encodeURIComponent(licenseId)}/redeliver`, {
       method: 'POST',
-      body: JSON.stringify({ requesterDid: state.bootstrap.actors.buyer.did }),
+      body: JSON.stringify({}),
     });
     out.classList.remove('hidden');
     clearChildren(out);
@@ -659,7 +790,6 @@ async function handleRefund(licenseId) {
     const res = await api(`/api/licenses/${encodeURIComponent(licenseId)}/refund`, {
       method: 'POST',
       body: JSON.stringify({
-        requesterDid: state.bootstrap.actors.buyer.did,
         reason: 'refund',
         notes: 'Remote WASM script failure during escrow window',
       }),
@@ -688,22 +818,51 @@ function updateLiveFeePreview() {
 async function handlePublishListing(e) {
   e.preventDefault();
   try {
+    const title = document.getElementById('pubTitle').value;
+    const description = document.getElementById('pubDesc').value;
+    const category = document.getElementById('pubCategory').value;
+    const maturityRating = document.getElementById('pubMaturity').value;
     const priceCents = Math.round(Number(document.getElementById('pubPrice').value) * 100);
+    const permissions = {
+      copy: document.getElementById('pubCopy').checked,
+      modify: document.getElementById('pubModify').checked,
+      transfer: document.getElementById('pubTransfer').checked,
+    };
+    const demoEnabled = document.getElementById('pubDemo').checked;
+
+    const rawMeshBytes = new TextEncoder().encode(`synthetic-mesh:${title}`);
+    const encrypted = await encryptAssetInBrowser(rawMeshBytes);
+    const provenanceManifest = await signObjectInBrowser(
+      {
+        schema: 'linkpoint.worlds/provenance/v1',
+        creatorDid: state.identity.did,
+        assetHash: encrypted.blake3Hash,
+        assetFormat: 'glb',
+        encrypted: true,
+        encryptedSizeBytes: encrypted.sizeBytes,
+        title,
+        permissions,
+        demoEnabled,
+        wasmScriptId: null,
+        createdAt: new Date().toISOString(),
+      },
+      state.identity,
+    );
+
     const { listing } = await api('/api/listings', {
       method: 'POST',
       body: JSON.stringify({
-        signWithSandboxCreatorDid: document.getElementById('pubCreatorDid').value,
-        title: document.getElementById('pubTitle').value,
-        description: document.getElementById('pubDesc').value,
-        category: document.getElementById('pubCategory').value,
-        maturityRating: document.getElementById('pubMaturity').value,
+        title,
+        description,
+        category,
+        maturityRating,
         priceCents,
-        permissions: {
-          copy: document.getElementById('pubCopy').checked,
-          modify: document.getElementById('pubModify').checked,
-          transfer: document.getElementById('pubTransfer').checked,
-        },
-        demoEnabled: document.getElementById('pubDemo').checked,
+        permissions,
+        demoEnabled,
+        assetFormat: 'glb',
+        encryptedBlobBase64: encrypted.encryptedBlobBase64,
+        contentKeyBase64Url: encrypted.keyBase64Url,
+        provenanceManifest,
       }),
     });
     showToast(`Published '${listing.title}' with Ed25519 provenance & pinned BLAKE3 blob!`);
@@ -714,9 +873,7 @@ async function handlePublishListing(e) {
 }
 
 async function loadCreatorPayouts() {
-  const creatorDid = document.getElementById('ledgerCreatorSelect').value;
-  if (!creatorDid) return;
-  const summary = await api(`/api/creators/payouts?creatorDid=${encodeURIComponent(creatorDid)}`);
+  const summary = await api('/api/creators/payouts');
 
   const feeScheduleBox = document.getElementById('feeScheduleBox');
   clearChildren(feeScheduleBox);
@@ -769,7 +926,6 @@ async function loadCreatorPayouts() {
       }),
     ),
   ]);
-
   const listEl = document.getElementById('creatorLedgerList');
   clearChildren(listEl);
   if (!summary.ledger.length) {
@@ -800,23 +956,26 @@ async function loadCreatorPayouts() {
 }
 
 async function handleRunPayout() {
-  const creatorDid = document.getElementById('ledgerCreatorSelect').value;
-  const { executed } = await api('/api/creators/payouts/run', {
-    method: 'POST',
-    body: JSON.stringify({ creatorDid, fastForwardDays: 8 }),
-  });
-  if (!executed.length) {
-    showToast('No cleared escrow balances ready to pay out.');
-  } else {
-    showToast(`Automated payout ${executed[0].payoutId} paid ${fmtUsd(executed[0].amountCents)} to processor account!`);
+  try {
+    const { executed } = await api('/api/creators/payouts/run', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    if (!executed.length) {
+      showToast('No cleared escrow balances ready to pay out.');
+    } else {
+      showToast(`Automated payout ${executed[0].payoutId} paid ${fmtUsd(executed[0].amountCents)} to processor account!`);
+    }
+    await loadCreatorPayouts();
+  } catch (err) {
+    showToast(err.message, true);
   }
-  await loadCreatorPayouts();
 }
 
 async function loadVerifierView() {
   const [{ revocationList }, { inventory }] = await Promise.all([
     api('/api/revocations'),
-    api(`/api/orders?buyerDid=${encodeURIComponent(state.bootstrap.actors.buyer.did)}`),
+    api('/api/orders'),
   ]);
   state.crl = revocationList;
   state.inventory = inventory;
