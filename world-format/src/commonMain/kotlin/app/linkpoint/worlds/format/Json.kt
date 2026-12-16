@@ -17,6 +17,7 @@ sealed class Json {
         operator fun get(key: String): Json? = fields[key]
         fun str(key: String): String? = (fields[key] as? Str)?.value
         fun num(key: String): Double? = (fields[key] as? Num)?.value
+        fun bool(key: String): Boolean? = (fields[key] as? Bool)?.value
         fun obj(key: String): Obj? = fields[key] as? Obj
         fun arr(key: String): List<Json> = (fields[key] as? Arr)?.items ?: emptyList()
     }
