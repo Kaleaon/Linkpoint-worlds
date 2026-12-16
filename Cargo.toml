@@ -2,6 +2,8 @@
 name = "linkpoint-worlds"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/Kaleaon/Linkpoint-worlds"
 description = "Curved-manifold avatar controller and world primitives for Linkpoint Worlds"
 
 [dependencies]
@@ -10,6 +12,16 @@ glam = "0.29"
 [workspace]
 resolver = "2"
 members = [
+    ".",
+    "crates/linkpoint-core",
+    "crates/linkpoint-gdext",
+    "crates/linkpoint-uniffi",
+    "planet-mvp",
+    "planet-gossip-mvp",
+    "worlds-core",
+]
+default-members = [
+    ".",
     "crates/linkpoint-core",
     "crates/linkpoint-gdext",
     "crates/linkpoint-uniffi",

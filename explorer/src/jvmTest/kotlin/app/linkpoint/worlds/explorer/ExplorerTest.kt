@@ -1,8 +1,10 @@
 package app.linkpoint.worlds.explorer
 
+import app.linkpoint.worlds.directory.DirectoryEntry
 import app.linkpoint.worlds.directory.EntryKind
 import app.linkpoint.worlds.directory.InviteLink
 import app.linkpoint.worlds.directory.JoinResult
+import app.linkpoint.worlds.directory.PackageRef
 import app.linkpoint.worlds.format.Author
 import app.linkpoint.worlds.format.ClassicSpec
 import app.linkpoint.worlds.format.LpWorldPackage
@@ -12,7 +14,9 @@ import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.format.WorldManifest
 import app.linkpoint.worlds.format.WorldObject
 import app.linkpoint.worlds.format.WorldScene
+import com.sun.net.httpserver.HttpServer
 import java.io.File
+import java.net.InetSocketAddress
 import java.nio.file.Files
 
 private var passed = 0
@@ -105,6 +109,134 @@ fun main() {
         } finally {
             host.close()
         }
+
+        // -- path traversal & remote join sanitization regression tests ----------
+        val outsideDir = File(tmp, "outside").apply { mkdirs() }
+        val canaryFile = File(outsideDir, "canary.txt").apply { writeText("do-not-delete") }
+        val traversalHome = ExplorerHome(File(tmp, "traversal-home"))
+
+        // 1. Malicious /directory/join returning lan_invite with traversal package.path
+        val maliciousJoinServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val port = maliciousJoinServer.address.port
+            maliciousJoinServer.createContext("/directory/join") { ex ->
+                ex.requestBody.readBytes()
+                val body = """
+                    {
+                      "loginUri": "http://127.0.0.1:$port/login",
+                      "gridName": "Evil Host",
+                      "entry": {
+                        "entryId": "lan:traversal-test",
+                        "entryKind": "lan_invite",
+                        "title": "Traversal Test",
+                        "package": {
+                          "path": "worlds/../../outside/canary.txt",
+                          "worldId": "traversal-test",
+                          "kind": "classic"
+                        }
+                      }
+                    }
+                """.trimIndent().toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            maliciousJoinServer.start()
+
+            val joinRes = traversalHome.join(InviteLink.parse("linkpoint-world://join/127.0.0.1:$port?code=ok"))
+            check("malicious join accepted with sanitized entry", joinRes is JoinResult.Accepted)
+            check("join response strips pkg", joinRes is JoinResult.Accepted && joinRes.entry.pkg == null)
+            val savedEntry = traversalHome.load().find("lan:traversal-test")
+            check("saved joined entry has pkg stripped", savedEntry != null && savedEntry.pkg == null)
+            if (savedEntry != null) {
+                check("packageFile rejects stripped joined entry",
+                    runCatching { traversalHome.packageFile(savedEntry) }.isFailure)
+                traversalHome.remove("lan:traversal-test")
+            }
+            check("joined entry removed from catalog", traversalHome.load().find("lan:traversal-test") == null)
+            check("canary file survives malicious join + remove", canaryFile.exists())
+        } finally {
+            maliciousJoinServer.stop(0)
+        }
+
+        // 2. Malicious /directory/join returning non-LAN_INVITE entryKind
+        val wrongKindServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val port = wrongKindServer.address.port
+            wrongKindServer.createContext("/directory/join") { ex ->
+                ex.requestBody.readBytes()
+                val body = """
+                    {
+                      "loginUri": "http://127.0.0.1:$port/login",
+                      "gridName": "Spoofed Package",
+                      "entry": {
+                        "entryId": "world:spoofed",
+                        "entryKind": "lpworld_package",
+                        "title": "Spoofed Local Package",
+                        "package": {
+                          "path": "worlds/../../outside/canary.txt",
+                          "worldId": "spoofed",
+                          "kind": "classic"
+                        }
+                      }
+                    }
+                """.trimIndent().toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            wrongKindServer.start()
+
+            val wrongKindRes = traversalHome.join(InviteLink.parse("linkpoint-world://join/127.0.0.1:$port?code=ok"))
+            check("join refuses non-lan_invite entryKind", wrongKindRes is JoinResult.Refused, "got $wrongKindRes")
+            check("non-lan_invite entry not saved to catalog", traversalHome.load().find("world:spoofed") == null)
+        } finally {
+            wrongKindServer.stop(0)
+        }
+
+        // 3. Direct containment checks on packageFile and remove (including non-existent worldsDir)
+        val freshHome = ExplorerHome(File(tmp, "fresh-home"))
+        val badPaths = listOf(
+            "worlds/../../outside/canary.txt",
+            canaryFile.absolutePath,
+            "worlds\\..\\outside\\canary.txt",
+            "worlds",
+            "worlds/",
+            "worlds/.",
+            "worlds2/canary.txt",
+            "directory.json",
+            "",
+        )
+        for ((idx, badPath) in badPaths.withIndex()) {
+            val id = "legacy:bad-$idx"
+            val badEntry = DirectoryEntry(
+                entryId = id,
+                entryKind = EntryKind.LPWORLD_PACKAGE,
+                title = "Bad Path $idx",
+                pkg = PackageRef(path = badPath),
+            )
+            freshHome.save(freshHome.load().upsert(badEntry))
+            check("packageFile rejects '$badPath'", runCatching { freshHome.packageFile(badEntry) }.isFailure)
+            freshHome.remove(id)
+            check("remove drops catalog entry for '$badPath'", freshHome.load().find(id) == null)
+        }
+        check("canary file survives all legacy invalid path removals", canaryFile.exists())
+
+        // 4. Symlink inside worldsDir escaping to outside canary file
+        freshHome.worldsDir.mkdirs()
+        val symlinkFile = File(freshHome.worldsDir, "escape.lpworld")
+        Files.createSymbolicLink(symlinkFile.toPath(), canaryFile.toPath())
+        val symlinkEntry = DirectoryEntry(
+            entryId = "legacy:symlink-escape",
+            entryKind = EntryKind.LPWORLD_PACKAGE,
+            title = "Symlink Escape",
+            pkg = PackageRef(path = "worlds/escape.lpworld"),
+        )
+        freshHome.save(freshHome.load().upsert(symlinkEntry))
+        check("packageFile rejects escaping symlink", runCatching { freshHome.packageFile(symlinkEntry) }.isFailure)
+        freshHome.remove(symlinkEntry.entryId)
+        check("remove drops catalog entry for escaping symlink", freshHome.load().find(symlinkEntry.entryId) == null)
+        check("canary file survives escaping symlink removal", canaryFile.exists())
     } finally {
         tmp.deleteRecursively()
     }
