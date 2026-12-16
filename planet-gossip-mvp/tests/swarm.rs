@@ -316,6 +316,13 @@ async fn dropped_gossip_diffs_recovered_by_anti_entropy_vv_sync() {
         .await,
         "peer B should recover dropped gossip diff via anti-entropy unicast sync"
     );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while peer_b.metrics.anti_entropy_syncs.load(Ordering::Relaxed) == 0
+        && peer_a.metrics.anti_entropy_syncs.load(Ordering::Relaxed) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         peer_b.metrics.anti_entropy_syncs.load(Ordering::Relaxed) >= 1
             || peer_a.metrics.anti_entropy_syncs.load(Ordering::Relaxed) >= 1,
@@ -415,6 +422,16 @@ async fn bootstrap_disconnect_falls_back_to_neighbor_up_peer() {
         joiner.metrics.unicast_sync_failures.load(Ordering::Relaxed) >= 1,
         "initial bootstrap sync failure should be recorded"
     );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while joiner
+        .metrics
+        .unicast_syncs_initiated
+        .load(Ordering::Relaxed)
+        == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         joiner
             .metrics
