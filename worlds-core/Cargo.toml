@@ -3,20 +3,33 @@ name = "worlds-core"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, iroh ticket host/join (canonical Track B core, DECISIONS D11)"
+description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, iroh ticket host/join (canonical Track B core, DECISIONS D11), encrypted blob distribution, per-viewer key envelopes, and 3D forensic watermarking"
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+bincode = "1.3"
+blake3 = "1.5"
+bs58 = "0.5"
 bytes = "1"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+hex = "0.4"
+hkdf = "0.12"
 iroh = "=1.7.0"
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 iroh-tickets = "=1.0.0"
 loro = "=1.20.0"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
 tokio = { version = "1", features = ["full"] }
-iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 iroh-relay = { version = "=1.7.0", features = ["server", "test-utils"] }
+tempfile = "3.14"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
