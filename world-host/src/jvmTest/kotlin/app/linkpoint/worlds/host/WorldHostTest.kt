@@ -261,7 +261,78 @@ fun main() {
         check("host recorded circuit packets", Msg.UseCircuitCode in host.packetsReceived &&
             Msg.CompleteAgentMovement in host.packetsReceived)
 
-        // Chat echo + logout.
+        // Chat echo + UDP credential/binding security regression checks + logout.
+        val attacker = InetSocketAddress(InetAddress.getByName("127.0.0.3"), 19999)
+        val derivedAgentId = UUID.nameUUIDFromBytes("linkpoint-worlds-agent:Joe Tester".toByteArray())
+        val bogusSessionId = UUID(0L, 0L)
+        fun sendFrom(addr: InetSocketAddress, messageId: Int, body: ByteArray, reliable: Boolean = true) {
+            val bytes = PacketCodec.encode(++seq, if (reliable) PacketFlags.RELIABLE else 0, messageId, body)
+            host.handlePacketBytes(bytes, addr)
+        }
+
+        val sentBeforeAttack = host.sentPackets.size
+        // Unauthenticated peer attempting spoofed ChatFromViewer with victim's deterministic agentId.
+        sendFrom(
+            attacker, Msg.ChatFromViewer,
+            WireWriter().uuid(derivedAgentId).uuid(bogusSessionId).str2("canary-hijack").u8(1).u32(0).toByteArray(),
+        )
+        // Unauthenticated peer attempting CompleteAgentMovement with victim agentId and wrong session/circuit.
+        sendFrom(
+            attacker, Msg.CompleteAgentMovement,
+            WireWriter().uuid(derivedAgentId).uuid(bogusSessionId).u32(999999L).toByteArray(),
+        )
+        // Unauthenticated peer attempting UseCircuitCode with victim circuitCode and wrong session.
+        sendFrom(
+            attacker, Msg.UseCircuitCode,
+            WireWriter().u32(circuit.toLong()).uuid(bogusSessionId).uuid(derivedAgentId).toByteArray(),
+        )
+        // Unauthenticated peer attempting UseCircuitCode with valid creds from a different address (rebind hijack).
+        sendFrom(
+            attacker, Msg.UseCircuitCode,
+            WireWriter().u32(circuit.toLong()).uuid(session).uuid(agent).toByteArray(),
+        )
+        // Unauthenticated peer attempting LogoutRequest with victim agentId and wrong session.
+        sendFrom(
+            attacker, Msg.LogoutRequest,
+            WireWriter().uuid(derivedAgentId).uuid(bogusSessionId).toByteArray(),
+        )
+        // Unauthenticated peer sending non-AgentData message from unbound address.
+        sendFrom(attacker, Msg.StartPingCheck, WireWriter().u8(7).toByteArray(), reliable = false)
+        // Truncated handshake packets must return cleanly without throwing or binding.
+        sendFrom(attacker, Msg.UseCircuitCode, WireWriter().u32(circuit.toLong()).toByteArray())
+        sendFrom(attacker, Msg.CompleteAgentMovement, WireWriter().uuid(derivedAgentId).toByteArray())
+
+        check("unauthenticated UDP spoof/hijack packets rejected",
+            !host.chatReceived.contains("canary-hijack") &&
+                sentBodies(Msg.ChatFromSimulator).none { it.decodeToString().contains("canary-hijack") } &&
+                Msg.LogoutReply !in sentIds() &&
+                host.sentPackets.size == sentBeforeAttack,
+            "chat=${host.chatReceived} sentDelta=${host.sentPackets.size - sentBeforeAttack}")
+
+        // Bound victim with mismatched sessionId in AgentData-headed messages is rejected.
+        val sentBeforeBadSession = host.sentPackets.size
+        sendUdp(
+            Msg.ChatFromViewer,
+            WireWriter().uuid(agent).uuid(bogusSessionId).str2("bad-session-chat").u8(1).u32(0).toByteArray(),
+            reliable = false,
+        )
+        sendUdp(
+            Msg.LogoutRequest,
+            WireWriter().uuid(agent).uuid(bogusSessionId).toByteArray(),
+            reliable = false,
+        )
+        check("bound client with wrong sessionId rejected",
+            !host.chatReceived.contains("bad-session-chat") &&
+                Msg.LogoutReply !in sentIds() &&
+                host.sentPackets.size == sentBeforeBadSession,
+            "sentDelta=${host.sentPackets.size - sentBeforeBadSession}")
+
+        // Non-AgentData message from bound victim still works.
+        sendUdp(Msg.StartPingCheck, WireWriter().u8(42).toByteArray(), reliable = false)
+        check("bound client non-AgentData message (StartPingCheck) succeeds",
+            Msg.CompletePingCheck in sentIds())
+
+        // Victim session remains intact after attack attempts: legitimate chat & logout succeed.
         sendUdp(
             Msg.ChatFromViewer,
             WireWriter().uuid(agent).uuid(session).str2("hello world").u8(1).u32(0).toByteArray(),
@@ -271,6 +342,41 @@ fun main() {
                 sentBodies(Msg.ChatFromSimulator).any { it.decodeToString().contains("hello world") })
         sendUdp(Msg.LogoutRequest, WireWriter().uuid(agent).uuid(session).toByteArray())
         check("logout reply sent", Msg.LogoutReply in sentIds())
+
+        // Re-login with same display name invalidates stale circuitCode.
+        val (_, relogin1Body) = http(
+            "POST", "$base/login",
+            loginXml("Alice", "Resident", "\$1\$" + WorldHost.md5Hex("open-sesame")),
+        )
+        val relogin1 = relogin1Body.decodeToString()
+        val aliceAgent = UUID.fromString(WorldHost.xmlMember(relogin1, "agent_id"))
+        val aliceSession1 = UUID.fromString(WorldHost.xmlMember(relogin1, "session_id"))
+        val aliceCircuit1 = WorldHost.xmlMember(relogin1, "circuit_code")!!.toInt()
+
+        val (_, relogin2Body) = http(
+            "POST", "$base/login",
+            loginXml("Alice", "Resident", "\$1\$" + WorldHost.md5Hex("open-sesame")),
+        )
+        val relogin2 = relogin2Body.decodeToString()
+        val aliceSession2 = UUID.fromString(WorldHost.xmlMember(relogin2, "session_id"))
+        val aliceCircuit2 = WorldHost.xmlMember(relogin2, "circuit_code")!!.toInt()
+
+        val aliceAddr1 = InetSocketAddress(InetAddress.getByName("127.0.0.4"), 18805)
+        val aliceAddr2 = InetSocketAddress(InetAddress.getByName("127.0.0.5"), 18805)
+        val sentBeforeStale = host.sentPackets.size
+        sendFrom(
+            aliceAddr1, Msg.UseCircuitCode,
+            WireWriter().u32(aliceCircuit1.toLong()).uuid(aliceSession1).uuid(aliceAgent).toByteArray(),
+        )
+        check("stale circuitCode rejected after re-login",
+            host.sentPackets.size == sentBeforeStale,
+            "sentDelta=${host.sentPackets.size - sentBeforeStale}")
+        sendFrom(
+            aliceAddr2, Msg.UseCircuitCode,
+            WireWriter().u32(aliceCircuit2.toLong()).uuid(aliceSession2).uuid(aliceAgent).toByteArray(),
+        )
+        check("new circuitCode accepted after re-login",
+            host.sentPackets.size > sentBeforeStale && host.sentPackets.last().first == Msg.PacketAck)
     } finally {
         host.close()
     }
