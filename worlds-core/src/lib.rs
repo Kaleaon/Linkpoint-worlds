@@ -3,32 +3,55 @@
 //! One implementation (DECISIONS D11): f64 manifold math and seeded
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
 //! Loro world document with host-side admission, host-signed capability
-//! tokens and role-based write ACLs, and iroh ticket host/join transport.
-//! The Stitch-merged f32 controller/math, the unauthenticated gossip
-//! swarm, and the parallel `planet-sync/1` transport were removed in the
-//! Dec 13, 2026 consolidation; their genuinely-ahead ideas
-//! (version-vector delta sync, gossip tiering, camera/physics-query
-//! controller) are recorded in D11 for B2/B3.
+//! tokens and role-based write ACLs, iroh ticket host/join transport,
+//! encrypted blob distribution, per-viewer key envelopes, and 3D forensic
+//! watermarking.
 
 pub mod acl;
 pub mod avatar;
+pub mod blob;
 pub mod crdt;
 pub mod envelope;
+pub mod error;
+pub mod glb;
 pub mod identity;
+pub mod loader;
 pub mod manifold;
 pub mod net;
+pub mod p2p_blobs;
 pub mod packet;
 pub mod terrain;
 pub mod verify;
+pub mod watermark;
 pub mod world_doc;
 
 pub use acl::{AclState, CapabilityToken, Role};
 pub use avatar::{AvatarFrame, AvatarPacket};
+pub use blob::{
+    AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
+    PublishedAsset,
+};
 pub use crdt::{
-    peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, WorldError,
+    peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, IntoAssetHash,
+    WorldCrdt, WorldError,
 };
 pub use envelope::{
-    DiffKind, SignedDiffEnvelope, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT, MSG_CHECKPOINT_RESTORE,
-    MSG_CRDT_DIFF, MSG_SYNC_REQ,
+    DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
+    WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
+    MSG_CHECKPOINT_RESTORE, MSG_CRDT_DIFF, MSG_SYNC_REQ,
+};
+pub use error::AssetError;
+pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
+pub use identity::{
+    decode_did_key, encode_did_key, verify_did_signature, BuyerReceipt, IdentityKeypair,
+    ViewerSessionKeypair,
+};
+pub use loader::{ClientAssetLoader, LoadedAsset};
+pub use p2p_blobs::{
+    EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
+pub use watermark::{
+    apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
+    WatermarkPatch, WATERMARK_TOTAL_BITS,
+};
