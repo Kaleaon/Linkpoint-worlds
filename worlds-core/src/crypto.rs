@@ -59,14 +59,25 @@ pub fn fill_random_bytes(dest: &mut [u8]) {
             }
         }
     }
-    // Fallback mixing time, pid, and stack address through SHA-512 if /dev/urandom is unavailable.
+    fill_random_bytes_fallback(dest);
+}
+
+fn fill_random_bytes_fallback(dest: &mut [u8]) {
+    // Fallback mixing time, monotonic counter, pid, and stack address through SHA-512
+    // when /dev/urandom is unavailable (e.g., on Windows).
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let mut seed_input = Vec::with_capacity(64);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
     seed_input.extend_from_slice(&nanos.to_le_bytes());
+    seed_input.extend_from_slice(&seq.to_le_bytes());
     seed_input.extend_from_slice(&std::process::id().to_le_bytes());
     let addr = dest.as_ptr() as usize;
     seed_input.extend_from_slice(&addr.to_le_bytes());
@@ -814,5 +825,15 @@ mod tests {
             let dec = base64url_decode(&enc).unwrap();
             assert_eq!(dec, input);
         }
+    }
+
+    #[test]
+    fn fallback_rng_produces_distinct_outputs() {
+        let mut buf = [0u8; 32];
+        fill_random_bytes_fallback(&mut buf);
+        let first = buf;
+        fill_random_bytes_fallback(&mut buf);
+        let second = buf;
+        assert_ne!(first, second);
     }
 }

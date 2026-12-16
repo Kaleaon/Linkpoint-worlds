@@ -3,7 +3,9 @@
 //! spawning a second window.
 
 use crate::json::{self, obj, JsonValue};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(any(not(unix), test))]
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -34,6 +36,39 @@ pub fn default_ipc_socket_path() -> PathBuf {
     base.join("linkpoint-worlds-lobby.sock")
 }
 
+fn send_ipc_uri_request<S: Read + Write>(stream: &mut S, uri: &str) -> io::Result<IpcResponse> {
+    let payload = obj(vec![
+        ("cmd", JsonValue::String("open_uri".into())),
+        ("uri", JsonValue::String(uri.to_string())),
+    ])
+    .to_json_string();
+    writeln!(stream, "{payload}")?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        return Ok(IpcResponse {
+            accepted: true,
+            message: "Forwarded to running instance.".into(),
+        });
+    }
+    let val =
+        json::parse(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(IpcResponse {
+        accepted: val
+            .get("accepted")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        message: val
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("Forwarded")
+            .to_string(),
+    })
+}
+
 /// Attempts to forward a `linkpoint://join` URI to an already-running instance.
 /// Returns `Ok(Some(resp))` if a running instance accepted it, or `Ok(None)` if
 /// no running instance is listening.
@@ -53,42 +88,44 @@ pub fn try_forward_uri(socket_path: &Path, uri: &str) -> io::Result<Option<IpcRe
     };
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-
-    let payload = obj(vec![
-        ("cmd", JsonValue::String("open_uri".into())),
-        ("uri", JsonValue::String(uri.to_string())),
-    ])
-    .to_json_string();
-    writeln!(stream, "{payload}")?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    if line.trim().is_empty() {
-        return Ok(Some(IpcResponse {
-            accepted: true,
-            message: "Forwarded to running instance.".into(),
-        }));
-    }
-    let val =
-        json::parse(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok(Some(IpcResponse {
-        accepted: val
-            .get("accepted")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false),
-        message: val
-            .get("message")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("Forwarded")
-            .to_string(),
-    }))
+    send_ipc_uri_request(&mut stream, uri).map(Some)
 }
 
+/// Attempts to forward a `linkpoint://join` URI to an already-running instance
+/// on non-Unix platforms (such as Windows) using a loopback TCP endpoint file.
 #[cfg(not(unix))]
-pub fn try_forward_uri(_socket_path: &Path, _uri: &str) -> io::Result<Option<IpcResponse>> {
-    Ok(None)
+pub fn try_forward_uri(socket_path: &Path, uri: &str) -> io::Result<Option<IpcResponse>> {
+    try_forward_uri_tcp(socket_path, uri)
+}
+
+#[cfg(any(not(unix), test))]
+fn try_forward_uri_tcp(socket_path: &Path, uri: &str) -> io::Result<Option<IpcResponse>> {
+    let content = match std::fs::read_to_string(socket_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let addr = match content.trim().parse::<SocketAddr>() {
+        Ok(a) if a.ip().is_loopback() => a,
+        _ => return Ok(None),
+    };
+    let mut stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    send_ipc_uri_request(&mut stream, uri).map(Some)
 }
 
 /// Single-instance IPC listener that receives `OpenUri` commands from secondary invocations.
@@ -132,13 +169,7 @@ impl IpcServer {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let resp = handle_ipc_connection(&mut stream, &tx);
-                        let resp_json = obj(vec![
-                            ("accepted", JsonValue::Bool(resp.accepted)),
-                            ("message", JsonValue::String(resp.message)),
-                        ])
-                        .to_json_string();
-                        let _ = writeln!(stream, "{resp_json}");
-                        let _ = stream.flush();
+                        write_ipc_response(&mut stream, resp);
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
@@ -160,23 +191,87 @@ impl IpcServer {
 
     #[cfg(not(unix))]
     pub fn start(socket_path: impl AsRef<Path>) -> io::Result<(Self, mpsc::Receiver<String>)> {
-        let (_tx, rx) = mpsc::channel::<String>();
+        Self::start_tcp(socket_path)
+    }
+
+    #[cfg(any(not(unix), test))]
+    fn start_tcp(socket_path: impl AsRef<Path>) -> io::Result<(Self, mpsc::Receiver<String>)> {
+        let path = socket_path.as_ref().to_path_buf();
+        if path.exists() {
+            let live_instance = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<SocketAddr>().ok())
+                .filter(|addr| addr.ip().is_loopback())
+                .is_some_and(|addr| {
+                    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+                });
+            if live_instance {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another Linkpoint Worlds instance is already running",
+                ));
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let local_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        std::fs::write(&path, local_addr.to_string())?;
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_clone = Arc::clone(&shutdown);
+
+        let handle = thread::spawn(move || {
+            while !shutdown_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let resp = handle_ipc_connection(&mut stream, &tx);
+                        write_ipc_response(&mut stream, resp);
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
         Ok((
             Self {
-                socket_path: socket_path.as_ref().to_path_buf(),
-                shutdown: Arc::new(AtomicBool::new(false)),
-                handle: None,
+                socket_path: path,
+                shutdown,
+                handle: Some(handle),
             },
             rx,
         ))
     }
 }
 
-#[cfg(unix)]
-fn handle_ipc_connection(stream: &mut UnixStream, tx: &mpsc::Sender<String>) -> IpcResponse {
-    let mut reader = BufReader::new(stream.try_clone().unwrap_or_else(|_| panic!("clone")));
+fn write_ipc_response<S: Write>(stream: &mut S, resp: IpcResponse) {
+    let resp_json = obj(vec![
+        ("accepted", JsonValue::Bool(resp.accepted)),
+        ("message", JsonValue::String(resp.message)),
+    ])
+    .to_json_string();
+    let _ = writeln!(stream, "{resp_json}");
+    let _ = stream.flush();
+}
+
+fn handle_ipc_connection<S: Read>(stream: &mut S, tx: &mpsc::Sender<String>) -> IpcResponse {
     let mut line = String::new();
-    match reader.read_line(&mut line) {
+    let read_res = {
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut line)
+    };
+    match read_res {
         Ok(0) => {
             return IpcResponse {
                 accepted: false,
@@ -266,5 +361,36 @@ mod tests {
 
         let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(received, "linkpoint://join#payload123");
+    }
+
+    #[test]
+    fn forwards_deep_link_via_tcp_ipc() {
+        let endpoint = std::env::temp_dir().join(format!(
+            "lp_worlds_ipc_tcp_test_{}.sock",
+            crate::crypto::random_u64()
+        ));
+        assert!(try_forward_uri_tcp(&endpoint, "linkpoint://join#test")
+            .unwrap()
+            .is_none());
+
+        // Stale endpoint file should be cleaned up and replaced cleanly
+        std::fs::write(&endpoint, "127.0.0.1:1").unwrap();
+        assert!(try_forward_uri_tcp(&endpoint, "linkpoint://join#stale")
+            .unwrap()
+            .is_none());
+
+        let (_server, rx) = IpcServer::start_tcp(&endpoint).unwrap();
+        assert_eq!(
+            IpcServer::start_tcp(&endpoint).err().map(|e| e.kind()),
+            Some(io::ErrorKind::AddrInUse)
+        );
+
+        let resp = try_forward_uri_tcp(&endpoint, "linkpoint://join#payload_tcp")
+            .unwrap()
+            .expect("running TCP IPC instance should accept");
+        assert!(resp.accepted);
+
+        let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(received, "linkpoint://join#payload_tcp");
     }
 }
