@@ -14,6 +14,7 @@ import { DemoService } from './services/demoService.mjs';
 import { RevocationService } from './services/revocationService.mjs';
 import { CheckoutService } from './services/checkoutService.mjs';
 import { FederatedWorldVerifier } from './services/worldVerifier.mjs';
+import { AuthService } from './services/authService.mjs';
 
 export class ManagedMarketplaceHub {
   constructor({ commissionSchedule = DEFAULT_COMMISSION_SCHEDULE } = {}) {
@@ -55,13 +56,20 @@ export class ManagedMarketplaceHub {
       keyProvider: (assetHash) => this.blobStore.getContentKeyForAuthorizedLicense(assetHash),
     });
 
-    /** @type {Map<string, object>} did -> identity (for sandbox demo/signing UX) */
+    this.authService = new AuthService();
+
+    /** @type {Map<string, { label: string, did: string, publicKey: object }>} did -> public identity metadata (never stores privateKey) */
     this.identities = new Map();
   }
 
-  registerIdentity(label) {
+  registerIdentity(label, { role = 'user' } = {}) {
     const id = generateDidIdentity(label);
-    this.identities.set(id.did, id);
+    this.authService.assignRole(id.did, role);
+    this.identities.set(id.did, {
+      label: id.label,
+      did: id.did,
+      publicKey: id.publicKey,
+    });
     return id;
   }
 
@@ -124,6 +132,8 @@ export function createSeededHub() {
   const creatorKestrel = hub.registerIdentity('Kestrel Foundry');
   const buyerMaya = hub.registerIdentity('Maya Explorer');
   const friendDevon = hub.registerIdentity('Devon (Gift Recipient)');
+  const operator = hub.registerIdentity('Hub Operator', { role: 'operator' });
+  const worldHost = hub.registerIdentity('Aetheris Ring World Host', { role: 'world_host' });
 
   hub.catalogService.registerStorefront({
     creatorDid: creatorNova.did,
@@ -235,6 +245,8 @@ export function createSeededHub() {
       creatorKestrel,
       buyerMaya,
       friendDevon,
+      operator,
+      worldHost,
     },
     listings: [listing1, listing2, listing3, listing4],
   };
