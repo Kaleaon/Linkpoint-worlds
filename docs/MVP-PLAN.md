@@ -124,20 +124,24 @@ closed by the B2 core slice below.
 ### B2. Viewer joins a hosted planet
 
 Ticket/QR join from the picker, two avatars, chat in existing UI, synced
-prop placement, identity keypair + backup/export, and **WebRTC spatial
-voice** over authenticated `iroh` signaling streams (`planet-voice-signal/1`
-bound to Ed25519 peer keys, reusing each shell's existing WebRTC audio
-stack off the Filament render thread). `PlanetRenderer` feeds each peer's
-interpolated 3D position and local tangent-plane orientation to the shell
-audio engine; `worlds-core` sets the `voice-active` bit in 48-byte avatar
-datagrams when local VAD triggers and clears it immediately on mute.
-Microphone permission denial or WebRTC failure degrades gracefully to text
-chat with a status badge and retry action without disconnecting
+prop placement, Root DID encrypted recovery vault (`worlds-identity/`),
+delegated QR/`iroh` device pairing, key-state log revocation, backup
+verification gate ([IDENTITY-RECOVERY.md](IDENTITY-RECOVERY.md)), and
+**WebRTC spatial voice** over authenticated `iroh` signaling streams
+(`planet-voice-signal/1` bound to Ed25519 peer keys, reusing each shell's
+existing WebRTC audio stack off the Filament render thread). `PlanetRenderer`
+feeds each peer's interpolated 3D position and local tangent-plane orientation
+to the shell audio engine; `worlds-core` sets the `voice-active` bit in
+48-byte avatar datagrams when local VAD triggers and clears it immediately on
+mute. Microphone permission denial or WebRTC failure degrades gracefully to
+text chat with a status badge and retry action without disconnecting
 `WorldSession`. Voice never uses Second Life credentials, SL voice servers,
 or SL identity claims (TPV isolation).
-Done when: two phones on different networks share one planet by ticket,
-talk with smooth 3D tangent-plane spatial attenuation, and degrade cleanly
-to text chat when microphone permission is denied.
+Done when: two phones on different networks share one planet by ticket, talk
+with smooth 3D tangent-plane spatial attenuation and degrade cleanly to text
+chat when microphone permission is denied, a player restores their Root DID
+and receipts after a local wipe, and revoking a device rejects its
+`EndpointId` within one sync cycle.
 
 Core side DONE (Dec 13, 2026): `identity` module — persistent iroh
 keypair + display name in a state dir (default `~/.linkpoint-worlds`,
