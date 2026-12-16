@@ -27,6 +27,11 @@ opts into LAN.
 TPV isolation: the invite code is this host's own credential. It never
 asks for, stores, or forwards Second Life credentials.
 
+LAN directory (A4): `GET /directory.json` announces this world as a
+world-directory entry (invite requirement stated, code never included)
+and `POST /directory/join` checks an invite code and returns the viewer
+grid destination. The `explorer/` CLI consumes both.
+
 ## Verify
 
 ```sh
