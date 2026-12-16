@@ -2,10 +2,23 @@
 //!
 //! One implementation (DECISIONS D11): f64 manifold math and seeded
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
-//! Loro world document with host-side admission, iroh ticket host/join
-//! transport, encrypted blob distribution, per-viewer key envelopes,
-//! 3D forensic watermarking, deep-link world invites, and passkey DID
-//! backup primitives.
+//! Loro world document with host-side admission, bounded
+//! [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join transport,
+//! encrypted blob distribution, per-viewer key envelopes, 3D forensic
+//! watermarking, deep-link world invites, passkey DID backup primitives,
+//! and the hybrid remote-WASM + DID-signed local-fallback script runtime:
+//! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
+//! - [`manifold`]: Curved-manifold geometry and surface frame math.
+//! - [`net`]: `iroh` ticket host/join transport.
+//! - [`packet`]: 48 B avatar state packet codec.
+//! - [`terrain`]: Deterministic seeded planetary terrain.
+//! - [`world_doc`]: Loro world document with host-side admission.
+//! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
+//! - [`sandbox`]: Fuel- and memory-limited `wasmi` local fallback sandbox.
+//! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
+//! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
+//! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
+//! - [`backup`], [`deeplink`], [`invite`], [`session`]: Deep-link world invites, passkey PRF / recovery kit backup, and onboarding / P2P session orchestration.
 //!
 //! Design invariants:
 //! - Federated DID keys are isolated from Second Life credentials (TPV isolation).
@@ -15,11 +28,14 @@
 
 pub mod backup;
 pub mod blob;
+pub mod checkpoint;
 pub mod crdt;
+pub mod crdt_worker;
 pub mod deeplink;
 pub mod envelope;
 pub mod error;
 pub mod glb;
+pub mod health;
 pub mod identity;
 pub mod invite;
 pub mod loader;
@@ -27,6 +43,9 @@ pub mod manifold;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
+pub mod protocol;
+pub mod runtime;
+pub mod sandbox;
 pub mod session;
 pub mod terrain;
 pub mod watermark;
@@ -37,6 +56,10 @@ pub use blob::{
     PublishedAsset,
 };
 pub use crdt::{IntoAssetHash, WorldCrdt};
+pub use crdt_worker::{
+    CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
+    DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
+};
 pub use envelope::{
     LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, WatermarkIssuanceRecord,
     MAX_ENVELOPE_BYTES,
