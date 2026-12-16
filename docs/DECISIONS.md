@@ -13,17 +13,20 @@
 
 ## Design decisions
 
-- **D1. No Godot/Bevy/PlayCanvas.** The guide's engine options would each
-  be a second viewer on every platform. Linkpoint already has a Filament
-  renderer, materials, sky/water, layout/accessibility systems in every
-  shell; Worlds reuses them.
-- **D2. Rust `worlds-core` for Track B; KMP for format/host/directory.**
-  iroh/loro/gossip/blobs are Rust, and iroh's official Kotlin/Swift
-  bindings cover only the core endpoint surface — gossip/blobs sit outside
-  it. Everything that must share `linkpoint-base` types stays KMP.
-- **D3. No physics engine in the MVP.** Analytic manifold heightfields are
-  the collision model. Rapier is the named candidate when dynamic bodies
-  arrive.
+- **D1. Godot 4 via GDExtension + shared Rust `linkpoint-core` (Approved — see [ADR-0001](adr/ADR-0001-shared-rust-core-godot4-jolt.md)).**
+  Godot 4 is locked as the 3D engine for native desktop, Android, and XR clients,
+  connected to `linkpoint-core` via GDExtension (`crates/linkpoint-gdext`). Bevy and
+  PlayCanvas are removed from the MVP stack (browser-first WebGPU is out of scope).
+- **D2. Shared Rust `linkpoint-core` with UniFFI Kotlin bindings for `Linkpoint-Android`.**
+  `glam` manifold math, `loro` CRDT world state, `iroh` P2P transport, 32-byte
+  `AvatarPacket`s, and versioned compatibility schemas (`schema_version: 1`) live in
+  `crates/linkpoint-core` and are exported to Kotlin via `crates/linkpoint-uniffi` so
+  `Linkpoint-Android` reuses the exact same identity, ticket, and sync logic.
+  KMP modules (`world-format`) remain for `.lpworld`/`.oar` tooling.
+- **D3. Jolt Physics (double-precision) as the Godot 4 physics backend (Approved — see [ADR-0001](adr/ADR-0001-shared-rust-core-godot4-jolt.md)).**
+  Jolt Physics with double-precision support is locked for planetary and ring-world
+  manifolds (`physics/3d/physics_engine="Jolt Physics"`, global gravity zeroed).
+  Rapier is removed.
 - **D4. Coordinate split is explicit.** Classic worlds: Z-up meters,
   region-shaped, exactly as shells render today. Manifold core math:
   right-handed Y-up. Conversion only at import boundaries.
