@@ -4,7 +4,7 @@ This document specifies the **Managed Reference Marketplace Hub** (`marketplace-
 
 ## 1. Architecture Overview
 
-```
+```text
 ┌─────────────────────────── Buyer / Creator Client ───────────────────────────┐
 │  Catalog Search • RAM-Only Demo Viewport • Cart & Gift-to-DID • Orders      │
 │  Client-Side AES-256-GCM Encryption + Ed25519 `did:key` Provenance Signing   │
@@ -34,6 +34,7 @@ This document specifies the **Managed Reference Marketplace Hub** (`marketplace-
 All cryptographic objects use canonical JSON (sorted keys) signed with Ed25519 (`did:key:z6Mk...` with multicodec prefix `0xed01` and base58btc encoding). Any third-party world or remote WASM host can verify receipts and revocation lists offline using only the issuer's public `did:key`.
 
 ### 2.1 Provenance Manifest (`linkpoint.worlds/provenance/v1`)
+
 Required on every creator upload. The hub rejects any upload lacking a valid creator Ed25519 signature or whose BLAKE3 digest does not match the encrypted blob.
 
 ```json
@@ -54,6 +55,7 @@ Required on every creator upload. The hub rejects any upload lacking a valid cre
 ```
 
 ### 2.2 Federated DID License Receipt (`linkpoint.worlds/license/v1`)
+
 Minted atomically **only after** fiat payment settlement succeeds. Supports Gift-to-DID (`buyerDid` = recipient, `purchaserDid` = payer).
 
 ```json
@@ -76,6 +78,7 @@ Minted atomically **only after** fiat payment settlement succeeds. Supports Gift
 ```
 
 ### 2.3 Signed Cryptographic Revocation List (`linkpoint.worlds/revocation-list/v1`)
+
 Monotonically versioned, Ed25519-signed list updated immediately on every refund or chargeback. Published at `GET /api/revocations`.
 
 ```json
@@ -98,6 +101,7 @@ Monotonically versioned, Ed25519-signed list updated immediately on every refund
 ```
 
 ### 2.4 Demo Session Token (`linkpoint.worlds/demo-token/v1`)
+
 Short-lived signed token granting volatile RAM-only encrypted streaming with an ephemeral HKDF-derived demo key (never exposing the persistent buyer key) and a visible 3D demo watermark.
 
 ## 3. Security Guardrails
