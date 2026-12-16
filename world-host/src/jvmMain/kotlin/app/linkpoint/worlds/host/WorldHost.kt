@@ -184,8 +184,11 @@ class WorldHost(
             lastName = last,
             avatarLocalId = 1_000_000L + (agentId.leastSignificantBits and 0xFFFFF),
         )
-        clientsByCircuit[client.circuitCode] = client
-        clientsByAgent[agentId] = client
+        clientsByAgent.compute(agentId) { _, prior ->
+            if (prior != null) clientsByCircuit.remove(prior.circuitCode, prior)
+            clientsByCircuit[client.circuitCode] = client
+            client
+        }
         reply(ex, 200, "text/xml", loginSuccessXml(client).toByteArray())
     }
 
@@ -456,7 +459,6 @@ class WorldHost(
         val packet = runCatching { PacketCodec.decode(bytes, bytes.size) }.getOrNull() ?: return
         packetsReceived += packet.messageId
         val client = identify(packet, from) ?: return
-        client.address = from
         if (packet.reliable) {
             val ack = WireWriter().u8(1).u32(packet.sequence.toLong() and 0xFFFFFFFFL).toByteArray()
             send(client, Msg.PacketAck, ack)
@@ -464,26 +466,51 @@ class WorldHost(
         runCatching { handleUdp(client, packet) }
     }
 
-    /** Bind a packet to a logged-in client via circuit code or agent/session ids. */
+    /**
+     * Identify a logged-in client for an inbound UDP packet.
+     *
+     * Handshake messages (UseCircuitCode, CompleteAgentMovement) must present
+     * matching circuitCode, sessionId, and agentId, and may only bind a client
+     * whose address is unbound or already matches [from]. All other messages
+     * require an already-bound source address.
+     */
     private fun identify(packet: Packet, from: SocketAddress): Client? {
-        // Already-bound address wins (most packets carry no circuit code).
-        clientsByCircuit.values.firstOrNull { it.address == from }?.let { return it }
         val r = WireReader(packet.body)
         return when (packet.messageId) {
             Msg.UseCircuitCode -> {
                 val code = runCatching { r.u32().toInt() }.getOrNull() ?: return null
-                clientsByCircuit[code]
+                val session = runCatching { r.uuid() }.getOrNull() ?: return null
+                val agent = runCatching { r.uuid() }.getOrNull() ?: return null
+                val client = clientsByCircuit[code] ?: return null
+                if (client.sessionId != session || client.agentId != agent) return null
+                bindHandshake(client, from)
             }
             Msg.CompleteAgentMovement -> {
                 val agent = runCatching { r.uuid() }.getOrNull() ?: return null
-                clientsByAgent[agent]
+                val session = runCatching { r.uuid() }.getOrNull() ?: return null
+                val code = runCatching { r.u32().toInt() }.getOrNull() ?: return null
+                val client = clientsByCircuit[code] ?: return null
+                if (client.agentId != agent || client.sessionId != session || client.circuitCode != code) return null
+                bindHandshake(client, from)
             }
-            else -> {
-                // AgentData-headed messages: AgentID, SessionID, ...
-                val agent = runCatching { r.uuid() }.getOrNull() ?: return null
-                clientsByAgent[agent]
-            }
+            else -> clientsByCircuit.values.firstOrNull { it.address == from }
         }
+    }
+
+    private fun bindHandshake(client: Client, from: SocketAddress): Client? {
+        if (clientsByCircuit.values.any { it !== client && it.address == from }) return null
+        synchronized(client) {
+            val current = client.address
+            if (current != null && current != from) return null
+            client.address = from
+        }
+        return client
+    }
+
+    private fun matchesAgentData(r: WireReader, client: Client): Boolean {
+        val agent = runCatching { r.uuid() }.getOrNull() ?: return false
+        val session = runCatching { r.uuid() }.getOrNull() ?: return false
+        return agent == client.agentId && session == client.sessionId
     }
 
     private fun handleUdp(client: Client, packet: Packet) {
@@ -496,6 +523,8 @@ class WorldHost(
             Msg.RegionHandshakeReply -> Unit
             Msg.AgentThrottle -> Unit
             Msg.AgentUpdate -> {
+                val r = WireReader(packet.body)
+                if (!matchesAgentData(r, client)) return
                 // Record the first post-spawn AgentUpdate. Interest culling
                 // is whole-region in v1, so nothing is culled before or
                 // after it — the blueprint's empty-world trap cannot occur.
@@ -503,7 +532,7 @@ class WorldHost(
             }
             Msg.ChatFromViewer -> {
                 val r = WireReader(packet.body)
-                r.uuid(); r.uuid()
+                if (!matchesAgentData(r, client)) return
                 val text = r.str2()
                 chatReceived += text
                 val body = WireWriter().str1(client.name).uuid(client.agentId).uuid(client.agentId)
@@ -530,14 +559,14 @@ class WorldHost(
             )
             Msg.ObjectSelect -> {
                 val r = WireReader(packet.body)
-                r.uuid(); r.uuid()
+                if (!matchesAgentData(r, client)) return
                 val n = r.u8()
                 val localIds = List(n) { r.u32() }
                 sendObjectProperties(client, localIds)
             }
             Msg.RequestObjectPropertiesFamily -> {
                 val r = WireReader(packet.body)
-                r.uuid(); r.uuid()
+                if (!matchesAgentData(r, client)) return
                 val flags = r.u32()
                 val objectId = r.uuid()
                 val obj = pkg.scene.objects.firstOrNull { it.id == objectId.toString() }
@@ -552,12 +581,14 @@ class WorldHost(
                 send(client, Msg.CompletePingCheck, WireWriter().u8(pingId).toByteArray())
             }
             Msg.LogoutRequest -> {
+                val r = WireReader(packet.body)
+                if (!matchesAgentData(r, client)) return
                 send(
                     client, Msg.LogoutReply,
                     WireWriter().uuid(client.agentId).uuid(client.sessionId).u8(1).uuid(UUID(0, 0)).toByteArray(),
                 )
-                clientsByCircuit.remove(client.circuitCode)
-                clientsByAgent.remove(client.agentId)
+                clientsByCircuit.remove(client.circuitCode, client)
+                clientsByAgent.remove(client.agentId, client)
             }
         }
     }
