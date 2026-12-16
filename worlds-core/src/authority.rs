@@ -131,7 +131,7 @@ impl HostAuthority {
     }
 
     pub fn signer_did(&self) -> &str {
-        self.keypair.did()
+        self.keypair.did_str()
     }
 
     /// Returns true when the session has exceeded 30 visitors and should escalate to an SFU/server node.
@@ -507,7 +507,7 @@ impl HostAuthority {
             } => {
                 let id = self
                     .crdt
-                    .spawn_object(
+                    .spawn_object_with_meta(
                         SpawnObjectParams {
                             parent: parent.map(TreeID::from),
                             asset_hash,
@@ -526,7 +526,7 @@ impl HostAuthority {
             }
             BuildIntent::MoveObject { node, pos } => {
                 self.crdt
-                    .set_position(TreeID::from(*node), *pos, Some(origin))
+                    .set_position_with_origin(TreeID::from(*node), *pos, Some(origin))
                     .map_err(|e| RejectionReason::CrdtError(e.to_string()))?;
                 Ok(None)
             }
@@ -555,7 +555,7 @@ impl HostAuthority {
             }
             BuildIntent::ReparentObject { node, new_parent } => {
                 self.crdt
-                    .reparent_object(
+                    .reparent_object_with_origin(
                         TreeID::from(*node),
                         new_parent.map(TreeID::from),
                         Some(origin),
@@ -588,7 +588,7 @@ impl HostAuthority {
             }
             BuildIntent::SetVoxel(edit) => {
                 self.crdt
-                    .set_voxel(
+                    .set_voxel_with_origin(
                         edit.chunk,
                         edit.local,
                         edit.material,

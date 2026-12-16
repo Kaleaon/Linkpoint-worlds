@@ -93,17 +93,17 @@ async fn forged_and_unsigned_diffs_dropped_in_swarm_and_session() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Attacker crafts a malicious Loro diff that spawns a griefing object.
-    let evil_crdt = WorldCrdt::new(42, 64.0, &host_did).unwrap();
+    let evil_crdt = WorldCrdt::new_hosted(42, 64.0, &host_did).unwrap();
     evil_crdt
-        .spawn_object(
+        .spawn_object_with_meta(
             SpawnObjectParams {
                 parent: None,
                 asset_hash: "blake3:grief_bomb",
                 pos: [999.0, 999.0, 999.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 scale: [10.0, 10.0, 10.0],
-                creator_did: attacker_kp.did(),
-                owner_did: attacker_kp.did(),
+                creator_did: attacker_kp.did_str(),
+                owner_did: attacker_kp.did_str(),
                 group_id: None,
                 permissions: PermissionFlags::new(PERM_DEFAULT_FULL),
             },
@@ -491,7 +491,7 @@ fn visitor_blocked_from_locked_object_and_host_only_parcel_with_preview_rollback
     // Host spawns a locked monument.
     let locked_node = host
         .crdt
-        .spawn_object(
+        .spawn_object_with_meta(
             SpawnObjectParams {
                 parent: None,
                 asset_hash: "blake3:monument",
@@ -653,7 +653,7 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
     let mut host_undo = BuildUndoController::new(&host.crdt);
     let house_node = host
         .crdt
-        .spawn_object(
+        .spawn_object_with_meta(
             SpawnObjectParams {
                 parent: None,
                 asset_hash: "blake3:house",
@@ -673,7 +673,7 @@ fn single_action_undo_reverts_grouped_drag_and_voxel_stroke_preserving_other_pee
     host_undo.begin_gesture().unwrap();
     for step in 1..=5 {
         host.crdt
-            .set_position(house_node, [step as f32, 64.0, 0.0], None)
+            .set_position_with_origin(house_node, [step as f32, 64.0, 0.0], None)
             .unwrap();
     }
     host_undo.end_gesture().unwrap();
@@ -975,7 +975,7 @@ async fn host_bulk_returns_all_objects_for_target_visitor_across_swarm() {
     let outcome = authority
         .lock()
         .await
-        .return_objects_for_owner(disruptive_kp.did(), "event cleanup", 5_100)
+        .return_objects_for_owner(disruptive_kp.did_str(), "event cleanup", 5_100)
         .unwrap();
     assert_eq!(outcome.removed_count, 3);
     assert!(outcome.notice.verify(&host_did).is_ok());
@@ -1046,7 +1046,7 @@ fn sfu_escalation_delegation_token_verification() {
     let mut host = HostAuthority::new(host_kp.clone(), 99, 64.0, policy).unwrap();
     let token = host
         .issue_sfu_delegation_token(
-            sfu_kp.did(),
+            sfu_kp.did_str(),
             DelegationScope::FullHostAuthority,
             10_000,
             60_000, // expires at 70_000

@@ -164,7 +164,7 @@ impl ClientBuildSession {
     }
 
     pub fn did(&self) -> &str {
-        self.keypair.did()
+        self.keypair.did_str()
     }
 
     pub fn expected_host_did(&self) -> &str {
@@ -231,7 +231,8 @@ impl ClientBuildSession {
             .entry(node)
             .and_modify(|entry| entry.1 = pos)
             .or_insert((initial_pos, pos));
-        self.preview.set_position(TreeID::from(node), pos, None)?;
+        self.preview
+            .set_position_with_origin(TreeID::from(node), pos, None)?;
         Ok(())
     }
 
@@ -253,8 +254,11 @@ impl ClientBuildSession {
             .entry(node)
             .and_modify(|entry| entry.1 = new_parent)
             .or_insert((initial_parent, new_parent));
-        self.preview
-            .reparent_object(TreeID::from(node), new_parent.map(TreeID::from), None)?;
+        self.preview.reparent_object_with_origin(
+            TreeID::from(node),
+            new_parent.map(TreeID::from),
+            None,
+        )?;
         Ok(())
     }
 
@@ -276,7 +280,7 @@ impl ClientBuildSession {
             .and_modify(|entry| entry.1 = (material, density))
             .or_insert((initial, (material, density)));
         self.preview
-            .set_voxel(chunk, local, material, density, None)?;
+            .set_voxel_with_origin(chunk, local, material, density, None)?;
         Ok(())
     }
 
@@ -296,15 +300,15 @@ impl ClientBuildSession {
             .active_gesture
             .as_mut()
             .ok_or(UndoError::NoActiveGesture)?;
-        let local_id = self.preview.spawn_object(
+        let local_id = self.preview.spawn_object_with_meta(
             SpawnObjectParams {
                 parent: parent.map(TreeID::from),
                 asset_hash,
                 pos,
                 rot,
                 scale,
-                creator_did: self.keypair.did(),
-                owner_did: self.keypair.did(),
+                creator_did: self.keypair.did_str(),
+                owner_did: self.keypair.did_str(),
                 group_id,
                 permissions,
             },
