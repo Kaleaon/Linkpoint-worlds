@@ -160,9 +160,58 @@ editor grants; federated directory listings for both tracks.
 Done when: a ring world is listed in the directory, joined from the
 picker, and its owner can remove a griefer by key.
 
+## Research-driven next-build queue (Dec 14, 2026)
+
+From [RESEARCH-2026-12-14.md](RESEARCH-2026-12-14.md) (D12–D18). This
+queue orders the next slices inside the tracks above; it does not
+regress any landed status (A2/A3/A4, B1, B2 core, consolidation).
+
+1. **Admission envelope + epoch snapshots in `worlds-core`** (Track B
+   security core; extends B1/B2 admission, prerequisite for B3
+   gossip): signed update envelopes, editor-at-epoch checks,
+   quarantine-fork import, rate/size/op caps, never relay
+   unadmitted updates, encrypted member-only shallow snapshots with
+   epoch compaction. Done when: a non-editor or stale-epoch update
+   is refused before merge and is not forwarded by an honest peer,
+   proven in `worlds-core/verify.sh`.
+2. **Signed directory entries + untrusted index replication** (both
+   tracks; extends A4, feeds B4): owner-signed, sequence-numbered,
+   expiring entries with tombstones, gossip-announce + blob fetch,
+   curation/block lists separate from listing, invite tickets
+   working with no directory. Done when: two directory nodes
+   replicate an entry neither can forge, and a tombstoned world
+   disappears from merged listings while its invite still joins.
+3. **Interest cells + avatar datagram routing** (Track B; B3
+   groundwork): manifold cells + neighbor ring, relevance
+   enter/leave, direct-QUIC avatar datagrams, gossip only for
+   presence/chat/CRDT-delta announcements. Done when: avatar frames
+   reach cell neighbors without gossip transport in the verify
+   harness.
+4. **Gatekeeper/UAS policy + suitcase in `world-host`** (Track A;
+   extends A3/A4): inbound admission and outbound disclosure as
+   separate explicit configs, visitor appearance + packed items
+   only, expiring visitor claim cache, scoped signed grants instead
+   of bearer sessions. Done when: a LAN visitor joins with a
+   suitcase subset and the host mints no local account for them.
+5. **Portal object type** (both tracks): placed walk-through link
+   with pre-traversal preview, resolving directory → invite →
+   ticket ([WORLD-FORMAT.md](WORLD-FORMAT.md) §10). Done when: a
+   portal placed in one world joins the destination world from the
+   picker session, with verification state shown before traversal.
+6. **Ticket binding**: seed + generator version + schema version in
+   the join ticket; mismatched peers refuse with a clear error.
+   Done when: a stale-generator ticket is refused cleanly in the
+   two-peer harness.
+7. **Self-hosted iroh relay plan** (before any public directory;
+   D17): relay hints in entries/invites from day one, defaults
+   labeled replaceable, self-hosted relay stood up before public
+   listing launch. Done when: a directory entry joins through a
+   non-default relay with no code change.
+
 ## Later, explicitly not MVP
 
-Server meshing / thousands of avatars, AoI impostors, portals, hyperbolic
-worlds, encrypted asset streaming + watermarking, WASM scripting,
-marketplace/payments, MoQ voice. Designed in ARCHITECTURE.md so the MVP
+Server meshing / thousands of avatars, AoI impostors, hyperbolic
+worlds, encrypted asset streaming + watermarking, WASM scripting
+(plugin tier 3, D14), see-through portal rendering, marketplace/
+payments, MoQ voice. Designed in ARCHITECTURE.md so the MVP
 does not paint them into a corner; promised to nobody until scheduled.
