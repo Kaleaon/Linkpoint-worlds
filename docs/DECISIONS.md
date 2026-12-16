@@ -180,7 +180,15 @@
   version so incompatible peers refuse cleanly (Croquet). Role
   ladder (owner/editor/builder/visitor/banned) is owner-signed
   state with epochs, resolved before content.
-- **D19. Hybrid client prediction with signed read-only local shell fallback**
+- **D19. Root DID separated from delegated device & creator subkeys**
+  ([IDENTITY-RECOVERY.md](IDENTITY-RECOVERY.md)): players back up one
+  recoverable Root DID via a 24-word BIP-39 phrase and an encrypted vault
+  (`lpvault/v1`, Argon2id / Passkey PRF + XChaCha20-Poly1305); devices pair
+  via QR + `iroh` tickets with scoped `EndpointId` subkeys and zero root-key
+  export; a Root-signed append-only key-state log replicates over `iroh-blobs`
+  for revocation and creator provenance across rotations. Custodial recovery
+  is explicitly out of scope.
+- **D20. Hybrid client prediction with signed read-only local shell fallback**
   (HYBRID-WASM-RESILIENCE.md): Interactive UGC keeps proprietary WASM
   logic strictly on creator/host nodes (no replication to untrusted peers)
   while clients run f64 parallel-transport kinematic prediction, enforce
