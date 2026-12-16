@@ -2,12 +2,14 @@
 //!
 //! One implementation (DECISIONS D11): f64 manifold math and seeded
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
-//! Loro world document with host-side admission, iroh ticket host/join
-//! transport, encrypted blob distribution, per-viewer key envelopes, and
-//! 3D forensic watermarking.
+//! Loro world document with host-side admission, bounded
+//! [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join transport,
+//! encrypted blob distribution, per-viewer key envelopes, and 3D forensic
+//! watermarking.
 
 pub mod blob;
 pub mod crdt;
+pub mod crdt_worker;
 pub mod envelope;
 pub mod error;
 pub mod glb;
@@ -17,6 +19,7 @@ pub mod manifold;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
+pub mod session;
 pub mod terrain;
 pub mod watermark;
 pub mod world_doc;
@@ -26,6 +29,10 @@ pub use blob::{
     PublishedAsset,
 };
 pub use crdt::{IntoAssetHash, WorldCrdt};
+pub use crdt_worker::{
+    CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
+    DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
+};
 pub use envelope::{
     LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, WatermarkIssuanceRecord,
     MAX_ENVELOPE_BYTES,

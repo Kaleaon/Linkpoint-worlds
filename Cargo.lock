@@ -5787,6 +5787,7 @@ dependencies = [
 name = "worlds-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bincode",
  "blake3",
  "bs58",
@@ -5806,6 +5807,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "x25519-dalek",
  "zeroize",
