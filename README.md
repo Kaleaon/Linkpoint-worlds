@@ -15,11 +15,14 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 
 ## Current Status
 
-- **Phase 1 (Design & Format Contract)**: Foundational architecture, `.lpworld` format specification, Filament 1.81.0 compatibility contract, and viewer integration seams are documented under `docs/`.
-- **A2 `world-format` scaffold**: Pure-Kotlin manifest models (`world.json`, `scene.json`), `.lpworld` zip reader/writer, `WorldValidator` / `ViewerLimits`, and synthetic `.oar` import/export with explicit loss reports are landed in [`world-format/`](world-format/README.md) (verify via `bash world-format/verify.sh`).
+- **A1 (Design Lock & Format Contract)**: Foundational architecture, `.lpworld` format specification, Filament 1.81.0 compatibility contract, and viewer integration seams are landed under `docs/`.
+- **A2 (`world-format` module — landed)**: Zero-dependency Kotlin Multiplatform-shaped module in [`world-format/`](world-format/README.md) with manifest models (`world.json`, `scene.json`), the shared sealed `Destination` picker contract (`LindenGrid`, `ClassicPackage`, `ManifoldWorld` with unsigned `u64` decimal string seeds), `.lpworld` zip reader/writer, `WorldValidator` / `ViewerLimits` with `FLIP_PHONE`/`PHONE`/`DESKTOP` tier budgets and plain-language action hints, and synthetic `.oar` import/export with structured `LossEntry` reports (verify via `bash world-format/verify.sh`).
 - **Identity recovery crate (`worlds-identity/`)**: Zero-dependency Rust reference implementation of Root DID (`did:key`), 24-word BIP-39 recovery phrase, `lpvault/v1` encrypted vault, QR/`iroh` delegated device pairing, Root-signed `KeyStateLog`, and onboarding backup verification gate (verify via `bash worlds-identity/verify.sh`).
 - **Track B networking prototypes**: Rust prototypes for unicast QUIC CRDT delta sync, bounded framing/channels, anti-entropy reconciliation, and reconnects are in `planet-mvp/` and `planet-gossip-mvp/` (verify via `cargo test --workspace`).
-- **Phases 2–4**: `world-host`, real `.oar` CI fixture, `.glb` → `LLMesh`/`GltfMaterial` converter, `world-directory`, `world-render`, standalone `explorer/`, and Track B `worlds-core` are planned (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-phased-implementation-roadmap-phases-14) and [docs/MVP-PLAN.md](docs/MVP-PLAN.md)).
+- **Roadmap (Track A `A1`–`A4` & Track B `B0`–`B4`)**:
+  - **Track A (Classic worlds)**: `A1` design lock (landed) → `A2` `world-format` (landed; real `.oar` CI fixture pending) → `A3` `world-host` from `MockGrid` → `A4` standalone `explorer/` + local/LAN directory.
+  - **Track B (Manifold worlds)**: `B0` offline planet spike → `B1` `worlds-core` Rust crate → `B2` viewer joins a hosted planet by ticket → `B3` swarm + glTF assets → `B4` ring world, hosted node, and moderation.
+  - See [docs/MVP-PLAN.md](docs/MVP-PLAN.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-phased-implementation-roadmap-phases-14) for acceptance criteria and Phases 1–4 details.
 
 ## Design Documentation
 
@@ -37,6 +40,10 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 - [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D19`), and open questions (Q4 relays and Q5 directory trust answered Dec 14, 2026).
 - [**`docs/MARKETPLACE-HUB.md`**](docs/MARKETPLACE-HUB.md) — Managed reference marketplace hub with federated revocable DID licenses ([`marketplace-hub/`](marketplace-hub/)).
 - [**`docs/RESEARCH-2026-12-14.md`**](docs/RESEARCH-2026-12-14.md) — Federated-world research sweep (Soulshale, Reddit, Hypergrid/Third Room/Overte/Janus precedents, iroh/Loro state, lightweight hosts) with adopt/watch/avoid verdicts; distilled into D12–D18, ARCHITECTURE §4–§5, WORLD-FORMAT §10, and the MVP-PLAN next-build queue.
+
+- [**`docs/adr/ADR-0001-shared-rust-core-godot4-jolt.md`**](docs/adr/ADR-0001-shared-rust-core-godot4-jolt.md) — Approved ADR locking the shared Rust core (`linkpoint-core`), Godot 4 (GDExtension), Jolt Physics (double-precision), and UniFFI Kotlin bindings for `Linkpoint-Android`.
+- [**`docs/LINKPOINT-COMPATIBILITY-CONTRACT.md`**](docs/LINKPOINT-COMPATIBILITY-CONTRACT.md) — Versioned (`schema_version: 1`) interoperability contract mapping DIDs, portable avatars, inventory receipts, and `EndpointTicket` deep links to `Linkpoint-Android`.
+- [**`docs/DESIGN-DOC.md`**](docs/DESIGN-DOC.md) — Architecture & MVP blueprint (Sections 1.2, 2.1, 2.2 locked to Godot 4, Jolt Physics, and `Linkpoint-Android` compatibility, plus touch/mobile/desktop/XR controls and Android performance budgets).
 
 ## Family Rules Followed
 

@@ -280,3 +280,64 @@ The roadmap below aligns with the detailed acceptance criteria in [MVP-PLAN.md](
 | **Phase 4 — Federated Directories, Hosted Nodes & Manifold Expansion** | Launch federated internet-hosted world directory protocol with Ed25519 signed manifests, community always-on hosts (`world-host` remote + `linkpoint-worlds-host`), moderation (kick/ban by key, editor grants), swarm sync (`B3`), and ring manifold (`B4`). | Track A: Federated directory; Track B: B3–B4 | **Planned** |
 
 > **Explicitly deferred beyond Phase 4**: Server meshing for thousands of avatars, AoI impostors, portals, hyperbolic worlds, encrypted asset streaming + geometric watermarking, WASM scripting, marketplace payments, and Media-over-QUIC voice.
+
+---
+
+## 7. Shared Rust Core (`linkpoint-core`), Godot 4 GDExtension & UniFFI Bindings (ADR-0001)
+
+**`linkpoint-core` is the shared Rust crate in this repo** (`crates/linkpoint-core`),
+connected to **Godot 4** via **GDExtension** (`crates/linkpoint-gdext`) for desktop,
+Android, and XR builds, and exported to Kotlin via **UniFFI** (`crates/linkpoint-uniffi`)
+so [Linkpoint-Android](https://github.com/Kaleaon/Linkpoint-Android) reuses the exact
+same identity, deep-link ticket, CRDT, and packet logic. See
+[ADR-0001](adr/ADR-0001-shared-rust-core-godot4-jolt.md) and
+[LINKPOINT-COMPATIBILITY-CONTRACT.md](LINKPOINT-COMPATIBILITY-CONTRACT.md).
+It owns everything that must agree bit-for-bit between peers:
+
+- manifold definitions and `glam` parallel-transport gravity/up-vector math,
+- deterministic terrain generation from seed,
+- the `loro` CRDT schema (`LoroDoc`) and diff admission rules,
+- `iroh` endpoint, `EndpointTicket` deep-link encode/decode, and P2P sync,
+- versioned `Linkpoint-Android` compatibility schemas (`schema_version: 1`),
+- 32-byte ephemeral `AvatarPacket` codec and tick filtering.
+
+**3D Engine & Physics (locked in ADR-0001):**
+
+- **Godot 4** (MIT) is the selected 3D engine for native desktop (Linux/Windows/macOS),
+  Android, and XR clients, communicating with `linkpoint-core` over GDExtension.
+  Unselected engine candidates (Bevy, PlayCanvas) are removed; browser-first WebGPU
+  deployment via PlayCanvas is out of scope for the initial native MVP.
+- **Jolt Physics** (C++, MIT) with double-precision support is the selected Godot 4
+  physics backend for planetary and ring-world manifolds (Rapier removed). Global
+  gravity is zeroed so `linkpoint-core` drives per-body tangent-space gravity.
+
+## 8. Persistence
+
+A world on disk is one file: `<name>.lpworld` = CRDT snapshot + asset hash
+manifest (+ optional pinned asset cache). Export/import/share as a file;
+hosting pins it; peers cache what they have seen. Snapshot + seed means a
+world can be re-hosted by anyone the owner trusts — federation in practice,
+not just in the title.
+
+## 9. Platform Controls, Touch Input & Android Performance Budgets
+
+- **Android touch & mobile camera controls** (`Linkpoint-Android` & Godot 4 Android):
+  - Left-thumb floating virtual thumbstick (deadzone `0.12`, outer sprint ring at `0.85`)
+    with dedicated Jump and Fly buttons on the lower-right.
+  - Right-half single-finger drag orbits the parallel-transport camera (pitch clamped
+    `[-80°, +80°]`); two-finger pinch adjusts boom distance (`2.0 m–12.0 m`); double-tap
+    recenters behind the avatar.
+  - Tap-to-select + surface-normal-aligned transform gizmo ring for collaborative editing.
+- **Desktop controls** (Linux, Windows, macOS): `WASD`/arrows for tangent-plane movement,
+  `Space` jump, `F` fly, right-mouse drag / pointer-lock orbit look, scroll wheel boom zoom.
+- **XR controls** (OpenXR / Quest): left-stick tangent locomotion or manifold teleport arc,
+  head-tracked 6DoF with right-stick snap-turn (`30°`) and optional comfort horizon lock.
+- **Android performance budgets** (mid-range ARM64 target, Godot Mobile renderer + ETC2/ASTC):
+  - Frame time `<= 16.6 ms` (60 FPS target, 30 FPS thermal fallback), with CRDT import,
+    `iroh` I/O, and terrain meshing off the render thread.
+  - Draw calls `<= 120` per frame; visible scene `<= 250k` triangles; avatar LOD0
+    `<= 20k` triangles (automatic `capsule_fallback` above budget).
+  - Memory `<= 512 MB` total RSS (`<= 180 MB` GPU textures); cellular avatar datagrams
+    capped at 20 Hz (`640 B/s` per remote avatar at 32 B/packet).
+- **Flip phone**: a text client later — chat, who's nearby, world list —
+  over the same protocol, no 3D. The protocol must never *require* a GPU.
