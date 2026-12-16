@@ -1,6 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHubServer } from '../src/server.mjs';
+import { signObject } from '../src/crypto/did.mjs';
+import { encryptAssetBundle } from '../src/crypto/encryption.mjs';
+import { createSignedProvenanceManifest } from '../src/schemas/openSchemas.mjs';
+
+async function authenticateAs(base, identity) {
+  const chRes = await fetch(`${base}/api/auth/challenge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ did: identity.did }),
+  });
+  assert.equal(chRes.status, 200);
+  const challenge = await chRes.json();
+
+  const signedChallenge = signObject(challenge, identity);
+  const verRes = await fetch(`${base}/api/auth/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ signedChallenge }),
+  });
+  assert.equal(verRes.status, 200);
+  const session = await verRes.json();
+  assert.equal(session.did, identity.did);
+  assert.ok(session.token);
+  return session;
+}
+
+function authHeaders(token) {
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+}
 
 test('HTTP API end-to-end flow: catalog -> demo -> cart -> checkout -> offline redelivery -> refund -> CRL world block', async () => {
   const { server, actors } = createHubServer();
@@ -9,35 +41,39 @@ test('HTTP API end-to-end flow: catalog -> demo -> cart -> checkout -> offline r
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Catalog search
+    // Authenticate buyer and creator via Ed25519 DID challenge-response
+    const buyerSession = await authenticateAs(base, actors.buyerMaya);
+    const creatorNovaSession = await authenticateAs(base, actors.creatorNova);
+
+    // 1. Catalog search (public read-only)
     const catRes = await fetch(`${base}/api/listings?category=Wearables&copy=true`);
     assert.equal(catRes.status, 200);
     const { listings } = await catRes.json();
     assert.ok(listings.length >= 1);
     const target = listings[0];
 
-    // 2. RAM-only demo session
+    // 2. RAM-only demo session (authenticated)
     const demoRes = await fetch(`${base}/api/demos/session`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ listingId: target.listingId, viewerDid: actors.buyerMaya.did }),
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ listingId: target.listingId }),
     });
     assert.equal(demoRes.status, 200);
     assert.equal(demoRes.headers.get('x-storage-policy'), 'volatile-ram-only');
     assert.equal(demoRes.headers.get('x-allow-disk-persistence'), 'false');
 
     // 3. Add to cart & reject raw card data on checkout
-    await fetch(`${base}/api/cart/items`, {
+    const cartRes = await fetch(`${base}/api/cart/items`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ buyerDid: actors.buyerMaya.did, listingId: target.listingId }),
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ listingId: target.listingId }),
     });
+    assert.equal(cartRes.status, 200);
 
     const badCardRes = await fetch(`${base}/api/checkout`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(buyerSession.token),
       body: JSON.stringify({
-        buyerDid: actors.buyerMaya.did,
         paymentMethodToken: 'pm_tok_visa_4242',
         cardNumber: '4242424242424242',
       }),
@@ -47,9 +83,8 @@ test('HTTP API end-to-end flow: catalog -> demo -> cart -> checkout -> offline r
     // 4. Valid tokenized checkout
     const checkoutRes = await fetch(`${base}/api/checkout`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(buyerSession.token),
       body: JSON.stringify({
-        buyerDid: actors.buyerMaya.did,
         paymentMethodToken: 'pm_tok_visa_4242',
       }),
     });
@@ -57,50 +92,343 @@ test('HTTP API end-to-end flow: catalog -> demo -> cart -> checkout -> offline r
     const { licenses } = await checkoutRes.json();
     const licenseId = licenses[0].licenseId;
 
-    // 5. Toggle creator node offline & trigger self-service redelivery
-    await fetch(`${base}/api/creators/node-status`, {
+    // 5. Creator toggles own node offline & buyer triggers self-service redelivery
+    const nodeRes = await fetch(`${base}/api/creators/node-status`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(creatorNovaSession.token),
       body: JSON.stringify({ creatorDid: target.creatorDid, online: false }),
     });
+    assert.equal(nodeRes.status, 200);
+
     const redelRes = await fetch(`${base}/api/licenses/${licenseId}/redeliver`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requesterDid: actors.buyerMaya.did }),
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({}),
     });
     assert.equal(redelRes.status, 200);
     const redelBody = await redelRes.json();
     assert.equal(redelBody.creatorNodeOnline, false);
     assert.equal(redelBody.encryptedStream.encrypted, true);
 
-    // 6. Verify license works in federated world before refund
+    // 6. Verify license works in federated world before refund (authenticated license holder)
     const verifyBefore = await fetch(`${base}/api/world/verify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(buyerSession.token),
       body: JSON.stringify({ licenseId }),
     });
+    assert.equal(verifyBefore.status, 200);
     const vbBody = await verifyBefore.json();
     assert.equal(vbBody.decryptionKeyCheck.allowed, true);
+    assert.ok(vbBody.decryptionKeyCheck.decryptionKey?.keyBase64Url);
     assert.equal(vbBody.remoteWasmCheck.executed, true);
 
-    // 7. Process refund and verify CRL blocks decryption & remote WASM
+    // 7. Process buyer refund and verify CRL blocks decryption & remote WASM
     const refundRes = await fetch(`${base}/api/licenses/${licenseId}/refund`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ requesterDid: actors.buyerMaya.did }),
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ reason: 'refund' }),
     });
     assert.equal(refundRes.status, 200);
 
     const verifyAfter = await fetch(`${base}/api/world/verify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(buyerSession.token),
       body: JSON.stringify({ licenseId }),
     });
+    assert.equal(verifyAfter.status, 200);
     const vaBody = await verifyAfter.json();
     assert.equal(vaBody.decryptionKeyCheck.allowed, false);
     assert.equal(vaBody.decryptionKeyCheck.code, 'LICENSE_REVOKED');
+    assert.equal(vaBody.decryptionKeyCheck.decryptionKey, null);
     assert.equal(vaBody.remoteWasmCheck.executed, false);
     assert.equal(vaBody.remoteWasmCheck.code, 'LICENSE_REVOKED');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Security: unauthenticated requests return 401 and public routes stay readable without private keys', async () => {
+  const { server, hub, actors } = createHubServer();
+  const listings = hub.catalogService.searchListings();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Public routes remain accessible
+    for (const pubPath of ['/api/bootstrap', '/api/listings', '/api/revocations']) {
+      const res = await fetch(`${base}${pubPath}`);
+      assert.equal(res.status, 200, `Expected 200 for public route ${pubPath}`);
+      const text = await res.text();
+      assert.equal(text.includes('privateKey'), false);
+    }
+
+    // All protected routes must reject unauthenticated requests with 401
+    const protectedCalls = [
+      ['POST', '/api/listings', { signWithSandboxCreatorDid: actors.creatorNova.did, title: 'canary', priceCents: 100 }],
+      ['POST', `/api/listings/${listings[0].listingId}/reviews`, { rating: 5, comment: 'unauth' }],
+      ['POST', '/api/demos/session', { listingId: listings[0].listingId }],
+      ['GET', '/api/cart', null],
+      ['POST', '/api/cart/items', { listingId: listings[0].listingId }],
+      ['DELETE', '/api/cart/items/ci_fake', null],
+      ['POST', '/api/checkout', { paymentMethodToken: 'pm_tok_visa_4242' }],
+      ['GET', '/api/orders', null],
+      ['POST', '/api/licenses/lic_fake/redeliver', {}],
+      ['POST', '/api/licenses/lic_fake/refund', { reason: 'chargeback', requesterDid: 'did:key:zCanary' }],
+      ['POST', '/api/creators/node-status', { creatorDid: actors.creatorNova.did, online: false }],
+      ['GET', '/api/creators/payouts', null],
+      ['POST', '/api/creators/payouts/run', { fastForwardDays: 10 }],
+      ['POST', '/api/world/verify', { licenseId: 'lic_fake' }],
+      ['POST', '/api/webhooks/chargeback', { licenseId: 'lic_fake' }],
+    ];
+
+    for (const [method, route, body] of protectedCalls) {
+      const res = await fetch(`${base}${route}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        ...(body !== null ? { body: JSON.stringify(body) } : {}),
+      });
+      assert.equal(res.status, 401, `Expected 401 for unauthenticated ${method} ${route}, got ${res.status}`);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Security: challenge replay/forgery rejected, cross-DID isolation enforced, operator & webhook guards work', async () => {
+  const { server, hub, actors } = createHubServer();
+  const listings = hub.catalogService.searchListings();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Forged challenge signature rejected with 401
+    const chRes = await fetch(`${base}/api/auth/challenge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ did: actors.buyerMaya.did }),
+    });
+    const challenge = await chRes.json();
+    const wrongSigned = signObject(challenge, actors.friendDevon);
+    const badVerify = await fetch(`${base}/api/auth/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedChallenge: wrongSigned }),
+    });
+    assert.equal(badVerify.status, 401);
+
+    // 2. Single-use challenge replay rejected with 401
+    const chRes2 = await fetch(`${base}/api/auth/challenge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ did: actors.buyerMaya.did }),
+    });
+    const ch2 = await chRes2.json();
+    const validSigned = signObject(ch2, actors.buyerMaya);
+    const firstVerify = await fetch(`${base}/api/auth/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedChallenge: validSigned }),
+    });
+    assert.equal(firstVerify.status, 200);
+    const mayaSession = await firstVerify.json();
+
+    const replayVerify = await fetch(`${base}/api/auth/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ signedChallenge: validSigned }),
+    });
+    assert.equal(replayVerify.status, 401);
+
+    // Authenticate Devon, Creator Nova, Operator, and World Host
+    const devonSession = await authenticateAs(base, actors.friendDevon);
+    const novaSession = await authenticateAs(base, actors.creatorNova);
+    const operatorSession = await authenticateAs(base, actors.operator);
+    const worldHostSession = await authenticateAs(base, actors.worldHost);
+
+    // Maya buys a listing so we have a real active license
+    await fetch(`${base}/api/cart/items`, {
+      method: 'POST',
+      headers: authHeaders(mayaSession.token),
+      body: JSON.stringify({ listingId: listings[0].listingId }),
+    });
+    const checkoutRes = await fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: authHeaders(mayaSession.token),
+      body: JSON.stringify({ paymentMethodToken: 'pm_tok_visa_4242' }),
+    });
+    assert.equal(checkoutRes.status, 201);
+    const { licenses } = await checkoutRes.json();
+    const mayaLicenseId = licenses[0].licenseId;
+
+    // 3. Cross-DID isolation (HTTP 403): Devon cannot read Maya's orders
+    const stealOrdersRes = await fetch(
+      `${base}/api/orders?buyerDid=${encodeURIComponent(actors.buyerMaya.did)}`,
+      { headers: authHeaders(devonSession.token) },
+    );
+    assert.equal(stealOrdersRes.status, 403);
+
+    // Devon cannot redeliver or refund Maya's license
+    const stealRedelRes = await fetch(`${base}/api/licenses/${mayaLicenseId}/redeliver`, {
+      method: 'POST',
+      headers: authHeaders(devonSession.token),
+      body: JSON.stringify({}),
+    });
+    assert.equal(stealRedelRes.status, 403);
+
+    const stealRefundRes = await fetch(`${base}/api/licenses/${mayaLicenseId}/refund`, {
+      method: 'POST',
+      headers: authHeaders(devonSession.token),
+      body: JSON.stringify({ reason: 'refund' }),
+    });
+    assert.equal(stealRefundRes.status, 403);
+
+    // Maya cannot pass reason='chargeback' on buyer refund endpoint
+    const chargebackAsBuyerRes = await fetch(`${base}/api/licenses/${mayaLicenseId}/refund`, {
+      method: 'POST',
+      headers: authHeaders(mayaSession.token),
+      body: JSON.stringify({ reason: 'chargeback' }),
+    });
+    assert.equal(chargebackAsBuyerRes.status, 403);
+
+    // Devon cannot extract Maya's decryption key via /api/world/verify
+    const stealKeyRes = await fetch(`${base}/api/world/verify`, {
+      method: 'POST',
+      headers: authHeaders(devonSession.token),
+      body: JSON.stringify({ licenseId: mayaLicenseId }),
+    });
+    assert.equal(stealKeyRes.status, 403);
+    const stealKeyBody = await stealKeyRes.json();
+    assert.equal(stealKeyBody.decryptionKeyCheck?.decryptionKey, null);
+
+    // 4. Listing publication guards:
+    // 4a. signWithSandboxCreatorDid is disabled by default even when authenticated
+    const sandboxSignRes = await fetch(`${base}/api/listings`, {
+      method: 'POST',
+      headers: authHeaders(novaSession.token),
+      body: JSON.stringify({
+        signWithSandboxCreatorDid: actors.creatorNova.did,
+        title: 'Sandbox Attempt',
+        priceCents: 1000,
+      }),
+    });
+    assert.equal(sandboxSignRes.status, 403);
+
+    // 4b. Authenticated buyer cannot publish a listing signed by another creator DID (403)
+    const enc = encryptAssetBundle(Buffer.from('synthetic-mesh:impersonate', 'utf8'));
+    const novaManifest = createSignedProvenanceManifest({
+      creatorIdentity: actors.creatorNova,
+      assetHash: enc.blake3Hash,
+      assetFormat: 'glb',
+      encryptedSizeBytes: enc.sizeBytes,
+      title: 'Impersonated Listing',
+      permissions: { copy: true, modify: false, transfer: false },
+    });
+    const impersonatePubRes = await fetch(`${base}/api/listings`, {
+      method: 'POST',
+      headers: authHeaders(devonSession.token),
+      body: JSON.stringify({
+        title: 'Impersonated Listing',
+        description: 'Should be rejected',
+        category: 'Wearables',
+        priceCents: 1000,
+        assetFormat: 'glb',
+        encryptedBlobBase64: enc.blobBytes.toString('base64'),
+        contentKeyBase64Url: enc.keyBase64Url,
+        provenanceManifest: novaManifest,
+      }),
+    });
+    assert.equal(impersonatePubRes.status, 403);
+
+    // 4c. Authenticated creator CAN publish their own client-signed listing (201)
+    const legitPubRes = await fetch(`${base}/api/listings`, {
+      method: 'POST',
+      headers: authHeaders(novaSession.token),
+      body: JSON.stringify({
+        title: 'Legit Client-Signed Listing',
+        description: 'Signed by authenticated creator',
+        category: 'Wearables',
+        priceCents: 1200,
+        assetFormat: 'glb',
+        encryptedBlobBase64: enc.blobBytes.toString('base64'),
+        contentKeyBase64Url: enc.keyBase64Url,
+        provenanceManifest: novaManifest,
+      }),
+    });
+    assert.equal(legitPubRes.status, 201);
+
+    // 5. Payouts: non-operator gets 403; operator succeeds but fastForwardDays is ignored
+    const payoutBuyerRes = await fetch(`${base}/api/creators/payouts/run`, {
+      method: 'POST',
+      headers: authHeaders(mayaSession.token),
+      body: JSON.stringify({ fastForwardDays: 10 }),
+    });
+    assert.equal(payoutBuyerRes.status, 403);
+
+    const payoutOpRes = await fetch(`${base}/api/creators/payouts/run`, {
+      method: 'POST',
+      headers: authHeaders(operatorSession.token),
+      body: JSON.stringify({ fastForwardDays: 10 }),
+    });
+    assert.equal(payoutOpRes.status, 200);
+    const payoutOpBody = await payoutOpRes.json();
+    assert.equal(payoutOpBody.executed.length, 0, 'fastForwardDays must be ignored so escrow is not bypassed');
+
+    // 6. World host verification requires explicit presenterDid matching receipt.buyerDid
+    const whMissingPresenter = await fetch(`${base}/api/world/verify`, {
+      method: 'POST',
+      headers: authHeaders(worldHostSession.token),
+      body: JSON.stringify({ licenseId: mayaLicenseId }),
+    });
+    assert.equal(whMissingPresenter.status, 400);
+
+    const whWrongPresenter = await fetch(`${base}/api/world/verify`, {
+      method: 'POST',
+      headers: authHeaders(worldHostSession.token),
+      body: JSON.stringify({ licenseId: mayaLicenseId, presenterDid: actors.friendDevon.did }),
+    });
+    assert.equal(whWrongPresenter.status, 200);
+    const whWrongBody = await whWrongPresenter.json();
+    assert.equal(whWrongBody.decryptionKeyCheck.allowed, false);
+    assert.equal(whWrongBody.decryptionKeyCheck.code, 'DID_OWNERSHIP_MISMATCH');
+    assert.equal(whWrongBody.decryptionKeyCheck.decryptionKey, null);
+
+    const whValidPresenter = await fetch(`${base}/api/world/verify`, {
+      method: 'POST',
+      headers: authHeaders(worldHostSession.token),
+      body: JSON.stringify({ licenseId: mayaLicenseId, presenterDid: actors.buyerMaya.did }),
+    });
+    assert.equal(whValidPresenter.status, 200);
+    const whValidBody = await whValidPresenter.json();
+    assert.equal(whValidBody.decryptionKeyCheck.allowed, true);
+    assert.ok(whValidBody.decryptionKeyCheck.decryptionKey?.keyBase64Url);
+
+    // 7. Payment processor HMAC webhook authorizes chargeback; buyer token gets 403
+    const webhookBuyerRes = await fetch(`${base}/api/webhooks/chargeback`, {
+      method: 'POST',
+      headers: authHeaders(mayaSession.token),
+      body: JSON.stringify({ licenseId: mayaLicenseId }),
+    });
+    assert.equal(webhookBuyerRes.status, 403);
+
+    const webhookPayload = JSON.stringify({
+      licenseId: mayaLicenseId,
+      notes: 'Issuer dispute confirmed',
+    });
+    const webhookSig = hub.authService.signWebhookPayload(webhookPayload);
+    const webhookOkRes = await fetch(`${base}/api/webhooks/chargeback`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Payment-Webhook-Signature': webhookSig,
+      },
+      body: webhookPayload,
+    });
+    assert.equal(webhookOkRes.status, 200);
+    const webhookOkBody = await webhookOkRes.json();
+    assert.equal(webhookOkBody.revocationEntry.reason, 'chargeback');
+    assert.equal(webhookOkBody.revocationEntry.licenseId, mayaLicenseId);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
