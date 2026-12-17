@@ -33,6 +33,7 @@ This document describes the deep-link world invite protocol, static HTTPS `#frag
 ## 4. OS Deep-Link Handler Registration
 
 `worlds_core::deeplink` provides ready-to-use handler registration snippets for:
+
 - **Linux**: XDG `.desktop` (`MimeType=x-scheme-handler/linkpoint;`)
 - **macOS**: `Info.plist` `CFBundleURLTypes` (`linkpoint`)
 - **Windows**: `HKCU\Software\Classes\linkpoint`

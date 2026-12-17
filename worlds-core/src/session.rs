@@ -547,6 +547,11 @@ impl WorldSession {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 1-to-1 P2P session (`iroh` QUIC streams + unreliable datagrams) with all
+// `LoroDoc` operations offloaded to `CrdtWorker`.
+// ---------------------------------------------------------------------------
+
 /// ALPN protocol identifier for 1-to-1 planet sessions.
 pub const ALPN: &[u8] = b"planet-mvp/1";
 
