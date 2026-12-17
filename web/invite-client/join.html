@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Join a World — Linkpoint Worlds</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="landing-shell">
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-orb" aria-hidden="true"></div>
+        <div>
+          <h1>Linkpoint Worlds</h1>
+          <p>Private peer-to-peer world invite</p>
+        </div>
+      </div>
+      <span class="badge">Private Link &bull; Stays on Your Device</span>
+    </div>
+
+    <!-- Valid Invite View -->
+    <section id="valid-invite-card" class="card hidden">
+      <span id="landing-mode-badge" class="badge">Personal World (1-on-1)</span>
+      <h2 id="landing-world-name" style="margin-top: 12px; font-size: 1.5rem;">Loading world...</h2>
+      <p id="landing-host-line" class="muted" style="margin-top: 4px;"></p>
+
+      <div class="btn-row" style="margin-top: 20px;">
+        <a id="btn-launch-app" class="btn btn-primary" href="#">Launch App</a>
+        <button id="btn-copy-code" class="btn btn-secondary" type="button">Copy Invite Code</button>
+        <a id="btn-open-web" class="btn btn-ghost" href="index.html">Open in Browser Client</a>
+      </div>
+
+      <p class="muted" style="margin-top: 16px; font-size: 0.84rem;">
+        Your invite details stay inside your browser's address fragment and are never sent to or logged by this redirect page.
+      </p>
+
+      <hr style="border: 0; border-top: 1px solid var(--border); margin: 22px 0;" />
+
+      <h3>Don't have Linkpoint Worlds installed yet?</h3>
+      <p class="muted" style="margin-top: 4px;">
+        Download the app for your device, then click <strong>Launch App</strong> or paste the invite code inside the app.
+      </p>
+      <div class="download-grid">
+        <a class="btn btn-secondary" href="#download-macos">macOS</a>
+        <a class="btn btn-secondary" href="#download-windows">Windows</a>
+        <a class="btn btn-secondary" href="#download-linux">Linux</a>
+        <a class="btn btn-secondary" href="#download-mobile">Android / iOS</a>
+      </div>
+    </section>
+
+    <!-- Error / Fallback View -->
+    <section id="error-invite-card" class="card hidden">
+      <div class="banner banner-error" style="margin-bottom: 16px;">
+        <div>
+          <strong id="landing-error-title">Couldn't open this invite</strong>
+          <p id="landing-error-msg" class="muted" style="margin: 4px 0 0; color: #fecaca;"></p>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="fallback-paste-input">Paste an invite link or invite code</label>
+        <input id="fallback-paste-input" type="text" placeholder="Paste linkpoint://join... or invite code" />
+      </div>
+      <div class="btn-row">
+        <button id="btn-fallback-open" class="btn btn-primary" type="button">Open Invite</button>
+        <a class="btn btn-ghost" href="index.html">Go to Linkpoint Worlds</a>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="crypto.js"></script>
+  <script>
+    (function () {
+      const validCard = document.getElementById("valid-invite-card");
+      const errorCard = document.getElementById("error-invite-card");
+      const toastEl = document.getElementById("toast");
+
+      let currentCode = "";
+
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.remove("hidden");
+        setTimeout(() => toastEl.classList.add("hidden"), 2600);
+      }
+
+      function renderFromInput(raw) {
+        const res = window.LinkpointCrypto.parseInviteInput(raw);
+        if (!res.ok) {
+          validCard.classList.add("hidden");
+          errorCard.classList.remove("hidden");
+          document.getElementById("landing-error-msg").textContent = res.message;
+          return;
+        }
+
+        currentCode = res.code;
+        errorCard.classList.add("hidden");
+        validCard.classList.remove("hidden");
+
+        const modeLabel =
+          res.payload.mode === "gossip_swarm"
+            ? "Group World (8+ Players)"
+            : "Personal World (1-on-1)";
+        document.getElementById("landing-mode-badge").textContent = modeLabel;
+        document.getElementById("landing-world-name").textContent = res.payload.world_name;
+        document.getElementById("landing-host-line").textContent =
+          `Hosted by ${res.payload.host_name || "a friend"} — click Launch App to join right away.`;
+
+        document.getElementById("btn-launch-app").href = `linkpoint://join?t=${res.code}`;
+        document.getElementById("btn-open-web").href = `index.html#t=${res.code}`;
+      }
+
+      document.getElementById("btn-copy-code").addEventListener("click", async () => {
+        if (!currentCode) return;
+        try {
+          await navigator.clipboard.writeText(currentCode);
+        } catch (_) {}
+        showToast("Invite code copied! Paste it in Linkpoint Worlds to join.");
+      });
+
+      document.getElementById("btn-fallback-open").addEventListener("click", () => {
+        const val = document.getElementById("fallback-paste-input").value;
+        renderFromInput(val);
+      });
+
+      // Strictly read from window.location.hash so the redirect server never logs tickets.
+      const hash = window.location.hash || "";
+      if (hash.length > 1) {
+        renderFromInput(window.location.href);
+      } else {
+        validCard.classList.add("hidden");
+        errorCard.classList.remove("hidden");
+        document.getElementById("landing-error-msg").textContent =
+          "No invite code was found in this link. Ask your friend for a fresh invite link or paste their invite code below.";
+      }
+    })();
+  </script>
+</body>
+</html>
