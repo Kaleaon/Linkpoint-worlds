@@ -2,6 +2,9 @@ package app.linkpoint.worlds.format
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Base64
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -34,6 +37,37 @@ private fun checkThrows(name: String, expectedMsgPart: String? = null, block: ()
 
 private fun checkThrowsIllegalArgument(name: String, block: () -> Unit) {
     checkThrows(name, block = block)
+}
+
+private fun checkThrowsIae(name: String, block: () -> Unit) = checkThrows(name, block = block)
+
+private fun nestedArrayJson(depth: Int): String = "[".repeat(depth) + "]".repeat(depth)
+
+private fun nestedObjectJson(depth: Int): String =
+    "{\"a\":".repeat(depth - 1) + "{}" + "}".repeat(depth - 1)
+
+private fun nestedArrTree(depth: Int): Json {
+    var cur: Json = Json.Arr(emptyList())
+    repeat(depth - 1) { cur = Json.Arr(listOf(cur)) }
+    return cur
+}
+
+private fun nestedObjTree(depth: Int): Json {
+    var cur: Json = Json.Obj(linkedMapOf())
+    repeat(depth - 1) { cur = Json.Obj(linkedMapOf("a" to cur)) }
+    return cur
+}
+
+private fun zipEntries(vararg entries: Pair<String, ByteArray>): ByteArray {
+    val out = ByteArrayOutputStream()
+    ZipOutputStream(out).use { zip ->
+        for ((name, data) in entries) {
+            zip.putNextEntry(ZipEntry(name))
+            zip.write(data)
+            zip.closeEntry()
+        }
+    }
+    return out.toByteArray()
 }
 
 private fun classicManifest() = WorldManifest(
@@ -188,7 +222,7 @@ fun main() {
     val texId = UUID.randomUUID().toString()
     val scene = WorldScene(
         objects = listOf(
-            WorldObject("o1", "Box", listOf(128.0, 128.0, 25.0), scale = listOf(2.0, 2.0, 2.0), faces = 6, assetRefs = listOf(texId)),
+            WorldObject("o1", "Box", listOf(128.0, 128.0, 25.0), scale = listOf(2.0, 2.0, 2.0), faces = 6, maxJointWeightsPerVertex = 4, assetRefs = listOf(texId)),
             WorldObject("o2", "Child", listOf(0.0, 0.0, 1.5), linkNum = 2, parentId = "o1"),
         ),
         parcels = listOf(Parcel("p1", "Whole region")),
@@ -206,7 +240,11 @@ fun main() {
     check("lpworld round-trip scene", reread.scene == scene, "${reread.scene}")
     check("lpworld round-trip assets", reread.entries["assets/$texId"]?.contentEquals(byteArrayOf(1, 2, 3)) == true)
     val goodReport = reread.validate()
-    check("valid package validates clean", goodReport.ok && goodReport.warnings.isEmpty(), goodReport.render())
+    check(
+        "valid package validates clean (no errors, only unverified coverage warnings)",
+        goodReport.ok && goodReport.warnings.all { it.code == "unverified" } && goodReport.unverifiedChecks.isNotEmpty(),
+        goodReport.render(),
+    )
 
     // 2b. Reject unsafe ZIP entry paths in fromBytes and toBytes.
     val unsafePaths = listOf(
@@ -266,7 +304,7 @@ fun main() {
         classic.copy(title = "", spawn = Spawn(listOf(999.0, 128.0, 5.0), listOf(0.0, 0.0, 0.0))),
         WorldScene(
             listOf(
-                WorldObject("dup", "TooManyFaces", listOf(10.0, 10.0, 25.0), faces = 99, materials = 12, maxVerticesPerFace = 70000, scale = listOf(300.0, 1.0, 1.0), assetRefs = listOf("missing-asset")),
+                WorldObject("dup", "TooManyFaces", listOf(10.0, 10.0, 25.0), faces = 99, materials = 12, maxVerticesPerFace = 70000, maxJointWeightsPerVertex = 5, scale = listOf(300.0, 1.0, 1.0), assetRefs = listOf("missing-asset")),
                 WorldObject("dup", "BadQuat", listOf(10.0, 10.0, 25.0), rotation = listOf(0.0, 0.0, 0.0, 2.0)),
                 WorldObject("orphan", "Orphan", listOf(0.0, 0.0, 1.0), parentId = "nope"),
             ),
@@ -280,6 +318,7 @@ fun main() {
     check("validator: face cap", "faces" in codes)
     check("validator: materials cap (8/part)", "materials" in codes)
     check("validator: vertices cap (65534/face)", "vertices" in codes)
+    check("validator: joint weights cap (4/vertex)", "joint-weights" in codes)
     check("validator: extent cap (256m OpenSim)", "scale" in codes)
     check("validator: duplicate id", "object-id" in codes)
     check("validator: unnormalized rotation", "rotation" in codes)
@@ -305,6 +344,11 @@ fun main() {
     check("oar import: terrain carried", imported.pkg.entries.containsKey("terrain/heightmap.r32"))
     check("oar import: asset carried", imported.pkg.assetIds().contains(texId))
     check(
+        "oar import: TextureEntry face UUIDs extracted into assetRefs without duplicates",
+        imported.pkg.scene.objects.all { it.assetRefs == listOf(texId) },
+        "${imported.pkg.scene.objects.map { it.assetRefs }}",
+    )
+    check(
         "oar import: loss report names parcel media + settings",
         imported.loss.entries.any { it.contains("MediaURL") } && imported.loss.entries.any { it.contains("settings/") },
         imported.loss.render(),
@@ -326,9 +370,202 @@ fun main() {
             reimported.pkg.scene.objects.first { it.name == "Root Box" }.scale == listOf(2.0, 2.0, 2.0),
         "${reimported.pkg.scene.objects}",
     )
+    check(
+        "oar round-trip: TextureEntry preserved verbatim",
+        reimported.pkg.scene.objects.first { it.name == "Root Box" }.textureEntry ==
+            imported.pkg.scene.objects.first { it.name == "Root Box" }.textureEntry,
+    )
     check("oar round-trip validates", reimported.pkg.validate().ok, reimported.pkg.validate().render())
 
-    // 5. OAR XML coordinate fallback behavior for missing tags and malformed axis values.
+    // 5. Finite numeric and vector length guards (NaN / Infinity / wrong lengths).
+    fun classicErrors(manifest: WorldManifest, objects: List<WorldObject> = emptyList()): Set<String> =
+        WorldValidator.validate(PackageContents(manifest = manifest, scene = WorldScene(objects), hasMapTile = true))
+            .errors.map { it.code }.toSet()
+
+    check("validator: NaN waterHeight rejected", "water" in classicErrors(classic.copy(classic = classic.classic!!.copy(waterHeight = Double.NaN))))
+    check("validator: +Inf waterHeight rejected", "water" in classicErrors(classic.copy(classic = classic.classic!!.copy(waterHeight = Double.POSITIVE_INFINITY))))
+    check("validator: -Inf waterHeight rejected", "water" in classicErrors(classic.copy(classic = classic.classic!!.copy(waterHeight = Double.NEGATIVE_INFINITY))))
+
+    check("validator: NaN spawn.position rejected", "spawn" in classicErrors(classic.copy(spawn = Spawn(listOf(128.0, 128.0, Double.NaN), listOf(129.0, 128.0, 25.0)))))
+    check("validator: +Inf spawn.position rejected", "spawn" in classicErrors(classic.copy(spawn = Spawn(listOf(128.0, 128.0, Double.POSITIVE_INFINITY), listOf(129.0, 128.0, 25.0)))))
+    check("validator: NaN spawn.lookAt rejected", "spawn" in classicErrors(classic.copy(spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(Double.NaN, 128.0, 25.0)))))
+    check("validator: +Inf spawn.lookAt rejected", "spawn" in classicErrors(classic.copy(spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, Double.POSITIVE_INFINITY, 25.0)))))
+    check("validator: wrong length spawn.lookAt rejected", "spawn" in classicErrors(classic.copy(spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0)))))
+
+    fun manifoldErrors(manifest: WorldManifest, entrySizes: Map<String, Long> = emptyMap()): Set<String> =
+        WorldValidator.validate(PackageContents(manifest = manifest, entrySizes = entrySizes, hasMapTile = true))
+            .errors.map { it.code }.toSet()
+
+    check("validator: NaN manifold radius rejected", "radius" in manifoldErrors(manifold.copy(manifold = manifold.manifold!!.copy(radius = Double.NaN))))
+    check("validator: +Inf manifold radius rejected", "radius" in manifoldErrors(manifold.copy(manifold = manifold.manifold!!.copy(radius = Double.POSITIVE_INFINITY))))
+    check("validator: NaN manifold spawn.position rejected", "spawn" in manifoldErrors(manifold.copy(spawn = Spawn(listOf(Double.NaN, 65.6, 0.0), listOf(1.0, 65.6, 0.0)))))
+    check("validator: +Inf manifold spawn.lookAt rejected", "spawn" in manifoldErrors(manifold.copy(spawn = Spawn(listOf(0.0, 65.6, 0.0), listOf(1.0, Double.POSITIVE_INFINITY, 0.0)))))
+
+    check("validator: NaN object.position rejected", "position" in classicErrors(classic, listOf(WorldObject("p1", "NaNPos", listOf(10.0, Double.NaN, 25.0)))))
+    check("validator: +Inf object.position rejected", "position" in classicErrors(classic, listOf(WorldObject("p2", "InfPos", listOf(Double.POSITIVE_INFINITY, 10.0, 25.0)))))
+    check("validator: short object.position rejected", "position" in classicErrors(classic, listOf(WorldObject("p3", "ShortPos", listOf(10.0, 10.0)))))
+    check("validator: NaN object.scale rejected", "scale" in classicErrors(classic, listOf(WorldObject("s1", "NaNScale", listOf(10.0, 10.0, 25.0), scale = listOf(1.0, Double.NaN, 1.0)))))
+    check("validator: +Inf object.scale rejected", "scale" in classicErrors(classic, listOf(WorldObject("s2", "InfScale", listOf(10.0, 10.0, 25.0), scale = listOf(1.0, 1.0, Double.POSITIVE_INFINITY)))))
+    check("validator: short object.scale rejected", "scale" in classicErrors(classic, listOf(WorldObject("s3", "ShortScale", listOf(10.0, 10.0, 25.0), scale = listOf(1.0, 1.0)))))
+    check("validator: NaN object.rotation rejected", "rotation" in classicErrors(classic, listOf(WorldObject("r1", "NaNRot", listOf(10.0, 10.0, 25.0), rotation = listOf(0.0, 0.0, Double.NaN, 1.0)))))
+    check("validator: +Inf object.rotation rejected", "rotation" in classicErrors(classic, listOf(WorldObject("r2", "InfRot", listOf(10.0, 10.0, 25.0), rotation = listOf(0.0, 0.0, Double.POSITIVE_INFINITY, 1.0)))))
+    check("validator: short object.rotation rejected", "rotation" in classicErrors(classic, listOf(WorldObject("r3", "ShortRot", listOf(10.0, 10.0, 25.0), rotation = listOf(0.0, 0.0, 1.0)))))
+
+    // 6. Linkset hierarchy: self-parenting, 2-node cycle, 3-node cycle, grandchild (depth > 1), > 255 parts.
+    check(
+        "validator: self-parenting rejected",
+        "parent" in classicErrors(classic, listOf(WorldObject("self", "Self", listOf(10.0, 10.0, 25.0), parentId = "self"))),
+    )
+    check(
+        "validator: 2-node parent cycle rejected",
+        "parent" in classicErrors(
+            classic,
+            listOf(
+                WorldObject("a", "A", listOf(10.0, 10.0, 25.0), parentId = "b"),
+                WorldObject("b", "B", listOf(0.0, 0.0, 1.0), parentId = "a"),
+            ),
+        ),
+    )
+    check(
+        "validator: 3-node parent cycle rejected",
+        "parent" in classicErrors(
+            classic,
+            listOf(
+                WorldObject("a", "A", listOf(10.0, 10.0, 25.0), parentId = "b"),
+                WorldObject("b", "B", listOf(0.0, 0.0, 1.0), parentId = "c"),
+                WorldObject("c", "C", listOf(0.0, 0.0, 2.0), parentId = "a"),
+            ),
+        ),
+    )
+    check(
+        "validator: grandchild nesting (depth > 1) rejected",
+        "parent" in classicErrors(
+            classic,
+            listOf(
+                WorldObject("root", "Root", listOf(10.0, 10.0, 25.0)),
+                WorldObject("child", "Child", listOf(0.0, 0.0, 1.0), parentId = "root"),
+                WorldObject("grand", "Grandchild", listOf(0.0, 0.0, 2.0), parentId = "child"),
+            ),
+        ),
+    )
+    val hugeLinkset = buildList {
+        add(WorldObject("root", "Root", listOf(10.0, 10.0, 25.0)))
+        for (i in 1..ViewerLimits.MAX_LINKED_PARTS) {
+            add(WorldObject("k$i", "Kid$i", listOf(0.0, 0.0, i.toDouble()), parentId = "root"))
+        }
+    }
+    check("validator: linkset > 255 parts rejected", "linkset" in classicErrors(classic, hugeLinkset))
+
+    // 7. Manifold per-asset byte limit (50 MiB).
+    check(
+        "validator: manifold asset >= 50 MiB rejected",
+        "asset-size" in manifoldErrors(manifold, mapOf("assets/huge.glb" to ViewerLimits.MAX_ASSET_BYTES)),
+    )
+    check(
+        "validator: manifold asset < 50 MiB accepted",
+        "asset-size" !in manifoldErrors(manifold, mapOf("assets/ok.glb" to ViewerLimits.MAX_ASSET_BYTES - 1)),
+    )
+
+    // 8. TextureEntry binary decoder, OAR extraction, direct validator check, and prim face counts.
+    val defaultTexId = "aaaaaaaa-1111-4222-8333-444444444444"
+    val faceTexId = "bbbbbbbb-1111-4222-8333-444444444444"
+    val matId = "cccccccc-1111-4222-8333-444444444444"
+    val validTeBase64 = buildTextureEntryBase64(
+        defaultTex = defaultTexId,
+        faceTextures = listOf(0x01 to faceTexId, 0x02 to WorldValidator.ZERO_UUID),
+        defaultMat = matId,
+    )
+    val decodedTe = TextureEntryDecoder.decode(validTeBase64)
+    check(
+        "TextureEntry decoder extracts default, per-face, and material UUIDs (skipping zero UUID)",
+        decodedTe is TextureEntryDecodeResult.Decoded &&
+            decodedTe.textureIds == setOf(defaultTexId, faceTexId) &&
+            decodedTe.materialIds == setOf(matId),
+        "$decodedTe",
+    )
+
+    // OAR import with valid TextureEntry + various prim curves (box, cylinder, sphere, mesh).
+    val oarWithTe = syntheticOarWithMetadata(
+        defaultTexId = defaultTexId,
+        faceTexId = faceTexId,
+        matId = matId,
+        teBase64 = validTeBase64,
+        includeFaceTextureAsset = false,
+    )
+    val importedTe = OarImporter.importOar(oarWithTe, title = "TE OAR", id = "oar-te")
+    val importedBox = importedTe.pkg.scene.objects.first { it.name == "Textured Box" }
+    val importedCyl = importedTe.pkg.scene.objects.first { it.name == "Cylinder" }
+    val importedSphere = importedTe.pkg.scene.objects.first { it.name == "Sphere" }
+    val importedMesh = importedTe.pkg.scene.objects.first { it.name == "Custom Mesh" }
+    check(
+        "oar import: extracts TextureEntry UUIDs into assetRefs",
+        defaultTexId in importedBox.assetRefs && faceTexId in importedBox.assetRefs && matId in importedBox.assetRefs &&
+            WorldValidator.ZERO_UUID !in importedBox.assetRefs,
+        "${importedBox.assetRefs}",
+    )
+    check("oar import: populates faces for box (6)", importedBox.faces == 6, "was ${importedBox.faces}")
+    check("oar import: populates faces for cylinder (3)", importedCyl.faces == 3, "was ${importedCyl.faces}")
+    check("oar import: populates faces for sphere (1)", importedSphere.faces == 1, "was ${importedSphere.faces}")
+    check("oar import: mesh faces remains null", importedMesh.faces == null, "was ${importedMesh.faces}")
+
+    val missingTeReport = importedTe.pkg.validate()
+    check(
+        "validator: missing extracted OAR TextureEntry UUID triggers asset-ref error",
+        missingTeReport.errors.any { it.code == "asset-ref" && faceTexId in it.message },
+        missingTeReport.render(),
+    )
+
+    // Hand-built .lpworld hiding a dangling texture UUID inside textureEntry (empty assetRefs).
+    val hiddenTePkg = PackageContents(
+        manifest = classic,
+        scene = WorldScene(
+            listOf(
+                WorldObject("h1", "HiddenTex", listOf(10.0, 10.0, 25.0), textureEntry = validTeBase64),
+            ),
+        ),
+        assetIds = setOf(defaultTexId, matId),
+        hasMapTile = true,
+    )
+    val hiddenTeReport = WorldValidator.validate(hiddenTePkg)
+    check(
+        "validator: hand-built package with dangling textureEntry UUID triggers asset-ref error",
+        hiddenTeReport.errors.any { it.code == "asset-ref" && faceTexId in it.message },
+        hiddenTeReport.render(),
+    )
+
+    // 9. Coverage status: null geometry counts on non-primitive + binary-only unverified checks.
+    val meshObj = WorldObject(
+        id = "m-obj",
+        name = "MeshAsset",
+        position = listOf(10.0, 10.0, 25.0),
+        sculptTexture = defaultTexId,
+        sculptType = 5, // LLMesh
+        faces = null,
+        materials = null,
+        maxVerticesPerFace = null,
+    )
+    val coverageReport = WorldValidator.validate(
+        PackageContents(
+            manifest = classic,
+            scene = WorldScene(listOf(meshObj)),
+            assetIds = setOf(defaultTexId),
+            hasMapTile = true,
+        ),
+    )
+    val unverifiedCodes = coverageReport.unverifiedChecks.map { it.code }.toSet()
+    check(
+        "validator: warns when non-primitive geometry counts are null",
+        setOf("faces", "materials", "vertices").all { it in unverifiedCodes } &&
+            coverageReport.warnings.any { it.code == "unverified" && "face count" in it.message },
+        coverageReport.render(),
+    )
+    check(
+        "validator: reports binary-only unverified checks in ValidationReport.unverifiedChecks",
+        setOf("texture-bounds", "llmesh-skin", "llmesh-lods", "filament-mat", "environment").all { it in unverifiedCodes },
+        "$unverifiedCodes",
+    )
+
+    // 10. OAR XML coordinate fallback behavior for missing tags and malformed axis values.
     val edgeImported = OarImporter.importOar(malformedCoordsOar(), title = "Edge Coords", id = "oar-edge")
     val edgeByName = edgeImported.pkg.scene.objects.associateBy { it.name }
     check(
@@ -380,7 +617,110 @@ fun main() {
     }
     check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
 
-    // 6. Unsigned 64-bit seed helper + sealed Destination round-trips.
+    // 6. TextureEntry decoding: missing face textures, built-ins, and malformed blobs.
+    val missingDefaultId = UUID.randomUUID().toString()
+    val missingFaceId = UUID.randomUUID().toString()
+    val missingTexPkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject(
+                    "te-missing",
+                    "MissingFaceTextures",
+                    listOf(128.0, 128.0, 25.0),
+                    // Face bitfield 0x400 exercises 2-byte continuation varint encoding.
+                    textureEntry = encodeTextureEntry(missingDefaultId, listOf(0x400L to missingFaceId)),
+                ),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val missingTexReport = missingTexPkg.validate()
+    val missingAssetMessages = missingTexReport.errors.filter { it.code == "asset-ref" }.map { it.message }
+    check(
+        "validator: TextureEntry missing default + override UUIDs caught as asset-ref",
+        missingAssetMessages.any { missingDefaultId in it } && missingAssetMessages.any { missingFaceId in it },
+        missingTexReport.render(),
+    )
+
+    val builtinTexPkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject(
+                    "te-builtin",
+                    "StockPrim",
+                    listOf(128.0, 128.0, 25.0),
+                    textureEntry = encodeTextureEntry(
+                        "89556747-24cb-43ed-920b-47caed15465f", // default plywood
+                        listOf(
+                            0x01L to "5748decc-f629-461c-9a36-a35a221fe21f", // blank
+                            0x02L to "8dcd4a48-2d37-4909-9f78-f7a9eb4ef903", // transparent
+                            0x04L to WorldValidator.ZERO_UUID,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val builtinReport = builtinTexPkg.validate()
+    check("validator: built-in SL textures and ZERO_UUID skipped", builtinReport.ok, builtinReport.render())
+
+    val malformedBlobs = listOf(
+        "bad-base64" to "not-valid-base64!!!",
+        "too-short" to "dGV4dHVyZQ==",
+        "missing-terminator" to Base64.getEncoder().encodeToString(uuidBytes(texId)),
+        "truncated-override" to Base64.getEncoder().encodeToString(uuidBytes(texId) + byteArrayOf(0x01, 1, 2, 3)),
+    )
+    for ((label, blob) in malformedBlobs) {
+        val badTePkg = LpWorldPackage(
+            classic,
+            WorldScene(listOf(WorldObject("te-$label", "BadTE", listOf(128.0, 128.0, 25.0), textureEntry = blob))),
+            mapOf("map.png" to byteArrayOf(1)),
+        )
+        val rep = badTePkg.validate()
+        check("validator: malformed TextureEntry ($label)", rep.errors.any { it.code == "texture-entry" }, rep.render())
+    }
+
+    // 7. Texture dimension checks: PNG, JP2, J2C, KTX2, non-positive, valid 2048px, and non-image assets.
+    val validTexturesPkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject("tex-ok", "Textured", listOf(128.0, 128.0, 25.0), assetRefs = listOf("png-ok", "jp2-ok", "j2c-ok", "ktx2-ok", "mesh-bin")),
+            ),
+        ),
+        mapOf(
+            "assets/png-ok" to pngHeader(2048, 2048),
+            "assets/jp2-ok" to jp2Header(2048, 1024),
+            "assets/j2c-ok" to j2cHeader(2048, 2048),
+            "assets/ktx2-ok" to ktx2Header(1024, 2048),
+            "assets/mesh-bin" to byteArrayOf(0x4C, 0x4C, 0x4D, 0x65, 0x73, 0x68), // non-image bytes
+            "map.png" to byteArrayOf(1),
+        ),
+    )
+    val validTexReport = validTexturesPkg.validate()
+    check("validator: valid 2048px PNG/JP2/J2C/KTX2 + non-image pass", validTexReport.ok, validTexReport.render())
+
+    val oversizedCases = listOf(
+        "png-oversized" to pngHeader(2049, 512),
+        "jp2-oversized" to jp2Header(1024, 4096),
+        "j2c-oversized" to j2cHeader(4096, 2048),
+        "ktx2-oversized" to ktx2Header(2049, 2049),
+        "png-zero" to pngHeader(0, 256),
+    )
+    for ((label, headerBytes) in oversizedCases) {
+        val badTexPkg = LpWorldPackage(
+            classic,
+            WorldScene(listOf(WorldObject("o-$label", "Obj", listOf(128.0, 128.0, 25.0), assetRefs = listOf(label)))),
+            mapOf("assets/$label" to headerBytes, "map.png" to byteArrayOf(1)),
+        )
+        val rep = badTexPkg.validate()
+        check("validator: rejects texture ($label)", rep.errors.any { it.code == "texture-size" }, rep.render())
+    }
+
+    // 8. Unsigned 64-bit seed helper + sealed Destination round-trips.
     check("seed helper accepts 0", WorldSeeds.isValid("0") && WorldSeeds.parseOrNull("0") == 0UL)
     check(
         "seed helper accepts values above signed Long max",
@@ -486,7 +826,7 @@ fun main() {
     }
     check("ManifoldWorld JSON rejects numeric seed (requires string)", rejectsNumericJsonSeed)
 
-    // 7. Platform-tier classification (FLIP_PHONE, PHONE, DESKTOP) + plain-language validator feedback.
+    // 9. Platform-tier classification (FLIP_PHONE, PHONE, DESKTOP) + plain-language validator feedback.
     fun reportForSize(bytes: Long): ValidationReport {
         val chunkSize = 32L * 1024 * 1024
         val sizes = LinkedHashMap<String, Long>()
@@ -560,7 +900,7 @@ fun main() {
         userRendered,
     )
 
-    // 8. Structured OAR LossReport covering parcel fields, settings, missing terrain, and task inventory.
+    // 10. Structured OAR LossReport covering parcel fields, settings, missing terrain, and task inventory.
     val lossyOar = syntheticLossyOar()
     val lossyImported = OarImporter.importOar(lossyOar, title = "Lossy OAR", id = "oar-lossy")
     val lossCategories = lossyImported.loss.items.map { it.category }.toSet()
@@ -596,7 +936,7 @@ fun main() {
             lossyImported.loss.entries.any { it.contains("TaskInventory") || it.contains("task inventory") },
     )
 
-    // 9. Shared field asset ref extraction (sculptTexture / soundId) in helper, validation, and OAR import.
+    // 11. Shared field asset ref extraction (sculptTexture / soundId) in helper, validation, and OAR import.
     val sculptId = UUID.randomUUID().toString()
     val soundId = UUID.randomUUID().toString()
     check(
@@ -732,6 +1072,81 @@ fun main() {
         "${dirEntries.map { it.first }}",
     )
 
+    // 10. OarImporter linear XML scanning and limits regressions.
+    fun singleFileOar(entryPath: String, content: ByteArray): ByteArray {
+        val tar = OarImporter.TarWriter()
+        tar.add(entryPath, content)
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(tar.finish()) }
+        return out.toByteArray()
+    }
+
+    // 10a. Leading orphan </Part> tags must not cause duplicate object amplification or quadratic copying.
+    val orphanCloseXml = "<SceneObjectGroup><OtherParts>" +
+        "</Part>".repeat(5000) +
+        "<Part><Name>x</Name></Part></OtherParts></SceneObjectGroup>"
+    val orphanStartNs = System.nanoTime()
+    val orphanRes = OarImporter.importOar(singleFileOar("objects/a.xml", orphanCloseXml.toByteArray()), "test", "orphan-1")
+    val orphanMs = (System.nanoTime() - orphanStartNs) / 1_000_000L
+    check(
+        "oar import: orphan </Part> tags do not amplify objects",
+        orphanRes.pkg.scene.objects.size == 1 && orphanRes.pkg.scene.objects.single().name == "x",
+        "size=${orphanRes.pkg.scene.objects.size}, names=${orphanRes.pkg.scene.objects.map { it.name }}",
+    )
+    check("oar import: orphan </Part> scan completes fast (< 200ms)", orphanMs < 200, "took ${orphanMs}ms")
+
+    // 10b. Thousands of unclosed <Name> tags must not trigger regex backtracking.
+    val unclosedLandOar = singleFileOar("landdata/a.xml", "<Name>".repeat(9000).toByteArray())
+    // Warm up once, then measure.
+    OarImporter.importOar(unclosedLandOar, "warmup", "n2-warm")
+    val unclosedStartNs = System.nanoTime()
+    val unclosedRes = OarImporter.importOar(unclosedLandOar, "n2", "n2-1")
+    val unclosedMs = (System.nanoTime() - unclosedStartNs) / 1_000_000L
+    check("oar import: 9000 unclosed <Name> tags parsed cleanly", unclosedRes.pkg.scene.parcels.size == 1)
+    check("oar import: 9000 unclosed <Name> tags linear time (< 50ms)", unclosedMs < 50, "took ${unclosedMs}ms")
+
+    // 10c. Malformed unclosed <Part> tag terminates cleanly without error.
+    val unclosedPartXml = "<SceneObjectGroup><RootPart><Name>Root</Name></RootPart><OtherParts><Part><Name>Unclosed</Name></OtherParts></SceneObjectGroup>"
+    val unclosedPartRes = OarImporter.importOar(singleFileOar("objects/unclosed.xml", unclosedPartXml.toByteArray()), "unclosed", "u-1")
+    check("oar import: unclosed <Part> ignored safely", unclosedPartRes.pkg.scene.objects.size == 1)
+
+    // 10d. Valid linkset at ViewerLimits.MAX_LINKED_PARTS (255 = 1 root + 254 children) succeeds.
+    val maxPartsXml = buildString {
+        append("<SceneObjectGroup><RootPart><Name>Root</Name></RootPart><OtherParts>")
+        repeat(ViewerLimits.MAX_LINKED_PARTS - 1) { i -> append("<Part><Name>Child$i</Name></Part>") }
+        append("</OtherParts></SceneObjectGroup>")
+    }
+    val maxPartsRes = OarImporter.importOar(singleFileOar("objects/max.xml", maxPartsXml.toByteArray()), "max", "m-1")
+    check(
+        "oar import: linkset at MAX_LINKED_PARTS (255) succeeds",
+        maxPartsRes.pkg.scene.objects.size == ViewerLimits.MAX_LINKED_PARTS,
+        "size=${maxPartsRes.pkg.scene.objects.size}",
+    )
+
+    // 10e. Linkset exceeding MAX_PARTS_PER_GROUP (256 parts) is rejected with IllegalArgumentException.
+    val tooManyPartsXml = buildString {
+        append("<SceneObjectGroup><RootPart><Name>Root</Name></RootPart><OtherParts>")
+        repeat(ViewerLimits.MAX_LINKED_PARTS) { i -> append("<Part><Name>Child$i</Name></Part>") }
+        append("</OtherParts></SceneObjectGroup>")
+    }
+    val tooManyPartsRejected = try {
+        OarImporter.importOar(singleFileOar("objects/too_many.xml", tooManyPartsXml.toByteArray()), "too-many", "tm-1")
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("oar import: linkset exceeding MAX_PARTS_PER_GROUP throws IllegalArgumentException", tooManyPartsRejected)
+
+    // 10f. Oversized XML entry (> MAX_XML_ENTRY_BYTES) is rejected with IllegalArgumentException.
+    val oversizedXmlBytes = ByteArray(OarImporter.MAX_XML_ENTRY_BYTES + 1) { ' '.code.toByte() }
+    val oversizedRejected = try {
+        OarImporter.importOar(singleFileOar("objects/huge.xml", oversizedXmlBytes), "huge", "h-1")
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("oar import: oversized XML entry throws IllegalArgumentException", oversizedRejected)
+
     // 11. Ustar header bounds regression tests.
     fun expectIllegalArg(label: String, block: () -> Unit) {
         val ok = try {
@@ -857,7 +1272,240 @@ fun main() {
         OarImporter.exportOar(LpWorldPackage(classic, WorldScene(parcels = listOf(Parcel("p".repeat(95), "P")))))
     }
 
-    // 12. TarWriter.add path validation.
+    // 12. JSON nesting depth limits (parse, LpWorldPackage.fromBytes, render).
+    val deepArrJson = nestedArrayJson(20_000)
+    val deepObjJson = nestedObjectJson(20_000)
+    checkThrowsIae("Json.parse rejects 20000-level array") { Json.parse(deepArrJson) }
+    checkThrowsIae("Json.parse rejects 20000-level object") { Json.parse(deepObjJson) }
+
+    val badWorldZip = zipEntries("world.json" to deepArrJson.toByteArray(Charsets.UTF_8))
+    checkThrowsIae("LpWorldPackage.fromBytes rejects deeply nested world.json") {
+        LpWorldPackage.fromBytes(badWorldZip)
+    }
+    val badSceneZip = zipEntries(
+        "world.json" to classic.toJson().render().toByteArray(Charsets.UTF_8),
+        "scene.json" to deepObjJson.toByteArray(Charsets.UTF_8),
+    )
+    checkThrowsIae("LpWorldPackage.fromBytes rejects deeply nested scene.json") {
+        LpWorldPackage.fromBytes(badSceneZip)
+    }
+
+    checkThrowsIae("Json.render rejects 20000-level array") { nestedArrTree(20_000).render() }
+    checkThrowsIae("Json.render rejects 20000-level object") { nestedObjTree(20_000).render() }
+
+    // Exact boundary tests for arrays and objects (default and custom maxDepth).
+    val limit = 5
+    check("Json.parse allows array at exact maxDepth", Json.parse(nestedArrayJson(limit), maxDepth = limit) is Json.Arr)
+    checkThrowsIae("Json.parse rejects array at maxDepth + 1") {
+        Json.parse(nestedArrayJson(limit + 1), maxDepth = limit)
+    }
+    check("Json.parse allows object at exact maxDepth", Json.parse(nestedObjectJson(limit), maxDepth = limit) is Json.Obj)
+    checkThrowsIae("Json.parse rejects object at maxDepth + 1") {
+        Json.parse(nestedObjectJson(limit + 1), maxDepth = limit)
+    }
+    check(
+        "Json.parse allows default maxDepth",
+        Json.parse(nestedArrayJson(Json.DEFAULT_MAX_DEPTH)) is Json.Arr &&
+            Json.parse(nestedObjectJson(Json.DEFAULT_MAX_DEPTH)) is Json.Obj,
+    )
+    checkThrowsIae("Json.parse rejects default maxDepth + 1 array") {
+        Json.parse(nestedArrayJson(Json.DEFAULT_MAX_DEPTH + 1))
+    }
+    checkThrowsIae("Json.parse rejects default maxDepth + 1 object") {
+        Json.parse(nestedObjectJson(Json.DEFAULT_MAX_DEPTH + 1))
+    }
+    check(
+        "Json.parse restores depth across sibling containers",
+        Json.parse("[[], [], {}, []]", maxDepth = 2) is Json.Arr &&
+            Json.parse("""{"a":{},"b":[],"c":{"d":1}}""", maxDepth = 2) is Json.Obj,
+    )
+
+    check("Json.render allows array at exact maxDepth", nestedArrTree(limit).render(maxDepth = limit).isNotEmpty())
+    checkThrowsIae("Json.render rejects array at maxDepth + 1") {
+        nestedArrTree(limit + 1).render(maxDepth = limit)
+    }
+    check("Json.render allows object at exact maxDepth", nestedObjTree(limit).render(maxDepth = limit).isNotEmpty())
+    checkThrowsIae("Json.render rejects object at maxDepth + 1") {
+        nestedObjTree(limit + 1).render(maxDepth = limit)
+    }
+    check(
+        "Json.render allows default maxDepth",
+        nestedArrTree(Json.DEFAULT_MAX_DEPTH).render().isNotEmpty() &&
+            nestedObjTree(Json.DEFAULT_MAX_DEPTH).render().isNotEmpty(),
+    )
+    checkThrowsIae("Json.render rejects default maxDepth + 1 array") {
+        nestedArrTree(Json.DEFAULT_MAX_DEPTH + 1).render()
+    }
+    checkThrowsIae("Json.render rejects default maxDepth + 1 object") {
+        nestedObjTree(Json.DEFAULT_MAX_DEPTH + 1).render()
+    }
+    check(
+        "Json.render tracks depth independently of indent",
+        Json.Obj(linkedMapOf("a" to Json.Num(1.0))).render(indent = 4, maxDepth = 1).isNotEmpty(),
+    )
+    checkThrowsIae("Json.render rejects nested vector exceeding maxDepth") {
+        Json.Obj(linkedMapOf("v" to Json.Arr(listOf(Json.Num(1.0), Json.Num(2.0))))).render(maxDepth = 1)
+    }
+
+    // Invalid maxDepth <= 0 rejected.
+    checkThrowsIae("Json.parse rejects maxDepth == 0") { Json.parse("{}", maxDepth = 0) }
+    checkThrowsIae("Json.parse rejects maxDepth < 0") { Json.parse("{}", maxDepth = -1) }
+    checkThrowsIae("Json.render rejects maxDepth == 0") { Json.Obj(linkedMapOf()).render(maxDepth = 0) }
+    checkThrowsIae("Json.render rejects maxDepth < 0") { Json.Obj(linkedMapOf()).render(maxDepth = -1) }
+
+    // 14. Archive entry path validation across OAR, LpWorldPackage, and WorldValidator.
+    fun throwsIllegalArg(block: () -> Unit): Boolean = try {
+        block()
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+
+    val canary = "canary".toByteArray(Charsets.UTF_8)
+    val unsafeArchivePaths = listOf(
+        "traversal" to "assets/../../canary.txt",
+        "backslash traversal" to """assets\..\..\canary.txt""",
+        "leading slash" to "/etc/passwd",
+        "leading backslash" to """\etc\passwd""",
+        "dot segment" to "assets/./canary.txt",
+        "leading dot segment" to "./archive.xml",
+        "windows drive slash" to "C:/canary.txt",
+        "windows drive backslash" to """C:\canary.txt""",
+        "windows drive relative" to "c:canary.txt",
+        "colon stream" to "assets/foo:stream",
+        "nul byte" to "assets/foo\u0000bar.txt",
+        "newline control char" to "assets/foo\nbar.txt",
+        "trailing slash" to "assets/",
+        "empty segment" to "assets//canary.txt",
+    )
+    for ((label, unsafePath) in unsafeArchivePaths) {
+        val oar = rawTarGz(Triple("", unsafePath, canary))
+        check(
+            "oar import rejects $label",
+            throwsIllegalArg {
+                OarImporter.importOar(oar, "Traversal Check", "00000000-0000-0000-0000-000000000001")
+            },
+        )
+        val unsafePkg = LpWorldPackage(classic, entries = mapOf(unsafePath to canary))
+        check("lpworld toBytes rejects $label", throwsIllegalArg { unsafePkg.toBytes() })
+        check(
+            "validator flags $label",
+            unsafePkg.validate().errors.any { it.code == "entry-path" },
+            unsafePkg.validate().render(),
+        )
+    }
+
+    // Blank path rejected in LpWorldPackage.toBytes and WorldValidator.
+    for ((label, blankPath) in listOf("empty path" to "", "whitespace path" to "   ")) {
+        val blankPkg = LpWorldPackage(classic, entries = mapOf(blankPath to canary))
+        check("lpworld toBytes rejects $label", throwsIllegalArg { blankPkg.toBytes() })
+        check(
+            "validator flags $label",
+            blankPkg.validate().errors.any { it.code == "entry-path" },
+            blankPkg.validate().render(),
+        )
+    }
+
+    // Tar ustar prefix + name combinations that form traversal, leading slash, or drive prefix.
+    val unsafePrefixPairs = listOf(
+        "prefix+name traversal" to Pair("assets", "../../canary.txt"),
+        "prefix+name leading slash" to Pair("/etc", "passwd"),
+        "prefix+name dot segment" to Pair(".", "archive.xml"),
+        "prefix+name drive letter" to Pair("C:", "canary.txt"),
+    )
+    for ((label, pair) in unsafePrefixPairs) {
+        val oar = rawTarGz(Triple(pair.first, pair.second, canary))
+        check(
+            "oar import rejects $label",
+            throwsIllegalArg { OarImporter.importOar(oar, "Prefix Check", "00000000-0000-0000-0000-000000000001") },
+        )
+    }
+
+    // OAR assetId extraction cannot produce unsafe assets/$assetId keys.
+    for ((label, assetPath) in listOf(
+        "dotdot assetId before underscore" to "assets/.._texture.jp2",
+        "dot assetId before underscore" to "assets/._texture.jp2",
+        "empty assetId before underscore" to "assets/_texture.jp2",
+    )) {
+        val oar = rawTarGz(Triple("", assetPath, canary))
+        check(
+            "oar import rejects $label",
+            throwsIllegalArg { OarImporter.importOar(oar, "Asset Key Check", "00000000-0000-0000-0000-000000000001") },
+        )
+    }
+
+    // LpWorldPackage.fromBytes rejects unsafe zip entries.
+    for ((label, unsafePath) in listOf(
+        "zip traversal" to "assets/../../canary.txt",
+        "zip backslash traversal" to """assets\..\..\canary.txt""",
+        "zip leading slash" to "/etc/passwd",
+        "zip dot segment" to "./world.json",
+        "zip windows drive" to "C:/canary.txt",
+    )) {
+        val zipBytes = rawZip(
+            "world.json" to classic.toJson().render().toByteArray(Charsets.UTF_8),
+            unsafePath to canary,
+        )
+        check("lpworld fromBytes rejects $label", throwsIllegalArg { LpWorldPackage.fromBytes(zipBytes) })
+    }
+
+    // OarImporter.exportOar rejects unsafe entry keys, object ids, and parcel ids.
+    check(
+        "oar export rejects unsafe entry key",
+        throwsIllegalArg {
+            OarImporter.exportOar(LpWorldPackage(classic, entries = mapOf("assets/../../canary.txt" to canary)))
+        },
+    )
+    check(
+        "oar export rejects unsafe object id",
+        throwsIllegalArg {
+            OarImporter.exportOar(
+                LpWorldPackage(classic, WorldScene(objects = listOf(WorldObject("../../evil", "Obj", listOf(10.0, 10.0, 25.0))))),
+            )
+        },
+    )
+    check(
+        "oar export rejects unsafe parcel id",
+        throwsIllegalArg {
+            OarImporter.exportOar(
+                LpWorldPackage(classic, WorldScene(parcels = listOf(Parcel("../../evil", "Bad")))),
+            )
+        },
+    )
+
+    // 15. JSON \uXXXX escape decoding (ASCII, BMP, surrogates, malformed signed).
+    val unicodeObj = Json.parse("""{"ascii":"\u0041\u0000","bmp":"\u00e9\u2603\uFFFF","surrogate":"\uD83D\uDE00"}""") as Json.Obj
+    check("json \\uXXXX ASCII escape", unicodeObj.str("ascii") == "A\u0000", "${unicodeObj.str("ascii")}")
+    check("json \\uXXXX BMP escape", unicodeObj.str("bmp") == "\u00e9\u2603\uFFFF", "${unicodeObj.str("bmp")}")
+    check("json \\uXXXX surrogate pair", unicodeObj.str("surrogate") == "\uD83D\uDE00", "${unicodeObj.str("surrogate")}")
+    val badSignedEscapeThrew = try {
+        Json.parse("""{"bad":"\u-001"}""")
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("json \\uXXXX rejects malformed negative escape", badSignedEscapeThrew)
+
+    // 16. Tar header typeflags (normal '0', null '\u0000', non-file '5', high-bit signed bytes).
+    val tarEntries = OarImporter.readTarGz(
+        syntheticTarGz(
+            listOf(
+                Triple("normal.txt", '0'.code.toByte(), "normal".toByteArray()),
+                Triple("legacy.txt", 0.toByte(), "legacy".toByteArray()),
+                Triple("dir/", '5'.code.toByte(), ByteArray(0)),
+                Triple("highbit-min.bin", 0x80.toByte(), "skip-min".toByteArray()),
+                Triple("highbit-max.bin", 0xFF.toByte(), "skip-max".toByteArray()),
+                Triple("after.txt", '0'.code.toByte(), "after".toByteArray()),
+            ),
+        ),
+    ).toMap()
+    check("tar typeflag: normal '0' entry read", tarEntries["normal.txt"]?.decodeToString() == "normal", "${tarEntries.keys}")
+    check("tar typeflag: null '\\u0000' entry read", tarEntries["legacy.txt"]?.decodeToString() == "legacy", "${tarEntries.keys}")
+    check("tar typeflag: directory '5' entry skipped", "dir/" !in tarEntries, "${tarEntries.keys}")
+    check("tar typeflag: high-bit signed bytes skipped without throwing", "highbit-min.bin" !in tarEntries && "highbit-max.bin" !in tarEntries, "${tarEntries.keys}")
+    check("tar typeflag: entry after high-bit entries still read", tarEntries["after.txt"]?.decodeToString() == "after", "${tarEntries.keys}")
+
+    // 17. TarWriter.add path validation.
     val invalidTarPaths = listOf(
         "blank" to "",
         "whitespace" to "   ",
@@ -884,7 +1532,7 @@ fun main() {
     val gz100 = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(writer100.finish()) } }.toByteArray()
     check("TarWriter accepts 100-byte name", OarImporter.readTarGz(gz100).singleOrNull()?.first == exact100)
 
-    // 13. OarImporter.exportOar rejects traversal IDs and asset paths.
+    // 18. OarImporter.exportOar rejects traversal IDs and asset paths.
     val worldJson = """{"format":1,"id":"w1","kind":"classic","title":"T","classic":{"regionSize":[256,256]}}"""
     val sceneJson = """{"objects":[{"id":"/../../canary_obj","name":"box","position":[10,20,30]}],"parcels":[{"id":"../../canary","name":"Parcel"}]}"""
     val maliciousZipPkg = LpWorldPackage.fromBytes(buildLpWorldZip(worldJson, sceneJson))
@@ -932,7 +1580,7 @@ fun main() {
         }
     }
 
-    // 14. OarImporter.importOar rejects traversal tar entries before entering LpWorldPackage.entries.
+    // 19. OarImporter.importOar rejects traversal tar entries before entering LpWorldPackage.entries.
     for ((label, badEntry) in listOf(
         "asset traversal" to "assets/../../canary_asset.bin",
         "parent traversal" to "../escape.xml",
@@ -949,6 +1597,142 @@ fun main() {
     }
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+/** Builds a raw tar.gz with arbitrary typeflag bytes to test readTarGz edge cases. */
+private fun syntheticTarGz(entries: List<Triple<String, Byte, ByteArray>>): ByteArray {
+    val tar = ByteArrayOutputStream()
+    for ((name, typeFlag, data) in entries) {
+        val h = ByteArray(512)
+        fun put(off: Int, s: String) { s.toByteArray().copyInto(h, off) }
+        put(0, name)
+        put(100, "0000644\u0000")
+        put(108, "0000000\u0000")
+        put(116, "0000000\u0000")
+        put(124, "%011o\u0000".format(data.size))
+        put(136, "%011o\u0000".format(1700000000L))
+        h[156] = typeFlag
+        put(257, "ustar\u000000")
+        for (i in 148 until 156) h[i] = ' '.code.toByte()
+        put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+        tar.write(h)
+        tar.write(data)
+        tar.write(ByteArray((512 - data.size % 512) % 512))
+    }
+    tar.write(ByteArray(1024))
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.toByteArray()) }
+    return out.toByteArray()
+}
+
+/** Raw tar.gz builder (bypasses TarWriter validation) for negative path-safety tests. */
+private fun rawTarGz(vararg entries: Triple<String, String, ByteArray>): ByteArray {
+    val tar = ByteArrayOutputStream()
+    for ((prefix, name, data) in entries) {
+        val h = ByteArray(512)
+        fun put(off: Int, s: String) { s.toByteArray(Charsets.UTF_8).copyInto(h, off) }
+        put(0, name)
+        if (prefix.isNotEmpty()) put(345, prefix)
+        put(100, "0000644\u0000")
+        put(108, "0000000\u0000")
+        put(116, "0000000\u0000")
+        put(124, "%011o\u0000".format(data.size))
+        put(136, "%011o\u0000".format(1700000000L))
+        h[156] = '0'.code.toByte()
+        put(257, "ustar\u000000")
+        for (i in 148 until 156) h[i] = ' '.code.toByte()
+        put(148, "%06o\u0000 ".format(h.sumOf { it.toInt() and 0xFF }))
+        tar.write(h)
+        tar.write(data)
+        tar.write(ByteArray((512 - data.size % 512) % 512))
+    }
+    tar.write(ByteArray(1024))
+    val gz = ByteArrayOutputStream()
+    GZIPOutputStream(gz).use { it.write(tar.toByteArray()) }
+    return gz.toByteArray()
+}
+
+/** Raw zip builder (bypasses LpWorldPackage.toBytes validation) for negative path-safety tests. */
+private fun rawZip(vararg entries: Pair<String, ByteArray>): ByteArray {
+    val out = ByteArrayOutputStream()
+    ZipOutputStream(out).use { zip ->
+        for ((name, data) in entries) {
+            zip.putNextEntry(ZipEntry(name))
+            zip.write(data)
+            zip.closeEntry()
+        }
+    }
+    return out.toByteArray()
+}
+
+/** Builds a valid SL/OpenSim binary TextureEntry encoded as base64 for testing. */
+private fun buildTextureEntryBase64(
+    defaultTex: String,
+    faceTextures: List<Pair<Int, String>> = emptyList(),
+    defaultMat: String? = null,
+): String {
+    val out = ByteArrayOutputStream()
+    fun writeUuid(u: String) {
+        val hex = u.replace("-", "")
+        for (i in 0 until 16) out.write(hex.substring(i * 2, i * 2 + 2).toInt(16))
+    }
+    // 1. Texture UUIDs
+    writeUuid(defaultTex)
+    for ((faceMask, uuid) in faceTextures) {
+        out.write(faceMask)
+        writeUuid(uuid)
+    }
+    out.write(0x00)
+    // 2..10. Default RGBA(4), RepeatU(4), RepeatV(4), OffsetU(2), OffsetV(2), Rotation(2), Material(1), Media(1), Glow(1), each terminated by 0x00.
+    for (size in intArrayOf(4, 4, 4, 2, 2, 2, 1, 1, 1)) {
+        out.write(ByteArray(size))
+        out.write(0x00)
+    }
+    // 11. Optional MaterialID UUID
+    if (defaultMat != null) {
+        writeUuid(defaultMat)
+        out.write(0x00)
+    }
+    return Base64.getEncoder().encodeToString(out.toByteArray())
+}
+
+private fun syntheticOarWithMetadata(
+    defaultTexId: String,
+    faceTexId: String,
+    matId: String,
+    teBase64: String,
+    includeFaceTextureAsset: Boolean,
+): ByteArray {
+    val tar = OarImporter.TarWriter()
+    tar.add(
+        "archive.xml",
+        "<archive major_version=\"0\" minor_version=\"8\"><creation_info><datetime>1700000000</datetime><id>x</id></creation_info><region_info><is_megaregion>false</is_megaregion></region_info></archive>".toByteArray(),
+    )
+    fun part(name: String, profileCurve: Int, pathCurve: Int, sculptType: Int = 0, sculptTex: String = WorldValidator.ZERO_UUID, te: String = "") =
+        "<SceneObjectPart><UUID><Guid>${UUID.randomUUID()}</Guid></UUID><Name>$name</Name>" +
+            "<GroupPosition><X>128.0</X><Y>128.0</Y><Z>25.0</Z></GroupPosition>" +
+            "<OffsetPosition><X>0</X><Y>0</Y><Z>0</Z></OffsetPosition>" +
+            "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+            "<LinkNum>0</LinkNum><Shape><ProfileCurve>$profileCurve</ProfileCurve><PathCurve>$pathCurve</PathCurve>" +
+            (if (te.isNotEmpty()) "<TextureEntry>$te</TextureEntry>" else "") +
+            "<SculptTexture><Guid>$sculptTex</Guid></SculptTexture><SculptType>$sculptType</SculptType></Shape>" +
+            "<Scale><X>2</X><Y>2</Y><Z>2</Z></Scale></SceneObjectPart>"
+
+    fun addSingle(file: String, partXml: String) {
+        tar.add("objects/$file.xml", "<?xml version=\"1.0\"?><SceneObjectGroup><RootPart>$partXml</RootPart><OtherParts /></SceneObjectGroup>".toByteArray())
+    }
+    addSingle("box", part("Textured Box", profileCurve = 1, pathCurve = 16, te = teBase64))
+    addSingle("cyl", part("Cylinder", profileCurve = 0, pathCurve = 16))
+    addSingle("sphere", part("Sphere", profileCurve = 5, pathCurve = 32))
+    addSingle("mesh", part("Custom Mesh", profileCurve = 1, pathCurve = 16, sculptType = 5, sculptTex = defaultTexId))
+
+    tar.add("assets/${defaultTexId}_texture.jp2", byteArrayOf(1, 2, 3))
+    tar.add("assets/${matId}_material.llsd", byteArrayOf(4, 5, 6))
+    if (includeFaceTextureAsset) tar.add("assets/${faceTexId}_texture.jp2", byteArrayOf(7, 8, 9))
+    tar.add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
+    val out = ByteArrayOutputStream()
+    GZIPOutputStream(out).use { it.write(tar.finish()) }
+    return out.toByteArray()
 }
 
 /** A synthetic .oar omitting terrain and containing scripts/parcel media/estate settings. */
@@ -1059,7 +1843,6 @@ private fun customTarGz(
     GZIPOutputStream(gz).use { it.write(raw.toByteArray()) }
     return gz.toByteArray()
 }
-
 /** A small but structurally real .oar, built in-test (no downloads). */
 private fun syntheticOar(texId: String): ByteArray {
     val tar = OarImporter.TarWriter()
@@ -1067,6 +1850,7 @@ private fun syntheticOar(texId: String): ByteArray {
         "archive.xml",
         "<archive major_version=\"0\" minor_version=\"8\"><creation_info><datetime>1700000000</datetime><id>x</id></creation_info><region_info><is_megaregion>false</is_megaregion></region_info></archive>".toByteArray(),
     )
+    val encodedTe = encodeTextureEntry(texId, listOf(0x01L to texId))
     fun part(
         name: String,
         uuid: String,
@@ -1082,7 +1866,7 @@ private fun syntheticOar(texId: String): ByteArray {
             "<OffsetPosition><X>$x</X><Y>$y</Y><Z>$z</Z></OffsetPosition>" +
             "<RotationOffset><X>${rot[0]}</X><Y>${rot[1]}</Y><Z>${rot[2]}</Z><W>${rot[3]}</W></RotationOffset>" +
             "<LinkNum>$link</LinkNum><Shape><ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>" +
-            "<TextureEntry>dGV4dHVyZQ==</TextureEntry>" +
+            "<TextureEntry>$encodedTe</TextureEntry>" +
             "<SculptTexture><Guid>${WorldValidator.ZERO_UUID}</Guid></SculptTexture><SculptType>0</SculptType></Shape>" +
             "<Scale><X>2</X><Y>2</Y><Z>2</Z></Scale>$extra</SceneObjectPart>"
     val rootId = UUID.randomUUID().toString()
@@ -1179,3 +1963,87 @@ private fun buildRawTarGz(entries: List<Pair<String, ByteArray>>): ByteArray {
     GZIPOutputStream(gzOut).use { it.write(tarOut.toByteArray()) }
     return gzOut.toByteArray()
 }
+
+private fun uuidBytes(uuid: String): ByteArray {
+    val parsed = UUID.fromString(uuid)
+    return ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
+        .putLong(parsed.mostSignificantBits)
+        .putLong(parsed.leastSignificantBits)
+        .array()
+}
+
+private fun encodeFaceBitfield(bits: Long): ByteArray {
+    require(bits > 0L)
+    val chunks = mutableListOf<Int>()
+    var v = bits
+    while (v > 0L) {
+        chunks += (v and 0x7FL).toInt()
+        v = v ushr 7
+    }
+    chunks.reverse()
+    return ByteArray(chunks.size) { idx ->
+        val b = chunks[idx]
+        if (idx < chunks.lastIndex) (b or 0x80).toByte() else b.toByte()
+    }
+}
+
+private fun encodeTextureEntry(defaultUuid: String, overrides: List<Pair<Long, String>> = emptyList()): String {
+    val out = ByteArrayOutputStream()
+    out.write(uuidBytes(defaultUuid))
+    for ((faceBits, uuid) in overrides) {
+        out.write(encodeFaceBitfield(faceBits))
+        out.write(uuidBytes(uuid))
+    }
+    out.write(0) // 0x00 face-override terminator
+    return Base64.getEncoder().encodeToString(out.toByteArray())
+}
+
+private fun pngHeader(width: Int, height: Int): ByteArray =
+    ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN)
+        .put(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        .putInt(13)
+        .put("IHDR".toByteArray())
+        .putInt(width)
+        .putInt(height)
+        .array()
+
+private fun j2cHeader(width: Int, height: Int, xOffset: Int = 0, yOffset: Int = 0): ByteArray =
+    ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN)
+        .put(byteArrayOf(0xFF.toByte(), 0x4F, 0xFF.toByte(), 0x51))
+        .putShort(38) // Lsiz
+        .putShort(0) // Rsiz
+        .putInt(width + xOffset) // Xsiz
+        .putInt(height + yOffset) // Ysiz
+        .putInt(xOffset) // XOsiz
+        .putInt(yOffset) // YOsiz
+        .array()
+
+private fun jp2Header(width: Int, height: Int): ByteArray {
+    val ihdr = ByteBuffer.allocate(22).order(ByteOrder.BIG_ENDIAN)
+        .putInt(22)
+        .put("ihdr".toByteArray())
+        .putInt(height) // JP2 ihdr: height first
+        .putInt(width)  // then width
+        .putShort(3) // num components
+        .put(7) // bpc
+        .put(7) // compression
+        .put(0) // colorspace unknown
+        .put(0) // ipr
+        .array()
+    val jp2h = ByteBuffer.allocate(8 + ihdr.size).order(ByteOrder.BIG_ENDIAN)
+        .putInt(8 + ihdr.size)
+        .put("jp2h".toByteArray())
+        .put(ihdr)
+        .array()
+    val sig = byteArrayOf(0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87.toByte(), 0x0A)
+    return sig + jp2h
+}
+
+private fun ktx2Header(width: Int, height: Int): ByteArray =
+    ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN)
+        .put(byteArrayOf(0xAB.toByte(), 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB.toByte(), 0x0D, 0x0A, 0x1A, 0x0A))
+        .putInt(37) // vkFormat (R8G8B8A8_UNORM)
+        .putInt(1) // typeSize
+        .putInt(width)
+        .putInt(height)
+        .array()
