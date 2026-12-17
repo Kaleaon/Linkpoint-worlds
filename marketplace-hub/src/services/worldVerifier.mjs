@@ -90,6 +90,16 @@ export class FederatedWorldVerifier {
    * Gates decryption key issuance for RAM-only rendering in a verified world.
    */
   requestDecryptionKey({ licenseReceipt, signedCrl, presenterDid, assetHash }) {
+    if (typeof presenterDid !== 'string' || !presenterDid.trim()) {
+      return {
+        allowed: false,
+        worldName: this.worldName,
+        authorized: false,
+        code: 'PRESENTER_DID_REQUIRED',
+        reason: 'An authenticated presenterDid is required to request a decryption key',
+        decryptionKey: null,
+      };
+    }
     const check = this.verifyLicenseAgainstCrl({
       licenseReceipt,
       signedCrl,
