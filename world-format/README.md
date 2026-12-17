@@ -27,12 +27,20 @@ plugin swap in `build.gradle.kts` once a shell consumes a non-JVM target.
 
 ## Verify
 
+With `kotlinc` and `java` on `PATH` (or via explicit `JAVA_HOME` / `KOTLINC` overrides):
+
 ```sh
 bash world-format/verify.sh
 ```
 
 Compiles everything with `kotlinc` and runs the harness; exit code is the
 verdict. No network, no downloads.
+
+Alternatively, run the self-contained Gradle build and verification task (JDK 21):
+
+```sh
+(cd world-format && ./gradlew check)
+```
 
 ## Honest limits (A2)
 
