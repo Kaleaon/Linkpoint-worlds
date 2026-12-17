@@ -169,13 +169,13 @@
   for revocation and creator provenance across rotations. Custodial recovery
   is explicitly out of scope.
 - **D20. Hybrid client prediction with signed read-only local shell fallback**
-  (HYBRID-WASM-RESILIENCE.md): Interactive UGC keeps proprietary WASM
-  logic strictly on creator/host nodes (no replication to untrusted peers)
-  while clients run f64 parallel-transport kinematic prediction, enforce
-  50/150/500 ms latency budgets, degrade cleanly to signed read-only local
-  shells on timeout, cache only BLAKE3-addressed ciphertext on disk with
-  LRU eviction, decrypt meshes strictly in RAM, and renew session keys at
-  75% lifetime.
+  ([HYBRID-WASM-RESILIENCE.md](HYBRID-WASM-RESILIENCE.md)): Interactive UGC
+  keeps proprietary WASM logic strictly on creator/host nodes (no replication
+  to untrusted peers) while clients run f64 parallel-transport kinematic
+  prediction, enforce 50/150/500 ms latency budgets, degrade cleanly to
+  signed read-only local shells on timeout, cache only BLAKE3-addressed
+  ciphertext on disk with LRU eviction, decrypt meshes strictly in RAM, and
+  renew session keys at 75% lifetime.
 
 ## Open questions for Joe
 
@@ -205,4 +205,4 @@
   *Answered Dec 14, 2026 (D15): neither gate; listing is
   permissionless signed entries in untrusted indexes, visibility is
   curated through separate signed curation/block lists.*
-  - **Implementation Note:** Paired with Ed25519 manifest/listing signature verification (`Verified` / `Unsigned` / `Invalid Signature`), maturity ratings, client-side mute/block safety shield, and signed abuse reporting from day one (see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3.4).
+  - **Implementation Note:** Paired with Ed25519 manifest/listing signature verification (`Verified` / `Unsigned` / `Invalid Signature`), baseline A4/B2 maturity ratings (`G`/`M`/`A` or `Unrated`) and content warnings before download, Ed25519-signed abuse reports (`SignedAbuseReport`) escalated to operator review, and local peer mute/block plus Avatar Safety Shield operating offline and over direct iroh connections without a central moderation server (see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3.4).

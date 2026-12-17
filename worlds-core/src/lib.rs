@@ -9,14 +9,14 @@
 //! per-viewer key envelopes, 3D forensic watermarking, the hybrid
 //! remote-WASM + DID-signed local-fallback script runtime, plus Ed25519
 //! invite links, single-instance IPC, and local world history:
-//! - [`aoi`]: Area-of-Interest tiered peer selection and connection lifecycle.
+//! - [`aoi`]: Tiered Area-of-Interest (AoI) distance hysteresis, direct-link cap, and teardown lifecycle.
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
 //! - [`mesh`]: Direct P2P QUIC datagram avatar mesh with `iroh-gossip` + `LoroDoc` sync.
-//! - [`mesh_packet`]: 32 B avatar datagram packet codec, monotonic `TickFilter`, and gossip wire messages.
+//! - [`mesh_packet`]: 32 B avatar datagram codec, monotonic `TickFilter`, and gossip presence/CRDT messages.
 //! - [`net`]: `iroh` ticket host/join transport.
 //! - [`packet`]: 48 B avatar state packet codec.
-//! - [`sim`]: Swarm bandwidth and lossy-link head-of-line blocking simulations.
+//! - [`sim`]: Multi-peer swarm bandwidth scaling and lossy-link jitter/HOL simulator.
 //! - [`terrain`]: Deterministic seeded planetary terrain.
 //! - [`world_doc`]: Loro world document with host-side admission.
 //! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
@@ -28,7 +28,7 @@
 //! Also provides hybrid client prediction with resilient remote WASM
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
 //! ciphertext LRU caching, and proactive session key management
-//! (DECISIONS D20, `docs/HYBRID-WASM-RESILIENCE.md`).
+//! (DECISIONS D20; see `docs/HYBRID-WASM-RESILIENCE.md`).
 
 pub mod acl;
 pub mod aoi;
@@ -60,7 +60,9 @@ pub mod p2p_blobs;
 pub mod packet;
 pub mod prediction;
 pub mod protocol;
+pub mod report;
 pub mod runtime;
+pub mod safety;
 pub mod sandbox;
 pub mod session;
 pub mod session_keys;
@@ -107,11 +109,17 @@ pub use mesh::{
     DEFAULT_PLANET_TOPIC,
 };
 pub use mesh_packet::{
-    GossipMessage, PresenceHeartbeat, TickFilter, AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
+    AvatarPacket as MeshAvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter,
+    AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
 };
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
+pub use report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+pub use safety::{
+    format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
+};
+pub use session::{AbuseReportRequest, ChatFrame, RenderedAvatar, VoiceFrame, WorldSession};
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
 pub use voice::{
     compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
@@ -124,3 +132,4 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
+pub use world_doc::SceneProp;
