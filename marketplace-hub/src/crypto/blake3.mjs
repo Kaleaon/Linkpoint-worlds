@@ -268,7 +268,7 @@ export class Blake3Hasher {
   }
 
   digestHex(outLen = OUT_LEN) {
-    return Buffer.from(this.digest(outLen)).toString('hex');
+    return Array.from(this.digest(outLen), (b) => b.toString(16).padStart(2, '0')).join('');
   }
 }
 
