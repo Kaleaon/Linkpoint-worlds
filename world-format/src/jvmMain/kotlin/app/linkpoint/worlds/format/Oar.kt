@@ -1526,7 +1526,16 @@ object OarImporter {
                 val isRegularFile = type == '0' || type == '\u0000'
                 val headerSize = parseTarSize(header, 124, 12, rawName, isRegularFile)
                 val effectiveSize = if (isRegularFile) {
-                    nextPax?.get("size")?.toLongOrNull() ?: globalPax["size"]?.toLongOrNull() ?: headerSize
+                    val paxSizeText = nextPax?.get("size") ?: globalPax["size"]
+                    if (paxSizeText != null) {
+                        val parsed = paxSizeText.toLongOrNull()
+                        require(parsed != null && parsed >= 0L && parsed <= Int.MAX_VALUE.toLong()) {
+                            "Invalid PAX tar entry size for '$rawName': '$paxSizeText'"
+                        }
+                        parsed
+                    } else {
+                        headerSize
+                    }
                 } else {
                     headerSize
                 }
@@ -1626,8 +1635,14 @@ object OarImporter {
         val first = header[offset].toInt() and 0xFF
         // GNU/POSIX base-256 binary size when high bit is set.
         if ((first and 0x80) != 0) {
+            require((first and 0x40) == 0) {
+                "Negative base-256 tar entry size for '$name'"
+            }
             var v = (first and 0x7F).toLong()
             for (i in 1 until len) {
+                require(v <= (Long.MAX_VALUE ushr 8)) {
+                    "Tar entry size out of range for '$name'"
+                }
                 v = (v shl 8) or (header[offset + i].toLong() and 0xFFL)
             }
             require(v >= 0L && v <= Int.MAX_VALUE.toLong()) {
@@ -1677,13 +1692,17 @@ object OarImporter {
     private class BoundedInputStream(
         private val delegate: InputStream,
         private var remaining: Long,
+        private val budget: ArchiveBudget? = null,
     ) : InputStream() {
         val remainingBytes: Long get() = remaining
 
         override fun read(): Int {
             if (remaining <= 0L) return -1
             val b = delegate.read()
-            if (b >= 0) remaining--
+            if (b >= 0) {
+                remaining--
+                budget?.addDecompressedBytes(1L)
+            }
             return b
         }
 
@@ -1692,7 +1711,10 @@ object OarImporter {
             if (remaining <= 0L) return -1
             val toRead = minOf(len.toLong(), remaining).toInt()
             val n = delegate.read(b, off, toRead)
-            if (n > 0) remaining -= n.toLong()
+            if (n > 0) {
+                remaining -= n.toLong()
+                budget?.addDecompressedBytes(n.toLong())
+            }
             return n
         }
 

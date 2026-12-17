@@ -30,14 +30,16 @@ use worlds_core::world_doc::WorldDoc;
 
 fn seeded_world(owner: &str) -> WorldDoc {
     let world = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "My World", owner);
-    world.spawn_object(
-        None,
-        "blake3:0000000000000000000000000000000000000000000000000000000000000000",
-        [0.0, 65.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-        [1.0, 1.0, 1.0],
-        owner,
-    );
+    world
+        .spawn_object(
+            None,
+            "blake3:0000000000000000000000000000000000000000000000000000000000000000",
+            [0.0, 65.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            owner,
+        )
+        .expect("seeded object has finite transform");
     world
 }
 
@@ -98,7 +100,7 @@ async fn main() {
                     .ok_or("usage: worlds-host join <ticket> [--local] [--edit] [--state <dir>] [--name <display>]")?;
                 let identity = Identity::load_or_create(&state_dir, display_name.as_deref())?;
                 let ep = if local {
-bind_local_join_with_key(Some(identity.secret_key())).await?
+                    bind_local_join_with_key(Some(identity.secret_key())).await?
                 } else {
                     bind_host_with_key(Some(identity.secret_key())).await?
                 };
@@ -139,7 +141,7 @@ bind_local_join_with_key(Some(identity.secret_key())).await?
                             [0.0, 0.0, 0.0, 1.0],
                             [1.0, 1.0, 1.0],
                             &identity.id(),
-                        );
+                        )?;
                         d.export_snapshot()
                     };
                     let verdict = session.send_diff(&diff).await?;
