@@ -10,6 +10,8 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Document
 
 /**
  * Dependency-free test harness (no JUnit download): run via world-format/verify.sh.
@@ -1595,8 +1597,170 @@ fun main() {
             OarImporter.importOar(rawOar, title = "Malicious OAR", id = "bad-oar")
         }
     }
+
+    // 20. XMLStreamWriter regression: XML injection payloads across all fields + no double-escaping + safe tar paths.
+    verifyOarExportXmlSafety()
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+private fun parseXml(bytes: ByteArray): Document {
+    val factory = DocumentBuilderFactory.newInstance().apply {
+        isNamespaceAware = true
+        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+    }
+    return factory.newDocumentBuilder().parse(ByteArrayInputStream(bytes))
+}
+
+private fun verifyOarExportXmlSafety() {
+    val manifestIdMarker = "m</id><InjectedManifestTag>canary-manifest</InjectedManifestTag><id>m"
+    val rootObjectId = "obj-root-1"
+    val validParcelId = "parcel-1"
+    val childIdMarker = "child-id</Guid><InjectedChildTag>canary-child</InjectedChildTag><Guid>"
+    val textureEntryMarker = "AA==</TextureEntry><InjectedTextureTag>canary-tex</InjectedTextureTag><TextureEntry>BB=="
+    val extraParamsMarker = "CC==</ExtraParams><InjectedExtraTag>canary-extra</InjectedExtraTag><ExtraParams>DD=="
+    val sculptTextureMarker = "s</Guid><InjectedSculptTag>canary-sculpt</InjectedSculptTag><Guid>s"
+    val particleSystemMarker = "EE==</ParticleSystem><InjectedParticleTag>canary-particle</InjectedParticleTag><ParticleSystem>FF=="
+    val soundIdMarker = "snd</Guid><InjectedSoundTag>canary-sound</InjectedSoundTag><Guid>snd"
+
+    val rawObjName = "Box & <Root>"
+    val rawObjText = "Hello <world> & friends"
+    val rawParcelName = "Parcel & <Land>"
+    val rawParcelDesc = "Desc <1> & <2>"
+
+    // Root object IDs and parcel IDs with XML metacharacters are rejected at the tar segment boundary.
+    checkThrowsIllegalArgument("xml safety: exportOar rejects root object id with XML metacharacters") {
+        OarImporter.exportOar(
+            LpWorldPackage(
+                manifest = classicManifest(),
+                scene = WorldScene(
+                    objects = listOf(WorldObject("o<InjectedObjectIdTag>canary-obj", "Obj", listOf(10.0, 10.0, 25.0))),
+                ),
+            ),
+        )
+    }
+    checkThrowsIllegalArgument("xml safety: exportOar rejects parcel id with XML metacharacters") {
+        OarImporter.exportOar(
+            LpWorldPackage(
+                manifest = classicManifest(),
+                scene = WorldScene(
+                    parcels = listOf(Parcel("p<InjectedParcelTag>canary-parcel", "Parcel")),
+                ),
+            ),
+        )
+    }
+
+    val untrustedPkg = LpWorldPackage(
+        manifest = classicManifest().copy(id = manifestIdMarker),
+        scene = WorldScene(
+            objects = listOf(
+                WorldObject(
+                    id = rootObjectId,
+                    name = rawObjName,
+                    position = listOf(128.0, 128.0, 25.0),
+                    sculptTexture = sculptTextureMarker,
+                    textureEntry = textureEntryMarker,
+                    extraParams = extraParamsMarker,
+                    particleSystem = particleSystemMarker,
+                    text = rawObjText,
+                    soundId = soundIdMarker,
+                ),
+                WorldObject(
+                    id = childIdMarker,
+                    name = "Child & <Part>",
+                    position = listOf(0.0, 0.0, 1.0),
+                    linkNum = 2,
+                    parentId = rootObjectId,
+                ),
+                WorldObject(
+                    id = "solo-id",
+                    name = "Solo",
+                    position = listOf(10.0, 20.0, 30.0),
+                ),
+            ),
+            parcels = listOf(Parcel(id = validParcelId, name = rawParcelName, description = rawParcelDesc)),
+        ),
+        entries = emptyMap(),
+    )
+
+    // Round-trip through .lpworld bytes to mirror untrusted package ingestion.
+    val loadedPkg = LpWorldPackage.fromBytes(untrustedPkg.toBytes())
+    val (oarBytes, _) = OarImporter.exportOar(loadedPkg)
+    val oarFiles = OarImporter.readTarGz(oarBytes).toMap()
+
+    // Check archive.xml
+    val archiveBytes = oarFiles["archive.xml"]
+    check("xml safety: archive.xml present", archiveBytes != null)
+    if (archiveBytes != null) {
+        val archiveDoc = parseXml(archiveBytes)
+        check("xml safety: no InjectedManifestTag in archive.xml", archiveDoc.getElementsByTagName("InjectedManifestTag").length == 0)
+        check("xml safety: manifest id preserved verbatim in DOM", archiveDoc.getElementsByTagName("id").item(0)?.textContent == manifestIdMarker)
+    }
+
+    // Check tar entry path sanitization
+    val objectPaths = oarFiles.keys.filter { it.startsWith("objects/") }
+    val landdataPaths = oarFiles.keys.filter { it.startsWith("landdata/") }
+    val safePathRegex = Regex("^(objects|landdata)/[A-Za-z0-9._-]+\\.xml$")
+    check("xml safety: 2 object files exported", objectPaths.size == 2, "$objectPaths")
+    check("xml safety: object tar paths sanitized", objectPaths.all { safePathRegex.matches(it) }, "$objectPaths")
+    check("xml safety: 1 landdata file exported", landdataPaths.size == 1, "$landdataPaths")
+    check("xml safety: landdata tar path sanitized", landdataPaths.all { safePathRegex.matches(it) }, "$landdataPaths")
+
+    // Check objects/*.xml (injected root + child)
+    val injectedObjPath = objectPaths.firstOrNull { !it.contains("Solo") }
+    check("xml safety: injected object xml present", injectedObjPath != null, "$objectPaths")
+    if (injectedObjPath != null) {
+        val objDoc = parseXml(oarFiles.getValue(injectedObjPath))
+        val injectedTags = listOf(
+            "InjectedTextureTag",
+            "InjectedExtraTag",
+            "InjectedSculptTag",
+            "InjectedParticleTag",
+            "InjectedSoundTag",
+            "InjectedChildTag",
+        )
+        for (tagName in injectedTags) {
+            check("xml safety: no $tagName in object xml", objDoc.getElementsByTagName(tagName).length == 0)
+        }
+        val rootPart = objDoc.getElementsByTagName("SceneObjectPart").item(0)
+        check(
+            "xml safety: SceneObjectPart preserves xsi/xsd namespaces",
+            rootPart?.attributes?.getNamedItem("xmlns:xsi")?.nodeValue == "http://www.w3.org/2001/XMLSchema-instance" &&
+                rootPart.attributes?.getNamedItem("xmlns:xsd")?.nodeValue == "http://www.w3.org/2001/XMLSchema",
+        )
+        check("xml safety: object id preserved verbatim", objDoc.getElementsByTagName("Guid").item(0)?.textContent == rootObjectId)
+        val allGuids = (0 until objDoc.getElementsByTagName("Guid").length).map { objDoc.getElementsByTagName("Guid").item(it).textContent }
+        check("xml safety: child id preserved verbatim", childIdMarker in allGuids, "$allGuids")
+        check("xml safety: object name not double-escaped", objDoc.getElementsByTagName("Name").item(0)?.textContent == rawObjName)
+        check("xml safety: object text not double-escaped", objDoc.getElementsByTagName("Text").item(0)?.textContent == rawObjText)
+        check("xml safety: textureEntry preserved verbatim", objDoc.getElementsByTagName("TextureEntry").item(0)?.textContent == textureEntryMarker)
+        check("xml safety: extraParams preserved verbatim", objDoc.getElementsByTagName("ExtraParams").item(0)?.textContent == extraParamsMarker)
+        check("xml safety: particleSystem preserved verbatim", objDoc.getElementsByTagName("ParticleSystem").item(0)?.textContent == particleSystemMarker)
+    }
+
+    // Check solo object optional elements omitted & empty OtherParts
+    val soloObjPath = objectPaths.firstOrNull { it.contains("Solo") }
+    if (soloObjPath != null) {
+        val soloDoc = parseXml(oarFiles.getValue(soloObjPath))
+        check("xml safety: solo object has empty OtherParts", soloDoc.getElementsByTagName("OtherParts").item(0)?.childNodes?.length == 0)
+        check(
+            "xml safety: solo object omits empty optional elements",
+            soloDoc.getElementsByTagName("TextureEntry").length == 0 &&
+                soloDoc.getElementsByTagName("ExtraParams").length == 0 &&
+                soloDoc.getElementsByTagName("Text").length == 0 &&
+                soloDoc.getElementsByTagName("ParticleSystem").length == 0 &&
+                soloDoc.getElementsByTagName("SoundID").length == 0,
+        )
+    }
+
+    // Check landdata/*.xml
+    val landPath = landdataPaths.singleOrNull()
+    if (landPath != null) {
+        val landDoc = parseXml(oarFiles.getValue(landPath))
+        check("xml safety: parcel id preserved verbatim", landDoc.getElementsByTagName("GlobalID").item(0)?.textContent == validParcelId)
+        check("xml safety: parcel name not double-escaped", landDoc.getElementsByTagName("Name").item(0)?.textContent == rawParcelName)
+        check("xml safety: parcel description not double-escaped", landDoc.getElementsByTagName("Description").item(0)?.textContent == rawParcelDesc)
+    }
 }
 
 /** Builds a raw tar.gz with arbitrary typeflag bytes to test readTarGz edge cases. */
