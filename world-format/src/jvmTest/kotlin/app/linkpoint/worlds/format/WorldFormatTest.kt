@@ -33,6 +33,37 @@ private fun checkThrows(name: String, expectedMsgPart: String? = null, block: ()
     }
 }
 
+private fun checkThrowsIae(name: String, block: () -> Unit) = checkThrows(name, block = block)
+
+private fun nestedArrayJson(depth: Int): String = "[".repeat(depth) + "]".repeat(depth)
+
+private fun nestedObjectJson(depth: Int): String =
+    "{\"a\":".repeat(depth - 1) + "{}" + "}".repeat(depth - 1)
+
+private fun nestedArrTree(depth: Int): Json {
+    var cur: Json = Json.Arr(emptyList())
+    repeat(depth - 1) { cur = Json.Arr(listOf(cur)) }
+    return cur
+}
+
+private fun nestedObjTree(depth: Int): Json {
+    var cur: Json = Json.Obj(linkedMapOf())
+    repeat(depth - 1) { cur = Json.Obj(linkedMapOf("a" to cur)) }
+    return cur
+}
+
+private fun zipEntries(vararg entries: Pair<String, ByteArray>): ByteArray {
+    val out = ByteArrayOutputStream()
+    ZipOutputStream(out).use { zip ->
+        for ((name, data) in entries) {
+            zip.putNextEntry(ZipEntry(name))
+            zip.write(data)
+            zip.closeEntry()
+        }
+    }
+    return out.toByteArray()
+}
+
 private fun classicManifest() = WorldManifest(
     id = "11111111-2222-4333-8444-555555555555",
     kind = WorldKind.CLASSIC,
@@ -1195,6 +1226,87 @@ fun main() {
         true
     }
     check("oar import: oversized XML entry throws IllegalArgumentException", oversizedRejected)
+
+    // 13. JSON nesting depth limits (parse, LpWorldPackage.fromBytes, render).
+    val deepArrJson = nestedArrayJson(20_000)
+    val deepObjJson = nestedObjectJson(20_000)
+    checkThrowsIae("Json.parse rejects 20000-level array") { Json.parse(deepArrJson) }
+    checkThrowsIae("Json.parse rejects 20000-level object") { Json.parse(deepObjJson) }
+
+    val badWorldZip = zipEntries("world.json" to deepArrJson.toByteArray(Charsets.UTF_8))
+    checkThrowsIae("LpWorldPackage.fromBytes rejects deeply nested world.json") {
+        LpWorldPackage.fromBytes(badWorldZip)
+    }
+    val badSceneZip = zipEntries(
+        "world.json" to classic.toJson().render().toByteArray(Charsets.UTF_8),
+        "scene.json" to deepObjJson.toByteArray(Charsets.UTF_8),
+    )
+    checkThrowsIae("LpWorldPackage.fromBytes rejects deeply nested scene.json") {
+        LpWorldPackage.fromBytes(badSceneZip)
+    }
+
+    checkThrowsIae("Json.render rejects 20000-level array") { nestedArrTree(20_000).render() }
+    checkThrowsIae("Json.render rejects 20000-level object") { nestedObjTree(20_000).render() }
+
+    // Exact boundary tests for arrays and objects (default and custom maxDepth).
+    val limit = 5
+    check("Json.parse allows array at exact maxDepth", Json.parse(nestedArrayJson(limit), maxDepth = limit) is Json.Arr)
+    checkThrowsIae("Json.parse rejects array at maxDepth + 1") {
+        Json.parse(nestedArrayJson(limit + 1), maxDepth = limit)
+    }
+    check("Json.parse allows object at exact maxDepth", Json.parse(nestedObjectJson(limit), maxDepth = limit) is Json.Obj)
+    checkThrowsIae("Json.parse rejects object at maxDepth + 1") {
+        Json.parse(nestedObjectJson(limit + 1), maxDepth = limit)
+    }
+    check(
+        "Json.parse allows default maxDepth",
+        Json.parse(nestedArrayJson(Json.DEFAULT_MAX_DEPTH)) is Json.Arr &&
+            Json.parse(nestedObjectJson(Json.DEFAULT_MAX_DEPTH)) is Json.Obj,
+    )
+    checkThrowsIae("Json.parse rejects default maxDepth + 1 array") {
+        Json.parse(nestedArrayJson(Json.DEFAULT_MAX_DEPTH + 1))
+    }
+    checkThrowsIae("Json.parse rejects default maxDepth + 1 object") {
+        Json.parse(nestedObjectJson(Json.DEFAULT_MAX_DEPTH + 1))
+    }
+    check(
+        "Json.parse restores depth across sibling containers",
+        Json.parse("[[], [], {}, []]", maxDepth = 2) is Json.Arr &&
+            Json.parse("""{"a":{},"b":[],"c":{"d":1}}""", maxDepth = 2) is Json.Obj,
+    )
+
+    check("Json.render allows array at exact maxDepth", nestedArrTree(limit).render(maxDepth = limit).isNotEmpty())
+    checkThrowsIae("Json.render rejects array at maxDepth + 1") {
+        nestedArrTree(limit + 1).render(maxDepth = limit)
+    }
+    check("Json.render allows object at exact maxDepth", nestedObjTree(limit).render(maxDepth = limit).isNotEmpty())
+    checkThrowsIae("Json.render rejects object at maxDepth + 1") {
+        nestedObjTree(limit + 1).render(maxDepth = limit)
+    }
+    check(
+        "Json.render allows default maxDepth",
+        nestedArrTree(Json.DEFAULT_MAX_DEPTH).render().isNotEmpty() &&
+            nestedObjTree(Json.DEFAULT_MAX_DEPTH).render().isNotEmpty(),
+    )
+    checkThrowsIae("Json.render rejects default maxDepth + 1 array") {
+        nestedArrTree(Json.DEFAULT_MAX_DEPTH + 1).render()
+    }
+    checkThrowsIae("Json.render rejects default maxDepth + 1 object") {
+        nestedObjTree(Json.DEFAULT_MAX_DEPTH + 1).render()
+    }
+    check(
+        "Json.render tracks depth independently of indent",
+        Json.Obj(linkedMapOf("a" to Json.Num(1.0))).render(indent = 4, maxDepth = 1).isNotEmpty(),
+    )
+    checkThrowsIae("Json.render rejects nested vector exceeding maxDepth") {
+        Json.Obj(linkedMapOf("v" to Json.Arr(listOf(Json.Num(1.0), Json.Num(2.0))))).render(maxDepth = 1)
+    }
+
+    // Invalid maxDepth <= 0 rejected.
+    checkThrowsIae("Json.parse rejects maxDepth == 0") { Json.parse("{}", maxDepth = 0) }
+    checkThrowsIae("Json.parse rejects maxDepth < 0") { Json.parse("{}", maxDepth = -1) }
+    checkThrowsIae("Json.render rejects maxDepth == 0") { Json.Obj(linkedMapOf()).render(maxDepth = 0) }
+    checkThrowsIae("Json.render rejects maxDepth < 0") { Json.Obj(linkedMapOf()).render(maxDepth = -1) }
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
