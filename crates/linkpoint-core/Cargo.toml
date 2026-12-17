@@ -1,0 +1,18 @@
+[package]
+name = "linkpoint-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared Rust protocol, manifold math, Loro CRDT, and iroh P2P core for Linkpoint Worlds (Godot 4 GDExtension + Linkpoint-Android UniFFI)."
+
+[dependencies]
+bytes.workspace = true
+glam.workspace = true
+iroh.workspace = true
+iroh-tickets.workspace = true
+loro.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
