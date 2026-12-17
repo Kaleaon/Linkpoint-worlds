@@ -261,6 +261,8 @@ data class WorldManifest(
     val assetSuffixes: Map<String, String> = emptyMap(),
     /** Original OpenSim asset filename suffixes keyed by asset id (e.g. "texture.jp2"). */
     val assetTypes: Map<String, String> = emptyMap(),
+    /** Optional deterministic procedural generation recipe (terrain, architecture, materials). */
+    val procedural: ProceduralSpec? = null,
 ) {
     fun toJson(): Json.Obj = jsonObj(
         "format" to format.json(),
@@ -314,6 +316,7 @@ data class WorldManifest(
             for (k in map.keys.sorted()) sorted[k] = Json.Str(map.getValue(k))
             Json.Obj(sorted)
         },
+        "procedural" to procedural?.toJson(),
     )
 
     companion object {
@@ -331,6 +334,11 @@ data class WorldManifest(
             }
             val classicObj = o.obj("classic")
             val manifoldObj = o.obj("manifold")
+            val proceduralSpec = when (val rawProcedural = o["procedural"]) {
+                null, Json.Null -> null
+                is Json.Obj -> ProceduralSpec.fromJson(rawProcedural)
+                else -> throw IllegalArgumentException("world.json procedural must be an object, was $rawProcedural")
+            }
             val (maturity, rawMaturity) = parseMaturityField(o["maturity"])
             return WorldManifest(
                 format = o.num("format")?.toInt() ?: 1,
@@ -392,6 +400,7 @@ data class WorldManifest(
                 assetTypes = o.obj("assetTypes")?.fields?.mapNotNull { (k, v) ->
                     (v as? Json.Str)?.value?.let { k to it }
                 }?.toMap() ?: emptyMap(),
+                procedural = proceduralSpec,
             )
         }
     }

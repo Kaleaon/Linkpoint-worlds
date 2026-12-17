@@ -312,6 +312,7 @@ object WorldValidator {
             WorldKind.CLASSIC -> validateClassic(pkg, spawnPosValid, ::err, ::warn, ::unverifiedCheck)
             WorldKind.MANIFOLD -> validateManifold(pkg, spawnPosValid, ::err, ::warn)
         }
+        m.procedural?.let { validateProcedural(it, ::err, ::warn) }
 
         // Per-asset byte limit and texture dimension limits apply to both Classic and Manifold worlds.
         for ((path, size) in pkg.entrySizes) {
@@ -519,12 +520,13 @@ object WorldValidator {
                 )
             }
         }
-        if (c.remoteGrid.isEmpty() && pkg.scene.objects.isEmpty() && pkg.terrainSamples == null) {
+        val hasProceduralOutputs = m.procedural?.outputs?.hasAny() == true
+        if (c.remoteGrid.isEmpty() && pkg.scene.objects.isEmpty() && pkg.terrainSamples == null && !hasProceduralOutputs) {
             warn(
                 "empty",
-                "classic world has no objects, no terrain and no remoteGrid pointer",
-                "This Classic world has no objects, no terrain heightmap, and no live grid link.",
-                "Add scene objects or terrain, or set classic.remoteGrid to point to a live grid.",
+                "classic world has no objects, no terrain, no procedural outputs, and no remoteGrid pointer",
+                "This Classic world has no objects, no terrain heightmap, no procedural outputs, and no live grid link.",
+                "Add scene objects, terrain, or procedural outputs, or set classic.remoteGrid to point to a live grid.",
             )
         }
         if (regionSizeValid) {
@@ -847,6 +849,328 @@ object WorldValidator {
         }
     }
 
+    private fun validateProcedural(
+        spec: ProceduralSpec,
+        err: (String, String, String, String) -> Unit,
+        warn: (String, String, String, String) -> Unit,
+    ) {
+        if (spec.version != ProceduralLimits.CURRENT_VERSION) {
+            err(
+                "procedural-version",
+                "unsupported procedural.version ${spec.version} (expected ${ProceduralLimits.CURRENT_VERSION})",
+                "This world uses procedural generator schema version ${spec.version}, which is not supported.",
+                "Set procedural.version to ${ProceduralLimits.CURRENT_VERSION} in world.json.",
+            )
+        }
+        if (!WorldSeeds.isValid(spec.seed)) {
+            err(
+                "procedural-seed",
+                "procedural.seed '${spec.seed}' is not an unsigned 64-bit decimal integer",
+                "The procedural generator seed '${spec.seed}' is not a valid 64-bit unsigned whole number.",
+                "Set procedural.seed to a decimal integer string from ${WorldSeeds.MIN_SEED} to ${WorldSeeds.MAX_SEED}.",
+            )
+        }
+
+        spec.budgets?.let { b ->
+            fun checkBudget(name: String, value: Int?, cap: Int) {
+                if (value == null) return
+                if (value <= 0 || value > cap) {
+                    err(
+                        "procedural-budget",
+                        "procedural.budgets.$name ($value) must be within 1..$cap",
+                        "Procedural budget '$name' ($value) is outside the supported safety range (1..$cap).",
+                        "Set procedural.budgets.$name to a positive integer at most $cap.",
+                    )
+                }
+            }
+            checkBudget("maxVertices", b.maxVertices, ProceduralLimits.MAX_VERTICES)
+            checkBudget("maxTextureResolution", b.maxTextureResolution, ProceduralLimits.MAX_TEXTURE_RESOLUTION)
+            checkBudget("maxInstances", b.maxInstances, ProceduralLimits.MAX_INSTANCES)
+            checkBudget("maxOperators", b.maxOperators, ProceduralLimits.MAX_OPERATORS)
+            if (b.maxOperators != null && b.maxOperators > 0 && spec.operators.size > b.maxOperators) {
+                err(
+                    "procedural-budget",
+                    "procedural.operators has ${spec.operators.size} nodes, exceeding declared budgets.maxOperators (${b.maxOperators})",
+                    "The procedural graph has ${spec.operators.size} operators, exceeding its declared budget of ${b.maxOperators}.",
+                    "Reduce the operator count or raise procedural.budgets.maxOperators (up to ${ProceduralLimits.MAX_OPERATORS}).",
+                )
+            }
+        }
+
+        if (spec.operators.size > ProceduralLimits.MAX_OPERATORS) {
+            err(
+                "procedural-operators",
+                "procedural.operators has ${spec.operators.size} nodes, hard cap is ${ProceduralLimits.MAX_OPERATORS}",
+                "The procedural graph has ${spec.operators.size} operators, exceeding the ${ProceduralLimits.MAX_OPERATORS}-operator limit.",
+                "Simplify the procedural recipe to ${ProceduralLimits.MAX_OPERATORS} operators or fewer.",
+            )
+        }
+
+        val operatorsById = LinkedHashMap<String, ProceduralOperator>()
+        for ((index, op) in spec.operators.withIndex()) {
+            val label = op.id.ifBlank { "operators[$index]" }
+            if (!PROCEDURAL_ID_RE.matches(op.id)) {
+                err(
+                    "procedural-id",
+                    "procedural operator[$index] id '${op.id}' must match ${PROCEDURAL_ID_RE.pattern} (1..${ProceduralLimits.MAX_ID_LENGTH} chars)",
+                    "Procedural operator at index $index has an invalid identifier '${op.id}'.",
+                    "Use a unique ASCII identifier starting with a letter or digit (letters, digits, '_', '-') up to ${ProceduralLimits.MAX_ID_LENGTH} characters.",
+                )
+            } else if (operatorsById.containsKey(op.id)) {
+                err(
+                    "procedural-id",
+                    "duplicate procedural operator id '${op.id}'",
+                    "Procedural operator '${op.id}' shares its identifier with another node.",
+                    "Assign a unique id to every node in procedural.operators.",
+                )
+            } else {
+                operatorsById[op.id] = op
+            }
+
+            if (!PROCEDURAL_OP_RE.matches(op.op)) {
+                err(
+                    "procedural-op",
+                    "procedural operator '$label' has invalid op name '${op.op}' (must match ${PROCEDURAL_OP_RE.pattern})",
+                    "Procedural operator '$label' has an invalid operation name '${op.op}'.",
+                    "Set op to a lowercase identifier (e.g. 'fbm_heightfield', 'modular_bastion', 'cellular_stone').",
+                )
+            }
+
+            if (op.inputs.size > ProceduralLimits.MAX_INPUTS_PER_OPERATOR) {
+                err(
+                    "procedural-input",
+                    "procedural operator '$label' has ${op.inputs.size} inputs, cap is ${ProceduralLimits.MAX_INPUTS_PER_OPERATOR}",
+                    "Procedural operator '$label' declares too many inputs (${op.inputs.size} > ${ProceduralLimits.MAX_INPUTS_PER_OPERATOR}).",
+                    "Reduce the number of upstream inputs on '$label' to ${ProceduralLimits.MAX_INPUTS_PER_OPERATOR} or fewer.",
+                )
+            }
+
+            if (op.params.size > ProceduralLimits.MAX_PARAMS_PER_OPERATOR) {
+                err(
+                    "procedural-param",
+                    "procedural operator '$label' has ${op.params.size} params, cap is ${ProceduralLimits.MAX_PARAMS_PER_OPERATOR}",
+                    "Procedural operator '$label' declares too many parameters (${op.params.size} > ${ProceduralLimits.MAX_PARAMS_PER_OPERATOR}).",
+                    "Keep parameters per operator at or below ${ProceduralLimits.MAX_PARAMS_PER_OPERATOR}.",
+                )
+            }
+
+            for ((paramKey, paramVal) in op.params) {
+                if (!PROCEDURAL_PARAM_KEY_RE.matches(paramKey)) {
+                    err(
+                        "procedural-param",
+                        "procedural operator '$label' has invalid param key '$paramKey'",
+                        "Procedural operator '$label' has an invalid parameter name '$paramKey'.",
+                        "Use non-blank ASCII parameter names starting with a letter or '_' (up to ${ProceduralLimits.MAX_ID_LENGTH} chars).",
+                    )
+                }
+                when (paramVal) {
+                    is ProceduralParam.Num -> if (!paramVal.value.isFinite()) {
+                        err(
+                            "procedural-param",
+                            "procedural operator '$label' param '$paramKey' must be finite, was ${paramVal.value}",
+                            "Procedural operator '$label' parameter '$paramKey' is not a finite number.",
+                            "Replace NaN or Infinity with a finite numeric value.",
+                        )
+                    }
+                    is ProceduralParam.Vec -> {
+                        if (paramVal.values.isEmpty() || paramVal.values.size > ProceduralLimits.MAX_VEC_LENGTH) {
+                            err(
+                                "procedural-param",
+                                "procedural operator '$label' vector param '$paramKey' length ${paramVal.values.size} must be within 1..${ProceduralLimits.MAX_VEC_LENGTH}",
+                                "Procedural operator '$label' vector parameter '$paramKey' has an invalid length (${paramVal.values.size}).",
+                                "Provide between 1 and ${ProceduralLimits.MAX_VEC_LENGTH} finite numbers for '$paramKey'.",
+                            )
+                        } else if (paramVal.values.any { !it.isFinite() }) {
+                            err(
+                                "procedural-param",
+                                "procedural operator '$label' vector param '$paramKey' contains non-finite value ${paramVal.values}",
+                                "Procedural operator '$label' vector parameter '$paramKey' contains NaN or Infinity.",
+                                "Use only finite numbers in vector parameter '$paramKey'.",
+                            )
+                        }
+                    }
+                    is ProceduralParam.Str -> {
+                        if (paramVal.value.length > ProceduralLimits.MAX_STRING_PARAM_LENGTH) {
+                            err(
+                                "procedural-param",
+                                "procedural operator '$label' string param '$paramKey' length ${paramVal.value.length} exceeds cap ${ProceduralLimits.MAX_STRING_PARAM_LENGTH}",
+                                "Procedural operator '$label' string parameter '$paramKey' is too long.",
+                                "Shorten '$paramKey' to at most ${ProceduralLimits.MAX_STRING_PARAM_LENGTH} characters.",
+                            )
+                        } else if (paramVal.value.any { it.isISOControl() }) {
+                            err(
+                                "procedural-param",
+                                "procedural operator '$label' string param '$paramKey' contains control characters",
+                                "Procedural operator '$label' string parameter '$paramKey' contains disallowed control characters.",
+                                "Remove control characters from '$paramKey'.",
+                            )
+                        }
+                    }
+                    is ProceduralParam.Bool -> Unit
+                }
+            }
+        }
+
+        // Input reference integrity and self-cycle checks.
+        for ((index, op) in spec.operators.withIndex()) {
+            val label = op.id.ifBlank { "operators[$index]" }
+            for (inputId in op.inputs) {
+                when {
+                    inputId.isBlank() -> err(
+                        "procedural-input",
+                        "procedural operator '$label' has a blank input reference",
+                        "Procedural operator '$label' has an empty input reference.",
+                        "Reference a declared operator id in procedural.operators.",
+                    )
+                    op.id.isNotBlank() && inputId == op.id -> err(
+                        "procedural-cycle",
+                        "procedural operator '${op.id}' references itself as an input",
+                        "Procedural operator '${op.id}' depends on itself.",
+                        "Remove the self-reference so procedural.operators forms an acyclic DAG.",
+                    )
+                    inputId !in operatorsById -> err(
+                        "procedural-input",
+                        "procedural operator '$label' references unknown input '$inputId'",
+                        "Procedural operator '$label' references missing input node '$inputId'.",
+                        "Declare operator '$inputId' in procedural.operators or fix the input reference.",
+                    )
+                }
+            }
+        }
+
+        // Acyclic DAG verification via 3-color DFS (0 = unvisited, 1 = visiting, 2 = visited).
+        val color = HashMap<String, Int>(operatorsById.size)
+        val reportedCycleNodes = HashSet<String>()
+        val stack = ArrayList<String>()
+        fun dfs(nodeId: String) {
+            color[nodeId] = 1
+            stack.add(nodeId)
+            val op = operatorsById[nodeId]
+            if (op != null) {
+                for (dep in op.inputs) {
+                    if (dep == nodeId || dep !in operatorsById) continue
+                    when (color[dep] ?: 0) {
+                        0 -> dfs(dep)
+                        1 -> if (reportedCycleNodes.add(dep)) {
+                            val startIdx = stack.indexOf(dep)
+                            val cyclePath = (stack.subList(startIdx, stack.size) + dep).joinToString(" -> ")
+                            err(
+                                "procedural-cycle",
+                                "procedural operator graph contains a cycle: $cyclePath",
+                                "The procedural generator graph contains a circular dependency ($cyclePath).",
+                                "Break the cycle so procedural.operators forms a directed acyclic graph (DAG).",
+                            )
+                        }
+                    }
+                }
+            }
+            stack.removeAt(stack.lastIndex)
+            color[nodeId] = 2
+        }
+        for (id in operatorsById.keys) {
+            if ((color[id] ?: 0) == 0) dfs(id)
+        }
+
+        // Output slot bindings and kind compatibility.
+        val outputs = spec.outputs
+        outputs.terrainHeightmap?.let { nodeId ->
+            val target = operatorsById[nodeId]
+            when {
+                target == null -> err(
+                    "procedural-output",
+                    "procedural.outputs.terrainHeightmap references unknown operator '$nodeId'",
+                    "Procedural terrain heightmap output references missing operator '$nodeId'.",
+                    "Point procedural.outputs.terrainHeightmap to a declared 'terrain' operator id.",
+                )
+                target.kind != ProceduralOperatorKind.TERRAIN -> err(
+                    "procedural-output",
+                    "procedural.outputs.terrainHeightmap references operator '$nodeId' of kind '${target.kind.jsonName()}' (expected 'terrain')",
+                    "Procedural terrain heightmap output must reference a 'terrain' operator, not '${target.kind.jsonName()}'.",
+                    "Bind procedural.outputs.terrainHeightmap to a node with kind 'terrain'.",
+                )
+            }
+        }
+
+        if (outputs.architectureMeshes.size > ProceduralLimits.MAX_OUTPUT_MESHES) {
+            err(
+                "procedural-output",
+                "procedural.outputs.architectureMeshes has ${outputs.architectureMeshes.size} entries, cap is ${ProceduralLimits.MAX_OUTPUT_MESHES}",
+                "Too many procedural architecture mesh outputs (${outputs.architectureMeshes.size} > ${ProceduralLimits.MAX_OUTPUT_MESHES}).",
+                "Reduce procedural.outputs.architectureMeshes to at most ${ProceduralLimits.MAX_OUTPUT_MESHES} entries.",
+            )
+        }
+        val seenMeshOutputs = HashSet<String>()
+        for (nodeId in outputs.architectureMeshes) {
+            if (!seenMeshOutputs.add(nodeId)) {
+                err(
+                    "procedural-output",
+                    "duplicate operator '$nodeId' in procedural.outputs.architectureMeshes",
+                    "Procedural architecture mesh output '$nodeId' is listed more than once.",
+                    "List each architecture output node id at most once in procedural.outputs.architectureMeshes.",
+                )
+                continue
+            }
+            val target = operatorsById[nodeId]
+            when {
+                target == null -> err(
+                    "procedural-output",
+                    "procedural.outputs.architectureMeshes references unknown operator '$nodeId'",
+                    "Procedural architecture output references missing operator '$nodeId'.",
+                    "Point each entry in procedural.outputs.architectureMeshes to a declared 'architecture' operator id.",
+                )
+                target.kind != ProceduralOperatorKind.ARCHITECTURE -> err(
+                    "procedural-output",
+                    "procedural.outputs.architectureMeshes references operator '$nodeId' of kind '${target.kind.jsonName()}' (expected 'architecture')",
+                    "Procedural architecture output '$nodeId' must have kind 'architecture', not '${target.kind.jsonName()}'.",
+                    "Bind procedural.outputs.architectureMeshes entries only to 'architecture' operators.",
+                )
+            }
+        }
+
+        if (outputs.materials.size > ProceduralLimits.MAX_OUTPUT_MATERIALS) {
+            err(
+                "procedural-output",
+                "procedural.outputs.materials has ${outputs.materials.size} entries, cap is ${ProceduralLimits.MAX_OUTPUT_MATERIALS}",
+                "Too many procedural material outputs (${outputs.materials.size} > ${ProceduralLimits.MAX_OUTPUT_MATERIALS}).",
+                "Reduce procedural.outputs.materials to at most ${ProceduralLimits.MAX_OUTPUT_MATERIALS} entries.",
+            )
+        }
+        for ((slot, nodeId) in outputs.materials) {
+            if (!PROCEDURAL_ID_RE.matches(slot)) {
+                err(
+                    "procedural-output",
+                    "procedural.outputs.materials slot '$slot' must match ${PROCEDURAL_ID_RE.pattern}",
+                    "Procedural material output slot '$slot' has an invalid name.",
+                    "Use an ASCII identifier starting with a letter or digit for material slot names.",
+                )
+            }
+            val target = operatorsById[nodeId]
+            when {
+                target == null -> err(
+                    "procedural-output",
+                    "procedural.outputs.materials['$slot'] references unknown operator '$nodeId'",
+                    "Procedural material slot '$slot' references missing operator '$nodeId'.",
+                    "Point procedural.outputs.materials['$slot'] to a declared 'material' operator id.",
+                )
+                target.kind != ProceduralOperatorKind.MATERIAL -> err(
+                    "procedural-output",
+                    "procedural.outputs.materials['$slot'] references operator '$nodeId' of kind '${target.kind.jsonName()}' (expected 'material')",
+                    "Procedural material slot '$slot' must reference a 'material' operator, not '${target.kind.jsonName()}'.",
+                    "Bind procedural.outputs.materials['$slot'] to a node with kind 'material'.",
+                )
+            }
+        }
+
+        if (spec.operators.isNotEmpty() && !outputs.hasAny()) {
+            warn(
+                "procedural-outputs",
+                "procedural block declares ${spec.operators.size} operator(s) but no outputs",
+                "This world defines procedural operators without binding any terrain, architecture, or material outputs.",
+                "Wire at least one operator id in procedural.outputs or remove the unused procedural block.",
+            )
+        }
+    }
+
     const val ZERO_UUID = "00000000-0000-0000-0000-000000000000"
     /**
      * Built-in Second Life / OpenSim stock texture UUIDs that viewers resolve
@@ -861,6 +1185,9 @@ object WorldValidator {
         "38b86f85-2575-52a9-a531-23108d8da837", // default invisible
     )
     private val UUID_RE = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+    private val PROCEDURAL_ID_RE = Regex("[a-zA-Z0-9][a-zA-Z0-9_-]{0,${ProceduralLimits.MAX_ID_LENGTH - 1}}")
+    private val PROCEDURAL_OP_RE = Regex("[a-z][a-z0-9_.-]{0,${ProceduralLimits.MAX_ID_LENGTH - 1}}")
+    private val PROCEDURAL_PARAM_KEY_RE = Regex("[a-zA-Z_][a-zA-Z0-9_.-]{0,${ProceduralLimits.MAX_ID_LENGTH - 1}}")
 }
 
 /**

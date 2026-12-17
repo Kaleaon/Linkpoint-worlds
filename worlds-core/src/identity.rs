@@ -1,5 +1,6 @@
 //! Player DID identity generation, segregated OS keychain storage,
-//! persistent federated iroh identity + on-disk world state (B2 core), and
+//! persistent federated iroh identity + on-disk world state (B2 core),
+//! Ed25519 `did:key` signing/verification for host-gated signed intents, and
 //! Ed25519/X25519 DID/receipt primitives for the encrypted asset pipeline.
 //!
 //! Each player DID identity starts from a 128-bit CSPRNG `MasterSeed`. The Ed25519
@@ -44,8 +45,9 @@ use crate::error::AssetError;
 use crate::net::BoxError;
 use crate::world_doc::WorldDoc;
 
-/// Multicodec prefix for Ed25519 public keys (`0xed`, `0x01`) per W3C did:key spec.
+/// Multicodec prefix for Ed25519 public keys in `did:key` (`0xed`, `0x01`) per W3C did:key spec.
 const ED25519_MULTICODEC_PREFIX: [u8; 2] = [0xed, 0x01];
+const DID_KEY_PREFIX: &str = "did:key:z";
 const RECEIPT_DOMAIN: &[u8] = b"linkpoint-worlds:buyer-receipt:v1";
 const DID_HKDF_SALT: &[u8] = b"linkpoint-worlds:did:v1";
 const DID_HKDF_INFO: &[u8] = b"ed25519-root-key";
@@ -74,22 +76,38 @@ pub fn decode_did_key(did: &str) -> Result<[u8; 32], AssetError> {
     Ok(pk)
 }
 
-/// Ed25519 identity keypair used by creators, viewers, and license authorities.
+/// Ed25519 identity keypair used by creators, viewers, license authorities,
+/// and `did:key` intent/diff/delegation signing.
+#[derive(Clone)]
 pub struct IdentityKeypair {
     signing_key: SigningKey,
+    did: String,
+}
+
+impl std::fmt::Debug for IdentityKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityKeypair")
+            .field("did", &self.did)
+            .finish()
+    }
 }
 
 impl IdentityKeypair {
     /// Generates a fresh random Ed25519 identity keypair.
     pub fn generate() -> Self {
         let signing_key = SigningKey::generate(&mut OsRng);
-        Self { signing_key }
+        Self::from_signing_key(signing_key)
     }
 
     /// Creates a deterministic identity keypair from a 32-byte seed (useful in tests).
     pub fn from_seed(seed: [u8; 32]) -> Self {
         let signing_key = SigningKey::from_bytes(&seed);
-        Self { signing_key }
+        Self::from_signing_key(signing_key)
+    }
+
+    fn from_signing_key(signing_key: SigningKey) -> Self {
+        let did = encode_did_key(&signing_key.verifying_key().to_bytes());
+        Self { signing_key, did }
     }
 
     /// Returns the 32-byte Ed25519 public key.
@@ -99,12 +117,25 @@ impl IdentityKeypair {
 
     /// Returns the `did:key:z...` string representing this identity.
     pub fn did(&self) -> String {
-        encode_did_key(&self.public_key_bytes())
+        self.did.clone()
+    }
+
+    /// Returns a borrowed `&str` view of this identity's `did:key:z...` string.
+    pub fn did_str(&self) -> &str {
+        &self.did
     }
 
     /// Signs a message with this Ed25519 keypair.
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.signing_key.sign(message).to_bytes()
+    }
+
+    /// Signs `payload` with a domain-separation prefix to prevent cross-protocol replay.
+    pub fn sign_domain(&self, domain: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(domain.len() + payload.len());
+        msg.extend_from_slice(domain);
+        msg.extend_from_slice(payload);
+        self.signing_key.sign(&msg).to_bytes().to_vec()
     }
 }
 
@@ -265,6 +296,96 @@ pub(crate) mod sig_serde {
         arr.copy_from_slice(&slice);
         Ok(arr)
     }
+}
+
+/// Cryptographic, DID parsing, keychain, and package-validation errors.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum IdentityError {
+    #[error("invalid did:key format: {0}")]
+    InvalidDidFormat(String),
+    #[error("invalid base58btc encoding in DID: {0}")]
+    InvalidBase58(String),
+    #[error("unsupported multicodec prefix in did:key")]
+    UnsupportedMulticodec,
+    #[error("invalid Ed25519 public key bytes")]
+    InvalidPublicKey,
+    #[error("invalid signature length: expected 64 bytes, got {0}")]
+    InvalidSignatureLength(usize),
+    #[error("cryptographic signature verification failed")]
+    VerificationFailed,
+    #[error("signature verification failed for DID {0}")]
+    SignatureVerificationFailed(String),
+    #[error("Could not access your device's secure storage: {0}")]
+    KeychainIo(String),
+    #[error("Your saved identity vault could not be unlocked.")]
+    CorruptedVault,
+    #[error("WASM content hash mismatch: module bytes were tampered with")]
+    ContentHashMismatch,
+    #[error("creator DID mismatch: expected {expected}, got {actual}")]
+    CreatorDidMismatch { expected: String, actual: String },
+    #[error("item ID mismatch: expected {expected}, got {actual}")]
+    ItemIdMismatch { expected: String, actual: String },
+    #[error("module kind mismatch: expected {expected:?}, got {actual:?}")]
+    ModuleKindMismatch {
+        expected: WasmModuleKind,
+        actual: WasmModuleKind,
+    },
+    #[error("interactive item package '{0}' is missing a required local fallback WASM module")]
+    MissingFallbackModule(String),
+    #[error("WASM module bytecode is empty")]
+    EmptyModuleBytes,
+    #[error("escrow bundle requires a valid buyer ownership receipt for DID {0}")]
+    OwnershipReceiptRequired(String),
+    #[error("escrow retirement grant is not yet active (effective_after_ms={effective_after_ms}, now_ms={now_ms})")]
+    EscrowNotYetEffective {
+        effective_after_ms: u64,
+        now_ms: u64,
+    },
+}
+
+/// Encodes an Ed25519 verifying key as a standard `did:key:z...` identifier.
+pub fn verifying_key_to_did(key: &VerifyingKey) -> String {
+    let mut prefixed = Vec::with_capacity(2 + 32);
+    prefixed.extend_from_slice(&ED25519_MULTICODEC_PREFIX);
+    prefixed.extend_from_slice(key.as_bytes());
+    format!("{DID_KEY_PREFIX}{}", bs58::encode(prefixed).into_string())
+}
+
+/// Parses a `did:key:z...` identifier back into its Ed25519 verifying key.
+pub fn did_to_verifying_key(did: &str) -> Result<VerifyingKey, IdentityError> {
+    let encoded = did
+        .strip_prefix(DID_KEY_PREFIX)
+        .ok_or_else(|| IdentityError::InvalidDidFormat(did.to_string()))?;
+    let bytes = bs58::decode(encoded)
+        .into_vec()
+        .map_err(|e| IdentityError::InvalidBase58(e.to_string()))?;
+    if bytes.len() != 34 || bytes[0..2] != ED25519_MULTICODEC_PREFIX {
+        return Err(IdentityError::UnsupportedMulticodec);
+    }
+    let pk_bytes: [u8; 32] = bytes[2..34]
+        .try_into()
+        .map_err(|_| IdentityError::InvalidPublicKey)?;
+    VerifyingKey::from_bytes(&pk_bytes).map_err(|_| IdentityError::InvalidPublicKey)
+}
+
+/// Verifies a domain-separated Ed25519 signature against a `did:key` string.
+pub fn verify_domain(
+    did: &str,
+    domain: &[u8],
+    payload: &[u8],
+    signature_bytes: &[u8],
+) -> Result<(), IdentityError> {
+    let verifying_key = did_to_verifying_key(did)?;
+    let sig_arr: [u8; 64] = signature_bytes
+        .try_into()
+        .map_err(|_| IdentityError::InvalidSignatureLength(signature_bytes.len()))?;
+    let sig = Signature::from_bytes(&sig_arr);
+    let mut msg = Vec::with_capacity(domain.len() + payload.len());
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(payload);
+    verifying_key
+        .verify(&msg, &sig)
+        .map_err(|_| IdentityError::VerificationFailed)
 }
 
 /// Segregated keychain namespace for federated Worlds identities (TPV isolation).
@@ -729,51 +850,9 @@ fn set_owner_only(_path: &Path) -> Result<(), BoxError> {
 // signed local fallback WASM modules, ownership receipts, and escrow bundles.
 // ---------------------------------------------------------------------------
 
-const DID_KEY_PREFIX: &str = "did:key:z";
 const MODULE_SIGN_DOMAIN: &[u8] = b"linkpoint-worlds:wasm-module:v1:";
 const RECEIPT_SIGN_DOMAIN: &[u8] = b"linkpoint-worlds:ownership-receipt:v1:";
 const RETIREMENT_SIGN_DOMAIN: &[u8] = b"linkpoint-worlds:retirement-grant:v1:";
-
-/// Cryptographic, keychain, and package-validation errors.
-#[derive(Debug, Clone, Error, PartialEq, Eq)]
-pub enum IdentityError {
-    #[error("invalid did:key format: {0}")]
-    InvalidDidFormat(String),
-    #[error("unsupported multicodec prefix in did:key")]
-    UnsupportedMulticodec,
-    #[error("invalid Ed25519 public key bytes")]
-    InvalidPublicKey,
-    #[error("invalid signature length: expected 64 bytes, got {0}")]
-    InvalidSignatureLength(usize),
-    #[error("signature verification failed for DID {0}")]
-    SignatureVerificationFailed(String),
-    #[error("Could not access your device's secure storage: {0}")]
-    KeychainIo(String),
-    #[error("Your saved identity vault could not be unlocked.")]
-    CorruptedVault,
-    #[error("WASM content hash mismatch: module bytes were tampered with")]
-    ContentHashMismatch,
-    #[error("creator DID mismatch: expected {expected}, got {actual}")]
-    CreatorDidMismatch { expected: String, actual: String },
-    #[error("item ID mismatch: expected {expected}, got {actual}")]
-    ItemIdMismatch { expected: String, actual: String },
-    #[error("module kind mismatch: expected {expected:?}, got {actual:?}")]
-    ModuleKindMismatch {
-        expected: WasmModuleKind,
-        actual: WasmModuleKind,
-    },
-    #[error("interactive item package '{0}' is missing a required local fallback WASM module")]
-    MissingFallbackModule(String),
-    #[error("WASM module bytecode is empty")]
-    EmptyModuleBytes,
-    #[error("escrow bundle requires a valid buyer ownership receipt for DID {0}")]
-    OwnershipReceiptRequired(String),
-    #[error("escrow retirement grant is not yet active (effective_after_ms={effective_after_ms}, now_ms={now_ms})")]
-    EscrowNotYetEffective {
-        effective_after_ms: u64,
-        now_ms: u64,
-    },
-}
 
 /// Creator or buyer Ed25519 keypair with `did:key` representation.
 #[derive(Clone)]
@@ -1174,6 +1253,19 @@ impl InteractiveItemPackage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn did_key_round_trip_and_signature_verify() {
+        let kp = IdentityKeypair::from_seed([7u8; 32]);
+        assert!(kp.did_str().starts_with("did:key:z"));
+        let vk = did_to_verifying_key(kp.did_str()).expect("valid did:key");
+        assert_eq!(vk.to_bytes(), kp.public_key_bytes());
+
+        let sig = kp.sign_domain(b"test-domain:", b"hello world");
+        assert!(verify_domain(kp.did_str(), b"test-domain:", b"hello world", &sig).is_ok());
+        assert!(verify_domain(kp.did_str(), b"other-domain:", b"hello world", &sig).is_err());
+        assert!(verify_domain(kp.did_str(), b"test-domain:", b"tampered", &sig).is_err());
+    }
 
     #[test]
     fn first_launch_creates_and_persists_did() {

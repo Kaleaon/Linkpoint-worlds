@@ -3,9 +3,10 @@
 //! One implementation (DECISIONS D11): f64 manifold math and seeded
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
 //! Loro world document with host-side admission, host-signed capability
-//! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
-//! transport, federated DID identity, deep-link invite, passkey backup
-//! primitives, hardened P2P lifecycle ([`direct`]) and multi-peer gossip sync
+//! ACLs, host-gated signed intents, permissions, Loro undo, bounded
+//! [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join transport,
+//! federated DID identity, deep-link invite, passkey backup primitives,
+//! hardened P2P lifecycle ([`direct`]) and multi-peer gossip sync
 //! ([`swarm`]) modules, the Area-of-Interest (AoI) direct QUIC datagram avatar
 //! mesh (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
 //! per-viewer key envelopes, 3D forensic watermarking, the hybrid
@@ -23,7 +24,7 @@
 //! - [`swarm`]: Hardened multi-peer `iroh-gossip` swarm with neighbor tracking, failover rejoin, and single-responder delta sync.
 //! - [`terrain`]: Deterministic seeded planetary terrain.
 //! - [`world_doc`]: Loro world document with host-side admission.
-//! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
+//! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`, `MSG_BUILD_INTENT`, `MSG_INTENT_RESULT`, `MSG_RETURN_NOTICE`, `MSG_SYNC_REQ`).
 //! - [`sandbox`]: Fuel- and memory-limited `wasmi` local fallback sandbox.
 //! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
 //! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
@@ -47,6 +48,7 @@
 pub mod acl;
 pub mod aoi;
 pub mod asset_loader;
+pub mod authority;
 pub mod avatar;
 pub mod backup;
 pub mod blake3;
@@ -76,7 +78,9 @@ pub mod mesh_packet;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
+pub mod permissions;
 pub mod prediction;
+pub mod procedural;
 pub mod protocol;
 pub mod report;
 pub mod runtime;
@@ -89,6 +93,7 @@ pub mod sim;
 pub mod swarm;
 pub mod terrain;
 pub mod transport;
+pub mod undo;
 pub mod verify;
 pub mod voice;
 pub mod wasm_session;
@@ -102,14 +107,17 @@ pub mod remote_wasm;
 
 pub use acl::{AclState, CapabilityToken, Role};
 pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
+pub use authority::{
+    DiffVerifier, HostAuthority, ObjectReturnOutcome, VerifyError, SFU_ESCALATION_THRESHOLD,
+};
 pub use avatar::{AvatarFrame, AvatarPacket};
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
 };
 pub use crdt::{
-    peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, IntoAssetHash,
-    WorldCrdt, WorldError,
+    peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, CrdtError,
+    IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError, REMOTE_ORIGIN_PREFIX,
 };
 pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
@@ -124,8 +132,8 @@ pub use envelope::{
 pub use error::AssetError;
 pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
 pub use identity::{
-    decode_did_key, encode_did_key, verify_did_signature, BuyerReceipt, IdentityKeypair,
-    ViewerSessionKeypair,
+    decode_did_key, did_to_verifying_key, encode_did_key, verify_did_signature, verify_domain,
+    verifying_key_to_did, BuyerReceipt, IdentityError, IdentityKeypair, ViewerSessionKeypair,
 };
 pub use loader::{ClientAssetLoader, LoadedAsset};
 pub use mesh::{
@@ -139,11 +147,33 @@ pub use mesh_packet::{
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
+pub use permissions::{
+    ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
+    WorldPolicy, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY, PERM_NONE, PERM_TRANSFER,
+};
+pub use procedural::{
+    derive_node_seed, DeterministicRng, EffectiveBudgets, GeneratedWorld, Heightfield,
+    ProceduralBudgets, ProceduralEngine, ProceduralError, ProceduralLimits, ProceduralMaterial,
+    ProceduralMesh, ProceduralOperator, ProceduralOperatorKind, ProceduralOutputs, ProceduralParam,
+    ProceduralSpec,
+};
+pub use protocol::{
+    AvatarFrame as IntentAvatarFrame, AvatarPacket as IntentAvatarPacket, BuildIntent,
+    DelegationScope, DelegationToken, IntentResult, ObjectReturnNotice, ProtocolError,
+    RejectionReason, ReturnedObjectRecord, SceneNodeId,
+    SignedDiffEnvelope as HostSignedDiffEnvelope, SignedIntentEnvelope, VoxelEdit,
+    MAX_DIFF_PAYLOAD_BYTES, MSG_BUILD_INTENT, MSG_INTENT_RESULT, MSG_RETURN_NOTICE,
+};
 pub use report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
 pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
-pub use session::{AbuseReportRequest, ChatFrame, RenderedAvatar, VoiceFrame, WorldSession};
+pub use session::{
+    read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
+    DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionStats, SwarmMessage,
+    VoiceFrame, WorldSession,
+};
+pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
 pub use voice::{
     compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
