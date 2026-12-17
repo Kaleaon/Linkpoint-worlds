@@ -414,6 +414,8 @@ data class WorldObject(
     val materials: Int? = null,
     /** Largest vertex count of any face when known; cap 65,534. */
     val maxVerticesPerFace: Int? = null,
+    /** Largest skeletal joint-weight count on any vertex when known; cap 4. */
+    val maxJointWeightsPerVertex: Int? = null,
     val sculptTexture: String = "",
     val sculptType: Int = 0,
     /** Base64 TextureEntry / ExtraParams / ParticleSystem, preserved verbatim. */
@@ -438,6 +440,7 @@ data class WorldObject(
         "faces" to faces?.json(),
         "materials" to materials?.json(),
         "maxVerticesPerFace" to maxVerticesPerFace?.json(),
+        "maxJointWeightsPerVertex" to maxJointWeightsPerVertex?.json(),
         "sculptTexture" to sculptTexture.takeIf { it.isNotEmpty() }.json(),
         "sculptType" to sculptType.takeIf { it != 0 }?.json(),
         "textureEntry" to textureEntry.takeIf { it.isNotEmpty() }.json(),
@@ -467,6 +470,7 @@ data class WorldObject(
                 faces = o.num("faces")?.toInt(),
                 materials = o.num("materials")?.toInt(),
                 maxVerticesPerFace = o.num("maxVerticesPerFace")?.toInt(),
+                maxJointWeightsPerVertex = o.num("maxJointWeightsPerVertex")?.toInt(),
                 sculptTexture = o.str("sculptTexture") ?: "",
                 sculptType = o.num("sculptType")?.toInt() ?: 0,
                 textureEntry = o.str("textureEntry") ?: "",

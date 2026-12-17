@@ -8,6 +8,8 @@ import java.util.Locale
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
+import javax.xml.stream.XMLOutputFactory
+import javax.xml.stream.XMLStreamWriter
 
 enum class LossCategory(val label: String) {
     PARCEL_FIELD("Parcel setting"),
@@ -82,9 +84,15 @@ object OarImporter {
     /** Maximum parts (root + linked children) allowed in a single SceneObjectGroup. */
     const val MAX_PARTS_PER_GROUP = ViewerLimits.MAX_LINKED_PARTS
 
-    fun importOar(bytes: ByteArray, title: String, id: String = UUID.randomUUID().toString()): OarImportResult {
+    @JvmOverloads
+    fun importOar(
+        bytes: ByteArray,
+        title: String,
+        id: String = UUID.randomUUID().toString(),
+        limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+    ): OarImportResult {
         val loss = mutableListOf<LossEntry>()
-        val files = readTarGz(bytes)
+        val files = readTarGz(bytes, limits)
         val objects = mutableListOf<WorldObject>()
         val parcels = mutableListOf<Parcel>()
         val entries = LinkedHashMap<String, ByteArray>()
@@ -98,6 +106,7 @@ object OarImporter {
         var estateSettings: EstateSettings? = null
 
         for ((path, data) in files) {
+            requireSafeTarPath(path)
             when {
                 path == "archive.xml" -> {
                     val xml = decodeXmlEntry(path, data)
@@ -111,8 +120,10 @@ object OarImporter {
                 }
                 path.startsWith("assets/") -> {
                     val file = path.removePrefix("assets/")
-                    val assetId = file.substringBefore('_')
-                    entries["assets/$assetId"] = data
+                    require(!file.contains('/')) { "unsafe asset path: $path" }
+                    val assetId = requireSafeSegment(file.substringBefore('_'), "asset id")
+                    val assetKey = validateArchiveEntryPath("assets/$assetId")
+                    entries[assetKey] = data
                     if (file.contains('_')) {
                         assetSuffixes[assetId] = file.substring(assetId.length)
                     } else {
@@ -197,52 +208,70 @@ object OarImporter {
         val c = pkg.manifest.classic ?: ClassicSpec()
         tar.add(
             "archive.xml",
-            ("<archive major_version=\"0\" minor_version=\"8\"><creation_info>" +
-                "<datetime>${System.currentTimeMillis() / 1000}</datetime><id>${pkg.manifest.id}</id></creation_info>" +
-                "<region_info><is_megaregion>false</is_megaregion>" +
-                "<size_x>${c.regionSize[0]}</size_x><size_y>${c.regionSize[1]}</size_y></region_info></archive>")
-                .toByteArray(),
+            writeXmlBytes(includeDeclaration = false) {
+                writeStartElement("archive")
+                writeAttribute("major_version", "0")
+                writeAttribute("minor_version", "8")
+                element("creation_info") {
+                    textElement("datetime", (System.currentTimeMillis() / 1000).toString())
+                    textElement("id", pkg.manifest.id)
+                }
+                element("region_info") {
+                    textElement("is_megaregion", "false")
+                    textElement("size_x", c.regionSize[0].toString())
+                    textElement("size_y", c.regionSize[1].toString())
+                }
+                writeEndElement()
+            },
         )
         if (c.regionSettings != null || c.terrainTextures != null || c.environment.isNotEmpty() || c.waterHeight != 20.0) {
-            tar.add("settings/region.xml", regionSettingsXml(c).toByteArray())
+            tar.add("settings/region.xml", regionSettingsXml(c))
         }
         c.estateSettings?.let { estate ->
-            tar.add("estates/estate_settings.xml", estateSettingsXml(estate).toByteArray())
+            tar.add("estates/estate_settings.xml", estateSettingsXml(estate))
         }
         val roots = pkg.scene.objects.filter { it.parentId.isEmpty() }
         val children = pkg.scene.objects.filter { it.parentId.isNotEmpty() }.groupBy { it.parentId }
         for (root in roots) {
-            val group = buildString {
-                append("<?xml version=\"1.0\" encoding=\"utf-8\"?><SceneObjectGroup><RootPart>")
-                append(partXml(root))
-                append("</RootPart>")
-                val kids = children[root.id].orEmpty()
-                if (kids.isEmpty()) append("<OtherParts />") else {
-                    append("<OtherParts>")
-                    for (kid in kids) append("<Part>").append(partXml(kid)).append("</Part>")
-                    append("</OtherParts>")
+            val group = writeXmlBytes(includeDeclaration = true) {
+                element("SceneObjectGroup") {
+                    element("RootPart") {
+                        writePartXml(root)
+                    }
+                    val kids = children[root.id].orEmpty()
+                    if (kids.isEmpty()) {
+                        writeEmptyElement("OtherParts")
+                    } else {
+                        element("OtherParts") {
+                            for (kid in kids) {
+                                element("Part") {
+                                    writePartXml(kid)
+                                }
+                            }
+                        }
+                    }
                 }
-                append("</SceneObjectGroup>")
             }
-            validateTarId("object id", root.id)
+            val safeId = requireSafeSegment(root.id, "object id")
             val pos = "${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}"
-            val suffix = "_${pos}__${root.id}.xml"
+            val suffix = "_${pos}__${safeId}.xml"
             val maxSafeBytes = TarWriter.MAX_NAME_BYTES - "objects/".length - suffix.toByteArray(Charsets.UTF_8).size
             require(maxSafeBytes >= 0) {
-                "object id '${root.id}' exceeds ustar 100-byte entry name limit"
+                "object id '$safeId' exceeds ustar 100-byte entry name limit"
             }
-            val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_").take(minOf(MAX_OBJECT_NAME_PREFIX, maxSafeBytes))
-            tar.add("objects/$safe$suffix", group.toByteArray())
+            val safe = sanitizeFilename(root.name).take(minOf(MAX_OBJECT_NAME_PREFIX, maxSafeBytes))
+            tar.add("objects/$safe$suffix", group)
         }
         for ((path, data) in pkg.entries) {
+            requireSafeTarPath(path)
+            val safePath = validateArchiveEntryPath(path)
             when {
-                path.startsWith("assets/") -> {
-                    val assetId = path.removePrefix("assets/")
-                    validateTarId("asset id", assetId)
+                safePath.startsWith("assets/") -> {
+                    val assetId = requireSafeSegment(safePath.removePrefix("assets/"), "asset id")
                     val rawSuffix = pkg.manifest.assetSuffixes[assetId]
                     if (!rawSuffix.isNullOrBlank()) {
                         val suffix = if (rawSuffix.startsWith("_")) rawSuffix else "_$rawSuffix"
-                        validateTarId("asset suffix", suffix)
+                        requireSafeSegment(suffix, "asset suffix")
                         val entryPath = "assets/${assetId}$suffix"
                         require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
                             "asset id '$assetId' exceeds ustar 100-byte entry name limit"
@@ -263,8 +292,8 @@ object OarImporter {
                         )
                     }
                 }
-                path == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
-                path == "map.png" -> {
+                safePath == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
+                safePath == "map.png" -> {
                     loss += LossEntry(
                         category = LossCategory.EXPORT_OMISSION,
                         subject = "map.png",
@@ -276,21 +305,21 @@ object OarImporter {
                 else -> {
                     loss += LossEntry(
                         category = LossCategory.EXPORT_OMISSION,
-                        subject = path,
-                        userMessage = "Package file '$path' has no OpenSim .oar equivalent and was not exported.",
-                        guidance = "Keep the original .lpworld file if you need '$path' preserved.",
-                        technicalDetail = "$path not exported to .oar",
+                        subject = safePath,
+                        userMessage = "Package file '$safePath' has no OpenSim .oar equivalent and was not exported.",
+                        guidance = "Keep the original .lpworld file if you need '$safePath' preserved.",
+                        technicalDetail = "$safePath not exported to .oar",
                     )
                 }
             }
         }
         for (p in pkg.scene.parcels) {
-            validateTarId("parcel id", p.id)
-            val entryPath = "landdata/${p.id}.xml"
+            val parcelId = requireSafeSegment(p.id, "parcel id")
+            val entryPath = "landdata/${parcelId}.xml"
             require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
-                "parcel id '${p.id}' exceeds ustar 100-byte entry name limit"
+                "parcel id '$parcelId' exceeds ustar 100-byte entry name limit"
             }
-            tar.add(entryPath, parcelXml(p).toByteArray())
+            tar.add(entryPath, parcelXml(p, parcelId))
         }
         val out = ByteArrayOutputStream()
         GZIPOutputStream(out).use { it.write(tar.finish()) }
@@ -456,54 +485,54 @@ object OarImporter {
         )
     }
 
-    private fun regionSettingsXml(c: ClassicSpec): String = buildString {
-        append("<?xml version=\"1.0\" encoding=\"utf-8\"?><RegionSettings>")
-        c.regionSettings?.let { rs ->
-            append("<General>")
-            append("<AllowDamage>${boolXml(rs.allowDamage)}</AllowDamage>")
-            append("<AllowLandResell>${boolXml(rs.allowLandResell)}</AllowLandResell>")
-            append("<AllowLandJoinDivide>${boolXml(rs.allowLandJoinDivide)}</AllowLandJoinDivide>")
-            append("<BlockFly>${boolXml(rs.blockFly)}</BlockFly>")
-            append("<BlockLandShowInSearch>${boolXml(rs.blockLandShowInSearch)}</BlockLandShowInSearch>")
-            append("<BlockTerraform>${boolXml(rs.blockTerraform)}</BlockTerraform>")
-            append("<DisableCollisions>${boolXml(rs.disableCollisions)}</DisableCollisions>")
-            append("<DisablePhysics>${boolXml(rs.disablePhysics)}</DisablePhysics>")
-            append("<DisableScripts>${boolXml(rs.disableScripts)}</DisableScripts>")
-            append("<MaturityRating>${rs.maturityRating}</MaturityRating>")
-            append("<RestrictPushing>${boolXml(rs.restrictPushing)}</RestrictPushing>")
-            append("<AgentLimit>${rs.agentLimit}</AgentLimit>")
-            append("<ObjectBonus>${rs.objectBonus}</ObjectBonus>")
-            append("</General>")
-        }
-        c.terrainTextures?.let { tt ->
-            append("<GroundTextures>")
-            tt.textures.forEachIndexed { idx, tex ->
-                if (idx < 4) append("<Texture${idx + 1}>${escape(tex)}</Texture${idx + 1}>")
+    private fun regionSettingsXml(c: ClassicSpec): ByteArray = writeXmlBytes(includeDeclaration = true) {
+        element("RegionSettings") {
+            c.regionSettings?.let { rs ->
+                element("General") {
+                    textElement("AllowDamage", boolXml(rs.allowDamage))
+                    textElement("AllowLandResell", boolXml(rs.allowLandResell))
+                    textElement("AllowLandJoinDivide", boolXml(rs.allowLandJoinDivide))
+                    textElement("BlockFly", boolXml(rs.blockFly))
+                    textElement("BlockLandShowInSearch", boolXml(rs.blockLandShowInSearch))
+                    textElement("BlockTerraform", boolXml(rs.blockTerraform))
+                    textElement("DisableCollisions", boolXml(rs.disableCollisions))
+                    textElement("DisablePhysics", boolXml(rs.disablePhysics))
+                    textElement("DisableScripts", boolXml(rs.disableScripts))
+                    textElement("MaturityRating", rs.maturityRating.toString())
+                    textElement("RestrictPushing", boolXml(rs.restrictPushing))
+                    textElement("AgentLimit", rs.agentLimit.toString())
+                    textElement("ObjectBonus", rs.objectBonus.toString())
+                }
             }
-            val lowTags = listOf("ElevationLowSW", "ElevationLowNW", "ElevationLowSE", "ElevationLowNE")
-            tt.elevationLow.forEachIndexed { idx, v ->
-                if (idx < lowTags.size) append("<${lowTags[idx]}>$v</${lowTags[idx]}>")
+            c.terrainTextures?.let { tt ->
+                element("GroundTextures") {
+                    tt.textures.forEachIndexed { idx, tex ->
+                        if (idx < 4) textElement("Texture${idx + 1}", tex)
+                    }
+                    val lowTags = listOf("ElevationLowSW", "ElevationLowNW", "ElevationLowSE", "ElevationLowNE")
+                    tt.elevationLow.forEachIndexed { idx, v ->
+                        if (idx < lowTags.size) textElement(lowTags[idx], v.toString())
+                    }
+                    val highTags = listOf("ElevationHighSW", "ElevationHighNW", "ElevationHighSE", "ElevationHighNE")
+                    tt.elevationHigh.forEachIndexed { idx, v ->
+                        if (idx < highTags.size) textElement(highTags[idx], v.toString())
+                    }
+                }
             }
-            val highTags = listOf("ElevationHighSW", "ElevationHighNW", "ElevationHighSE", "ElevationHighNE")
-            tt.elevationHigh.forEachIndexed { idx, v ->
-                if (idx < highTags.size) append("<${highTags[idx]}>$v</${highTags[idx]}>")
+            element("Terrain") {
+                textElement("WaterHeight", c.waterHeight.toString())
+                c.regionSettings?.let { rs ->
+                    textElement("TerrainRaiseLimit", rs.terrainRaiseLimit.toString())
+                    textElement("TerrainLowerLimit", rs.terrainLowerLimit.toString())
+                    textElement("UseEstateSun", boolXml(rs.useEstateSun))
+                    textElement("FixedSun", boolXml(rs.fixedSun))
+                    textElement("SunPosition", rs.sunPosition.toString())
+                }
             }
-            append("</GroundTextures>")
+            if (c.environment.isNotEmpty()) {
+                textElement("Environment", c.environment)
+            }
         }
-        append("<Terrain>")
-        append("<WaterHeight>${c.waterHeight}</WaterHeight>")
-        c.regionSettings?.let { rs ->
-            append("<TerrainRaiseLimit>${rs.terrainRaiseLimit}</TerrainRaiseLimit>")
-            append("<TerrainLowerLimit>${rs.terrainLowerLimit}</TerrainLowerLimit>")
-            append("<UseEstateSun>${boolXml(rs.useEstateSun)}</UseEstateSun>")
-            append("<FixedSun>${boolXml(rs.fixedSun)}</FixedSun>")
-            append("<SunPosition>${rs.sunPosition}</SunPosition>")
-        }
-        append("</Terrain>")
-        if (c.environment.isNotEmpty()) {
-            append("<Environment>${escape(c.environment)}</Environment>")
-        }
-        append("</RegionSettings>")
     }
 
     private fun parseEstateSettings(xml: String, path: String, loss: MutableList<LossEntry>): EstateSettings? {
@@ -594,37 +623,37 @@ object OarImporter {
         )
     }
 
-    private fun estateSettingsXml(e: EstateSettings): String = buildString {
-        append("<?xml version=\"1.0\" encoding=\"utf-8\"?><EstateSettings>")
-        if (e.estateName.isNotEmpty()) append("<EstateName>${escape(e.estateName)}</EstateName>")
-        if (e.estateOwner.isNotEmpty()) append("<EstateOwner>${escape(e.estateOwner)}</EstateOwner>")
-        append("<ParentEstateID>${e.parentEstateId}</ParentEstateID>")
-        append("<PublicAccess>${boolXml(e.publicAccess)}</PublicAccess>")
-        append("<AllowVoice>${boolXml(e.allowVoice)}</AllowVoice>")
-        append("<AllowDirectTeleport>${boolXml(e.allowDirectTeleport)}</AllowDirectTeleport>")
-        append("<AllowLandmark>${boolXml(e.allowLandmark)}</AllowLandmark>")
-        append("<AllowParcelChanges>${boolXml(e.allowParcelChanges)}</AllowParcelChanges>")
-        append("<AllowSetHome>${boolXml(e.allowSetHome)}</AllowSetHome>")
-        append("<AllowEnvironmentOverride>${boolXml(e.allowEnvironmentOverride)}</AllowEnvironmentOverride>")
-        append("<BlockDwell>${boolXml(e.blockDwell)}</BlockDwell>")
-        append("<DenyAnonymous>${boolXml(e.denyAnonymous)}</DenyAnonymous>")
-        append("<DenyIdentified>${boolXml(e.denyIdentified)}</DenyIdentified>")
-        append("<DenyTransacted>${boolXml(e.denyTransacted)}</DenyTransacted>")
-        append("<DenyMinors>${boolXml(e.denyMinors)}</DenyMinors>")
-        append("<FixedSun>${boolXml(e.fixedSun)}</FixedSun>")
-        append("<SunPosition>${e.sunPosition}</SunPosition>")
-        append("<TaxFree>${boolXml(e.taxFree)}</TaxFree>")
-        append("<AbuseEmailToEstateOwner>${boolXml(e.abuseEmailToEstateOwner)}</AbuseEmailToEstateOwner>")
-        append("<EstateSkipScripts>${boolXml(e.estateSkipScripts)}</EstateSkipScripts>")
-        append("<ResetHomeOnTeleport>${boolXml(e.resetHomeOnTeleport)}</ResetHomeOnTeleport>")
-        if (e.estateManagers.isEmpty()) {
-            append("<EstateManagers />")
-        } else {
-            append("<EstateManagers>")
-            for (mgr in e.estateManagers) append("<Guid>${escape(mgr)}</Guid>")
-            append("</EstateManagers>")
+    private fun estateSettingsXml(e: EstateSettings): ByteArray = writeXmlBytes(includeDeclaration = true) {
+        element("EstateSettings") {
+            if (e.estateName.isNotEmpty()) textElement("EstateName", e.estateName)
+            if (e.estateOwner.isNotEmpty()) textElement("EstateOwner", e.estateOwner)
+            textElement("ParentEstateID", e.parentEstateId.toString())
+            textElement("PublicAccess", boolXml(e.publicAccess))
+            textElement("AllowVoice", boolXml(e.allowVoice))
+            textElement("AllowDirectTeleport", boolXml(e.allowDirectTeleport))
+            textElement("AllowLandmark", boolXml(e.allowLandmark))
+            textElement("AllowParcelChanges", boolXml(e.allowParcelChanges))
+            textElement("AllowSetHome", boolXml(e.allowSetHome))
+            textElement("AllowEnvironmentOverride", boolXml(e.allowEnvironmentOverride))
+            textElement("BlockDwell", boolXml(e.blockDwell))
+            textElement("DenyAnonymous", boolXml(e.denyAnonymous))
+            textElement("DenyIdentified", boolXml(e.denyIdentified))
+            textElement("DenyTransacted", boolXml(e.denyTransacted))
+            textElement("DenyMinors", boolXml(e.denyMinors))
+            textElement("FixedSun", boolXml(e.fixedSun))
+            textElement("SunPosition", e.sunPosition.toString())
+            textElement("TaxFree", boolXml(e.taxFree))
+            textElement("AbuseEmailToEstateOwner", boolXml(e.abuseEmailToEstateOwner))
+            textElement("EstateSkipScripts", boolXml(e.estateSkipScripts))
+            textElement("ResetHomeOnTeleport", boolXml(e.resetHomeOnTeleport))
+            if (e.estateManagers.isEmpty()) {
+                writeEmptyElement("EstateManagers")
+            } else {
+                element("EstateManagers") {
+                    for (mgr in e.estateManagers) textElement("Guid", mgr)
+                }
+            }
         }
-        append("</EstateSettings>")
     }
 
     private fun parseParcel(xml: String, path: String, loss: MutableList<LossEntry>): Parcel {
@@ -672,16 +701,16 @@ object OarImporter {
         )
     }
 
-    private fun parcelXml(p: Parcel): String = buildString {
-        append("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData>")
-        append("<GlobalID>${escape(p.id)}</GlobalID>")
-        append("<Name>${escape(p.name)}</Name>")
-        append("<Description>${escape(p.description)}</Description>")
-        if (p.ownerId.isNotEmpty()) append("<OwnerID><Guid>${escape(p.ownerId)}</Guid></OwnerID>")
-        if (p.mediaUrl.isNotEmpty()) append("<MediaURL>${escape(p.mediaUrl)}</MediaURL>")
-        if (p.musicUrl.isNotEmpty()) append("<MusicURL>${escape(p.musicUrl)}</MusicURL>")
-        if (p.bitmap.isNotEmpty()) append("<Bitmap>${escape(p.bitmap)}</Bitmap>")
-        append("</LandData>")
+    private fun parcelXml(p: Parcel, parcelId: String): ByteArray = writeXmlBytes(includeDeclaration = true) {
+        element("LandData") {
+            textElement("GlobalID", parcelId)
+            textElement("Name", p.name)
+            textElement("Description", p.description)
+            if (p.ownerId.isNotEmpty()) element("OwnerID") { textElement("Guid", p.ownerId) }
+            if (p.mediaUrl.isNotEmpty()) textElement("MediaURL", p.mediaUrl)
+            if (p.musicUrl.isNotEmpty()) textElement("MusicURL", p.musicUrl)
+            if (p.bitmap.isNotEmpty()) textElement("Bitmap", p.bitmap)
+        }
     }
 
     // --- SceneObjectGroup XML ---
@@ -734,14 +763,14 @@ object OarImporter {
             val pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16
             val textureEntry = tag(part, "TextureEntry") ?: ""
             val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
-            if (textureEntry.isNotEmpty()) {
+            if (textureEntry.isNotBlank()) {
                 when (val decoded = TextureEntryDecoder.decode(textureEntry)) {
                     is TextureEntryDecodeResult.Decoded -> {
                         for (assetId in decoded.allAssetIds) {
                             if (assetId !in refs) refs += assetId
                         }
                     }
-                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator warns
+                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator reports error
                 }
             }
             val faces = PrimGeometry.estimateFaces(
@@ -817,51 +846,103 @@ object OarImporter {
         return items
     }
 
-    private fun partXml(o: WorldObject): String = buildString {
-        append("<SceneObjectPart xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">")
-        append("<UUID><Guid>${o.id}</Guid></UUID><Name>${escape(o.name)}</Name>")
-        append(coordsXml("GroupPosition", VEC3_AXES, o.position))
-        append(coordsXml("OffsetPosition", VEC3_AXES, o.position))
-        append(coordsXml("RotationOffset", QUAT_AXES, o.rotation))
-        append("<LinkNum>${o.linkNum}</LinkNum>")
-        append("<Shape><ProfileCurve>${o.profileCurve}</ProfileCurve><PathCurve>${o.pathCurve}</PathCurve>")
-        if (o.textureEntry.isNotEmpty()) append("<TextureEntry>${o.textureEntry}</TextureEntry>")
-        if (o.extraParams.isNotEmpty()) append("<ExtraParams>${o.extraParams}</ExtraParams>")
-        append("<SculptTexture><Guid>${o.sculptTexture.ifEmpty { WorldValidator.ZERO_UUID }}</Guid></SculptTexture>")
-        append("<SculptType>${o.sculptType}</SculptType></Shape>")
-        append(coordsXml("Scale", VEC3_AXES, o.scale))
-        if (o.text.isNotEmpty()) append("<Text>${escape(o.text)}</Text>")
-        if (o.particleSystem.isNotEmpty()) append("<ParticleSystem>${o.particleSystem}</ParticleSystem>")
-        if (o.soundId.isNotEmpty()) append("<SoundID><Guid>${o.soundId}</Guid></SoundID>")
-        if (o.taskInventory.isEmpty()) {
-            append("<TaskInventory />")
-        } else {
-            append("<TaskInventory>")
-            for (item in o.taskInventory) {
-                append("<TaskInventoryItem>")
-                append("<AssetID><Guid>${escape(item.assetId)}</Guid></AssetID>")
-                append("<BasePermissions>${item.basePermissions}</BasePermissions>")
-                append("<CreationDate>${item.creationDate}</CreationDate>")
-                if (item.creatorId.isNotEmpty()) append("<CreatorID><Guid>${escape(item.creatorId)}</Guid></CreatorID>")
-                append("<Description>${escape(item.description)}</Description>")
-                append("<EveryonePermissions>${item.everyonePermissions}</EveryonePermissions>")
-                append("<Flags>${item.flags}</Flags>")
-                append("<GroupPermissions>${item.groupPermissions}</GroupPermissions>")
-                append("<InvType>${item.invType}</InvType>")
-                append("<ItemID><Guid>${escape(item.itemId)}</Guid></ItemID>")
-                append("<Name>${escape(item.name)}</Name>")
-                append("<NextPermissions>${item.nextPermissions}</NextPermissions>")
-                if (item.ownerId.isNotEmpty()) append("<OwnerID><Guid>${escape(item.ownerId)}</Guid></OwnerID>")
-                append("<CurrentPermissions>${item.currentPermissions}</CurrentPermissions>")
-                append("<Type>${item.type}</Type>")
-                append("</TaskInventoryItem>")
-            }
-            append("</TaskInventory>")
+    private fun XMLStreamWriter.writePartXml(o: WorldObject) {
+        writeStartElement("SceneObjectPart")
+        writeNamespace("xsi", "http://www.w3.org/2001/XMLSchema-instance")
+        writeNamespace("xsd", "http://www.w3.org/2001/XMLSchema")
+        element("UUID") { textElement("Guid", o.id) }
+        textElement("Name", o.name)
+        coordsElement("GroupPosition", VEC3_AXES, o.position)
+        coordsElement("OffsetPosition", VEC3_AXES, o.position)
+        coordsElement("RotationOffset", QUAT_AXES, o.rotation)
+        textElement("LinkNum", o.linkNum.toString())
+        element("Shape") {
+            textElement("ProfileCurve", o.profileCurve.toString())
+            textElement("PathCurve", o.pathCurve.toString())
+            if (o.textureEntry.isNotEmpty()) textElement("TextureEntry", o.textureEntry)
+            if (o.extraParams.isNotEmpty()) textElement("ExtraParams", o.extraParams)
+            element("SculptTexture") { textElement("Guid", o.sculptTexture.ifEmpty { WorldValidator.ZERO_UUID }) }
+            textElement("SculptType", o.sculptType.toString())
         }
-        append("</SceneObjectPart>")
+        coordsElement("Scale", VEC3_AXES, o.scale)
+        if (o.text.isNotEmpty()) textElement("Text", o.text)
+        if (o.particleSystem.isNotEmpty()) textElement("ParticleSystem", o.particleSystem)
+        if (o.soundId.isNotEmpty()) element("SoundID") { textElement("Guid", o.soundId) }
+        if (o.taskInventory.isEmpty()) {
+            writeEmptyElement("TaskInventory")
+        } else {
+            element("TaskInventory") {
+                for (item in o.taskInventory) {
+                    element("TaskInventoryItem") {
+                        element("AssetID") { textElement("Guid", item.assetId) }
+                        textElement("BasePermissions", item.basePermissions.toString())
+                        textElement("CreationDate", item.creationDate.toString())
+                        if (item.creatorId.isNotEmpty()) element("CreatorID") { textElement("Guid", item.creatorId) }
+                        textElement("Description", item.description)
+                        textElement("EveryonePermissions", item.everyonePermissions.toString())
+                        textElement("Flags", item.flags.toString())
+                        textElement("GroupPermissions", item.groupPermissions.toString())
+                        textElement("InvType", item.invType.toString())
+                        element("ItemID") { textElement("Guid", item.itemId) }
+                        textElement("Name", item.name)
+                        textElement("NextPermissions", item.nextPermissions.toString())
+                        if (item.ownerId.isNotEmpty()) element("OwnerID") { textElement("Guid", item.ownerId) }
+                        textElement("CurrentPermissions", item.currentPermissions.toString())
+                        textElement("Type", item.type.toString())
+                    }
+                }
+            }
+        }
+        writeEndElement()
     }
 
-    // --- tiny XML helpers (elements are machine-generated, no external XML parser) ---
+    private fun writeXmlBytes(
+        includeDeclaration: Boolean = true,
+        block: XMLStreamWriter.() -> Unit,
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        val writer = XMLOutputFactory.newInstance().createXMLStreamWriter(out, "UTF-8")
+        try {
+            if (includeDeclaration) {
+                writer.writeStartDocument("utf-8", "1.0")
+            }
+            writer.block()
+            if (includeDeclaration) {
+                writer.writeEndDocument()
+            }
+            writer.flush()
+        } finally {
+            writer.close()
+        }
+        return out.toByteArray()
+    }
+
+    private fun XMLStreamWriter.element(name: String, block: XMLStreamWriter.() -> Unit) {
+        writeStartElement(name)
+        block()
+        writeEndElement()
+    }
+
+    private fun XMLStreamWriter.textElement(name: String, value: String) {
+        writeStartElement(name)
+        writeCharacters(value)
+        writeEndElement()
+    }
+
+    private fun XMLStreamWriter.coordsElement(name: String, axes: List<String>, values: List<Double>) {
+        element(name) {
+            for (i in axes.indices) {
+                textElement(axes[i], values[i].toString())
+            }
+        }
+    }
+
+    private val safeFilenameRegex = Regex("[^A-Za-z0-9_-]")
+
+    private fun sanitizeFilename(s: String): String =
+        s.replace(safeFilenameRegex, "_")
+
+    // --- tiny XML helpers (elements are machine-generated, no namespaces in tags we read) ---
 
     private fun tag(xml: String, name: String): String? {
         val openPrefix = "<$name"
@@ -1029,69 +1110,116 @@ object OarImporter {
         return axes.map { axis -> tag(inner, axis)?.toDoubleOrNull() ?: return fallback }
     }
 
-    private fun coordsXml(name: String, axes: List<String>, values: List<Double>): String = buildString {
-        append('<').append(name).append('>')
-        for (i in axes.indices) {
-            val axis = axes[i]
-            append('<').append(axis).append('>').append(values[i]).append("</").append(axis).append('>')
+    private fun unescape(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+    // --- path safety ---
+
+    private val SAFE_SEGMENT_RE = Regex("^[A-Za-z0-9._-]+$")
+
+    internal fun requireSafeSegment(value: String, label: String): String {
+        require(value.isNotBlank() && value != "." && value != ".." && SAFE_SEGMENT_RE.matches(value)) {
+            "unsafe $label: '$value'"
         }
-        append("</").append(name).append('>')
+        return value
     }
 
-    private fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    private fun unescape(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    internal fun requireSafeTarPath(name: String, maxBytes: Int? = null) {
+        require(name.isNotBlank()) { "unsafe tar entry path: blank name" }
+        require(name.none { it == '\u0000' || it.isISOControl() } && !name.contains('\\')) {
+            "unsafe tar entry path: '$name'"
+        }
+        require(!name.startsWith("/") && !name.endsWith("/")) {
+            "unsafe tar entry path: '$name'"
+        }
+        val segments = name.split('/')
+        require(segments.none { it.isEmpty() || it == "." || it == ".." }) {
+            "unsafe tar entry path: '$name'"
+        }
+        if (maxBytes != null) {
+            require(name.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+                "tar entry path exceeds $maxBytes-byte ustar name limit: '$name'"
+            }
+        }
+    }
 
     // --- tar.gz ---
 
-    internal fun readTarGz(bytes: ByteArray): List<Pair<String, ByteArray>> {
-        val tar = GZIPInputStream(ByteArrayInputStream(bytes)).readBytes()
+    internal fun readTarGz(
+        bytes: ByteArray,
+        limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+    ): List<Pair<String, ByteArray>> {
         val out = mutableListOf<Pair<String, ByteArray>>()
-        var off = 0
-        while (off <= tar.size - 512) {
-            val header = tar.copyOfRange(off, off + 512)
-            if (header.all { it == 0.toByte() }) break
-            val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
-            val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
-            val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000', ' ').trimStart(' ')
-            require(sizeText.all { it in '0'..'7' }) {
-                "Invalid octal tar entry size for '$name': '$sizeText'"
-            }
-            val sizeLong = if (sizeText.isEmpty()) 0L else sizeText.toLong(8)
-            require(sizeLong >= 0L && sizeLong <= Int.MAX_VALUE.toLong()) {
-                "Tar entry size out of range for '$name': $sizeLong"
-            }
-            val type = header[156].toInt().toChar()
-            val dataStart = off + 512
-            val remaining = (tar.size - dataStart).toLong()
-            require(sizeLong <= remaining) {
-                "Tar entry '$name' size $sizeLong exceeds remaining archive bytes ($remaining)"
-            }
-            val size = sizeLong.toInt()
-            if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
+        var entryCount = 0
+        var totalBytes = 0L
+        val header = ByteArray(512)
+
+        GZIPInputStream(ByteArrayInputStream(bytes)).use { gz ->
+            while (true) {
+                val headerRead = readUpTo(gz, header)
+                if (headerRead < 512) break
+                if (header.all { it == 0.toByte() }) break
+
+                entryCount++
+                if (entryCount > limits.maxEntries) {
+                    throw IllegalArgumentException(
+                        "archive exceeds max entry count of ${limits.maxEntries}",
+                    )
+                }
+
+                val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
+                val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
                 val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
-                out += full to tar.copyOfRange(dataStart, dataStart + size)
+                val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000', ' ').trimStart(' ')
+                require(sizeText.all { it in '0'..'7' }) {
+                    "Invalid octal tar entry size for '$full': '$sizeText'"
+                }
+                val size = if (sizeText.isEmpty()) {
+                    0L
+                } else {
+                    sizeText.toLongOrNull(8)
+                        ?: throw IllegalArgumentException("Invalid octal tar entry size for '$full': '$sizeText'")
+                }
+                require(size >= 0L && size <= Int.MAX_VALUE.toLong()) {
+                    "Tar entry size out of range for '$full': $size"
+                }
+                if (size > limits.maxEntryBytes) {
+                    throw IllegalArgumentException(
+                        "archive entry '$full' exceeds max entry size of ${limits.maxEntryBytes} bytes",
+                    )
+                }
+                if (size > limits.maxTotalBytes - totalBytes) {
+                    throw IllegalArgumentException(
+                        "archive exceeds max total decompressed size of ${limits.maxTotalBytes} bytes (while reading '$full')",
+                    )
+                }
+
+                val type = Char(header[156].toInt() and 0xFF)
+                if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
+                    val safeFull = validateArchiveEntryPath(full)
+                    val data = readExactBounded(gz, size)
+                    require(data.size.toLong() == size) {
+                        "Tar entry '$safeFull' size $size exceeds remaining archive bytes (${data.size})"
+                    }
+                    totalBytes += data.size
+                    out += safeFull to data
+                } else {
+                    val skipped = skipExact(gz, size)
+                    require(skipped == size) {
+                        "Tar entry '$full' size $size exceeds remaining archive bytes ($skipped)"
+                    }
+                    totalBytes += skipped
+                }
+
+                val padding = (512L - (size % 512L)) % 512L
+                if (padding > 0L) {
+                    if (skipExact(gz, padding) < padding) break
+                }
             }
-            val padded = ((sizeLong + 511L) / 512L) * 512L
-            val nextOff = dataStart.toLong() + padded
-            require(nextOff > off.toLong()) {
-                "Tar parser failed to advance offset at $off for '$name'"
-            }
-            if (nextOff > tar.size.toLong()) break
-            off = nextOff.toInt()
         }
         return out
     }
 
     private const val MAX_OBJECT_NAME_PREFIX = 32
-
-    private fun validateTarId(label: String, id: String) {
-        require(id.isNotBlank()) { "$label must not be blank" }
-        require(id != "." && id != "..") { "$label must not be '.' or '..': '$id'" }
-        require('/' !in id && '\\' !in id) { "$label must not contain path separators: '$id'" }
-        require(id.none { it == '\u0000' || it.isISOControl() }) {
-            "$label must not contain control characters or null bytes"
-        }
-    }
 
     internal class TarWriter {
         companion object {
@@ -1102,11 +1230,9 @@ object OarImporter {
         private val out = ByteArrayOutputStream()
 
         fun add(name: String, data: ByteArray) {
-            require(name.isNotEmpty()) { "tar entry name must not be empty" }
-            require(name.none { it == '\u0000' || it.isISOControl() }) {
-                "tar entry name must not contain control characters or null bytes"
-            }
-            val (prefix, entryName) = splitUstarPath(name)
+            requireSafeTarPath(name)
+            val safeName = validateArchiveEntryPath(name)
+            val (prefix, entryName) = splitUstarPath(safeName)
             val h = ByteArray(512)
             fun put(off: Int, maxLen: Int, s: String) {
                 val bytes = s.toByteArray(Charsets.UTF_8)
