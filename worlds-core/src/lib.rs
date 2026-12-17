@@ -75,6 +75,7 @@ pub mod p2p_blobs;
 pub mod packet;
 pub mod permissions;
 pub mod prediction;
+pub mod procedural;
 pub mod protocol;
 pub mod report;
 pub mod runtime;
@@ -141,6 +142,12 @@ pub use p2p_blobs::{
 pub use permissions::{
     ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
     WorldPolicy, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY, PERM_NONE, PERM_TRANSFER,
+};
+pub use procedural::{
+    derive_node_seed, DeterministicRng, EffectiveBudgets, GeneratedWorld, Heightfield,
+    ProceduralBudgets, ProceduralEngine, ProceduralError, ProceduralLimits, ProceduralMaterial,
+    ProceduralMesh, ProceduralOperator, ProceduralOperatorKind, ProceduralOutputs, ProceduralParam,
+    ProceduralSpec,
 };
 pub use protocol::{
     AvatarFrame as IntentAvatarFrame, AvatarPacket as IntentAvatarPacket, BuildIntent,
