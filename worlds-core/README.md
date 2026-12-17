@@ -15,7 +15,7 @@ Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (
   - Surfaces outbound `broadcast` errors, `Event::Lagged`, and stream termination through `SwarmStatus`, triggering delta resync on lag and bounded rejoin on disconnect.
   - Single-responder delta sync: `MSG_SYNC_REQ` carries requester `EndpointId`, retry `attempt`, and Loro `VersionVector`. Only the elected responder (lowest active `EndpointId`, rotating on timeout retry) replies with `ExportMode::updates(&vv)`.
 
-## Encrypted Assets & Forensic Watermarking
+## Encrypted Blob & Forensic Watermarking Architecture
 
 ### Dual-Channel P2P Avatar Mesh
 
