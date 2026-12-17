@@ -48,26 +48,6 @@
 - **D9. `MockGrid` is the Track A seed** (not "LocalGridServer"): 610
   lines of working login/caps/UDP in the Android repo's test fixtures,
   promoted and hardened into `world-host`, fixture kept for tests.
-
-## Open questions for Joe
-
-- **Q1. Build order:** A2/A3 first (open an `.oar` world in the viewer
-  soonest), B0 first (walk your own planet soonest), or both tracks in
-  parallel loops?
-- **Q2. Picker naming:** "Worlds" section in the grid list, or worlds
-  interleaved with grids? Explorer app name?
-- **Q3. Default planet:** radius ~64 m working assumption — smaller and
-  cozier, or bigger? One starter biome or varied?
-- **Q4. Relays:** iroh public relays to start, or run a Linkpoint relay
-  from day one (cost/privacy/reliability)? — *Answered Dec 14, 2026
-  (D17): public relays for development/invites, self-hosted relay
-  required before any public directory launch, relay hints in entries
-  and invites, defaults labeled replaceable.*
-- **Q5. Directory trust:** curated-only listings at first, or open
-  federated listings with reporting/moderation from the start? —
-  *Answered Dec 14, 2026 (D15): neither gate; listing is
-  permissionless signed entries in untrusted indexes, visibility is
-  curated through separate signed curation/block lists.*
 - **D10. Blueprint amendments adopted** (ARCHITECTURE §9): TPV isolation,
   f64 positions, gossip-cliff tiering, Jolt as physics candidate,
   shallow snapshots, portal technique, optional tangent-plane gateway.
@@ -188,3 +168,41 @@
   export; a Root-signed append-only key-state log replicates over `iroh-blobs`
   for revocation and creator provenance across rotations. Custodial recovery
   is explicitly out of scope.
+- **D20. Hybrid client prediction with signed read-only local shell fallback**
+  (HYBRID-WASM-RESILIENCE.md): Interactive UGC keeps proprietary WASM
+  logic strictly on creator/host nodes (no replication to untrusted peers)
+  while clients run f64 parallel-transport kinematic prediction, enforce
+  50/150/500 ms latency budgets, degrade cleanly to signed read-only local
+  shells on timeout, cache only BLAKE3-addressed ciphertext on disk with
+  LRU eviction, decrypt meshes strictly in RAM, and renew session keys at
+  75% lifetime.
+
+## Open questions for Joe
+
+> Q1–Q3 remain open for Joe's final sign-off; each carries a **Recommended Default** used by [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) so implementation is unblocked until Joe confirms or overrides. Q4 and Q5 were answered on Dec 14, 2026 (D17 and D15).
+
+- **Q1. Build order:** A2/A3 first (open an `.oar` world in the viewer
+  soonest), B0 first (walk your own planet soonest), or both tracks in
+  parallel loops?
+  - **Recommended Default:** **Parallel tracks with Track A viewer-hookup gate first** — complete the A3 Android viewer hookup (localhost `world-host` launch) as the first visual proof while finishing the B2 FFI/JNI bridge in `worlds-core` in parallel, keeping `WorldSession` ([VIEWER-INTEGRATION.md](VIEWER-INTEGRATION.md) §5, [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1) as the single seam so neither track blocks the other.
+  - **Rationale:** `world-host` (A3), `world-directory`/`explorer` CLI (A4), and `worlds-core` (B1 + B2 core) have already landed on `main`; gating on A3 Android viewer hookup proves end-to-end rendering with zero new renderer code while B2 FFI/JNI advances concurrently behind a locked boundary.
+- **Q2. Picker naming:** "Worlds" section in the grid list, or worlds
+  interleaved with grids? Explorer app name?
+  - **Recommended Default:** **Dedicated "Worlds" section inside the existing grid/destination picker** (below or beside Grids, with distinct planet/region glyphs rather than interleaved unlabelled rows); standalone app named **Linkpoint Worlds Explorer** (short UI label: **Worlds Explorer**).
+  - **Rationale:** Visual separation keeps Second Life / OpenSim grids clearly distinguished from local and manifold Linkpoint Worlds, reinforcing Second Life TPV isolation (no credential or ToS ambiguity) while preserving a single front door.
+- **Q3. Default planet:** radius ~64 m working assumption — smaller and
+  cozier, or bigger? One starter biome or varied?
+  - **Recommended Default:** **Radius `64 m` default** (~402 m equator walk, ~60–90 s jog; configurable per world from `32 m` cozy asteroid to `512 m+` world via `PlanetParams.radius`) with **one deterministic starter biome** ("Temperate Meadow" height/slope-driven grass/rock/sand shading) in `gen_version = 1`, reserving multi-biome climate noise for `gen_version = 2`.
+  - **Rationale:** `64 m` is already locked in `worlds-core/src/terrain.rs` (`PlanetParams::default()`) and shared B0/B1 vectors; deferring multi-biome climate noise to `gen_version = 2` guarantees existing worlds never reshape when new generators ship.
+- **Q4. Relays:** iroh public relays to start, or run a Linkpoint relay
+  from day one (cost/privacy/reliability)? — *Answered Dec 14, 2026
+  (D17): public relays for development/invites, self-hosted relay
+  required before any public directory launch, relay hints in entries
+  and invites, defaults labeled replaceable.*
+  - **Implementation Note:** `worlds-core/src/net.rs` already supports both `presets::N0` and custom `iroh::RelayMap` (`bind_relay_with_key`), matching D17's requirement to never hardcode relay URLs (see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3.2).
+- **Q5. Directory trust:** curated-only listings at first, or open
+  federated listings with reporting/moderation from the start? —
+  *Answered Dec 14, 2026 (D15): neither gate; listing is
+  permissionless signed entries in untrusted indexes, visibility is
+  curated through separate signed curation/block lists.*
+  - **Implementation Note:** Paired with Ed25519 manifest/listing signature verification (`Verified` / `Unsigned` / `Invalid Signature`), maturity ratings, client-side mute/block safety shield, and signed abuse reporting from day one (see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3.4).
