@@ -6,6 +6,6 @@ pub mod planet;
 pub mod protocol;
 
 pub use controller::{
-    safe_rotation_arc, ManifoldKind, RingCollider, SphereCollider, SphericalController, StepInput,
-    WorldCollider,
+    safe_rotation_arc, FlatCollider, ManifoldKind, MoveInput, RingCollider, SphereCollider,
+    SphericalController, StepInput, WorldCollider,
 };
