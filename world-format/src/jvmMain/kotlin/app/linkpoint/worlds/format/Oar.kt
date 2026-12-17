@@ -139,6 +139,7 @@ object OarImporter {
         onBinaryEntry: (zipPath: String, size: Long, stream: InputStream) -> Long,
     ): Triple<WorldManifest, WorldScene, LossReport> {
         val loss = mutableListOf<LossEntry>()
+        val seenAssetKeys = HashSet<String>()
         val objects = mutableListOf<WorldObject>()
         val parcels = mutableListOf<Parcel>()
         val assetTypes = LinkedHashMap<String, String>()
@@ -184,11 +185,17 @@ object OarImporter {
                         val assetId = requireSafeSegment(file.substring(0, underscore), "asset id")
                         val suffix = requireSafeSegment(file.substring(underscore + 1), "asset type suffix")
                         val assetKey = validateArchiveEntryPath("assets/$assetId")
+                        if (!seenAssetKeys.add(assetKey)) {
+                            throw IllegalArgumentException("duplicate asset entry path: $assetKey")
+                        }
                         onBinaryEntry(assetKey, size, stream)
                         assetTypes[assetId] = suffix
                     } else {
                         val assetId = requireSafeSegment(file.substringBefore('_'), "asset id")
                         val assetKey = validateArchiveEntryPath("assets/$assetId")
+                        if (!seenAssetKeys.add(assetKey)) {
+                            throw IllegalArgumentException("duplicate asset entry path: $assetKey")
+                        }
                         onBinaryEntry(assetKey, size, stream)
                         loss += LossEntry(
                             category = LossCategory.ASSET_METADATA,
@@ -1041,14 +1048,22 @@ object OarImporter {
         val header = ByteArray(512)
         val skipBuf = ByteArray(STREAM_COPY_BUFFER_BYTES)
         val globalPax = LinkedHashMap<String, String>()
+        val seenPaths = HashSet<String>()
         var nextPax: Map<String, String>? = null
         var gnuLongName: String? = null
         var entryCount = 0
         var totalBytes = 0L
-        GZIPInputStream(NonClosingInputStream(input), STREAM_COPY_BUFFER_BYTES).use { gz ->
+        val counting = CountingInputStream(NonClosingInputStream(input))
+        RatioCheckingInputStream(
+            GZIPInputStream(counting, STREAM_COPY_BUFFER_BYTES),
+            limits,
+        ) { counting.bytesRead }.use { gz ->
             while (true) {
                 val read = readExactOrEof(gz, header, 0, 512)
-                if (read < 512) break
+                if (read == 0) break
+                if (read < 512) {
+                    throw IllegalArgumentException("truncated tar header ($read bytes)")
+                }
                 if (header.all { it == 0.toByte() }) break
 
                 entryCount++
@@ -1059,9 +1074,10 @@ object OarImporter {
                 }
 
                 val rawName = readNullTerminatedUtf8(header, 0, 100).trim()
-                val headerSize = parseTarSize(header, 124, 12, rawName)
                 val type = Char(header[156].toInt() and 0xFF)
-                val effectiveSize = if (type == '0' || type == '\u0000') {
+                val isRegularFile = type == '0' || type == '\u0000'
+                val headerSize = parseTarSize(header, 124, 12, rawName, isRegularFile)
+                val effectiveSize = if (isRegularFile) {
                     nextPax?.get("size")?.toLongOrNull() ?: globalPax["size"]?.toLongOrNull() ?: headerSize
                 } else {
                     headerSize
@@ -1108,6 +1124,9 @@ object OarImporter {
                         gnuLongName = null
                         if (full.isNotEmpty()) {
                             val safeFull = validateArchiveEntryPath(full)
+                            if (!seenPaths.add(safeFull)) {
+                                throw IllegalArgumentException("duplicate archive entry path: $safeFull")
+                            }
                             onEntry(safeFull, effectiveSize, entryStream)
                         }
                     }
@@ -1149,7 +1168,13 @@ object OarImporter {
         return String(buf, offset, i - offset, Charsets.UTF_8)
     }
 
-    private fun parseTarSize(header: ByteArray, offset: Int, len: Int, name: String): Long {
+    private fun parseTarSize(
+        header: ByteArray,
+        offset: Int,
+        len: Int,
+        name: String,
+        isRegularFile: Boolean = true,
+    ): Long {
         val first = header[offset].toInt() and 0xFF
         // GNU/POSIX base-256 binary size when high bit is set.
         if ((first and 0x80) != 0) {
@@ -1163,7 +1188,7 @@ object OarImporter {
             return v
         }
         val sizeText = header.copyOfRange(offset, offset + len).decodeToString().trimEnd('\u0000', ' ').trimStart(' ')
-        require(sizeText.all { it in '0'..'7' }) {
+        require(sizeText.all { it in '0'..'7' } && !(sizeText.isEmpty() && isRegularFile)) {
             "Invalid octal tar entry size for '$name': '$sizeText'"
         }
         val sizeLong = if (sizeText.isEmpty()) {
