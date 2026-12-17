@@ -360,6 +360,18 @@ object WorldValidator {
         }
 
         val total = pkg.entrySizes.values.sum()
+        for (path in pkg.entrySizes.keys.sorted()) {
+            try {
+                validateArchiveEntryPath(path)
+            } catch (e: IllegalArgumentException) {
+                err(
+                    "entry-path",
+                    e.message ?: "unsafe package entry path: $path",
+                    "Package entry '$path' uses an unsafe file path.",
+                    "Use relative forward-slash paths inside the package without '..', leading slashes, drive prefixes, or control characters.",
+                )
+            }
+        }
         if (total > DESKTOP_PACKAGE_BUDGET_BYTES) {
             warn(
                 "size",
@@ -818,6 +830,25 @@ object WorldValidator {
         "38b86f85-2575-52a9-a531-23108d8da837", // default invisible
     )
     private val UUID_RE = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+}
+
+/**
+ * Normalizes `\` to `/` and validates that an archive/package entry path is a
+ * safe relative path (non-blank, no colons / Windows drive prefixes, no ISO
+ * control characters including NUL, no leading or trailing `/`, and no empty,
+ * `.`, or `..` segments).
+ */
+internal fun validateArchiveEntryPath(path: String): String {
+    val normalized = path.replace('\\', '/')
+    val segments = normalized.split('/')
+    val valid = normalized.isNotBlank() &&
+        !normalized.startsWith("/") &&
+        !normalized.endsWith("/") &&
+        ':' !in normalized &&
+        normalized.none { it.isISOControl() } &&
+        segments.none { it.isEmpty() || it == "." || it == ".." }
+    require(valid) { "unsafe package entry path: $path" }
+    return normalized
 }
 
 /**

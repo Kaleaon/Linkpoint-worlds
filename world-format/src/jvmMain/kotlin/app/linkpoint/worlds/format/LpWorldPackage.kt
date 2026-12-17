@@ -40,8 +40,8 @@ class LpWorldPackage(
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
             fun add(path: String, data: ByteArray) {
-                val normalized = validateEntryPath(path)
-                zip.putNextEntry(ZipEntry(normalized))
+                val safePath = validateEntryPath(path)
+                zip.putNextEntry(ZipEntry(safePath))
                 zip.write(data)
                 zip.closeEntry()
             }
@@ -53,18 +53,8 @@ class LpWorldPackage(
     }
 
     companion object {
-        internal fun validateEntryPath(rawPath: String): String {
-            val normalized = rawPath.replace('\\', '/')
-            val segments = normalized.split('/')
-            val valid = normalized.isNotEmpty() &&
-                !normalized.startsWith("/") &&
-                !normalized.endsWith("/") &&
-                ':' !in normalized &&
-                normalized.none { it.isISOControl() } &&
-                segments.none { it.isEmpty() || it == "." || it == ".." }
-            require(valid) { "unsafe package entry path: $rawPath" }
-            return normalized
-        }
+        internal fun validateEntryPath(rawPath: String): String =
+            validateArchiveEntryPath(rawPath)
 
         fun fromBytes(bytes: ByteArray): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
