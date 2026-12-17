@@ -2,27 +2,48 @@
 //!
 //! One implementation (DECISIONS D11): f64 manifold math and seeded
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
-//! Loro world document with host-side admission, bounded
-//! [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join transport,
-//! encrypted blob distribution, per-viewer key envelopes, 3D forensic
-//! watermarking, and deterministic 30–60 Hz local item prediction with
-//! unreliable QUIC datagram transform reconciliation and asynchronous
-//! rate-limited remote WASM RPC scheduling (DECISIONS D20).
+//! Loro world document with host-side admission, host-signed capability
+//! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
+//! transport, encrypted blob distribution, per-viewer key envelopes, 3D
+//! forensic watermarking, the hybrid remote-WASM + DID-signed
+//! local-fallback script runtime, and deterministic 30–60 Hz local item
+//! prediction with unreliable QUIC datagram transform reconciliation and
+//! asynchronous rate-limited remote WASM RPC scheduling (DECISIONS D20):
+//! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
+//! - [`manifold`]: Curved-manifold geometry and surface frame math.
+//! - [`net`]: `iroh` ticket host/join transport.
+//! - [`packet`]: 48 B avatar state packet codec.
+//! - [`terrain`]: Deterministic seeded planetary terrain.
+//! - [`world_doc`]: Loro world document with host-side admission.
+//! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
+//! - [`sandbox`]: Fuel- and memory-limited `wasmi` local fallback sandbox.
+//! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
+//! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
+//! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
+//! - [`abi`], [`datagram`], [`manifest`], [`prediction`], [`remote_wasm`]: Local 30–60 Hz prediction, 84 B unreliable transform datagrams, and async rate-limited remote WASM RPC scheduling.
 
+pub mod acl;
+pub mod avatar;
 pub mod blob;
+pub mod checkpoint;
 pub mod crdt;
 pub mod crdt_worker;
 pub mod envelope;
 pub mod error;
 pub mod glb;
+pub mod health;
 pub mod identity;
 pub mod loader;
 pub mod manifold;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
+pub mod protocol;
+pub mod runtime;
+pub mod sandbox;
 pub mod session;
 pub mod terrain;
+pub mod verify;
 pub mod watermark;
 pub mod world_doc;
 
@@ -32,18 +53,24 @@ pub mod manifest;
 pub mod prediction;
 pub mod remote_wasm;
 
+pub use acl::{AclState, CapabilityToken, Role};
+pub use avatar::{AvatarFrame, AvatarPacket};
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
 };
-pub use crdt::{IntoAssetHash, WorldCrdt};
+pub use crdt::{
+    peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, IntoAssetHash,
+    WorldCrdt, WorldError,
+};
 pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
 pub use envelope::{
-    LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, WatermarkIssuanceRecord,
-    MAX_ENVELOPE_BYTES,
+    DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
+    WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
+    MSG_CHECKPOINT_RESTORE, MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 pub use error::AssetError;
 pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
@@ -55,6 +82,7 @@ pub use loader::{ClientAssetLoader, LoadedAsset};
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
+pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
 pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
