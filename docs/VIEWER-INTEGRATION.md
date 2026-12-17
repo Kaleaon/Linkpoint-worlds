@@ -196,7 +196,11 @@ New: `PlanetRenderer` (cubesphere terrain, placed glTF props, simple
 avatars), parallel-transport camera, manifold-aware avatar placement.
 Avatars start as capsule + nameplate (plus active-speaker halo/icon driven
 by `WorldState.voice.peers[peerId].speaking`); glTF avatars come with the
-asset system (M3). SL avatar appearance/bento does not carry over.
+asset system (M3) behind an **Avatar Safety Shield**: untrusted peers default
+to the safe capsule avatar, users can set per-peer show/hide overrides,
+and a one-tap **Safe Mode** toggle reverts untrusted glTF avatars to
+capsules immediately without restarting `WorldSession`. SL avatar
+appearance/bento does not carry over.
 
 - **Spatial voice pose handoff**: Every frame, `PlanetRenderer` supplies
   the listener's 3D position, orientation quaternion, and local manifold up
@@ -209,9 +213,13 @@ asset system (M3). SL avatar appearance/bento does not carry over.
 
 The viewer talks to `worlds-core` (this repo, Rust) through a narrow
 interface — `hostWorld(seed)`, `joinWorld(ticket)`, `leave()`, flows of
-`WorldState` (terrain params, scene entities, peers, chat, voice state) and
-`sendMove(MoveInput)` / `placeObject(...)`. Android binds via JNI/UniFFI;
-desktop/XR shells via the C ABI, mirroring `linkpoint-base` packaging.
+`WorldState` (terrain params, scene entities, peers, chat, voice state),
+local peer safety controls (`mutePeer`, `blockPeer`, `setAvatarOverride`,
+`setSafeMode`, `submitAbuseReport`) backed by `PeerSafetyStore` in the
+segregated federated vault (never sharing Second Life mute lists or
+credentials), and `sendMove(MoveInput)` / `placeObject(...)`. Android
+binds via JNI/UniFFI; desktop/XR shells via the C ABI, mirroring
+`linkpoint-base` packaging.
 Until M1, M0 can implement the same interface in pure Kotlin locally
 (offline planet only) so the UX seam is proven before the Rust core lands —
 but the interface is designed once, here, so M0 code is throwaway only
