@@ -54,3 +54,7 @@ path = "src/bin/swarm_bench.rs"
 [[bench]]
 name = "avatar_jitter"
 harness = false
+
+[[bench]]
+name = "local_wasm_sandbox"
+harness = false

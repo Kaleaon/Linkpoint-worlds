@@ -9,6 +9,7 @@
 
 use crate::identity::{IdentityError, SignedWasmModule, WasmModuleKind};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 use wasmi::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
@@ -68,51 +69,107 @@ struct HostState {
     max_state_bytes: usize,
 }
 
+/// Opaque handle to a cryptographically verified and pre-compiled WASM module.
+///
+/// Can only be constructed via [`LocalWasmSandbox::compile_verified`], which
+/// enforces DID signature and BLAKE3 content verification before compilation.
+#[derive(Debug, Clone)]
+pub struct VerifiedWasmModule {
+    module: Module,
+    item_id: String,
+    creator_did: String,
+    kind: WasmModuleKind,
+    blake3_hash: [u8; 32],
+}
+
+impl VerifiedWasmModule {
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+
+    pub fn creator_did(&self) -> &str {
+        &self.creator_did
+    }
+
+    pub fn kind(&self) -> WasmModuleKind {
+        self.kind
+    }
+
+    pub fn blake3_hash(&self) -> &[u8; 32] {
+        &self.blake3_hash
+    }
+}
+
 /// Sandboxed local WASM runner using `wasmi` with fuel and memory limits.
 pub struct LocalWasmSandbox {
     engine: Engine,
+    linker: Linker<HostState>,
     limits: SandboxLimits,
+    compile_count: AtomicU64,
 }
 
 impl LocalWasmSandbox {
-    /// Creates a new sandbox configured with fuel metering and strict resource caps.
+    /// Creates a new sandbox configured with fuel metering, strict resource caps,
+    /// and a pre-registered safe host API linker.
     pub fn new(limits: SandboxLimits) -> Self {
         let mut config = Config::default();
         config.consume_fuel(true);
         let engine = Engine::new(&config);
-        Self { engine, limits }
+        let mut linker = <Linker<HostState>>::new(&engine);
+        register_safe_host_api(&mut linker)
+            .expect("safe host API registration must succeed on a fresh linker");
+        Self {
+            engine,
+            linker,
+            limits,
+            compile_count: AtomicU64::new(0),
+        }
     }
 
     pub fn limits(&self) -> SandboxLimits {
         self.limits
     }
 
+    /// Total number of modules verified and compiled by this sandbox instance.
+    pub fn compile_count(&self) -> u64 {
+        self.compile_count.load(Ordering::Relaxed)
+    }
+
     /// Verifies `signed_module` against `expected_item_id`, `expected_creator_did`,
-    /// and `expected_kind`, then executes `on_action(input_len, state_len) -> i32`
-    /// inside a fresh fuel- and memory-limited `wasmi` store.
-    ///
-    /// Guest modules may ONLY import the safe `env` host functions:
-    /// - `env.host_read_input(dst_ptr: i32, max_len: i32) -> i32`
-    /// - `env.host_read_state(dst_ptr: i32, max_len: i32) -> i32`
-    /// - `env.host_write_output(src_ptr: i32, len: i32) -> i32`
-    /// - `env.host_set_state(src_ptr: i32, len: i32) -> i32`
-    ///
-    /// Any other import (e.g., WASI, filesystem, sockets) fails instantiation.
-    pub fn execute_verified(
+    /// and `expected_kind`, then compiles the WASM bytecode into an opaque
+    /// [`VerifiedWasmModule`] handle for reuse across ticks.
+    pub fn compile_verified(
         &self,
         signed_module: &SignedWasmModule,
         expected_item_id: &str,
         expected_creator_did: &str,
         expected_kind: WasmModuleKind,
-        action_input: &[u8],
-        current_state: &[u8],
-    ) -> Result<SandboxOutput, SandboxError> {
+    ) -> Result<VerifiedWasmModule, SandboxError> {
         // Hard guardrail: ALWAYS verify DID signature + BLAKE3 hash before touching bytes.
         signed_module.verify(expected_item_id, expected_creator_did, expected_kind)?;
 
         let module = Module::new(&self.engine, &signed_module.wasm_bytes)
             .map_err(|e| SandboxError::WasmError(e.to_string()))?;
 
+        self.compile_count.fetch_add(1, Ordering::Relaxed);
+
+        Ok(VerifiedWasmModule {
+            module,
+            item_id: signed_module.item_id.clone(),
+            creator_did: signed_module.creator_did.clone(),
+            kind: signed_module.kind,
+            blake3_hash: signed_module.blake3_hash,
+        })
+    }
+
+    /// Executes a pre-verified [`VerifiedWasmModule`] inside a fresh fuel- and
+    /// memory-limited `wasmi` store using the sandbox's pre-registered host linker.
+    pub fn execute_compiled(
+        &self,
+        compiled: &VerifiedWasmModule,
+        action_input: &[u8],
+        current_state: &[u8],
+    ) -> Result<SandboxOutput, SandboxError> {
         let store_limits = StoreLimitsBuilder::new()
             .memory_size(self.limits.max_memory_bytes)
             .instances(1)
@@ -135,11 +192,9 @@ impl LocalWasmSandbox {
             .set_fuel(self.limits.max_fuel)
             .map_err(|e| SandboxError::WasmError(e.to_string()))?;
 
-        let mut linker = <Linker<HostState>>::new(&self.engine);
-        register_safe_host_api(&mut linker)?;
-
-        let instance = linker
-            .instantiate(&mut store, &module)
+        let instance = self
+            .linker
+            .instantiate(&mut store, &compiled.module)
             .map_err(|e| SandboxError::WasmError(e.to_string()))?
             .start(&mut store)
             .map_err(|e| SandboxError::ExecutionTrapped(e.to_string()))?;
@@ -168,6 +223,35 @@ impl LocalWasmSandbox {
             new_state: data.state,
             fuel_consumed,
         })
+    }
+
+    /// Verifies `signed_module` against `expected_item_id`, `expected_creator_did`,
+    /// and `expected_kind`, then executes `on_action(input_len, state_len) -> i32`
+    /// inside a fresh fuel- and memory-limited `wasmi` store.
+    ///
+    /// Guest modules may ONLY import the safe `env` host functions:
+    /// - `env.host_read_input(dst_ptr: i32, max_len: i32) -> i32`
+    /// - `env.host_read_state(dst_ptr: i32, max_len: i32) -> i32`
+    /// - `env.host_write_output(src_ptr: i32, len: i32) -> i32`
+    /// - `env.host_set_state(src_ptr: i32, len: i32) -> i32`
+    ///
+    /// Any other import (e.g., WASI, filesystem, sockets) fails instantiation.
+    pub fn execute_verified(
+        &self,
+        signed_module: &SignedWasmModule,
+        expected_item_id: &str,
+        expected_creator_did: &str,
+        expected_kind: WasmModuleKind,
+        action_input: &[u8],
+        current_state: &[u8],
+    ) -> Result<SandboxOutput, SandboxError> {
+        let compiled = self.compile_verified(
+            signed_module,
+            expected_item_id,
+            expected_creator_did,
+            expected_kind,
+        )?;
+        self.execute_compiled(&compiled, action_input, current_state)
     }
 }
 

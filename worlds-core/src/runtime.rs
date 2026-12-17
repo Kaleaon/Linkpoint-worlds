@@ -14,11 +14,9 @@ use crate::checkpoint::{
     CheckpointError, CheckpointPolicy, CheckpointReason, ItemCheckpoint, LoroCheckpointStore,
 };
 use crate::health::{FallbackCause, ItemHealthBadge};
-use crate::identity::{
-    EscrowBundle, IdentityError, InteractiveItemPackage, SignedWasmModule, WasmModuleKind,
-};
+use crate::identity::{EscrowBundle, IdentityError, InteractiveItemPackage, WasmModuleKind};
 use crate::protocol::{ProtocolError, ScriptRpcMessage, ScriptRpcTransport, WireFrame};
-use crate::sandbox::{LocalWasmSandbox, SandboxError, SandboxLimits};
+use crate::sandbox::{LocalWasmSandbox, SandboxError, SandboxLimits, VerifiedWasmModule};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -213,7 +211,8 @@ impl BackoffState {
 
 struct ActiveItem {
     package: InteractiveItemPackage,
-    fallback_module: SignedWasmModule,
+    compiled_fallback: VerifiedWasmModule,
+    compiled_escrow: Option<VerifiedWasmModule>,
     mode: ExecutionMode,
     state_bytes: Vec<u8>,
     state_version: u64,
@@ -292,17 +291,28 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         &self.checkpoints
     }
 
+    pub fn sandbox(&self) -> &LocalWasmSandbox {
+        &self.sandbox
+    }
+
     pub fn export_loro_snapshot(&self) -> Result<Vec<u8>, RuntimeError> {
         Ok(self.checkpoints.export_snapshot()?)
     }
 
     /// Validates and registers an interactive item package.
     ///
-    /// Rejects packages without a verified DID-signed local fallback WASM module.
+    /// Rejects packages without a verified DID-signed local fallback WASM module
+    /// or with invalid WASM bytecode.
     /// If a checkpoint already exists in `LoroDoc` for this item (e.g., after
     /// escalation or spatial cell handoff), restores the saved state automatically.
     pub fn register_item(&mut self, package: InteractiveItemPackage) -> Result<(), RuntimeError> {
-        let fallback_module = package.validate()?.clone();
+        let fallback_module = package.validate()?;
+        let compiled_fallback = self.sandbox.compile_verified(
+            fallback_module,
+            &package.item_id,
+            &package.creator_did,
+            WasmModuleKind::LocalFallback,
+        )?;
         let restored = self.checkpoints.load_checkpoint(&package.item_id)?;
         let (state_bytes, state_version, restored_cell) = match restored {
             Some(cp) => (cp.state_bytes, cp.state_version, cp.cell_id),
@@ -322,7 +332,8 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
             item_id,
             ActiveItem {
                 package,
-                fallback_module,
+                compiled_fallback,
+                compiled_escrow: None,
                 mode: initial_mode,
                 state_bytes,
                 state_version,
@@ -484,20 +495,24 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
                                     item.state_bytes = state_patch;
                                     item.state_version = remote_ver;
 
-                                    // Explicitly notify checkpoint store of high-frequency tick
+                                    // Guard checkpoint allocation/hashing for high-frequency ticks
                                     // (policy guarantees 0 LoroDoc writes).
-                                    let cp = ItemCheckpoint::new(
-                                        item_id,
-                                        item.state_version,
-                                        item.state_bytes.clone(),
-                                        "remote_online",
-                                        item.active_cell_id.clone(),
-                                        self.clock.now_ms(),
-                                    );
-                                    let _ = self.checkpoints.maybe_save_checkpoint(
-                                        &cp,
+                                    if LoroCheckpointStore::should_checkpoint(
                                         CheckpointReason::HighFrequencyTick,
-                                    )?;
+                                    ) {
+                                        let cp = ItemCheckpoint::new(
+                                            item_id,
+                                            item.state_version,
+                                            item.state_bytes.clone(),
+                                            "remote_online",
+                                            item.active_cell_id.clone(),
+                                            self.clock.now_ms(),
+                                        );
+                                        let _ = self.checkpoints.maybe_save_checkpoint(
+                                            &cp,
+                                            CheckpointReason::HighFrequencyTick,
+                                        )?;
+                                    }
 
                                     Ok(ActionResult {
                                         item_id: item_id.to_string(),
@@ -683,7 +698,7 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
 
     fn try_activate_escrow_internal(&mut self, item_id: &str) -> Result<(), RuntimeError> {
         let now_ms = self.clock.now_ms();
-        let reason = {
+        let (reason, compiled_escrow) = {
             let item = self
                 .items
                 .get(item_id)
@@ -699,11 +714,18 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
                 item.package.ownership_receipt.as_ref(),
                 now_ms,
             )?;
-            bundle.retirement_grant.reason.clone()
+            let compiled = self.sandbox.compile_verified(
+                &bundle.archival_module,
+                &item.package.item_id,
+                &item.package.creator_did,
+                WasmModuleKind::EscrowArchival,
+            )?;
+            (bundle.retirement_grant.reason.clone(), compiled)
         };
 
         let cp = {
             let item = self.items.get_mut(item_id).unwrap();
+            item.compiled_escrow = Some(compiled_escrow);
             item.mode = ExecutionMode::EscrowArchived {
                 reason: reason.clone(),
             };
@@ -948,11 +970,8 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
             .get_mut(item_id)
             .ok_or_else(|| RuntimeError::ItemNotFound(item_id.to_string()))?;
 
-        let out = self.sandbox.execute_verified(
-            &item.fallback_module,
-            &item.package.item_id,
-            &item.package.creator_did,
-            WasmModuleKind::LocalFallback,
+        let out = self.sandbox.execute_compiled(
+            &item.compiled_fallback,
             &combined_input,
             &item.state_bytes,
         )?;
@@ -960,18 +979,21 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         item.state_bytes = out.new_state;
         item.state_version += 1;
 
-        // Explicitly prove 30 Hz fallback ticks do NOT write to LoroDoc.
-        let cp = ItemCheckpoint::new(
-            item_id,
-            item.state_version,
-            item.state_bytes.clone(),
-            "local_fallback",
-            item.active_cell_id.clone(),
-            self.clock.now_ms(),
-        );
-        let _ = self
-            .checkpoints
-            .maybe_save_checkpoint(&cp, CheckpointReason::HighFrequencyTick)?;
+        // Guard checkpoint allocation/hashing for 30 Hz fallback ticks
+        // (policy guarantees 0 LoroDoc writes).
+        if LoroCheckpointStore::should_checkpoint(CheckpointReason::HighFrequencyTick) {
+            let cp = ItemCheckpoint::new(
+                item_id,
+                item.state_version,
+                item.state_bytes.clone(),
+                "local_fallback",
+                item.active_cell_id.clone(),
+                self.clock.now_ms(),
+            );
+            let _ = self
+                .checkpoints
+                .maybe_save_checkpoint(&cp, CheckpointReason::HighFrequencyTick)?;
+        }
 
         Ok(ActionResult {
             item_id: item_id.to_string(),
@@ -998,20 +1020,14 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
             .items
             .get_mut(item_id)
             .ok_or_else(|| RuntimeError::ItemNotFound(item_id.to_string()))?;
-        let escrow = item
-            .package
-            .escrow_bundle
+        let compiled_escrow = item
+            .compiled_escrow
             .as_ref()
             .ok_or_else(|| RuntimeError::NoEscrowBundle(item_id.to_string()))?;
 
-        let out = self.sandbox.execute_verified(
-            &escrow.archival_module,
-            &item.package.item_id,
-            &item.package.creator_did,
-            WasmModuleKind::EscrowArchival,
-            &combined_input,
-            &item.state_bytes,
-        )?;
+        let out =
+            self.sandbox
+                .execute_compiled(compiled_escrow, &combined_input, &item.state_bytes)?;
 
         item.state_bytes = out.new_state;
         item.state_version += 1;
