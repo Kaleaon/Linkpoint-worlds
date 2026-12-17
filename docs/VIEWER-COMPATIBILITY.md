@@ -112,8 +112,16 @@ These hard limits reflect **confirmed Linkpoint Viewer / `linkpoint-base` contra
    - Any classic `.lpworld` that passes `WorldValidator` **must** render in every current Linkpoint Viewer shell with zero shell-specific rendering forks. A shell-specific rendering discrepancy is a shell bug, not a world-format workaround.
    - Wire extensions are versioned and negotiated at login; older viewers receive standard behavior or a clear refusal, never a silently broken scene.
 2. **Track B — Native Manifold Worlds**:
-   - Manifold worlds load as a native destination kind in the viewer's grid picker ([VIEWER-INTEGRATION.md](VIEWER-INTEGRATION.md)), reusing the Filament surface, materials, sky/water, chat, and movement input while running `PlanetRenderer` + `worlds-core` alongside `ViewerSession`.
+   - Manifold worlds load as a native destination kind in the viewer's grid picker ([VIEWER-INTEGRATION.md](VIEWER-INTEGRATION.md)), reusing the Filament surface, materials, sky/water, chat, movement input, and the shell's existing **WebRTC audio stack** while running `PlanetRenderer` + `worlds-core` alongside `ViewerSession`.
    - Manifold support is additive per shell: shells without Track B support list manifold worlds honestly as `"requires a newer Linkpoint"` rather than hiding them or crashing.
+   - **Track B Shell WebRTC Voice Contract (Scheduled B2–B3; MoQ voice remains post-MVP)**:
+     - *Authenticated `iroh` signaling*: `worlds-core` exposes a bidirectional `iroh` control stream (`planet-voice-signal/1`) authenticated by Ed25519 `EndpointId` keys and admission checks to carry `SdpOffer`, `SdpAnswer`, `IceCandidate`, and `Bye` frames — zero external signaling servers.
+     - *Shell WebRTC & off-thread audio*: Each viewer shell binds its existing WebRTC audio stack to `WorldSession`'s signaling bridge (`sendVoiceSignal` / `voiceSignals`) and executes capture, VAD, decode, and spatial mixing **off the Filament render thread**.
+     - *Tangent-plane spatial rendering*: `PlanetRenderer` supplies the listener pose (3D position, orientation quaternion, local manifold up) and each peer's interpolated 3D position every frame so remote WebRTC tracks pan and attenuate smoothly in the listener's local tangent frame (including across sphere poles).
+     - *Active-speaker datagram bit*: `worlds-core` sets the `voice-active` bit (`0x08`) in the 48-byte avatar datagram when local VAD triggers while transmitting, and clears it immediately when local mute or deafen is engaged.
+     - *Swarm full-mesh cap*: B3 swarms cap active full-mesh WebRTC peer connections to the nearest `N` peers (default `12`) to protect mobile CPU and uplink bandwidth.
+     - *Graceful degradation*: Denied microphone permission or WebRTC/ICE failure surfaces `PermissionDenied` / `Degraded` in `WorldState` with a retry action in `PlanetMain` while keeping `WorldSession` and text chat connected.
+     - *Strict TPV isolation*: Track B voice signaling and media never touch Second Life credentials, SL voice servers, or SL identity claims ([ARCHITECTURE.md §4.3](ARCHITECTURE.md#43-security-trust-boundaries--tpv-isolation)).
 3. **Asset Provenance & TPV Isolation**:
    - No Second Life assets in either track ([ARCHITECTURE.md §4.3](ARCHITECTURE.md#43-security-trust-boundaries--tpv-isolation)). `.oar` worlds carry their creators' terms; `world-directory` displays author, license, and signature status before download.
 

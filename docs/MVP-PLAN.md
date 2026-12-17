@@ -71,8 +71,10 @@ Not yet: explorer GUI (map tiles, preview, "Open in Linkpoint"
 handoff), mDNS zero-config discovery (designed in ARCHITECTURE §4.1;
 build VM blocks localhost UDP, so discovery today is invite link /
 explicit host over HTTP), a second physical device joining over a
-real LAN, and the viewer picker consuming the catalog. Federated
-directory feeds remain B4.
+real LAN, and the viewer picker consuming the catalog. Detailed GUI,
+mDNS, and deep-link handoff contracts live in
+[SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §4. Federated directory feeds
+remain B4.
 Done when: a world hosted on one device is joined from another on the LAN
 by invite code, through the picker.
 
@@ -124,8 +126,24 @@ closed by the B2 core slice below.
 ### B2. Viewer joins a hosted planet
 
 Ticket/QR join from the picker, two avatars, chat in existing UI, synced
-prop placement, identity keypair + backup/export.
-Done when: two phones on different networks share one planet by ticket.
+prop placement, Root DID encrypted recovery vault (`worlds-identity/`),
+delegated QR/`iroh` device pairing, key-state log revocation, backup
+verification gate ([IDENTITY-RECOVERY.md](IDENTITY-RECOVERY.md)), and
+**WebRTC spatial voice** over authenticated `iroh` signaling streams
+(`planet-voice-signal/1` bound to Ed25519 peer keys, reusing each shell's
+existing WebRTC audio stack off the Filament render thread). `PlanetRenderer`
+feeds each peer's interpolated 3D position and local tangent-plane orientation
+to the shell audio engine; `worlds-core` sets the `voice-active` bit in
+48-byte avatar datagrams when local VAD triggers and clears it immediately on
+mute. Microphone permission denial or WebRTC failure degrades gracefully to
+text chat with a status badge and retry action without disconnecting
+`WorldSession`. Voice never uses Second Life credentials, SL voice servers,
+or SL identity claims (TPV isolation).
+Done when: two phones on different networks share one planet by ticket, talk
+with smooth 3D tangent-plane spatial attenuation and degrade cleanly to text
+chat when microphone permission is denied, a player restores their Root DID
+and receipts after a local wipe, and revoking a device rejects its
+`EndpointId` within one sync cycle.
 
 Core side DONE (Dec 13, 2026): `identity` module — persistent iroh
 keypair + display name in a state dir (default `~/.linkpoint-worlds`,
@@ -145,18 +163,29 @@ origin-stamped datagram relay, host restart, delta rejoin smaller than
 snapshot), relay-only on fixed ports 18806/18807 as in B1.
 Still pending for B2 done-when: viewer FFI/JNI surface + Android
 ticket join (waits on the invite-join slice), chat, identity
-backup/export UX, two real phones on different networks.
+backup/export UX, two real phones on different networks. Full FFI/JNI,
+`TAG_CHAT`, and identity backup contracts are specified in
+[SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1.
 
 ### B3. Swarm + assets
 
 iroh-gossip tier (8+), saved worlds in the picker, glTF props via
-iroh-blobs with signed provenance, profile/avatar choice.
-Done when: 8 peers hold one world with edits merging and no central server.
+iroh-blobs with signed provenance, profile/avatar choice, and **swarm
+WebRTC voice** with active-speaker indicators driven by the `voice-active`
+datagram flag, `PlanetMain` mute/deafen/push-to-talk/input-device/per-peer
+mute controls, and a nearest-N full-mesh WebRTC peer cap (default 12
+nearest peers) to stay within mobile CPU and uplink budgets. See
+[SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §2 for the full gossip,
+admission, avatar-frame, and signed-blob specification.
+Done when: 8 peers hold one world with edits merging, active-speaker voice
+indicators, mute/deafen/per-peer mute controls, and no central server.
 
 ### B4. Ring world, hosted node, moderation
 
 Ring manifold; `linkpoint-worlds-host` always-on node; kick/ban by key,
-editor grants; federated directory listings for both tracks.
+editor grants; federated directory listings for both tracks. See
+[SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3 for ring manifold math,
+daemon config, signed moderation log, and federated directory schemas.
 Done when: a ring world is listed in the directory, joined from the
 picker, and its owner can remove a griefer by key.
 

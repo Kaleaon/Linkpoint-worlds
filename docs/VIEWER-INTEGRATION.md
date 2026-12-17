@@ -159,7 +159,20 @@ balance, teleport…). Worlds must not be shoehorned into it.
   existing `session`. Exactly one is active at a time.
 - `Root` routing becomes: no active session → login; Linden session →
   existing `Main`; world session → `PlanetMain` (new), reusing the chat
-  dock, notices and layout packs where they are session-agnostic.
+  dock, notices, voice controls chrome, and layout packs where they are
+  session-agnostic.
+- `PlanetMain` reuses the viewer's existing voice bar / participant chrome
+  to expose:
+  - local **mute** toggle (joins muted or push-to-talk by default),
+  - **deafen** toggle (silences all remote peer tracks and stops local
+    transmission),
+  - **push-to-talk (PTT)** mode + active hold trigger,
+  - **input device** selection (wired to the shell audio manager),
+  - **per-peer mute and volume** controls with active-speaker badges driven
+    by `WorldState.voice.peers[peerId].speaking`,
+  - a **voice status badge** (`Connected`, `PermissionDenied`, `Degraded`)
+    with a one-tap **Retry voice** action that never disconnects the world
+    or interrupts text chat.
 - Logout/disconnect returns to the picker from either kind. Crash-dialog,
   update gate and theming wrap both, as they do today.
 
@@ -181,14 +194,22 @@ than by inheritance:
 
 New: `PlanetRenderer` (cubesphere terrain, placed glTF props, simple
 avatars), parallel-transport camera, manifold-aware avatar placement.
-Avatars start as capsule + nameplate; glTF avatars come with the asset
-system (M3). SL avatar appearance/bento does not carry over.
+Avatars start as capsule + nameplate (plus active-speaker halo/icon driven
+by `WorldState.voice.peers[peerId].speaking`); glTF avatars come with the
+asset system (M3). SL avatar appearance/bento does not carry over.
+
+- **Spatial voice pose handoff**: Every frame, `PlanetRenderer` supplies
+  the listener's 3D position, orientation quaternion, and local manifold up
+  vector along with each remote peer's interpolated 3D position to the
+  shell audio engine / `WorldSession` spatializer. All WebRTC audio
+  capture, VAD, decoding, and spatial panning run **off the Filament render
+  thread** to protect the mobile frame budget.
 
 ### 5. Core library
 
 The viewer talks to `worlds-core` (this repo, Rust) through a narrow
 interface — `hostWorld(seed)`, `joinWorld(ticket)`, `leave()`, flows of
-`WorldState` (terrain params, scene entities, peers, chat) and
+`WorldState` (terrain params, scene entities, peers, chat, voice state) and
 `sendMove(MoveInput)` / `placeObject(...)`. Android binds via JNI/UniFFI;
 desktop/XR shells via the C ABI, mirroring `linkpoint-base` packaging.
 Until M1, M0 can implement the same interface in pure Kotlin locally
@@ -196,12 +217,43 @@ Until M1, M0 can implement the same interface in pure Kotlin locally
 but the interface is designed once, here, so M0 code is throwaway only
 below it. That build-order choice is Joe's: DECISIONS.md Q1.
 
+#### `WorldSession` voice hooks & `WorldState` voice contract
+
+`worlds-core` opens an authenticated bidirectional `iroh` control stream
+(`planet-voice-signal/1` ALPN, bound to Ed25519 peer keys with admission
+control) to exchange WebRTC `SdpOffer`, `SdpAnswer`, `IceCandidate`, and
+`Bye` payloads with no central signaling server. Each viewer shell wires
+its existing WebRTC audio stack to these `WorldSession` hooks:
+
+- **Control hooks**: `setVoiceEnabled(enabled)`, `setMuted(muted)` /
+  `toggleMute()`, `setDeafened(deafened)` / `toggleDeafen()`,
+  `setPushToTalk(enabled)`, `setPttActive(active)`,
+  `setInputDevice(deviceId)`, `setVoiceActivity(vadActive)`,
+  `setPeerVolume(peerId, volume)`, `setPeerMuted(peerId, muted)`.
+- **Signaling bridge**: `sendVoiceSignal(peerId, payload)` and
+  `voiceSignals: Flow<IncomingVoiceSignal>` (where `from` is derived from
+  the authenticated `iroh` `EndpointId`, never trusted from payload bytes).
+- **Graceful degradation**: `reportMicPermissionDenied()`,
+  `reportVoiceError(reason)`, and `retryVoice()` update voice status
+  without disconnecting the `WorldSession` or interrupting text chat.
+- **`WorldState` voice fields**:
+  - `voice.status`: `Disabled | Connecting | Connected | PermissionDenied | Degraded(reason)`
+  - `voice.localMic`: `{ voiceEnabled, muted, deafened, pushToTalk, pttActive, vadActive, transmitting, inputDeviceId }`
+  - `voice.peers[peerId]`: `{ connected, speaking, mutedLocally, volume, withinMeshCap, spatial }`
+    where `speaking` mirrors the `voice-active` bit (`0x08`) of the 48-byte
+    avatar datagram and `spatial` provides `{ distance, gain, pan, localDir }`
+    in the listener's local tangent frame.
+- **Swarm mesh cap (B3)**: `worlds-core` enforces a nearest-N full-mesh
+  WebRTC connection cap (default `maxVoicePeers = 12`) and evicts distant
+  peers cleanly so mobile CPU and uplink bandwidth are never saturated.
+
 ### 6. What deliberately does not cross over
 
 - SL/OpenSim inventory, currency, groups, land, scripted objects: stay on
   their grids. A World session shows no balance and no inventory button.
-- SL identity: not asserted in Worlds unless the user later opts into a
-  signed claim (ARCHITECTURE §5).
+- SL identity & SL voice: not asserted or reused in Worlds. Track B voice
+  signaling and WebRTC media must **never** use Second Life credentials,
+  SL voice servers, or SL identity claims (ARCHITECTURE §4.3).
 - Viewer settings that are about the *viewer* (graphics, layout, chat
   appearance, accessibility) apply to both kinds — that is the point of
   one app.
