@@ -4,14 +4,19 @@
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
 //! Loro world document with host-side admission, host-signed capability
 //! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
-//! transport, encrypted blob distribution, per-viewer key envelopes, 3D
-//! forensic watermarking, the hybrid remote-WASM + DID-signed
-//! local-fallback script runtime, plus Ed25519 invite links,
-//! single-instance IPC, and local world history:
+//! transport, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
+//! (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
+//! per-viewer key envelopes, 3D forensic watermarking, the hybrid
+//! remote-WASM + DID-signed local-fallback script runtime, plus Ed25519
+//! invite links, single-instance IPC, and local world history:
+//! - [`aoi`]: Area-of-Interest tiered peer selection and connection lifecycle.
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
+//! - [`mesh`]: Direct P2P QUIC datagram avatar mesh with `iroh-gossip` + `LoroDoc` sync.
+//! - [`mesh_packet`]: 32 B avatar datagram packet codec, monotonic `TickFilter`, and gossip wire messages.
 //! - [`net`]: `iroh` ticket host/join transport.
 //! - [`packet`]: 48 B avatar state packet codec.
+//! - [`sim`]: Swarm bandwidth and lossy-link head-of-line blocking simulations.
 //! - [`terrain`]: Deterministic seeded planetary terrain.
 //! - [`world_doc`]: Loro world document with host-side admission.
 //! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
@@ -19,14 +24,24 @@
 //! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
 //! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
 //! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
+//!
+//! Also provides hybrid client prediction with resilient remote WASM
+//! fallback, encrypted streaming placeholder loading, bounded BLAKE3
+//! ciphertext LRU caching, and proactive session key management
+//! (DECISIONS D20, `docs/HYBRID-WASM-RESILIENCE.md`).
 
 pub mod acl;
+pub mod aoi;
+pub mod asset_loader;
 pub mod avatar;
+pub mod blake3;
 pub mod blob;
 pub mod checkpoint;
 pub mod crdt;
 pub mod crdt_worker;
 pub mod crypto;
+pub mod datagram;
+pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
 pub mod glb;
@@ -38,21 +53,29 @@ pub mod ipc;
 pub mod json;
 pub mod loader;
 pub mod manifold;
+pub mod mesh;
+pub mod mesh_packet;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
+pub mod prediction;
 pub mod protocol;
 pub mod runtime;
 pub mod sandbox;
 pub mod session;
+pub mod session_keys;
+pub mod sim;
 pub mod terrain;
 pub mod transport;
 pub mod verify;
+pub mod voice;
+pub mod wasm_session;
 pub mod watermark;
 pub mod world;
 pub mod world_doc;
 
 pub use acl::{AclState, CapabilityToken, Role};
+pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
 pub use avatar::{AvatarFrame, AvatarPacket};
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
@@ -66,6 +89,7 @@ pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
+pub use datagram::{AvatarDatagram, AvatarFlags, AVATAR_DATAGRAM_BYTES};
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
     WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
@@ -78,10 +102,24 @@ pub use identity::{
     ViewerSessionKeypair,
 };
 pub use loader::{ClientAssetLoader, LoadedAsset};
+pub use mesh::{
+    AvatarMeshNode, LocalAvatarState, MeshConfig, MeshStats, MeshStatsSnapshot, RemoteAvatarState,
+    DEFAULT_PLANET_TOPIC,
+};
+pub use mesh_packet::{
+    GossipMessage, PresenceHeartbeat, TickFilter, AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
+};
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
+pub use voice::{
+    compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
+    AdmittedPeers, IncomingVoiceSignal, ListenerPose, LocalMicState, PeerVoiceState,
+    SpatialAudioParams, VoiceConfig, VoiceConnectionStatus, VoiceSession, VoiceSignalPayload,
+    VoiceSignalingHandler, VoiceSignalingMetrics, VoiceState, DEFAULT_MAX_SIGNAL_BYTES,
+    DEFAULT_MAX_VOICE_PEERS, VOICE_SIGNAL_ALPN,
+};
 pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,

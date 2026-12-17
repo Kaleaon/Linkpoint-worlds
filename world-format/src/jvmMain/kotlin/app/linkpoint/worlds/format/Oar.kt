@@ -92,6 +92,7 @@ object OarImporter {
         var regionSize = listOf(256, 256)
 
         for ((path, data) in files) {
+            requireSafeTarPath(path)
             when {
                 path == "archive.xml" -> {
                     val xml = decodeXmlEntry(path, data)
@@ -105,8 +106,10 @@ object OarImporter {
                 }
                 path.startsWith("assets/") -> {
                     val file = path.removePrefix("assets/")
-                    val assetId = file.substringBefore('_')
-                    entries["assets/$assetId"] = data
+                    require(!file.contains('/')) { "unsafe asset path: $path" }
+                    val assetId = requireSafeSegment(file.substringBefore('_'), "asset id")
+                    val assetKey = validateArchiveEntryPath("assets/$assetId")
+                    entries[assetKey] = data
                     if (!file.contains('_')) {
                         loss += LossEntry(
                             category = LossCategory.ASSET_METADATA,
@@ -213,21 +216,22 @@ object OarImporter {
                 }
                 append("</SceneObjectGroup>")
             }
-            validateTarId("object id", root.id)
+            val safeId = requireSafeSegment(root.id, "object id")
             val pos = "${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}"
-            val suffix = "_${pos}__${root.id}.xml"
+            val suffix = "_${pos}__${safeId}.xml"
             val maxSafeBytes = TarWriter.MAX_NAME_BYTES - "objects/".length - suffix.toByteArray(Charsets.UTF_8).size
             require(maxSafeBytes >= 0) {
-                "object id '${root.id}' exceeds ustar 100-byte entry name limit"
+                "object id '$safeId' exceeds ustar 100-byte entry name limit"
             }
             val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_").take(minOf(MAX_OBJECT_NAME_PREFIX, maxSafeBytes))
             tar.add("objects/$safe$suffix", group.toByteArray())
         }
         for ((path, data) in pkg.entries) {
+            requireSafeTarPath(path)
+            val safePath = validateArchiveEntryPath(path)
             when {
-                path.startsWith("assets/") -> {
-                    val assetId = path.removePrefix("assets/")
-                    validateTarId("asset id", assetId)
+                safePath.startsWith("assets/") -> {
+                    val assetId = requireSafeSegment(safePath.removePrefix("assets/"), "asset id")
                     val entryPath = "assets/${assetId}_asset.bin"
                     require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
                         "asset id '$assetId' exceeds ustar 100-byte entry name limit"
@@ -243,8 +247,8 @@ object OarImporter {
                         technicalDetail = "asset $assetId exported as ${assetId}_asset.bin (original type suffix not preserved in .lpworld v1)",
                     )
                 }
-                path == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
-                path == "map.png" -> {
+                safePath == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
+                safePath == "map.png" -> {
                     loss += LossEntry(
                         category = LossCategory.EXPORT_OMISSION,
                         subject = "map.png",
@@ -256,23 +260,23 @@ object OarImporter {
                 else -> {
                     loss += LossEntry(
                         category = LossCategory.EXPORT_OMISSION,
-                        subject = path,
-                        userMessage = "Package file '$path' has no OpenSim .oar equivalent and was not exported.",
-                        guidance = "Keep the original .lpworld file if you need '$path' preserved.",
-                        technicalDetail = "$path not exported to .oar",
+                        subject = safePath,
+                        userMessage = "Package file '$safePath' has no OpenSim .oar equivalent and was not exported.",
+                        guidance = "Keep the original .lpworld file if you need '$safePath' preserved.",
+                        technicalDetail = "$safePath not exported to .oar",
                     )
                 }
             }
         }
         for (p in pkg.scene.parcels) {
-            validateTarId("parcel id", p.id)
-            val entryPath = "landdata/${p.id}.xml"
+            val parcelId = requireSafeSegment(p.id, "parcel id")
+            val entryPath = "landdata/${parcelId}.xml"
             require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
-                "parcel id '${p.id}' exceeds ustar 100-byte entry name limit"
+                "parcel id '$parcelId' exceeds ustar 100-byte entry name limit"
             }
             tar.add(
                 entryPath,
-                ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>${p.id}</GlobalID>" +
+                ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>${parcelId}</GlobalID>" +
                     "<Name>${escape(p.name)}</Name><Description>${escape(p.description)}</Description></LandData>")
                     .toByteArray(),
             )
@@ -380,14 +384,14 @@ object OarImporter {
             val pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16
             val textureEntry = tag(part, "TextureEntry") ?: ""
             val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
-            if (textureEntry.isNotEmpty()) {
+            if (textureEntry.isNotBlank()) {
                 when (val decoded = TextureEntryDecoder.decode(textureEntry)) {
                     is TextureEntryDecodeResult.Decoded -> {
                         for (assetId in decoded.allAssetIds) {
                             if (assetId !in refs) refs += assetId
                         }
                     }
-                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator warns
+                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator reports error
                 }
             }
             val faces = PrimGeometry.estimateFaces(
@@ -479,6 +483,36 @@ object OarImporter {
     private fun escape(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     private fun unescape(s: String) = s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
+    // --- path safety ---
+
+    private val SAFE_SEGMENT_RE = Regex("^[A-Za-z0-9._-]+$")
+
+    internal fun requireSafeSegment(value: String, label: String): String {
+        require(value.isNotBlank() && value != "." && value != ".." && SAFE_SEGMENT_RE.matches(value)) {
+            "unsafe $label: '$value'"
+        }
+        return value
+    }
+
+    internal fun requireSafeTarPath(name: String, maxBytes: Int? = null) {
+        require(name.isNotBlank()) { "unsafe tar entry path: blank name" }
+        require(name.none { it == '\u0000' || it.isISOControl() } && !name.contains('\\')) {
+            "unsafe tar entry path: '$name'"
+        }
+        require(!name.startsWith("/") && !name.endsWith("/")) {
+            "unsafe tar entry path: '$name'"
+        }
+        val segments = name.split('/')
+        require(segments.none { it.isEmpty() || it == "." || it == ".." }) {
+            "unsafe tar entry path: '$name'"
+        }
+        if (maxBytes != null) {
+            require(name.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+                "tar entry path exceeds $maxBytes-byte ustar name limit: '$name'"
+            }
+        }
+    }
+
     // --- tar.gz ---
 
     internal fun readTarGz(bytes: ByteArray): List<Pair<String, ByteArray>> {
@@ -498,7 +532,7 @@ object OarImporter {
             require(sizeLong >= 0L && sizeLong <= Int.MAX_VALUE.toLong()) {
                 "Tar entry size out of range for '$name': $sizeLong"
             }
-            val type = header[156].toInt().toChar()
+            val type = Char(header[156].toInt() and 0xFF)
             val dataStart = off + 512
             val remaining = (tar.size - dataStart).toLong()
             require(sizeLong <= remaining) {
@@ -506,7 +540,7 @@ object OarImporter {
             }
             val size = sizeLong.toInt()
             if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
-                val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
+                val full = validateArchiveEntryPath(if (prefix.isNotEmpty()) "$prefix/$name" else name)
                 out += full to tar.copyOfRange(dataStart, dataStart + size)
             }
             val padded = ((sizeLong + 511L) / 512L) * 512L
@@ -522,15 +556,6 @@ object OarImporter {
 
     private const val MAX_OBJECT_NAME_PREFIX = 32
 
-    private fun validateTarId(label: String, id: String) {
-        require(id.isNotBlank()) { "$label must not be blank" }
-        require(id != "." && id != "..") { "$label must not be '.' or '..': '$id'" }
-        require('/' !in id && '\\' !in id) { "$label must not contain path separators: '$id'" }
-        require(id.none { it == '\u0000' || it.isISOControl() }) {
-            "$label must not contain control characters or null bytes"
-        }
-    }
-
     internal class TarWriter {
         companion object {
             const val MAX_NAME_BYTES = 100
@@ -540,11 +565,9 @@ object OarImporter {
         private val out = ByteArrayOutputStream()
 
         fun add(name: String, data: ByteArray) {
-            require(name.isNotEmpty()) { "tar entry name must not be empty" }
-            require(name.none { it == '\u0000' || it.isISOControl() }) {
-                "tar entry name must not contain control characters or null bytes"
-            }
-            val (prefix, entryName) = splitUstarPath(name)
+            requireSafeTarPath(name)
+            val safeName = validateArchiveEntryPath(name)
+            val (prefix, entryName) = splitUstarPath(safeName)
             val h = ByteArray(512)
             fun put(off: Int, maxLen: Int, s: String) {
                 val bytes = s.toByteArray(Charsets.UTF_8)
