@@ -5,6 +5,25 @@ enum class WorldKind { CLASSIC, MANIFOLD }
 
 enum class ManifoldShape { SPHERE, RING, FLAT }
 
+/**
+ * Content maturity rating for worlds, matching Second Life / federated directory conventions.
+ * Ordered from least restrictive (G) to most restrictive (A) so ceiling comparisons use ordinal.
+ */
+enum class MaturityRating(val label: String) {
+    G("General"),
+    M("Moderate"),
+    A("Adult");
+
+    companion object {
+        fun parseOrNull(raw: String?): MaturityRating? = when (raw?.trim()?.uppercase()) {
+            "G" -> G
+            "M" -> M
+            "A" -> A
+            else -> null
+        }
+    }
+}
+
 data class Author(val name: String = "", val key: String = "")
 
 data class Spawn(val position: List<Double>, val lookAt: List<Double>)
@@ -28,6 +47,24 @@ data class ManifoldSpec(
 )
 
 /**
+ * Parses an optional JSON "maturity" field into (parsedRating, invalidRawValue).
+ * Missing/null/blank -> (null, null); valid G/M/A -> (rating, null);
+ * anything else -> (null, rawString) so WorldValidator can emit an error.
+ */
+internal fun parseMaturityField(value: Json?): Pair<MaturityRating?, String?> = when (value) {
+    null, Json.Null -> null to null
+    is Json.Str -> {
+        val trimmed = value.value.trim()
+        if (trimmed.isEmpty()) null to null
+        else {
+            val parsed = MaturityRating.parseOrNull(trimmed)
+            if (parsed != null) parsed to null else null to trimmed
+        }
+    }
+    else -> null to value.render()
+}
+
+/**
  * world.json. Unknown fields are ignored on read (forward compatibility);
  * `format` bumps only on breaking change.
  */
@@ -40,6 +77,10 @@ data class WorldManifest(
     val tags: List<String> = emptyList(),
     val author: Author = Author(),
     val license: String = "",
+    val maturity: MaturityRating? = null,
+    val contentWarnings: List<String> = emptyList(),
+    /** Captures an unrecognized maturity value from JSON so WorldValidator can report an error. */
+    val rawMaturity: String? = null,
     val spawn: Spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
     val classic: ClassicSpec? = null,
     val manifold: ManifoldSpec? = null,
@@ -58,6 +99,8 @@ data class WorldManifest(
             "key" to author.key.takeIf { it.isNotEmpty() }.json(),
         ).takeIf { it.fields.isNotEmpty() },
         "license" to license.takeIf { it.isNotEmpty() }.json(),
+        "maturity" to (maturity?.name ?: rawMaturity).json(),
+        "contentWarnings" to contentWarnings.takeIf { it.isNotEmpty() }?.jsonArr(),
         "spawn" to jsonObj(
             "position" to spawn.position.jsonVec(),
             "lookAt" to spawn.lookAt.jsonVec(),
@@ -97,6 +140,7 @@ data class WorldManifest(
             }
             val classicObj = o.obj("classic")
             val manifoldObj = o.obj("manifold")
+            val (maturity, rawMaturity) = parseMaturityField(o["maturity"])
             return WorldManifest(
                 format = o.num("format")?.toInt() ?: 1,
                 id = o.str("id") ?: "",
@@ -106,6 +150,9 @@ data class WorldManifest(
                 tags = o.strList("tags"),
                 author = Author(o.obj("author")?.str("name") ?: "", o.obj("author")?.str("key") ?: ""),
                 license = o.str("license") ?: "",
+                maturity = maturity,
+                contentWarnings = o.arr("contentWarnings").mapNotNull { (it as? Json.Str)?.value },
+                rawMaturity = rawMaturity,
                 spawn = Spawn(
                     spawnObj.strictVec("world.json spawn", "position", listOf(128.0, 128.0, 25.0)),
                     spawnObj.strictVec("world.json spawn", "lookAt", listOf(129.0, 128.0, 25.0)),

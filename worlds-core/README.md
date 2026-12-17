@@ -8,7 +8,7 @@ Rust networking, state-sync, encrypted asset, and local-prediction core for **Li
 - **Hybrid client prediction & resilient remote WASM fallback** (DECISIONS D20; spec: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)).
 - **Interactive UGC split execution** (DECISIONS D21): local 30–60 Hz deterministic prediction, spherical manifold kinematics, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs (spec: [../docs/LOCAL-PREDICTION-ASYNC-WASM.md](../docs/LOCAL-PREDICTION-ASYNC-WASM.md)).
 
-## Architecture
+## Encrypted Blob & Forensic Watermarking Architecture
 
 ### Dual-Channel P2P Avatar Mesh
 

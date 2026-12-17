@@ -338,6 +338,7 @@ impl Manifold {
             Manifold::Flat => "flat",
         }
     }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "sphere" => Some(Manifold::Sphere),
