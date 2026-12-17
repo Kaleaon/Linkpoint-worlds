@@ -2,7 +2,7 @@
 
 Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds, DECISIONS D11), implementing the dual-channel P2P avatar mesh, shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline, hybrid client prediction and resilient remote WASM fallback modules (DECISIONS D20; specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)), plus interactive UGC split execution (DECISIONS D21: local 30–60 Hz deterministic prediction, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs).
 
-## Architecture
+## Encrypted Blob & Forensic Watermarking Architecture
 
 ### Dual-Channel P2P Avatar Mesh
 

@@ -5,6 +5,25 @@ enum class WorldKind { CLASSIC, MANIFOLD }
 
 enum class ManifoldShape { SPHERE, RING, FLAT }
 
+/**
+ * Content maturity rating for worlds, matching Second Life / federated directory conventions.
+ * Ordered from least restrictive (G) to most restrictive (A) so ceiling comparisons use ordinal.
+ */
+enum class MaturityRating(val label: String) {
+    G("General"),
+    M("Moderate"),
+    A("Adult");
+
+    companion object {
+        fun parseOrNull(raw: String?): MaturityRating? = when (raw?.trim()?.uppercase()) {
+            "G" -> G
+            "M" -> M
+            "A" -> A
+            else -> null
+        }
+    }
+}
+
 data class Author(val name: String = "", val key: String = "")
 
 data class Spawn(val position: List<Double>, val lookAt: List<Double>)
@@ -28,6 +47,24 @@ data class ManifoldSpec(
 )
 
 /**
+ * Parses an optional JSON "maturity" field into (parsedRating, invalidRawValue).
+ * Missing/null/blank -> (null, null); valid G/M/A -> (rating, null);
+ * anything else -> (null, rawString) so WorldValidator can emit an error.
+ */
+internal fun parseMaturityField(value: Json?): Pair<MaturityRating?, String?> = when (value) {
+    null, Json.Null -> null to null
+    is Json.Str -> {
+        val trimmed = value.value.trim()
+        if (trimmed.isEmpty()) null to null
+        else {
+            val parsed = MaturityRating.parseOrNull(trimmed)
+            if (parsed != null) parsed to null else null to trimmed
+        }
+    }
+    else -> null to value.render()
+}
+
+/**
  * world.json. Unknown fields are ignored on read (forward compatibility);
  * `format` bumps only on breaking change.
  */
@@ -40,11 +77,17 @@ data class WorldManifest(
     val tags: List<String> = emptyList(),
     val author: Author = Author(),
     val license: String = "",
+    val maturity: MaturityRating? = null,
+    val contentWarnings: List<String> = emptyList(),
+    /** Captures an unrecognized maturity value from JSON so WorldValidator can report an error. */
+    val rawMaturity: String? = null,
     val spawn: Spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
     val classic: ClassicSpec? = null,
     val manifold: ManifoldSpec? = null,
     /** Asset ids intentionally not inside the package (resolved by host/grid). */
     val externalAssets: List<String> = emptyList(),
+    /** Original OpenSim asset filename suffixes keyed by asset id (e.g. "texture.jp2"). */
+    val assetTypes: Map<String, String> = emptyMap(),
 ) {
     fun toJson(): Json.Obj = jsonObj(
         "format" to format.json(),
@@ -58,6 +101,8 @@ data class WorldManifest(
             "key" to author.key.takeIf { it.isNotEmpty() }.json(),
         ).takeIf { it.fields.isNotEmpty() },
         "license" to license.takeIf { it.isNotEmpty() }.json(),
+        "maturity" to (maturity?.name ?: rawMaturity).json(),
+        "contentWarnings" to contentWarnings.takeIf { it.isNotEmpty() }?.jsonArr(),
         "spawn" to jsonObj(
             "position" to spawn.position.jsonVec(),
             "lookAt" to spawn.lookAt.jsonVec(),
@@ -80,6 +125,11 @@ data class WorldManifest(
             )
         },
         "externalAssets" to externalAssets.takeIf { it.isNotEmpty() }?.jsonArr(),
+        "assetTypes" to assetTypes.takeIf { it.isNotEmpty() }?.let { map ->
+            val sorted = LinkedHashMap<String, Json>()
+            for (k in map.keys.sorted()) sorted[k] = Json.Str(map.getValue(k))
+            Json.Obj(sorted)
+        },
     )
 
     companion object {
@@ -97,6 +147,7 @@ data class WorldManifest(
             }
             val classicObj = o.obj("classic")
             val manifoldObj = o.obj("manifold")
+            val (maturity, rawMaturity) = parseMaturityField(o["maturity"])
             return WorldManifest(
                 format = o.num("format")?.toInt() ?: 1,
                 id = o.str("id") ?: "",
@@ -106,6 +157,9 @@ data class WorldManifest(
                 tags = o.strList("tags"),
                 author = Author(o.obj("author")?.str("name") ?: "", o.obj("author")?.str("key") ?: ""),
                 license = o.str("license") ?: "",
+                maturity = maturity,
+                contentWarnings = o.arr("contentWarnings").mapNotNull { (it as? Json.Str)?.value },
+                rawMaturity = rawMaturity,
                 spawn = Spawn(
                     spawnObj.strictVec("world.json spawn", "position", listOf(128.0, 128.0, 25.0)),
                     spawnObj.strictVec("world.json spawn", "lookAt", listOf(129.0, 128.0, 25.0)),
@@ -144,8 +198,29 @@ data class WorldManifest(
                     )
                 },
                 externalAssets = o.strList("externalAssets"),
+                assetTypes = o.obj("assetTypes")?.fields?.mapNotNull { (k, v) ->
+                    (v as? Json.Str)?.value?.let { k to it }
+                }?.toMap() ?: emptyMap(),
             )
         }
+    }
+}
+
+/** Per-face 0x4175 runtime material override (KHR_texture_transform, factor, or texture override). */
+data class MaterialOverride(
+    val face: Int,
+    val gltfOverride: Json.Obj,
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "face" to face.json(),
+        "gltfOverride" to gltfOverride,
+    )
+
+    companion object {
+        fun fromJson(o: Json.Obj): MaterialOverride = MaterialOverride(
+            face = o.num("face")?.toInt() ?: 0,
+            gltfOverride = o.obj("gltfOverride") ?: Json.Obj(LinkedHashMap()),
+        )
     }
 }
 
@@ -160,6 +235,22 @@ data class WorldObject(
     val parentId: String = "",
     val profileCurve: Int = 1,
     val pathCurve: Int = 16,
+    val pathBegin: Int = 0,
+    val pathEnd: Int = 0,
+    val pathScale: List<Int> = listOf(100, 100),
+    val pathShear: List<Int> = listOf(0, 0),
+    val pathTwist: Int = 0,
+    val pathTwistBegin: Int = 0,
+    val pathTaper: List<Int> = listOf(0, 0),
+    val pathRevolutions: Int = 0,
+    val pathRadiusOffset: Int = 0,
+    val pathSkew: Int = 0,
+    val profileBegin: Int = 0,
+    val profileEnd: Int = 0,
+    val profileHollow: Int = 0,
+    val hollowShape: String = "Same",
+    val pCode: Int = 9,
+    val flags: String = "",
     /** Face count when known (validator enforces the viewer's 45-face cap). */
     val faces: Int? = null,
     /** Material count when known (glTF import); viewer cap is 8 per part. */
@@ -177,6 +268,8 @@ data class WorldObject(
     val text: String = "",
     val soundId: String = "",
     val assetRefs: List<String> = emptyList(),
+    /** Optional 0x4175 per-face glTF material overrides (e.g. KHR_texture_transform). */
+    val materialOverrides: List<MaterialOverride> = emptyList(),
 ) {
     fun toJson(): Json.Obj = jsonObj(
         "id" to id.json(),
@@ -188,6 +281,22 @@ data class WorldObject(
         "parentId" to parentId.takeIf { it.isNotEmpty() }.json(),
         "profileCurve" to profileCurve.json(),
         "pathCurve" to pathCurve.json(),
+        "pathBegin" to pathBegin.takeIf { it != 0 }?.json(),
+        "pathEnd" to pathEnd.takeIf { it != 0 }?.json(),
+        "pathScale" to pathScale.takeIf { it != listOf(100, 100) }?.let { Json.Arr(it.map { n -> n.json() }) },
+        "pathShear" to pathShear.takeIf { it != listOf(0, 0) }?.let { Json.Arr(it.map { n -> n.json() }) },
+        "pathTwist" to pathTwist.takeIf { it != 0 }?.json(),
+        "pathTwistBegin" to pathTwistBegin.takeIf { it != 0 }?.json(),
+        "pathTaper" to pathTaper.takeIf { it != listOf(0, 0) }?.let { Json.Arr(it.map { n -> n.json() }) },
+        "pathRevolutions" to pathRevolutions.takeIf { it != 0 }?.json(),
+        "pathRadiusOffset" to pathRadiusOffset.takeIf { it != 0 }?.json(),
+        "pathSkew" to pathSkew.takeIf { it != 0 }?.json(),
+        "profileBegin" to profileBegin.takeIf { it != 0 }?.json(),
+        "profileEnd" to profileEnd.takeIf { it != 0 }?.json(),
+        "profileHollow" to profileHollow.takeIf { it != 0 }?.json(),
+        "hollowShape" to hollowShape.takeIf { it.isNotEmpty() && it != "Same" }.json(),
+        "pCode" to pCode.takeIf { it != 9 }?.json(),
+        "flags" to flags.takeIf { it.isNotEmpty() }.json(),
         "faces" to faces?.json(),
         "materials" to materials?.json(),
         "maxVerticesPerFace" to maxVerticesPerFace?.json(),
@@ -200,6 +309,7 @@ data class WorldObject(
         "text" to text.takeIf { it.isNotEmpty() }.json(),
         "soundId" to soundId.takeIf { it.isNotEmpty() }.json(),
         "assetRefs" to assetRefs.takeIf { it.isNotEmpty() }?.jsonArr(),
+        "materialOverrides" to materialOverrides.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { mo -> mo.toJson() }) },
     )
 
     companion object {
@@ -217,6 +327,22 @@ data class WorldObject(
                 parentId = o.str("parentId") ?: "",
                 profileCurve = o.num("profileCurve")?.toInt() ?: 1,
                 pathCurve = o.num("pathCurve")?.toInt() ?: 16,
+                pathBegin = o.num("pathBegin")?.toInt() ?: 0,
+                pathEnd = o.num("pathEnd")?.toInt() ?: 0,
+                pathScale = o.intVec("pathScale", listOf(100, 100)),
+                pathShear = o.intVec("pathShear", listOf(0, 0)),
+                pathTwist = o.num("pathTwist")?.toInt() ?: 0,
+                pathTwistBegin = o.num("pathTwistBegin")?.toInt() ?: 0,
+                pathTaper = o.intVec("pathTaper", listOf(0, 0)),
+                pathRevolutions = o.num("pathRevolutions")?.toInt() ?: 0,
+                pathRadiusOffset = o.num("pathRadiusOffset")?.toInt() ?: 0,
+                pathSkew = o.num("pathSkew")?.toInt() ?: 0,
+                profileBegin = o.num("profileBegin")?.toInt() ?: 0,
+                profileEnd = o.num("profileEnd")?.toInt() ?: 0,
+                profileHollow = o.num("profileHollow")?.toInt() ?: 0,
+                hollowShape = o.str("hollowShape")?.ifEmpty { "Same" } ?: "Same",
+                pCode = o.num("pCode")?.toInt() ?: 9,
+                flags = o.str("flags") ?: "",
                 faces = o.num("faces")?.toInt(),
                 materials = o.num("materials")?.toInt(),
                 maxVerticesPerFace = o.num("maxVerticesPerFace")?.toInt(),
@@ -229,6 +355,7 @@ data class WorldObject(
                 text = o.str("text") ?: "",
                 soundId = o.str("soundId") ?: "",
                 assetRefs = o.strList("assetRefs"),
+                materialOverrides = o.arr("materialOverrides").mapNotNull { (it as? Json.Obj)?.let(MaterialOverride::fromJson) },
             )
         }
     }
@@ -278,6 +405,11 @@ private fun Json.Obj?.strictVec(fieldPrefix: String, key: String, fallback: List
 
 private fun Json.Obj.vec(key: String, fallback: List<Double>): List<Double> {
     val nums = arr(key).mapNotNull { (it as? Json.Num)?.value }
+    return if (nums.size == fallback.size) nums else fallback
+}
+
+private fun Json.Obj.intVec(key: String, fallback: List<Int>): List<Int> {
+    val nums = arr(key).mapNotNull { (it as? Json.Num)?.value?.toInt() }
     return if (nums.size == fallback.size) nums else fallback
 }
 
