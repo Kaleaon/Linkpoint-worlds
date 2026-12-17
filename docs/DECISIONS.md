@@ -168,7 +168,15 @@
   export; a Root-signed append-only key-state log replicates over `iroh-blobs`
   for revocation and creator provenance across rotations. Custodial recovery
   is explicitly out of scope.
-- **D20. Local 30–60 Hz prediction + asynchronous remote WASM**
+- **D20. Hybrid client prediction with signed read-only local shell fallback**
+  ([HYBRID-WASM-RESILIENCE.md](HYBRID-WASM-RESILIENCE.md)): Interactive UGC keeps proprietary WASM
+  logic strictly on creator/host nodes (no replication to untrusted peers)
+  while clients run f64 parallel-transport kinematic prediction, enforce
+  50/150/500 ms latency budgets, degrade cleanly to signed read-only local
+  shells on timeout, cache only BLAKE3-addressed ciphertext on disk with
+  LRU eviction, decrypt meshes strictly in RAM, and renew session keys at
+  75% lifetime.
+- **D21. Local 30–60 Hz prediction + asynchronous remote WASM**
   ([LOCAL-PREDICTION-ASYNC-WASM.md](LOCAL-PREDICTION-ASYNC-WASM.md)):
   Interactive UGC items (vehicles, combat HUDs, gear) run deterministic
   30–60 Hz kinematics and HUD visuals locally from signed behavior
