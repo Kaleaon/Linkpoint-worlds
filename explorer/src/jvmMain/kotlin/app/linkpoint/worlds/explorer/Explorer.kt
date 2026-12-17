@@ -112,14 +112,35 @@ class ExplorerHome(val root: File) {
         val doc = load()
         val entry = doc.find(entryIdOrTitle)
             ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
-        entry.pkg?.path?.takeIf { it.startsWith("worlds/") }?.let { File(root, it).delete() }
+        entry.pkg?.path?.let { path ->
+            runCatching { resolvePackageFile(path) }.getOrNull()?.delete()
+        }
         save(doc.remove(entry.entryId))
         return entry
     }
 
     fun packageFile(entry: DirectoryEntry): File {
         val path = entry.pkg?.path ?: throw IllegalArgumentException("'${entry.title}' has no local package")
-        return File(root, path)
+        return resolvePackageFile(path)
+    }
+
+    private fun resolvePackageFile(relativePath: String): File {
+        require(relativePath.isNotBlank()) { "package path must not be blank" }
+        require('\u0000' !in relativePath) { "package path must not contain null bytes" }
+        require('\\' !in relativePath) { "package path must not contain backslashes: '$relativePath'" }
+        require(!relativePath.startsWith("/") && !File(relativePath).isAbsolute) {
+            "package path must be relative: '$relativePath'"
+        }
+        require(relativePath.split('/').none { it == ".." }) {
+            "package path must not contain '..' segments: '$relativePath'"
+        }
+        val worldsCanonical = worldsDir.canonicalFile.toPath()
+        val candidate = File(root, relativePath).canonicalFile
+        val candidatePath = candidate.toPath()
+        require(candidatePath.startsWith(worldsCanonical) && candidatePath != worldsCanonical) {
+            "package path escapes worlds directory: '$relativePath'"
+        }
+        return candidate
     }
 
     /**
@@ -159,7 +180,14 @@ class ExplorerHome(val root: File) {
     fun join(link: InviteLink): JoinResult {
         val result = DirectoryClient.join(link)
         if (result is JoinResult.Accepted) {
-            save(load().upsert(result.entry))
+            if (result.entry.entryKind != EntryKind.LAN_INVITE) {
+                return JoinResult.Refused(
+                    "remote host returned unexpected entryKind '${result.entry.entryKind.wire}'",
+                )
+            }
+            val sanitized = result.entry.copy(pkg = null)
+            save(load().upsert(sanitized))
+            return result.copy(entry = sanitized)
         }
         return result
     }

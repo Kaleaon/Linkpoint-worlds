@@ -51,9 +51,20 @@ export class RevocationService {
     reason = 'refund', // 'refund' | 'chargeback'
     notes = '',
     nowMs = Date.now(),
+    actorRole = 'user', // 'user' | 'operator' | 'payment_processor'
   }) {
     if (!this.checkoutService) {
       throw new Error('CheckoutService not attached to RevocationService');
+    }
+    if (reason !== 'refund' && reason !== 'chargeback') {
+      const err = new Error(`Invalid revocation reason: ${reason}`);
+      err.code = 'INVALID_REFUND_REASON';
+      throw err;
+    }
+    if (reason === 'chargeback' && actorRole !== 'operator' && actorRole !== 'payment_processor') {
+      const err = new Error('Chargeback revocations require operator or payment processor authorization');
+      err.code = 'UNAUTHORIZED_CHARGEBACK';
+      throw err;
     }
     const lic = this.checkoutService.licenses.get(licenseId);
     if (!lic) {
