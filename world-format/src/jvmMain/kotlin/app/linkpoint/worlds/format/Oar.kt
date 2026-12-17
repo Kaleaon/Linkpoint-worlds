@@ -82,6 +82,12 @@ data class OarImportResult(val pkg: LpWorldPackage, val loss: LossReport)
  */
 object OarImporter {
 
+    /** Maximum decoded XML entry size (bytes) accepted from an .oar archive. */
+    const val MAX_XML_ENTRY_BYTES = 8 * 1024 * 1024
+
+    /** Maximum parts (root + linked children) allowed in a single SceneObjectGroup. */
+    const val MAX_PARTS_PER_GROUP = ViewerLimits.MAX_LINKED_PARTS
+
     private val ZERO_BLOCK_512 = ByteArray(512)
     private val ZERO_BLOCK_1024 = ByteArray(1024)
 
@@ -155,14 +161,14 @@ object OarImporter {
         forEachTarGzEntry(input) { path, size, stream ->
             when {
                 path == "archive.xml" -> {
-                    val xml = readBoundedBytes(stream, size).decodeToString()
+                    val xml = decodeXmlEntry(path, size, stream)
                     // Varregion archives declare size in region_info in newer OpenSim.
                     val sizeX = tag(xml, "size_x")?.toIntOrNull()
                     val sizeY = tag(xml, "size_y")?.toIntOrNull()
                     if (sizeX != null && sizeY != null) regionSize = listOf(sizeX, sizeY)
                 }
                 path.startsWith("objects/") && path.endsWith(".xml") -> {
-                    objects += parseObjectGroup(readBoundedBytes(stream, size).decodeToString(), path, loss)
+                    objects += parseObjectGroup(decodeXmlEntry(path, size, stream), path, loss)
                 }
                 path.startsWith("assets/") -> {
                     val file = path.removePrefix("assets/")
@@ -187,7 +193,7 @@ object OarImporter {
                     if (side * side == samples && side > 0) regionSize = listOf(side, side)
                 }
                 path.startsWith("landdata/") && path.endsWith(".xml") -> {
-                    val xml = readBoundedBytes(stream, size).decodeToString()
+                    val xml = decodeXmlEntry(path, size, stream)
                     val rawName = tag(xml, "Name")
                     val parcelName = unescape(rawName ?: "")
                     val displayParcel = parcelName.ifBlank { path }
@@ -425,16 +431,36 @@ object OarImporter {
 
     // --- SceneObjectGroup XML (the subset .lpworld v1 maps) ---
 
+    private fun decodeXmlEntry(path: String, size: Long, stream: InputStream): String {
+        require(size <= MAX_XML_ENTRY_BYTES.toLong()) {
+            "$path: XML entry size $size bytes exceeds maximum of $MAX_XML_ENTRY_BYTES bytes"
+        }
+        val data = readBoundedBytes(stream, size)
+        require(data.size <= MAX_XML_ENTRY_BYTES) {
+            "$path: XML entry size ${data.size} bytes exceeds maximum of $MAX_XML_ENTRY_BYTES bytes"
+        }
+        return data.decodeToString()
+    }
+
     private fun parseObjectGroup(xml: String, path: String, loss: MutableList<LossEntry>): List<WorldObject> {
         val parts = mutableListOf<Pair<String, Boolean>>() // xml, isRoot
         val rootXml = between(xml, "<RootPart>", "</RootPart>")
         if (rootXml != null) parts += rootXml to true
         val other = between(xml, "<OtherParts>", "</OtherParts>") ?: ""
-        var rest = other
-        while (true) {
-            val part = between(rest, "<Part>", "</Part>") ?: break
-            parts += part to false
-            rest = rest.substringAfter("</Part>")
+        val openTag = "<Part>"
+        val closeTag = "</Part>"
+        var pos = 0
+        while (pos < other.length) {
+            val openIdx = other.indexOf(openTag, pos)
+            if (openIdx < 0) break
+            val openEnd = openIdx + openTag.length
+            val closeIdx = other.indexOf(closeTag, openEnd)
+            if (closeIdx < 0) break
+            require(parts.size < MAX_PARTS_PER_GROUP) {
+                "$path: object group exceeds maximum of $MAX_PARTS_PER_GROUP parts"
+            }
+            parts += other.substring(openEnd, closeIdx) to false
+            pos = closeIdx + closeTag.length
         }
         if (parts.isEmpty()) {
             loss += LossEntry(
@@ -460,9 +486,33 @@ object OarImporter {
                 )
             }
             val sculptTex = guid(part, "SculptTexture") ?: ""
+            val sculptType = tag(part, "SculptType")?.toIntOrNull() ?: 0
             val sound = guid(part, "SoundID") ?: ""
-            // TextureEntry asset UUIDs are inside the opaque blob; the blob
-            // is preserved verbatim and the host resolves them at serve time.
+            val profileCurve = tag(part, "ProfileCurve")?.toIntOrNull() ?: 1
+            val pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16
+            val textureEntry = tag(part, "TextureEntry") ?: ""
+            val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
+            if (textureEntry.isNotEmpty()) {
+                when (val decoded = TextureEntryDecoder.decode(textureEntry)) {
+                    is TextureEntryDecodeResult.Decoded -> {
+                        for (assetId in decoded.allAssetIds) {
+                            if (assetId !in refs) refs += assetId
+                        }
+                    }
+                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator warns
+                }
+            }
+            val faces = PrimGeometry.estimateFaces(
+                profileCurve = profileCurve,
+                pathCurve = pathCurve,
+                sculptType = sculptType,
+                sculptTexture = sculptTex,
+                profileHollow = tag(part, "ProfileHollow")?.toIntOrNull() ?: 0,
+                pathBegin = tag(part, "PathBegin")?.toIntOrNull() ?: 0,
+                pathEnd = tag(part, "PathEnd")?.toIntOrNull() ?: 0,
+                profileBegin = tag(part, "ProfileBegin")?.toIntOrNull() ?: 0,
+                profileEnd = tag(part, "ProfileEnd")?.toIntOrNull() ?: 0,
+            )
             WorldObject(
                 id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
                 name = name,
@@ -471,16 +521,17 @@ object OarImporter {
                 scale = coords(part, "Scale", VEC3_AXES, listOf(1.0, 1.0, 1.0)),
                 linkNum = tag(part, "LinkNum")?.toIntOrNull() ?: 0,
                 parentId = if (isRoot) "" else rootId,
-                profileCurve = tag(part, "ProfileCurve")?.toIntOrNull() ?: 1,
-                pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16,
+                profileCurve = profileCurve,
+                pathCurve = pathCurve,
+                faces = faces,
                 sculptTexture = sculptTex,
-                sculptType = tag(part, "SculptType")?.toIntOrNull() ?: 0,
-                textureEntry = tag(part, "TextureEntry") ?: "",
+                sculptType = sculptType,
+                textureEntry = textureEntry,
                 extraParams = tag(part, "ExtraParams") ?: "",
                 particleSystem = tag(part, "ParticleSystem") ?: "",
                 text = unescape(tag(part, "Text") ?: ""),
                 soundId = sound,
-                assetRefs = WorldObject.extractFieldAssetRefs(sculptTex, sound),
+                assetRefs = refs,
             )
         }
     }
@@ -507,7 +558,7 @@ object OarImporter {
     // --- tiny XML helpers (elements are machine-generated, no namespaces in tags we read) ---
 
     private fun tag(xml: String, name: String): String? =
-        Regex("<$name>(.*?)</$name>", RegexOption.DOT_MATCHES_ALL).find(xml)?.groupValues?.get(1)?.trim()
+        between(xml, "<$name>", "</$name>")?.trim()
 
     private fun guid(xml: String, name: String): String? {
         val inner = tag(xml, name) ?: return null
