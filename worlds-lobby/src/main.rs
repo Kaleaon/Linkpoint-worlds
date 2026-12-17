@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use worlds_core::crypto::Keypair;
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
-use worlds_core::invite::{
-    parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE,
-};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::json::{self, obj, JsonValue};
+use worlds_core::signed_invite::{
+    parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE,
+};
 use worlds_core::transport::{join_world_from_input, WorldHost};
 use worlds_core::world::{ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS};
 

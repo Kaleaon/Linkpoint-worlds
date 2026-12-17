@@ -1,8 +1,8 @@
 //! Local persistence for recently visited and bookmarked worlds so users can
 //! rejoin quickly without needing a new invite link.
 
-use crate::invite::now_unix_secs;
 use crate::json::{self, obj, JsonValue};
+use crate::signed_invite::now_unix_secs;
 use crate::world::ManifoldKind;
 use std::fs;
 use std::io;

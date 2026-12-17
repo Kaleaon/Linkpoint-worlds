@@ -3,11 +3,11 @@
 //! `LoroDoc`-compatible world state synchronization.
 
 use crate::crypto::{hex_decode, hex_encode, Keypair, PublicKey};
-use crate::invite::{
+use crate::json::{self, obj, JsonValue};
+use crate::signed_invite::{
     parse_join_input, EndpointTicket, InviteError, InvitePayload, JoinInput,
     INVITE_PROTOCOL_VERSION,
 };
-use crate::json::{self, obj, JsonValue};
 use crate::world::{ManifoldKind, TopicId, WorldConfig, WorldDoc};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};

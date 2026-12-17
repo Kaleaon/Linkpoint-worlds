@@ -1,0 +1,565 @@
+/**
+ * Linkpoint Worlds — Interactive Onboarding, Deep-Link Invites, and Passkey DID Backup Client.
+ */
+(function () {
+  const C = window.LinkpointCrypto;
+  const QR = window.LinkpointQR;
+
+  // Segregated federated storage keys (isolated from any SL credentials)
+  const KEY_LOCAL_SEED = "linkpoint.worlds.federated.did.v1.seed";
+  const KEY_ONBOARDING = "linkpoint.worlds.federated.onboarding.v1";
+  const KEY_ASSET_REGISTRY = "linkpoint.worlds.federated.assets.v1";
+  // Simulates OS-synced passkey vault (separate from local app data so wiping app data preserves OS passkey)
+  const KEY_OS_PASSKEY_CLOUD = "linkpoint.worlds.os_passkey_cloud.v1";
+
+  const state = {
+    identity: null,
+    selectedMode: "direct",
+    activeSession: null,
+    lastAttemptedInvite: "",
+    onboarding: {
+      completedSessions: 0,
+      protected: false,
+      promptDismissed: false,
+    },
+    lastExportedKitJson: "",
+  };
+
+  function loadOnboarding() {
+    try {
+      const raw = localStorage.getItem(KEY_ONBOARDING);
+      if (raw) state.onboarding = { ...state.onboarding, ...JSON.parse(raw) };
+    } catch (_) {}
+  }
+
+  function saveOnboarding() {
+    localStorage.setItem(KEY_ONBOARDING, JSON.stringify(state.onboarding));
+  }
+
+  function getOrCreateAssetState(did, displayName) {
+    let registry = {};
+    try {
+      registry = JSON.parse(localStorage.getItem(KEY_ASSET_REGISTRY) || "{}");
+    } catch (_) {}
+    if (!registry[did]) {
+      registry[did] = {
+        owner_did: did,
+        display_name: displayName || "Nova",
+        avatar: "Starlight Explorer Avatar",
+        inventory: ["Celestial Lantern", "Planet Glider", "Campfire Prop"],
+        receipts: ["Creator Receipt #4091 (Verified)", "Creator Receipt #4108 (Verified)"],
+      };
+      localStorage.setItem(KEY_ASSET_REGISTRY, JSON.stringify(registry));
+    }
+    return registry[did];
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  function shortDid(did) {
+    if (!did || did.length < 20) return did || "";
+    return `${did.slice(0, 14)}...${did.slice(-6)}`;
+  }
+
+  async function ensureFirstLaunchIdentity() {
+    let seedB64 = localStorage.getItem(KEY_LOCAL_SEED);
+    let seedBytes;
+    if (seedB64) {
+      seedBytes = C.fromBase64Url(seedB64);
+    } else {
+      seedBytes = await C.generateRecoverableSeed();
+      localStorage.setItem(KEY_LOCAL_SEED, C.toBase64Url(seedBytes));
+    }
+    state.identity = await C.deriveIdentityFromSeed(seedBytes);
+    getOrCreateAssetState(state.identity.did, document.getElementById("input-display-name").value);
+    renderIdentityChrome();
+  }
+
+  function renderIdentityChrome() {
+    const did = state.identity.did;
+    document.getElementById("identity-did-short").textContent = shortDid(did);
+    document.getElementById("profile-did-full").textContent = did;
+
+    const dot = document.getElementById("identity-status-dot");
+    const label = document.getElementById("identity-status-label");
+    const topBtn = document.getElementById("btn-open-backup-top");
+
+    if (state.onboarding.protected) {
+      dot.classList.add("protected");
+      label.textContent = "Identity Protected";
+      topBtn.classList.remove("hidden");
+    } else {
+      dot.classList.remove("protected");
+      label.textContent = "Local Identity";
+      if (state.onboarding.completedSessions > 0) {
+        topBtn.classList.remove("hidden");
+      } else {
+        topBtn.classList.add("hidden");
+      }
+    }
+
+    // Non-blocking "Protect Your Identity" prompt ONLY after completing first world session
+    const shouldPrompt =
+      !state.activeSession &&
+      state.onboarding.completedSessions >= 1 &&
+      !state.onboarding.protected &&
+      !state.onboarding.promptDismissed;
+    document.getElementById("protect-banner").classList.toggle("hidden", !shouldPrompt);
+
+    // Render portable profile assets
+    const assets = getOrCreateAssetState(did, document.getElementById("input-display-name").value);
+    const invEl = document.getElementById("inventory-list");
+    invEl.innerHTML = "";
+    [assets.avatar, ...assets.inventory].forEach((item) => {
+      const chip = document.createElement("span");
+      chip.className = "asset-chip";
+      chip.textContent = item;
+      invEl.appendChild(chip);
+    });
+
+    const recEl = document.getElementById("receipts-list");
+    recEl.innerHTML = "";
+    assets.receipts.forEach((rcpt) => {
+      const chip = document.createElement("span");
+      chip.className = "asset-chip";
+      chip.textContent = rcpt;
+      recEl.appendChild(chip);
+    });
+  }
+
+  function showInviteError(res) {
+    const banner = document.getElementById("invite-error-banner");
+    document.getElementById("invite-error-message").textContent = res.message;
+    const retryBtn = document.getElementById("btn-error-retry");
+    retryBtn.classList.toggle("hidden", res.action !== "retry");
+    banner.classList.remove("hidden");
+  }
+
+  function hideInviteError() {
+    document.getElementById("invite-error-banner").classList.add("hidden");
+  }
+
+  function randomHex(byteLen) {
+    const bytes = crypto.getRandomValues(new Uint8Array(byteLen));
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function buildHostInvite(worldName, hostName, mode) {
+    const shortId = state.identity.did.slice(-8);
+    const ticket = `iroh1_${shortId}_${randomHex(8)}`;
+    const payload = {
+      v: 1,
+      mode,
+      ticket,
+      world_name: worldName,
+      host_name: hostName,
+      expires_at: Math.floor(Date.now() / 1000) + 60 * 60 * 6,
+    };
+    if (mode === "gossip_swarm") {
+      payload.topic_id = `gossip_${randomHex(16)}`;
+    }
+    const redirectBase = new URL("join.html", window.location.href).href;
+    const links = C.buildInviteLinks(payload, redirectBase);
+    return { payload, links };
+  }
+
+  function renderWorldScreen() {
+    const s = state.activeSession;
+    document.getElementById("start-screen").classList.toggle("hidden", Boolean(s));
+    document.getElementById("world-screen").classList.toggle("hidden", !s);
+    if (!s) {
+      renderIdentityChrome();
+      return;
+    }
+
+    const modeLabel =
+      s.mode === "gossip_swarm" ? "Group World (8+ Players)" : "Personal World (1-on-1)";
+    document.getElementById("active-mode-badge").textContent = modeLabel;
+    document.getElementById("active-world-title").textContent = s.worldName;
+    document.getElementById("active-world-subtitle").textContent = s.isHost
+      ? `You are hosting as ${s.hostName}. Click Invite Friends to share a link or QR code.`
+      : `Connected to ${s.hostName}'s world automatically via invite link.`;
+
+    const inviteBtn = document.getElementById("btn-toggle-invite");
+    inviteBtn.classList.toggle("hidden", !s.isHost);
+
+    if (s.isHost && s.invite) {
+      document.getElementById("invite-https-preview").textContent = s.invite.links.httpsFragmentUrl;
+      document.getElementById("btn-open-redirect-preview").href = s.invite.links.httpsFragmentUrl;
+      document.getElementById("invite-qr-container").innerHTML = QR.renderQrSvg(
+        s.invite.links.httpsFragmentUrl
+      );
+      document.getElementById("advanced-raw-ticket").textContent = `Raw ticket: ${s.invite.payload.ticket}`;
+      document.getElementById("advanced-deep-link").textContent = `Desktop URI: ${s.invite.links.deepLink}`;
+      document.getElementById("advanced-ticket-toggle").open = false;
+
+      document.getElementById("invite-switch-direct").className =
+        s.mode === "direct" ? "btn btn-primary" : "btn btn-secondary";
+      document.getElementById("invite-switch-swarm").className =
+        s.mode === "gossip_swarm" ? "btn btn-primary" : "btn btn-secondary";
+    } else {
+      document.getElementById("invite-friends-panel").classList.add("hidden");
+    }
+    renderIdentityChrome();
+  }
+
+  function enterHostedWorld(modeOverride) {
+    hideInviteError();
+    const worldName = document.getElementById("input-world-name").value.trim() || "My Planet";
+    const hostName = document.getElementById("input-display-name").value.trim() || "Explorer";
+    const mode = modeOverride || state.selectedMode;
+    const invite = buildHostInvite(worldName, hostName, mode);
+    state.activeSession = {
+      worldName,
+      hostName,
+      mode,
+      isHost: true,
+      invite,
+    };
+    renderWorldScreen();
+  }
+
+  function joinFromInput(rawInput) {
+    state.lastAttemptedInvite = rawInput;
+    const res = C.parseInviteInput(rawInput);
+    if (!res.ok) {
+      showInviteError(res);
+      return false;
+    }
+    hideInviteError();
+    state.activeSession = {
+      worldName: res.payload.world_name,
+      hostName: res.payload.host_name || "Friend",
+      mode: res.payload.mode,
+      isHost: false,
+      invite: null,
+    };
+    renderWorldScreen();
+    showToast(`Joined ${res.payload.world_name}!`);
+    return true;
+  }
+
+  function leaveActiveWorld() {
+    if (!state.activeSession) return;
+    state.activeSession = null;
+    state.onboarding.completedSessions += 1;
+    saveOnboarding();
+    document.getElementById("invite-friends-panel").classList.add("hidden");
+    renderWorldScreen();
+  }
+
+  // Backup modal helpers
+  async function openBackupModal(initialTab = "passkey") {
+    document.getElementById("backup-modal").classList.remove("hidden");
+    switchBackupTab(initialTab);
+    const phrase = await C.exportRecoveryPhrase(state.identity.seedBytes);
+    const grid = document.getElementById("recovery-phrase-grid");
+    grid.innerHTML = "";
+    phrase.split(" ").forEach((word, idx) => {
+      const cell = document.createElement("div");
+      cell.className = "phrase-word";
+      cell.innerHTML = `<span>${idx + 1}.</span>${word}`;
+      grid.appendChild(cell);
+    });
+    grid.dataset.phrase = phrase;
+  }
+
+  function switchBackupTab(tab) {
+    ["passkey", "phrase", "file"].forEach((t) => {
+      document.getElementById(`tab-backup-${t}`).classList.toggle("active", t === tab);
+      document.getElementById(`panel-backup-${t}`).classList.toggle("hidden", t !== tab);
+    });
+  }
+
+  function openRestoreModal(initialTab = "passkey") {
+    document.getElementById("restore-error-msg").textContent = "";
+    document.getElementById("restore-modal").classList.remove("hidden");
+    switchRestoreTab(initialTab);
+  }
+
+  function switchRestoreTab(tab) {
+    ["passkey", "phrase", "file"].forEach((t) => {
+      document.getElementById(`tab-restore-${t}`).classList.toggle("active", t === tab);
+      document.getElementById(`panel-restore-${t}`).classList.toggle("hidden", t !== tab);
+    });
+  }
+
+  async function enablePasskeyBackup() {
+    const statusEl = document.getElementById("passkey-backup-status");
+    let prfSecret = null;
+    let credId = "os-passkey-local";
+
+    // Attempt real WebAuthn PRF credential if available in a secure context with hardware authenticator
+    if (window.PublicKeyCredential && window.isSecureContext && navigator.credentials) {
+      try {
+        const challenge = crypto.getRandomValues(new Uint8Array(32));
+        const userId = state.identity.seedBytes;
+        const cred = await navigator.credentials.create({
+          publicKey: {
+            challenge,
+            rp: { name: "Linkpoint Worlds", id: window.location.hostname },
+            user: {
+              id: userId,
+              name: state.identity.did,
+              displayName: document.getElementById("input-display-name").value || "Explorer",
+            },
+            pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+            authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+            extensions: { prf: { eval: { first: new TextEncoder().encode("linkpoint-worlds-prf-v1") } } },
+          },
+        });
+        const ext = cred && cred.getClientExtensionResults ? cred.getClientExtensionResults() : {};
+        if (ext.prf && ext.prf.results && ext.prf.results.first) {
+          prfSecret = new Uint8Array(ext.prf.results.first);
+          credId = cred.id;
+        }
+      } catch (_) {
+        // Fall through gracefully to OS Keychain / Passkey simulator for non-hardware / test environments
+      }
+    }
+
+    if (!prfSecret) {
+      prfSecret = crypto.getRandomValues(new Uint8Array(32));
+      credId = `os-passkey-${randomHex(6)}`;
+    }
+
+    const envelope = await C.encryptWithPasskeyPrf(state.identity, prfSecret, credId);
+    // Stored in simulated OS-synced passkey cloud (separate from local app data)
+    localStorage.setItem(
+      KEY_OS_PASSKEY_CLOUD,
+      JSON.stringify({ envelope, prf_b64: C.toBase64Url(prfSecret) })
+    );
+
+    state.onboarding.protected = true;
+    saveOnboarding();
+    renderIdentityChrome();
+    statusEl.textContent = "Passkey backup enabled! Your encrypted identity is synced to your OS passkey.";
+    statusEl.style.color = "#a7f3d0";
+    showToast("Passkey backup enabled.");
+  }
+
+  async function commitRestoredIdentity(restoredIdentity, methodLabel) {
+    const ok = await C.verifyIdentityOwnership(restoredIdentity);
+    if (!ok) throw new Error("Could not verify ownership of this identity.");
+
+    localStorage.setItem(KEY_LOCAL_SEED, C.toBase64Url(restoredIdentity.seedBytes));
+    state.identity = restoredIdentity;
+    state.onboarding.protected = true;
+    saveOnboarding();
+
+    const assets = getOrCreateAssetState(restoredIdentity.did);
+    document.getElementById("restore-modal").classList.add("hidden");
+    document.getElementById("restore-success-detail").textContent =
+      `Verified ${shortDid(restoredIdentity.did)} via ${methodLabel}. Restored avatar (${assets.avatar}), ${assets.inventory.length} items, and ${assets.receipts.length} purchase receipts.`;
+    document.getElementById("restore-success-banner").classList.remove("hidden");
+    renderIdentityChrome();
+    showToast("Identity verified and restored!");
+  }
+
+  // Event wiring
+  function bindEvents() {
+    document.querySelectorAll(".mode-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedMode = btn.dataset.mode;
+        document.querySelectorAll(".mode-pill").forEach((b) => {
+          b.classList.toggle("active", b.dataset.mode === state.selectedMode);
+        });
+      });
+    });
+
+    document.getElementById("btn-enter-world").addEventListener("click", () => enterHostedWorld());
+    document.getElementById("btn-leave-world").addEventListener("click", leaveActiveWorld);
+
+    document.getElementById("btn-toggle-invite").addEventListener("click", () => {
+      document.getElementById("invite-friends-panel").classList.toggle("hidden");
+    });
+
+    document.getElementById("invite-switch-direct").addEventListener("click", () => {
+      if (state.activeSession && state.activeSession.isHost) {
+        enterHostedWorld("direct");
+        document.getElementById("invite-friends-panel").classList.remove("hidden");
+      }
+    });
+
+    document.getElementById("invite-switch-swarm").addEventListener("click", () => {
+      if (state.activeSession && state.activeSession.isHost) {
+        enterHostedWorld("gossip_swarm");
+        document.getElementById("invite-friends-panel").classList.remove("hidden");
+      }
+    });
+
+    document.getElementById("btn-copy-invite-link").addEventListener("click", async () => {
+      if (!state.activeSession || !state.activeSession.invite) return;
+      const url = state.activeSession.invite.links.httpsFragmentUrl;
+      try {
+        await navigator.clipboard.writeText(url);
+      } catch (_) {}
+      showToast("Invite link copied! Share it with friends to join in one click.");
+    });
+
+    document.getElementById("btn-join-world").addEventListener("click", () => {
+      joinFromInput(document.getElementById("input-join-link").value);
+    });
+
+    document.getElementById("btn-error-retry").addEventListener("click", () => {
+      joinFromInput(state.lastAttemptedInvite);
+    });
+
+    document.getElementById("btn-error-paste").addEventListener("click", () => {
+      hideInviteError();
+      const input = document.getElementById("input-join-link");
+      input.focus();
+      input.select();
+    });
+
+    document.getElementById("btn-error-dismiss").addEventListener("click", hideInviteError);
+
+    document.getElementById("btn-protect-now").addEventListener("click", () => openBackupModal("passkey"));
+    document.getElementById("btn-open-backup-top").addEventListener("click", () => openBackupModal("passkey"));
+    document.getElementById("btn-protect-later").addEventListener("click", () => {
+      state.onboarding.promptDismissed = true;
+      saveOnboarding();
+      renderIdentityChrome();
+    });
+
+    document.getElementById("btn-close-backup-modal").addEventListener("click", () => {
+      document.getElementById("backup-modal").classList.add("hidden");
+    });
+
+    ["passkey", "phrase", "file"].forEach((t) => {
+      document.getElementById(`tab-backup-${t}`).addEventListener("click", () => switchBackupTab(t));
+      document.getElementById(`tab-restore-${t}`).addEventListener("click", () => switchRestoreTab(t));
+    });
+
+    document.getElementById("btn-enable-passkey-backup").addEventListener("click", enablePasskeyBackup);
+
+    document.getElementById("btn-copy-phrase").addEventListener("click", async () => {
+      const phrase = document.getElementById("recovery-phrase-grid").dataset.phrase || "";
+      try {
+        await navigator.clipboard.writeText(phrase);
+      } catch (_) {}
+      showToast("12-word recovery phrase copied.");
+    });
+
+    document.getElementById("btn-confirm-phrase-saved").addEventListener("click", () => {
+      state.onboarding.protected = true;
+      saveOnboarding();
+      renderIdentityChrome();
+      showToast("Recovery phrase confirmed. Your identity is protected.");
+    });
+
+    document.getElementById("btn-download-kit").addEventListener("click", async () => {
+      const pass = document.getElementById("input-kit-passphrase").value;
+      const statusEl = document.getElementById("kit-export-status");
+      try {
+        const kit = await C.exportRecoveryKitFile(state.identity, pass);
+        const json = JSON.stringify(kit, null, 2);
+        state.lastExportedKitJson = json;
+        window.__lastExportedRecoveryKit = json;
+
+        const blob = new Blob([json], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "linkpoint-recovery-kit.lpkey.json";
+        a.click();
+
+        state.onboarding.protected = true;
+        saveOnboarding();
+        renderIdentityChrome();
+        statusEl.textContent = "Recovery kit exported (linkpoint-recovery-kit.lpkey.json). Keep it offline.";
+        statusEl.style.color = "#a7f3d0";
+        showToast("Encrypted recovery kit exported.");
+      } catch (err) {
+        statusEl.textContent = err.message;
+        statusEl.style.color = "#fecaca";
+      }
+    });
+
+    document.getElementById("btn-open-restore").addEventListener("click", () => openRestoreModal("passkey"));
+    document.getElementById("btn-close-restore-modal").addEventListener("click", () => {
+      document.getElementById("restore-modal").classList.add("hidden");
+    });
+    document.getElementById("btn-dismiss-restore-banner").addEventListener("click", () => {
+      document.getElementById("restore-success-banner").classList.add("hidden");
+    });
+
+    // Simulate clean device install (wipes local app data while preserving OS passkey cloud)
+    document.getElementById("btn-wipe-device").addEventListener("click", async () => {
+      localStorage.removeItem(KEY_LOCAL_SEED);
+      localStorage.removeItem(KEY_ONBOARDING);
+      state.onboarding = { completedSessions: 0, protected: false, promptDismissed: false };
+      state.activeSession = null;
+      document.getElementById("restore-success-banner").classList.add("hidden");
+      await ensureFirstLaunchIdentity();
+      renderWorldScreen();
+      showToast("Local app data cleared. Click Restore Identity to recover your previous DID.");
+    });
+
+    document.getElementById("btn-restore-passkey").addEventListener("click", async () => {
+      const errEl = document.getElementById("restore-error-msg");
+      errEl.textContent = "";
+      try {
+        const raw = localStorage.getItem(KEY_OS_PASSKEY_CLOUD);
+        if (!raw) {
+          throw new Error("No passkey backup was found on this device. Try your 12-word phrase or recovery file.");
+        }
+        const saved = JSON.parse(raw);
+        const restored = await C.decryptWithPasskeyPrf(saved.envelope, C.fromBase64Url(saved.prf_b64));
+        await commitRestoredIdentity(restored, "OS Passkey");
+      } catch (err) {
+        errEl.textContent = err.message;
+      }
+    });
+
+    document.getElementById("btn-restore-phrase").addEventListener("click", async () => {
+      const errEl = document.getElementById("restore-error-msg");
+      errEl.textContent = "";
+      try {
+        const phrase = document.getElementById("input-restore-phrase").value;
+        const seed16 = await C.restoreSeedFromRecoveryPhrase(phrase);
+        const restored = await C.deriveIdentityFromSeed(seed16);
+        await commitRestoredIdentity(restored, "12-Word Recovery Phrase");
+      } catch (err) {
+        errEl.textContent = err.message;
+      }
+    });
+
+    document.getElementById("input-restore-file").addEventListener("change", async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      document.getElementById("input-restore-file-json").value = await file.text();
+    });
+
+    document.getElementById("btn-restore-file").addEventListener("click", async () => {
+      const errEl = document.getElementById("restore-error-msg");
+      errEl.textContent = "";
+      try {
+        const rawJson = document.getElementById("input-restore-file-json").value.trim();
+        const kit = JSON.parse(rawJson);
+        const pass = document.getElementById("input-restore-passphrase").value;
+        const restored = await C.restoreFromRecoveryKitFile(kit, pass);
+        await commitRestoredIdentity(restored, "Encrypted Recovery Kit");
+      } catch (err) {
+        errEl.textContent = err.message || "Could not read that recovery file.";
+      }
+    });
+  }
+
+  async function init() {
+    loadOnboarding();
+    bindEvents();
+    await ensureFirstLaunchIdentity();
+
+    // Auto-join if opened with a deep-link fragment (#t=...)
+    if (window.location.hash && window.location.hash.length > 1) {
+      joinFromInput(window.location.href);
+    }
+  }
+
+  init();
+})();

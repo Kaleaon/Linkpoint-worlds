@@ -91,29 +91,20 @@ class LpWorldPackage(
         @JvmOverloads
         fun fromBytes(bytes: ByteArray, limits: ArchiveLimits = ArchiveLimits.DEFAULT): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
-            var entryCount = 0
-            var totalBytes = 0L
-            ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            val counting = CountingInputStream(ByteArrayInputStream(bytes))
+            val budget = ArchiveBudget(limits) { counting.bytesRead }
+            ZipInputStream(counting).use { zip ->
                 var e = zip.nextEntry
                 while (e != null) {
-                    entryCount++
-                    if (entryCount > limits.maxEntries) {
-                        throw IllegalArgumentException(
-                            "archive exceeds max entry count of ${limits.maxEntries}",
-                        )
-                    }
+                    budget.recordEntry(e.name)
                     if (!e.isDirectory) {
                         val name = validateEntryPath(e.name)
-                        val data = readBounded(
-                            input = zip,
-                            maxEntryBytes = limits.maxEntryBytes,
-                            remainingTotalBytes = limits.maxTotalBytes - totalBytes,
-                            entryName = name,
-                            maxTotalBytes = limits.maxTotalBytes,
-                        )
-                        totalBytes += data.size
-                        raw[name] = data
+                        if (raw.containsKey(name)) {
+                            throw IllegalArgumentException("duplicate archive entry path: $name")
+                        }
+                        raw[name] = readStreamBounded(zip, budget, name)
                     }
+                    zip.closeEntry()
                     e = zip.nextEntry
                 }
             }
