@@ -1,6 +1,6 @@
 # The `.lpworld` Bundle Format & World Sources Specification
 
-> **Status note**: Core manifest models (`world.json`, `scene.json`), zip packaging (`LpWorldPackage`), baseline validation (`WorldValidator` / `ViewerLimits`), and synthetic `.oar` import/export are **implemented** in `world-format/` (A2 scaffold). Extended scene components, binary terrain DCT encoding, glTF 2.0 `.glb` transcoding, and live directory feeds specified below are **target v1 contracts** for Phases 2–3 and are clearly marked where not yet implemented.
+> **Status note**: Core manifest models (`world.json`, `scene.json`), the optional `procedural` generator block schema/codec/validator (`Procedural.kt`), zip packaging (`LpWorldPackage`), baseline validation (`WorldValidator` / `ViewerLimits`), and synthetic `.oar` import/export are **implemented** in `world-format/` (A2 scaffold). Extended scene components, binary terrain DCT encoding, glTF 2.0 `.glb` transcoding, runtime procedural synthesis in `worlds-core` / viewer shells, and live directory feeds specified below are **target v1 contracts** for follow-up phases and are clearly marked where not yet implemented.
 
 ---
 
@@ -109,6 +109,7 @@ A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compre
 | `classic.remoteGrid` | Classic | Implemented | Optional live SL/OpenSim login URI or SLURL (`secondlife://`, `hop://`, `linkpoint://`). A classic bundle may be pointer-only. |
 | `manifold` | Manifold | Implemented | `{ "shape": "sphere\|ring\|flat", "seed": "<u64 decimal string>", "genVersion": 1, "radius": 64.0, "ownerKey": "ed25519:..." }`. `seed` is stored as a decimal string so JSON IEEE-754 doubles cannot round 64-bit integers. |
 | `externalAssets` | No | Implemented | List of asset UUIDs/hashes intentionally resolved externally (e.g., default library textures) so `WorldValidator` does not flag them as dangling. |
+| `procedural` | No | Implemented (schema + validator) | Optional `.kkrieger`-inspired deterministic procedural generator block (`version`, `seed`, `budgets`, `operators`, `outputs`; Section 11). Omitted when not used; `format` stays `1`. |
 
 ### 3.3 LLSD Equivalence
 
@@ -385,3 +386,139 @@ told this at export/publish time, outbound-permission switches let
 hosts refuse asset export, and content that must not be copied must
 not be sent in usable form. No Second Life assets enter Worlds in
 either direction (D7); `.oar` content carries its own terms.
+
+---
+
+## 11. Optional Procedural Generator Block (`procedural`)
+
+> **Implementation status**: The `procedural` manifest schema, Kotlin JSON codec (`Procedural.kt`), and `WorldValidator` guardrails are **implemented** in `world-format/`. Consuming the identical JSON schema in Rust `worlds-core` and executing procedural operators locally in viewer shells are **planned** follow-up work.
+
+Instead of shipping large pre-baked meshes, textures, and heightmaps inside every `.lpworld` archive, a world manifest (`world.json`) may declare an optional `.kkrieger`-inspired `procedural` block. The block describes a compact, deterministic recipe — a 64-bit seed, explicit safety budgets, a directed acyclic graph (DAG) of typed operators, and output bindings — so clients can synthesize terrain, modular architecture, and surface materials locally alongside any bundled GLB/LLMesh assets or static heightmaps.
+
+### 11.1 Language-Neutral JSON Schema
+
+The `procedural` object lives at the top level of `world.json` and uses a language-neutral JSON structure designed so both Kotlin (`world-format`) and Rust (`worlds-core` via `serde`) consume the exact same schema:
+
+```json
+{
+  "procedural": {
+    "version": 1,
+    "seed": "4294967297",
+    "budgets": {
+      "maxVertices": 250000,
+      "maxTextureResolution": 1024,
+      "maxInstances": 4096,
+      "maxOperators": 128
+    },
+    "operators": [
+      {
+        "id": "base_noise",
+        "kind": "terrain",
+        "op": "fbm_heightfield",
+        "inputs": [],
+        "params": {
+          "octaves": 5,
+          "frequency": 0.015,
+          "amplitude": 32.0,
+          "lacunarity": 2.0,
+          "persistence": 0.5
+        }
+      },
+      {
+        "id": "eroded_height",
+        "kind": "terrain",
+        "op": "hydraulic_erosion",
+        "inputs": ["base_noise"],
+        "params": {
+          "iterations": 2000,
+          "talusAngle": 0.75
+        }
+      },
+      {
+        "id": "stone_albedo",
+        "kind": "material",
+        "op": "cellular_stone",
+        "inputs": [],
+        "params": {
+          "scale": 8.0,
+          "roughness": 0.85,
+          "palette": "coastal_granite"
+        }
+      },
+      {
+        "id": "harbor_keep",
+        "kind": "architecture",
+        "op": "modular_bastion",
+        "inputs": ["eroded_height", "stone_albedo"],
+        "params": {
+          "floors": 3,
+          "footprint": [24.0, 24.0],
+          "origin": [128.0, 128.0, 20.0],
+          "crenellations": true
+        }
+      }
+    ],
+    "outputs": {
+      "terrainHeightmap": "eroded_height",
+      "architectureMeshes": ["harbor_keep"],
+      "materials": {
+        "slot_stone": "stone_albedo"
+      }
+    }
+  }
+}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `version` | Yes (default `1`) | Procedural recipe schema version integer. Currently `1`; increments only on breaking changes to operator semantics or wire schema. |
+| `seed` | Yes (default `"0"`) | Canonical unsigned 64-bit decimal integer stored as a string (`"0"`..`"18446744073709551615"`) so IEEE-754 JSON doubles cannot round values above $2^{53}$. Readers may also accept non-negative safe integers from hand-written manifests and normalize them to decimal strings. |
+| `budgets` | No | Optional explicit resource caps (`maxVertices`, `maxTextureResolution`, `maxInstances`, `maxOperators`). Any omitted field falls back to engine defaults bounded by `ProceduralLimits`. |
+| `operators` | Yes (default `[]`) | Ordered list of typed operator nodes forming a DAG. Each node has `id`, `kind`, `op`, `inputs` (array of upstream node IDs), and `params` (map of parameter keys to untagged finite numbers, strings, booleans, or finite numeric arrays). |
+| `outputs` | No | Maps generated node IDs to world slots: `terrainHeightmap` (single `terrain` node ID), `architectureMeshes` (list of unique `architecture` node IDs), and `materials` (map of material slot name to `material` node ID). |
+
+### 11.2 Operator Categories
+
+Every node in `procedural.operators` declares one of three `kind` categories:
+
+| `kind` | Purpose | Example `op` Names | Output Slot |
+|---|---|---|---|
+| `"terrain"` | Deterministic heightfields, domain warping, masks, hydraulic/thermal erosion, biome splat weights. | `fbm_heightfield`, `ridged_multifractal`, `hydraulic_erosion`, `terrace_clamp` | `outputs.terrainHeightmap` |
+| `"architecture"` | Modular structural geometry, CSG/extruded kits, facade grammars, bridges, plazas, and instanced architectural assemblies (may reference upstream `terrain` and `material` nodes). | `modular_bastion`, `column_arcade`, `stair_flight`, `facade_grammar` | `outputs.architectureMeshes[]` |
+| `"material"` | Procedural PBR surface synthesis (base color, normal, metallic-roughness, ambient occlusion maps matching Filament 1.81.0 `ResolvedPbr` slots). | `cellular_stone`, `weathered_timber`, `brushed_metal`, `pbr_compose` | `outputs.materials[<slot>]` |
+
+### 11.3 Determinism Contract
+
+To guarantee identical worlds across Kotlin/JVM, Rust `worlds-core`, Android, and desktop clients:
+
+1. **Seed Derivation**: Each operator node derives its deterministic substream PRNG seed from `(procedural.version, procedural.seed, node.id)` using a fixed hash/PRNG algorithm defined by `procedural.version`, never wall-clock time, OS entropy, or hash-map iteration order.
+2. **Canonical Evaluation Order**: Operators form a directed acyclic graph (DAG). Evaluation follows topological order with ties broken deterministically by declaration order in `operators[]`.
+3. **Finite Numeric Parameters Only**: Every numeric parameter (`Num` or `Vec` element) must be a finite IEEE-754 number (`NaN`, `+Infinity`, and `-Infinity` are rejected by both the JSON codec and `WorldValidator`).
+4. **Canonical Serialization**: Parameter maps (`params`) and material output maps (`outputs.materials`) are emitted with keys sorted lexicographically so manifests hash and diff deterministically.
+5. **Coexistence with Static Assets**: Procedural outputs compose alongside bundled `terrain/heightmap.r32`, `scene.json`, and `assets/` entries. When both a procedural terrain heightmap and static scene objects exist, scene objects sit in the same world coordinate frame (Z-up meters for `classic`, Y-up for `manifold`).
+
+### 11.4 Backward Compatibility When Omitted
+
+- `procedural` is **strictly optional** and `world.json`'s top-level `format` remains `1`.
+- Existing `.lpworld` archives that omit `procedural` (or set `"procedural": null`) deserialize with `procedural = null`, emit no `"procedural"` key on re-serialization, and pass `WorldValidator` with zero behavior change.
+- Older readers that do not yet understand `procedural` safely ignore the unknown top-level key per Section 2 (`ignoreUnknownKeys` forward-compatibility rule).
+
+### 11.5 Resource & Safety Budgets (`WorldValidator` Guardrails)
+
+Untrusted `.lpworld` archives must not be able to exhaust client CPU, GPU memory, or stack depth through adversarial procedural graphs. `WorldValidator` enforces the following hard guardrails on every manifest with a `procedural` block:
+
+| Guardrail | Limit / Rule (`ProceduralLimits`) | Validator Error Code |
+|---|---|---|
+| Schema version | Must equal `1` (`CURRENT_VERSION`) | `procedural-version` |
+| Seed format | Valid unsigned 64-bit decimal integer (`0`..`18446744073709551615`) | `procedural-seed` |
+| Vertex budget | `budgets.maxVertices` in `1..2_000_000` (when declared) | `procedural-budget` |
+| Texture resolution budget | `budgets.maxTextureResolution` in `1..2048` (`ViewerLimits.MAX_TEXTURE_DIMENSION`, when declared) | `procedural-budget` |
+| Instance budget | `budgets.maxInstances` in `1..65_536` (when declared) | `procedural-budget` |
+| Operator budget | `budgets.maxOperators` in `1..256` and `operators.size <= budgets.maxOperators` | `procedural-budget` |
+| Hard operator cap | `operators.size <= 256` (`MAX_OPERATORS`) | `procedural-operators` |
+| Node IDs | Unique, non-blank ASCII identifiers (`[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`) | `procedural-id` |
+| Operation names | Lowercase ASCII identifiers (`[a-z][a-z0-9_.-]{0,63}`) | `procedural-op` |
+| Input references | At most `16` inputs/node; every input must reference a declared operator ID | `procedural-input` |
+| Acyclic DAG | No self-references and no directed cycles (verified via 3-color DFS) | `procedural-cycle` |
+| Parameter hygiene | At most `64` params/node; valid keys; finite `Num`/`Vec` only; `Vec` length `1..16`; `Str` length `<= 256` with no ISO control characters | `procedural-param` |
+| Output bindings | Every output references a declared operator ID of matching `kind` (`terrain`, `architecture`, or `material`); no duplicate `architectureMeshes`; valid material slot keys; max `256` meshes / `256` materials | `procedural-output` |

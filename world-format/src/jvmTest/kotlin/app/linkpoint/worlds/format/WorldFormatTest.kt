@@ -2805,6 +2805,338 @@ fun main() {
         val lsRoundTripReport = lsReimported.pkg.validate()
         check("oar 255-part linkset round-trip validates", lsRoundTripReport.ok, lsRoundTripReport.render())
     }
+
+    // 12. Optional .kkrieger-inspired procedural generator block: round-trip, backward compat, and validator guardrails.
+    run {
+        val sampleProcedural = ProceduralSpec(
+            version = 1,
+            seed = "18446744073709551615",
+            budgets = ProceduralBudgets(
+                maxVertices = 250_000,
+                maxTextureResolution = 1024,
+                maxInstances = 4096,
+                maxOperators = 32,
+            ),
+            operators = listOf(
+                ProceduralOperator(
+                    id = "base_noise",
+                    kind = ProceduralOperatorKind.TERRAIN,
+                    op = "fbm_heightfield",
+                    inputs = emptyList(),
+                    params = mapOf(
+                        "octaves" to ProceduralParam.Num(5.0),
+                        "frequency" to ProceduralParam.Num(0.015),
+                        "amplitude" to ProceduralParam.Num(32.0),
+                    ),
+                ),
+                ProceduralOperator(
+                    id = "ridge_mask",
+                    kind = ProceduralOperatorKind.TERRAIN,
+                    op = "ridged_multifractal",
+                    inputs = listOf("base_noise"),
+                    params = mapOf("gain" to ProceduralParam.Num(0.5)),
+                ),
+                ProceduralOperator(
+                    id = "eroded_height",
+                    kind = ProceduralOperatorKind.TERRAIN,
+                    op = "hydraulic_erosion",
+                    inputs = listOf("base_noise", "ridge_mask"), // diamond DAG
+                    params = mapOf(
+                        "iterations" to ProceduralParam.Num(1000.0),
+                        "talusAngle" to ProceduralParam.Num(0.75),
+                    ),
+                ),
+                ProceduralOperator(
+                    id = "stone_albedo",
+                    kind = ProceduralOperatorKind.MATERIAL,
+                    op = "cellular_stone",
+                    inputs = emptyList(),
+                    params = mapOf(
+                        "scale" to ProceduralParam.Num(8.0),
+                        "palette" to ProceduralParam.Str("coastal_granite"),
+                        "tint" to ProceduralParam.Vec(listOf(0.85, 0.82, 0.78, 1.0)),
+                    ),
+                ),
+                ProceduralOperator(
+                    id = "harbor_keep",
+                    kind = ProceduralOperatorKind.ARCHITECTURE,
+                    op = "modular_bastion",
+                    inputs = listOf("eroded_height", "stone_albedo"),
+                    params = mapOf(
+                        "floors" to ProceduralParam.Num(3.0),
+                        "footprint" to ProceduralParam.Vec(listOf(24.0, 24.0)),
+                        "crenellations" to ProceduralParam.Bool(true),
+                    ),
+                ),
+            ),
+            outputs = ProceduralOutputs(
+                terrainHeightmap = "eroded_height",
+                architectureMeshes = listOf("harbor_keep"),
+                materials = mapOf("slot_stone" to "stone_albedo"),
+            ),
+        )
+
+        val procManifest = classic.copy(procedural = sampleProcedural)
+        val procJsonText = procManifest.toJson().render()
+        val procBack = WorldManifest.fromJson(Json.parse(procJsonText))
+        check("procedural: manifest JSON round-trip preserves full graph", procBack == procManifest, "$procBack")
+
+        // .lpworld zip package round-trip + clean validation (including no false 'empty' warning).
+        val procPkg = LpWorldPackage(procManifest, WorldScene(), mapOf("map.png" to byteArrayOf(1)))
+        val procReread = LpWorldPackage.fromBytes(procPkg.toBytes())
+        check("procedural: lpworld zip round-trip preserves procedural spec", procReread.manifest.procedural == sampleProcedural)
+        val procReport = procReread.validate()
+        check(
+            "procedural: valid diamond DAG package validates clean without empty warning",
+            procReport.ok && procReport.warnings.none { it.code == "empty" || it.code.startsWith("procedural") },
+            procReport.render(),
+        )
+
+        // Backward compatibility: absent or null procedural field deserializes to null and is omitted on render.
+        val legacyNoProc = WorldManifest.fromJson(
+            Json.parse("""{"format":1,"id":"legacy-np","kind":"classic","title":"NoProc","classic":{"regionSize":[256,256]}}"""),
+        )
+        check("procedural: absent field defaults to null", legacyNoProc.procedural == null)
+        check("procedural: null procedural omitted on render", !legacyNoProc.toJson().render().contains("\"procedural\""))
+        val nullProc = WorldManifest.fromJson(
+            Json.parse("""{"format":1,"id":"legacy-null","kind":"classic","title":"NullProc","classic":{"regionSize":[256,256]},"procedural":null}"""),
+        )
+        check("procedural: explicit null field deserializes to null", nullProc.procedural == null)
+
+        // Numeric seed tolerance in fromJson.
+        val numericSeedManifest = WorldManifest.fromJson(
+            Json.parse("""{"format":1,"id":"num-seed","kind":"classic","title":"NumSeed","classic":{"regionSize":[256,256]},"procedural":{"version":1,"seed":42,"operators":[]}}"""),
+        )
+        check("procedural: numeric seed normalized to decimal string", numericSeedManifest.procedural?.seed == "42")
+
+        // Helper for procedural validation errors.
+        fun procErrors(spec: ProceduralSpec): Set<String> =
+            WorldValidator.validate(
+                PackageContents(manifest = classic.copy(procedural = spec), hasMapTile = true),
+            ).errors.map { it.code }.toSet()
+
+        // Version & seed checks.
+        check("procedural validator: unsupported version rejected", "procedural-version" in procErrors(sampleProcedural.copy(version = 2)))
+        check("procedural validator: zero version rejected", "procedural-version" in procErrors(sampleProcedural.copy(version = 0)))
+        check("procedural validator: blank seed rejected", "procedural-seed" in procErrors(sampleProcedural.copy(seed = "")))
+        check("procedural validator: negative seed rejected", "procedural-seed" in procErrors(sampleProcedural.copy(seed = "-5")))
+        check("procedural validator: non-numeric seed rejected", "procedural-seed" in procErrors(sampleProcedural.copy(seed = "abc")))
+        check("procedural validator: u64 overflow seed rejected", "procedural-seed" in procErrors(sampleProcedural.copy(seed = "18446744073709551616")))
+
+        // Budget checks.
+        check(
+            "procedural validator: maxVertices > cap rejected",
+            "procedural-budget" in procErrors(sampleProcedural.copy(budgets = ProceduralBudgets(maxVertices = ProceduralLimits.MAX_VERTICES + 1))),
+        )
+        check(
+            "procedural validator: maxVertices <= 0 rejected",
+            "procedural-budget" in procErrors(sampleProcedural.copy(budgets = ProceduralBudgets(maxVertices = 0))),
+        )
+        check(
+            "procedural validator: maxTextureResolution > cap rejected",
+            "procedural-budget" in procErrors(sampleProcedural.copy(budgets = ProceduralBudgets(maxTextureResolution = ProceduralLimits.MAX_TEXTURE_RESOLUTION + 1))),
+        )
+        check(
+            "procedural validator: maxInstances > cap rejected",
+            "procedural-budget" in procErrors(sampleProcedural.copy(budgets = ProceduralBudgets(maxInstances = ProceduralLimits.MAX_INSTANCES + 1))),
+        )
+        check(
+            "procedural validator: maxOperators > cap rejected",
+            "procedural-budget" in procErrors(sampleProcedural.copy(budgets = ProceduralBudgets(maxOperators = ProceduralLimits.MAX_OPERATORS + 1))),
+        )
+        check(
+            "procedural validator: operators exceeding declared budgets.maxOperators rejected",
+            "procedural-budget" in procErrors(sampleProcedural.copy(budgets = ProceduralBudgets(maxOperators = 2))),
+        )
+
+        // Hard operator count cap.
+        val tooManyOps = List(ProceduralLimits.MAX_OPERATORS + 1) { i ->
+            ProceduralOperator(id = "n$i", kind = ProceduralOperatorKind.TERRAIN, op = "flat")
+        }
+        check(
+            "procedural validator: operators exceeding hard cap rejected",
+            "procedural-operators" in procErrors(ProceduralSpec(seed = "1", operators = tooManyOps)),
+        )
+
+        // Node ID & op name checks.
+        check(
+            "procedural validator: blank operator id rejected",
+            "procedural-id" in procErrors(ProceduralSpec(seed = "1", operators = listOf(ProceduralOperator("", ProceduralOperatorKind.TERRAIN, "fbm")))),
+        )
+        check(
+            "procedural validator: invalid operator id chars rejected",
+            "procedural-id" in procErrors(ProceduralSpec(seed = "1", operators = listOf(ProceduralOperator("bad id!", ProceduralOperatorKind.TERRAIN, "fbm")))),
+        )
+        check(
+            "procedural validator: duplicate operator id rejected",
+            "procedural-id" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(
+                        ProceduralOperator("dup", ProceduralOperatorKind.TERRAIN, "fbm"),
+                        ProceduralOperator("dup", ProceduralOperatorKind.MATERIAL, "stone"),
+                    ),
+                ),
+            ),
+        )
+        check(
+            "procedural validator: invalid op name rejected",
+            "procedural-op" in procErrors(ProceduralSpec(seed = "1", operators = listOf(ProceduralOperator("n1", ProceduralOperatorKind.TERRAIN, "Bad Op")))),
+        )
+
+        // Unknown input references.
+        check(
+            "procedural validator: unknown input reference rejected",
+            "procedural-input" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(ProceduralOperator("n1", ProceduralOperatorKind.TERRAIN, "erode", inputs = listOf("missing_node"))),
+                ),
+            ),
+        )
+
+        // Cycle detection: self-cycle, 2-node cycle, 3-node cycle.
+        check(
+            "procedural validator: self-cycle rejected",
+            "procedural-cycle" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(ProceduralOperator("a", ProceduralOperatorKind.TERRAIN, "erode", inputs = listOf("a"))),
+                ),
+            ),
+        )
+        check(
+            "procedural validator: 2-node cycle rejected",
+            "procedural-cycle" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(
+                        ProceduralOperator("a", ProceduralOperatorKind.TERRAIN, "erode", inputs = listOf("b")),
+                        ProceduralOperator("b", ProceduralOperatorKind.TERRAIN, "erode", inputs = listOf("a")),
+                    ),
+                ),
+            ),
+        )
+        check(
+            "procedural validator: 3-node cycle rejected",
+            "procedural-cycle" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(
+                        ProceduralOperator("a", ProceduralOperatorKind.TERRAIN, "erode", inputs = listOf("b")),
+                        ProceduralOperator("b", ProceduralOperatorKind.TERRAIN, "erode", inputs = listOf("c")),
+                        ProceduralOperator("c", ProceduralOperatorKind.TERRAIN, "erode", inputs = listOf("a")),
+                    ),
+                ),
+            ),
+        )
+
+        // Non-finite and malformed parameter checks.
+        check(
+            "procedural validator: NaN param rejected",
+            "procedural-param" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(ProceduralOperator("a", ProceduralOperatorKind.TERRAIN, "fbm", params = mapOf("amp" to ProceduralParam.Num(Double.NaN)))),
+                ),
+            ),
+        )
+        check(
+            "procedural validator: +Inf param rejected",
+            "procedural-param" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(ProceduralOperator("a", ProceduralOperatorKind.TERRAIN, "fbm", params = mapOf("amp" to ProceduralParam.Num(Double.POSITIVE_INFINITY)))),
+                ),
+            ),
+        )
+        check(
+            "procedural validator: -Inf in vector param rejected",
+            "procedural-param" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(ProceduralOperator("a", ProceduralOperatorKind.TERRAIN, "fbm", params = mapOf("v" to ProceduralParam.Vec(listOf(1.0, Double.NEGATIVE_INFINITY))))),
+                ),
+            ),
+        )
+        check(
+            "procedural validator: empty vector param rejected",
+            "procedural-param" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(ProceduralOperator("a", ProceduralOperatorKind.TERRAIN, "fbm", params = mapOf("v" to ProceduralParam.Vec(emptyList())))),
+                ),
+            ),
+        )
+        check(
+            "procedural validator: control char in string param rejected",
+            "procedural-param" in procErrors(
+                ProceduralSpec(
+                    seed = "1",
+                    operators = listOf(ProceduralOperator("a", ProceduralOperatorKind.MATERIAL, "stone", params = mapOf("p" to ProceduralParam.Str("bad\nval")))),
+                ),
+            ),
+        )
+
+        // Output binding checks: unknown node, kind mismatch, duplicate mesh output, invalid material slot.
+        check(
+            "procedural validator: unknown terrainHeightmap output rejected",
+            "procedural-output" in procErrors(sampleProcedural.copy(outputs = ProceduralOutputs(terrainHeightmap = "ghost"))),
+        )
+        check(
+            "procedural validator: wrong-kind terrainHeightmap output rejected",
+            "procedural-output" in procErrors(sampleProcedural.copy(outputs = ProceduralOutputs(terrainHeightmap = "stone_albedo"))),
+        )
+        check(
+            "procedural validator: wrong-kind architectureMeshes output rejected",
+            "procedural-output" in procErrors(sampleProcedural.copy(outputs = ProceduralOutputs(architectureMeshes = listOf("eroded_height")))),
+        )
+        check(
+            "procedural validator: duplicate architectureMeshes output rejected",
+            "procedural-output" in procErrors(sampleProcedural.copy(outputs = ProceduralOutputs(architectureMeshes = listOf("harbor_keep", "harbor_keep")))),
+        )
+        check(
+            "procedural validator: wrong-kind materials output rejected",
+            "procedural-output" in procErrors(sampleProcedural.copy(outputs = ProceduralOutputs(materials = mapOf("slot_a" to "harbor_keep")))),
+        )
+        check(
+            "procedural validator: invalid materials slot key rejected",
+            "procedural-output" in procErrors(sampleProcedural.copy(outputs = ProceduralOutputs(materials = mapOf("bad slot!" to "stone_albedo")))),
+        )
+
+        // Warning when operators declared without any outputs.
+        val noOutputsReport = WorldValidator.validate(
+            PackageContents(
+                manifest = classic.copy(procedural = sampleProcedural.copy(outputs = ProceduralOutputs())),
+                hasMapTile = true,
+            ),
+        )
+        check(
+            "procedural validator: warns when operators have no outputs",
+            noOutputsReport.ok && noOutputsReport.warnings.any { it.code == "procedural-outputs" },
+            noOutputsReport.render(),
+        )
+
+        // Decoder rejects malformed procedural JSON.
+        checkThrows("procedural decode: non-object procedural rejected", "procedural") {
+            WorldManifest.fromJson(Json.parse("""{"kind":"classic","procedural":123}"""))
+        }
+        checkThrows("procedural decode: unknown operator kind rejected", "kind") {
+            WorldManifest.fromJson(
+                Json.parse("""{"kind":"classic","procedural":{"version":1,"seed":"1","operators":[{"id":"a","kind":"audio","op":"synth"}]}}"""),
+            )
+        }
+        checkThrows("procedural decode: nested object param rejected", "param") {
+            WorldManifest.fromJson(
+                Json.parse("""{"kind":"classic","procedural":{"version":1,"seed":"1","operators":[{"id":"a","kind":"terrain","op":"fbm","params":{"bad":{"nested":1}}}]}}"""),
+            )
+        }
+        checkThrows("procedural decode: fractional budget rejected", "maxVertices") {
+            WorldManifest.fromJson(
+                Json.parse("""{"kind":"classic","procedural":{"version":1,"seed":"1","budgets":{"maxVertices":12.5},"operators":[]}}"""),
+            )
+        }
+    }
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
