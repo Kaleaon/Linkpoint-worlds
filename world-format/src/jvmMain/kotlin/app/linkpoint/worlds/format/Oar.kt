@@ -500,7 +500,7 @@ object OarImporter {
             require(sizeLong >= 0L && sizeLong <= Int.MAX_VALUE.toLong()) {
                 "Tar entry size out of range for '$name': $sizeLong"
             }
-            val type = header[156].toInt().toChar()
+            val type = Char(header[156].toInt() and 0xFF)
             val dataStart = off + 512
             val remaining = (tar.size - dataStart).toLong()
             require(sizeLong <= remaining) {
