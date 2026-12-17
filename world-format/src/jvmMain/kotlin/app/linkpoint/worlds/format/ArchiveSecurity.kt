@@ -57,6 +57,45 @@ internal class CountingInputStream(input: InputStream) : FilterInputStream(input
     }
 }
 
+internal class RatioCheckingInputStream(
+    input: InputStream,
+    private val limits: ArchiveLimits,
+    private val compressedBytesRead: () -> Long,
+) : FilterInputStream(input) {
+    private var totalDecompressedBytes: Long = 0L
+
+    private fun account(delta: Long) {
+        if (delta <= 0L) return
+        totalDecompressedBytes += delta
+        if (totalDecompressedBytes >= limits.minBytesForRatioCheck) {
+            val compressed = maxOf(1L, compressedBytesRead())
+            val ratio = totalDecompressedBytes.toDouble() / compressed.toDouble()
+            if (ratio > limits.maxCompressionRatio.toDouble()) {
+                throw IllegalArgumentException(
+                    "archive exceeds max compression ratio (${limits.maxCompressionRatio}x)",
+                )
+            }
+        }
+    }
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b >= 0) account(1L)
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(b, off, len)
+        if (n > 0) account(n.toLong())
+        return n
+    }
+
+    override fun skip(n: Long): Long {
+        val skipped = super.skip(n)
+        if (skipped > 0L) account(skipped)
+        return skipped
+    }
+}
 internal class ArchiveBudget(
     val limits: ArchiveLimits,
     private val compressedBytesRead: () -> Long,
@@ -90,7 +129,6 @@ internal class ArchiveBudget(
             }
         }
     }
-
     fun addDecompressedBytes(delta: Long) {
         if (delta <= 0L) return
         totalDecompressedBytes += delta
