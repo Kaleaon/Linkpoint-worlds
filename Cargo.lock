@@ -3471,6 +3471,7 @@ dependencies = [
  "n0-future 0.1.3",
  "tokio",
  "tokio-util",
+ "worlds-core",
 ]
 
 [[package]]
@@ -3484,6 +3485,7 @@ dependencies = [
  "loro",
  "tokio",
  "tokio-util",
+ "worlds-core",
 ]
 
 [[package]]
@@ -5946,6 +5948,7 @@ dependencies = [
  "iroh-relay",
  "iroh-tickets",
  "loro",
+ "postcard",
  "rand 0.8.8",
  "serde",
  "serde_json",
