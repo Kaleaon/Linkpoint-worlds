@@ -4,13 +4,18 @@
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
 //! Loro world document with host-side admission, host-signed capability
 //! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
-//! transport, encrypted blob distribution, per-viewer key envelopes, 3D
-//! forensic watermarking, and the hybrid remote-WASM + DID-signed
-//! local-fallback script runtime:
+//! transport, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
+//! (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
+//! per-viewer key envelopes, 3D forensic watermarking, and the hybrid
+//! remote-WASM + DID-signed local-fallback script runtime:
+//! - [`aoi`]: Area-of-Interest tiered peer selection and connection lifecycle.
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
+//! - [`mesh`]: Direct P2P QUIC datagram avatar mesh with `iroh-gossip` + `LoroDoc` sync.
+//! - [`mesh_packet`]: 32 B avatar datagram packet codec, monotonic `TickFilter`, and gossip wire messages.
 //! - [`net`]: `iroh` ticket host/join transport.
 //! - [`packet`]: 48 B avatar state packet codec.
+//! - [`sim`]: Swarm bandwidth and lossy-link head-of-line blocking simulations.
 //! - [`terrain`]: Deterministic seeded planetary terrain.
 //! - [`world_doc`]: Loro world document with host-side admission.
 //! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
@@ -20,6 +25,7 @@
 //! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
 
 pub mod acl;
+pub mod aoi;
 pub mod avatar;
 pub mod blob;
 pub mod checkpoint;
@@ -32,6 +38,8 @@ pub mod health;
 pub mod identity;
 pub mod loader;
 pub mod manifold;
+pub mod mesh;
+pub mod mesh_packet;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
@@ -39,12 +47,14 @@ pub mod protocol;
 pub mod runtime;
 pub mod sandbox;
 pub mod session;
+pub mod sim;
 pub mod terrain;
 pub mod verify;
 pub mod watermark;
 pub mod world_doc;
 
 pub use acl::{AclState, CapabilityToken, Role};
+pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
 pub use avatar::{AvatarFrame, AvatarPacket};
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
@@ -70,6 +80,13 @@ pub use identity::{
     ViewerSessionKeypair,
 };
 pub use loader::{ClientAssetLoader, LoadedAsset};
+pub use mesh::{
+    AvatarMeshNode, LocalAvatarState, MeshConfig, MeshStats, MeshStatsSnapshot, RemoteAvatarState,
+    DEFAULT_PLANET_TOPIC,
+};
+pub use mesh_packet::{
+    GossipMessage, PresenceHeartbeat, TickFilter, AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
+};
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
