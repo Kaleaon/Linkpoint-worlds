@@ -17,12 +17,36 @@ Linkpoint Worlds unifies two tracks under one portable `.lpworld` package format
 
 - **A1 (Design Lock & Format Contract)**: Foundational architecture, `.lpworld` format specification, Filament 1.81.0 compatibility contract, and viewer integration seams are landed under `docs/`.
 - **A2 (`world-format` module — landed)**: Zero-dependency Kotlin Multiplatform-shaped module in [`world-format/`](world-format/README.md) with manifest models (`world.json`, `scene.json`), the shared sealed `Destination` picker contract (`LindenGrid`, `ClassicPackage`, `ManifoldWorld` with unsigned `u64` decimal string seeds), `.lpworld` zip reader/writer, `WorldValidator` / `ViewerLimits` with `FLIP_PHONE`/`PHONE`/`DESKTOP` tier budgets and plain-language action hints, and synthetic `.oar` import/export with structured `LossEntry` reports (verify via `bash world-format/verify.sh`).
+- **Playable Bevy vertical slice (v0.1)**: Run `cargo run` from the repository root to launch a native 3D spherical planetoid client built with `Bevy`, `Rapier` (`bevy_rapier3d`), `Loro`, and `iroh` (see [docs/adr/0001-bevy-playable-vertical-slice.md](docs/adr/0001-bevy-playable-vertical-slice.md) and [docs/PLAYTEST-AND-ROADMAP.md](docs/PLAYTEST-AND-ROADMAP.md)).
 - **Identity recovery crate (`worlds-identity/`)**: Zero-dependency Rust reference implementation of Root DID (`did:key`), 24-word BIP-39 recovery phrase, `lpvault/v1` encrypted vault, QR/`iroh` delegated device pairing, Root-signed `KeyStateLog`, and onboarding backup verification gate (verify via `bash worlds-identity/verify.sh`).
 - **Track B networking prototypes**: Rust prototypes for unicast QUIC CRDT delta sync, bounded framing/channels, anti-entropy reconciliation, and reconnects are in `planet-mvp/` and `planet-gossip-mvp/` (verify via `cargo test --workspace`).
 - **Roadmap (Track A `A1`–`A4` & Track B `B0`–`B4`)**:
   - **Track A (Classic worlds)**: `A1` design lock (landed) → `A2` `world-format` (landed; real `.oar` CI fixture pending) → `A3` `world-host` from `MockGrid` → `A4` standalone `explorer/` + local/LAN directory.
   - **Track B (Manifold worlds)**: `B0` offline planet spike → `B1` `worlds-core` Rust crate → `B2` viewer joins a hosted planet by ticket → `B3` swarm + glTF assets → `B4` ring world, hosted node, and moderation.
-  - See [docs/MVP-PLAN.md](docs/MVP-PLAN.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-phased-implementation-roadmap-phases-14) for acceptance criteria and Phases 1–4 details.
+  - See [docs/MVP-PLAN.md](docs/MVP-PLAN.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#6-phased-implementation-roadmap-phases-14), and [docs/PLAYTEST-AND-ROADMAP.md](docs/PLAYTEST-AND-ROADMAP.md) for acceptance criteria, Phases 1–4 details, and playtest validation gates.
+
+### Quickstart (Playable Vertical Slice)
+
+```bash
+# Host a private spherical planetoid (2–8 peers) and print a shareable EndpointTicket
+cargo run -- host --seed 42 --radius 32
+
+# Join a friend's planetoid using their EndpointTicket
+cargo run -- join <ENDPOINT_TICKET>
+
+# Solo offline exploration & building
+cargo run -- offline --seed 42 --radius 32
+
+# Run unit & end-to-end iroh P2P + Loro CRDT tests
+cargo test --workspace
+```
+
+### Controls
+
+- **Move:** `WASD` or Arrow keys, `Space` to jump (local tangent-space gravity + parallel-transport pole traversal)
+- **Orbit Camera:** Hold Right Mouse Button + drag (or `Q`/`E`/`R`/`F`)
+- **Select Shape:** `1` Cube, `2` Sphere, `3` Pillar
+- **Build:** `Left Click` or `B` to place prop, `Tab`/`N` to select nearest prop, `M`/`G` to move selected prop, `X`/`Delete` to delete selected prop
 
 ## Design Documentation
 

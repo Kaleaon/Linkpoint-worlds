@@ -106,7 +106,8 @@ object OarImporter {
                 path.startsWith("assets/") -> {
                     val file = path.removePrefix("assets/")
                     val assetId = file.substringBefore('_')
-                    entries["assets/$assetId"] = data
+                    val assetKey = validateArchiveEntryPath("assets/$assetId")
+                    entries[assetKey] = data
                     if (!file.contains('_')) {
                         loss += LossEntry(
                             category = LossCategory.ASSET_METADATA,
@@ -224,9 +225,10 @@ object OarImporter {
             tar.add("objects/$safe$suffix", group.toByteArray())
         }
         for ((path, data) in pkg.entries) {
+            val safePath = validateArchiveEntryPath(path)
             when {
-                path.startsWith("assets/") -> {
-                    val assetId = path.removePrefix("assets/")
+                safePath.startsWith("assets/") -> {
+                    val assetId = safePath.removePrefix("assets/")
                     validateTarId("asset id", assetId)
                     val entryPath = "assets/${assetId}_asset.bin"
                     require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
@@ -243,8 +245,8 @@ object OarImporter {
                         technicalDetail = "asset $assetId exported as ${assetId}_asset.bin (original type suffix not preserved in .lpworld v1)",
                     )
                 }
-                path == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
-                path == "map.png" -> {
+                safePath == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
+                safePath == "map.png" -> {
                     loss += LossEntry(
                         category = LossCategory.EXPORT_OMISSION,
                         subject = "map.png",
@@ -256,10 +258,10 @@ object OarImporter {
                 else -> {
                     loss += LossEntry(
                         category = LossCategory.EXPORT_OMISSION,
-                        subject = path,
-                        userMessage = "Package file '$path' has no OpenSim .oar equivalent and was not exported.",
-                        guidance = "Keep the original .lpworld file if you need '$path' preserved.",
-                        technicalDetail = "$path not exported to .oar",
+                        subject = safePath,
+                        userMessage = "Package file '$safePath' has no OpenSim .oar equivalent and was not exported.",
+                        guidance = "Keep the original .lpworld file if you need '$safePath' preserved.",
+                        technicalDetail = "$safePath not exported to .oar",
                     )
                 }
             }
@@ -380,14 +382,14 @@ object OarImporter {
             val pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16
             val textureEntry = tag(part, "TextureEntry") ?: ""
             val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
-            if (textureEntry.isNotEmpty()) {
+            if (textureEntry.isNotBlank()) {
                 when (val decoded = TextureEntryDecoder.decode(textureEntry)) {
                     is TextureEntryDecodeResult.Decoded -> {
                         for (assetId in decoded.allAssetIds) {
                             if (assetId !in refs) refs += assetId
                         }
                     }
-                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator warns
+                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator reports error
                 }
             }
             val faces = PrimGeometry.estimateFaces(
@@ -506,7 +508,7 @@ object OarImporter {
             }
             val size = sizeLong.toInt()
             if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
-                val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
+                val full = validateArchiveEntryPath(if (prefix.isNotEmpty()) "$prefix/$name" else name)
                 out += full to tar.copyOfRange(dataStart, dataStart + size)
             }
             val padded = ((sizeLong + 511L) / 512L) * 512L
@@ -540,11 +542,8 @@ object OarImporter {
         private val out = ByteArrayOutputStream()
 
         fun add(name: String, data: ByteArray) {
-            require(name.isNotEmpty()) { "tar entry name must not be empty" }
-            require(name.none { it == '\u0000' || it.isISOControl() }) {
-                "tar entry name must not contain control characters or null bytes"
-            }
-            val (prefix, entryName) = splitUstarPath(name)
+            val safeName = validateArchiveEntryPath(name)
+            val (prefix, entryName) = splitUstarPath(safeName)
             val h = ByteArray(512)
             fun put(off: Int, maxLen: Int, s: String) {
                 val bytes = s.toByteArray(Charsets.UTF_8)
