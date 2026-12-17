@@ -205,4 +205,4 @@
   *Answered Dec 14, 2026 (D15): neither gate; listing is
   permissionless signed entries in untrusted indexes, visibility is
   curated through separate signed curation/block lists.*
-  - **Implementation Note:** Paired with Ed25519 manifest/listing signature verification (`Verified` / `Unsigned` / `Invalid Signature`), maturity ratings, client-side mute/block safety shield, and signed abuse reporting from day one (see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3.4).
+  - **Implementation Note:** Paired with Ed25519 manifest/listing signature verification (`Verified` / `Unsigned` / `Invalid Signature`), baseline A4/B2 maturity ratings (`G`/`M`/`A` or `Unrated`) and content warnings before download, Ed25519-signed abuse reports (`SignedAbuseReport`) escalated to operator review, and local peer mute/block plus Avatar Safety Shield operating offline and over direct iroh connections without a central moderation server (see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §3.4).

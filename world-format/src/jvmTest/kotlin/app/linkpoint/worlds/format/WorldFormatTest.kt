@@ -82,6 +82,7 @@ private fun classicManifest() = WorldManifest(
     tags = listOf("test"),
     author = Author("Kaleaon", "ed25519:abc"),
     license = "CC-BY-4.0",
+    maturity = MaturityRating.G,
     classic = ClassicSpec(regionSize = listOf(256, 256), waterHeight = 20.0),
 )
 
@@ -1026,6 +1027,86 @@ fun main() {
             lossyImported.loss.entries.any { it.contains("MediaURL") } &&
             lossyImported.loss.entries.any { it.contains("TaskInventory") || it.contains("task inventory") },
     )
+
+    // 8b. Maturity ratings & contentWarnings round-trip + backward compatibility (format=1).
+    for (rating in MaturityRating.values()) {
+        val rated = classic.copy(maturity = rating, contentWarnings = listOf("flashing-lights", "loud-audio"))
+        val roundTripped = WorldManifest.fromJson(Json.parse(rated.toJson().render()))
+        check("manifest round-trip maturity=${rating.name}", roundTripped == rated && roundTripped.format == 1, "$roundTripped")
+    }
+    val legacyJson = Json.parse("""{"format":1,"id":"legacy-1","kind":"classic","title":"Legacy World","license":"MIT","classic":{"regionSize":[256,256]}}""")
+    val legacyManifest = WorldManifest.fromJson(legacyJson)
+    check(
+        "legacy format=1 manifest without maturity defaults safely",
+        legacyManifest.maturity == null && legacyManifest.rawMaturity == null && legacyManifest.contentWarnings.isEmpty(),
+        "$legacyManifest",
+    )
+    val legacyReport = LpWorldPackage(legacyManifest, entries = mapOf("map.png" to byteArrayOf(1))).validate()
+    check(
+        "validator warns on missing maturity",
+        legacyReport.ok && legacyReport.warnings.any { it.code == "maturity" && it.userMessage.isNotBlank() && it.actionHint.isNotBlank() },
+        legacyReport.render(),
+    )
+
+    val invalidMaturityJson = Json.parse("""{"format":1,"id":"bad-mat","kind":"classic","title":"Bad Mat","license":"MIT","maturity":"PG-13","classic":{"regionSize":[256,256]}}""")
+    val invalidMaturityManifest = WorldManifest.fromJson(invalidMaturityJson)
+    val invalidMaturityReport = LpWorldPackage(invalidMaturityManifest, entries = mapOf("map.png" to byteArrayOf(1))).validate()
+    check(
+        "validator errors on unrecognized maturity value",
+        !invalidMaturityReport.ok && invalidMaturityReport.errors.any { it.code == "maturity" && it.userMessage.isNotBlank() && it.actionHint.isNotBlank() },
+        invalidMaturityReport.render(),
+    )
+
+    // 8c. Directory listing maturity filtering and pre-download text summary.
+    val listings = listOf(
+        DirectoryListing.fromManifest(classic.copy(id = "w-g", title = "Park", maturity = MaturityRating.G)),
+        DirectoryListing.fromManifest(classic.copy(id = "w-m", title = "Arena", maturity = MaturityRating.M, contentWarnings = listOf("fantasy-violence"))),
+        DirectoryListing.fromManifest(classic.copy(id = "w-a", title = "Club", maturity = MaturityRating.A, contentWarnings = listOf("adult-themes"))),
+        DirectoryListing.fromManifest(classic.copy(id = "w-u", title = "Mystery", maturity = null)),
+    )
+    val gOnly = DirectoryCatalog.filter(listings, MaturityPreferences(maxMaturity = MaturityRating.G, allowUnrated = false))
+    check("directory filter G-only hides M, A, and unrated", gOnly.map { it.id } == listOf("w-g"), "${gOnly.map { it.id }}")
+    val mAllowUnrated = DirectoryCatalog.filter(listings, MaturityPreferences(maxMaturity = MaturityRating.M, allowUnrated = true))
+    check("directory filter M + allowUnrated includes G, M, unrated and hides A", mAllowUnrated.map { it.id } == listOf("w-g", "w-m", "w-u"), "${mAllowUnrated.map { it.id }}")
+    val summaryM = DirectoryCatalog.formatSummary(listings[1])
+    check(
+        "directory summary displays maturity and content warnings beside author and license",
+        summaryM.contains("M (Moderate)") && summaryM.contains("fantasy-violence") && summaryM.contains("Kaleaon") && summaryM.contains("CC-BY-4.0"),
+        summaryM,
+    )
+    val summaryUnrated = DirectoryCatalog.formatSummary(listings[3])
+    check("directory summary labels unrated worlds clearly", summaryUnrated.contains("Unrated"), summaryUnrated)
+
+    // 8d. Ed25519-signed abuse report round-trip, verification, tamper rejection, and curated queue.
+    val kp = Ed25519ReportSigner.generateKeyPair()
+    val signedReport = Ed25519ReportSigner.sign(
+        privateKey = kp.private,
+        publicKey = kp.public,
+        targetType = ReportTargetType.WORLD,
+        targetId = "w-a",
+        category = ReportCategory.MISRATED_CONTENT,
+        notes = "World tagged G contains adult content",
+        timestampMs = 1734123456789L,
+    )
+    val reportBack = SignedAbuseReport.fromJson(Json.parse(signedReport.toJson().render()))
+    check("signed abuse report JSON round-trip", reportBack == signedReport, "$reportBack")
+    check("signed abuse report Ed25519 signature verifies", Ed25519ReportSigner.verify(reportBack))
+    val tampered = reportBack.copy(payload = reportBack.payload.copy(notes = "Tampered notes"))
+    check("tampered abuse report fails Ed25519 verification", !Ed25519ReportSigner.verify(tampered))
+
+    val queue = CuratedDirectoryModerationQueue(Ed25519ReportSigner::verify)
+    val createdCase = queue.submit(reportBack)
+    check(
+        "curated directory queue accepts verified report for operator review",
+        createdCase.status == ModerationStatus.PENDING_OPERATOR_REVIEW && queue.pendingCases().size == 1,
+    )
+    val tamperedRejected = try {
+        queue.submit(tampered)
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("curated directory queue rejects tampered report", tamperedRejected)
 
     // 11. Shared field asset ref extraction (sculptTexture / soundId) in helper, validation, and OAR import.
     val sculptId = UUID.randomUUID().toString()

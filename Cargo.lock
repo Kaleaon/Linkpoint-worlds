@@ -9346,6 +9346,7 @@ name = "worlds-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bincode",
  "blake3",
  "bs58",
