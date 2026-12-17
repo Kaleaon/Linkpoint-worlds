@@ -8,13 +8,16 @@ loss report. Spec: [../docs/WORLD-FORMAT.md](../docs/WORLD-FORMAT.md).
 
 - `src/commonMain/` — pure Kotlin, zero dependencies: `Json` (minimal
   parser/writer), `Manifest` (`world.json` + `scene.json` models),
+  `Destination` (sealed `LindenGrid` / `ClassicPackage` / `ManifoldWorld`
+  picker contract + `WorldSeeds` `u64` decimal validator),
   `Validator` (manifest completeness, spawn bounds, asset-reference
   integrity including `TextureEntry` face UUIDs, texture dimension
   bounds, face/material/vertex/joint-weight caps, rotation/scale/terrain
-  checks).
+  checks, `FLIP_PHONE` / `PHONE` / `DESKTOP` tier budgets, and
+  plain-language user feedback).
 - `src/jvmMain/` — JVM IO: `LpWorldPackage` (zip + PNG/JP2/J2C/KTX2
   texture header inspection), `OarImporter` (tar.gz + SceneObjectGroup
-  XML, import and export, loss reports).
+  XML, import and export, structured `LossEntry` loss reports).
 - `src/jvmTest/` — dependency-free test harness (manifest round-trips,
   package write→read→validate, seeded-defect validator checks, synthetic
   `.oar` import→validate→export→re-import with loss assertions).
