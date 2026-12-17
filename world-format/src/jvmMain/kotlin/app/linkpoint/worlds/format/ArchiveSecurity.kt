@@ -5,31 +5,6 @@ import java.io.FilterInputStream
 import java.io.InputStream
 
 /**
- * Resource and safety bounds enforced while streaming untrusted .lpworld (zip)
- * and .oar (tar.gz) archives.
- */
-data class ArchiveLimits(
-    val maxEntryBytes: Long = ViewerLimits.MAX_ASSET_BYTES,
-    val maxTotalBytes: Long = WorldValidator.MAX_PACKAGE_BYTES_WARNING,
-    val maxEntries: Int = 10_000,
-    val maxCompressionRatio: Int = 100,
-    /**
-     * Minimum total decompressed bytes before enforcing [maxCompressionRatio],
-     * so small valid archives with repetitive XML or flat heightmaps are not
-     * rejected as decompression bombs.
-     */
-    val minBytesForRatioCheck: Long = 1024L * 1024L,
-) {
-    init {
-        require(maxEntryBytes > 0L) { "maxEntryBytes must be positive, was $maxEntryBytes" }
-        require(maxTotalBytes > 0L) { "maxTotalBytes must be positive, was $maxTotalBytes" }
-        require(maxEntries > 0) { "maxEntries must be positive, was $maxEntries" }
-        require(maxCompressionRatio > 0) { "maxCompressionRatio must be positive, was $maxCompressionRatio" }
-        require(minBytesForRatioCheck >= 0L) { "minBytesForRatioCheck must be non-negative, was $minBytesForRatioCheck" }
-    }
-}
-
-/**
  * Normalizes and validates an archive entry path, rejecting blank paths,
  * null bytes, leading slashes, Windows drive prefixes, empty segments, and
  * `.` / `..` traversal segments. Leading `./` segments (common in OpenSim
@@ -80,6 +55,46 @@ internal class CountingInputStream(input: InputStream) : FilterInputStream(input
     override fun skip(n: Long): Long {
         val skipped = super.skip(n)
         if (skipped > 0L) bytesRead += skipped
+        return skipped
+    }
+}
+
+internal class RatioCheckingInputStream(
+    input: InputStream,
+    private val limits: ArchiveLimits,
+    private val compressedBytesRead: () -> Long,
+) : FilterInputStream(input) {
+    private var totalDecompressedBytes: Long = 0L
+
+    private fun account(delta: Long) {
+        if (delta <= 0L) return
+        totalDecompressedBytes += delta
+        if (totalDecompressedBytes >= limits.minBytesForRatioCheck) {
+            val compressed = maxOf(1L, compressedBytesRead())
+            val ratio = totalDecompressedBytes.toDouble() / compressed.toDouble()
+            if (ratio > limits.maxCompressionRatio.toDouble()) {
+                throw IllegalArgumentException(
+                    "archive exceeds max compression ratio (${limits.maxCompressionRatio}x)",
+                )
+            }
+        }
+    }
+
+    override fun read(): Int {
+        val b = super.read()
+        if (b >= 0) account(1L)
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(b, off, len)
+        if (n > 0) account(n.toLong())
+        return n
+    }
+
+    override fun skip(n: Long): Long {
+        val skipped = super.skip(n)
+        if (skipped > 0L) account(skipped)
         return skipped
     }
 }

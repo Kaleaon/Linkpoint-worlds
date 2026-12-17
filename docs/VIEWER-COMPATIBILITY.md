@@ -79,7 +79,7 @@ While Vulkan (Android/Linux/Windows/Quest) and Metal (iOS/macOS) are the primary
 | **Primary (Tier A)** | Vulkan 1.1+ / Metal 2+ | Full PBR (`ResolvedPbr`), reversed-Z, 4-layer terrain splatting, water, bloom, god rays, up to `2048×2048` textures. |
 | **Fallback (Tier B)** | **OpenGL ES 3.0** | Supported by Filament 1.81.0 (`matc -a opengl -p mobile`). Enforce conservative UBO/sampler counts (≤ 16 fragment samplers), ETC2/ASTC or uncompressed RGBA8 fallbacks when BC/DXT is unavailable, disable or downscale god rays and high-tap bloom, cap max texture upload at `1024×1024` on low-RAM devices. |
 | **Constrained / Legacy (Tier C)** | **OpenGL ES 2.0 / Non-Filament** | Filament 1.81.0 requires at least OpenGL ES 3.0 for full PBR; ES 2.0-class devices cannot run the Filament PBR pipeline and must either fall back to reduced unlit/legacy shaders (if supported by a shell) or display a clear capability notice rather than crashing. |
-| **Text / Flip-Phone Tier** | No GPU required | `world-directory` and chat/presence stay text-first (`world.json` metadata + license + validation summary). Worlds remain listable honestly even when the device cannot render 3D. |
+| **Text / Flip-Phone Tier** | No GPU required | `world-directory` and chat/presence stay text-first (`world.json` metadata + maturity rating + content warnings + license + validation summary). Worlds remain listable honestly even when the device cannot render 3D. |
 
 ---
 
@@ -112,8 +112,16 @@ These hard limits reflect **confirmed Linkpoint Viewer / `linkpoint-base` contra
    - Any classic `.lpworld` that passes `WorldValidator` **must** render in every current Linkpoint Viewer shell with zero shell-specific rendering forks. A shell-specific rendering discrepancy is a shell bug, not a world-format workaround.
    - Wire extensions are versioned and negotiated at login; older viewers receive standard behavior or a clear refusal, never a silently broken scene.
 2. **Track B — Native Manifold Worlds**:
-   - Manifold worlds load as a native destination kind in the viewer's grid picker ([VIEWER-INTEGRATION.md](VIEWER-INTEGRATION.md)), reusing the Filament surface, materials, sky/water, chat, and movement input while running `PlanetRenderer` + `worlds-core` alongside `ViewerSession`.
+   - Manifold worlds load as a native destination kind in the viewer's grid picker ([VIEWER-INTEGRATION.md](VIEWER-INTEGRATION.md)), reusing the Filament surface, materials, sky/water, chat, movement input, and the shell's existing **WebRTC audio stack** while running `PlanetRenderer` + `worlds-core` alongside `ViewerSession`.
    - Manifold support is additive per shell: shells without Track B support list manifold worlds honestly as `"requires a newer Linkpoint"` rather than hiding them or crashing.
+   - **Track B Shell WebRTC Voice Contract (Scheduled B2–B3; MoQ voice remains post-MVP)**:
+     - *Authenticated `iroh` signaling*: `worlds-core` exposes a bidirectional `iroh` control stream (`planet-voice-signal/1`) authenticated by Ed25519 `EndpointId` keys and admission checks to carry `SdpOffer`, `SdpAnswer`, `IceCandidate`, and `Bye` frames — zero external signaling servers.
+     - *Shell WebRTC & off-thread audio*: Each viewer shell binds its existing WebRTC audio stack to `WorldSession`'s signaling bridge (`sendVoiceSignal` / `voiceSignals`) and executes capture, VAD, decode, and spatial mixing **off the Filament render thread**.
+     - *Tangent-plane spatial rendering*: `PlanetRenderer` supplies the listener pose (3D position, orientation quaternion, local manifold up) and each peer's interpolated 3D position every frame so remote WebRTC tracks pan and attenuate smoothly in the listener's local tangent frame (including across sphere poles).
+     - *Active-speaker datagram bit*: `worlds-core` sets the `voice-active` bit (`0x08`) in the 48-byte avatar datagram when local VAD triggers while transmitting, and clears it immediately when local mute or deafen is engaged.
+     - *Swarm full-mesh cap*: B3 swarms cap active full-mesh WebRTC peer connections to the nearest `N` peers (default `12`) to protect mobile CPU and uplink bandwidth.
+     - *Graceful degradation*: Denied microphone permission or WebRTC/ICE failure surfaces `PermissionDenied` / `Degraded` in `WorldState` with a retry action in `PlanetMain` while keeping `WorldSession` and text chat connected.
+     - *Strict TPV isolation*: Track B voice signaling and media never touch Second Life credentials, SL voice servers, or SL identity claims ([ARCHITECTURE.md §4.3](ARCHITECTURE.md#43-security-trust-boundaries--tpv-isolation)).
 3. **Asset Provenance & TPV Isolation**:
    - No Second Life assets in either track ([ARCHITECTURE.md §4.3](ARCHITECTURE.md#43-security-trust-boundaries--tpv-isolation)). `.oar` worlds carry their creators' terms; `world-directory` displays author, license, and signature status before download.
 
@@ -128,6 +136,7 @@ These hard limits reflect **confirmed Linkpoint Viewer / `linkpoint-base` contra
 | `format` | `world.json` `format == 1` | ERROR | **Implemented (A2)** |
 | `id` / `title` | Non-blank world `id` and `title` | ERROR | **Implemented (A2)** |
 | `license` / `map` | Declared `license` and presence of `map.png` | WARNING | **Implemented (A2)** |
+| `maturity` | Optional `maturity` rating (`G`, `M`, `A`): missing emits WARNING (`unrated`); unrecognized value emits ERROR | ERROR / WARNING | **Implemented (A2)** |
 | `region-size` | Positive `regionSize`; multiple of `16 m` for 16×16 DCT patches | ERROR / WARNING | **Implemented (A2)** |
 | `water` | `waterHeight` within `[-10.0, 1000.0]` | ERROR | **Implemented (A2)** |
 | `spawn` | Spawn inside region bounds (classic) / sane distance (manifold); above `waterHeight` | ERROR / WARNING | **Implemented (A2)** |
