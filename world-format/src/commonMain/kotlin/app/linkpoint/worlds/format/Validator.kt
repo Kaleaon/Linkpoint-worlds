@@ -170,6 +170,8 @@ object ViewerLimits {
 object WorldValidator {
     const val MAX_FACES_PER_OBJECT = 45
     const val MAX_PRIM_SCALE = ViewerLimits.MAX_MESH_EXTENT_SL
+    /** Safe upper bound for 1-sample/m float32 heightmaps (< 2 GiB). */
+    const val MAX_TERRAIN_SAMPLES = (Int.MAX_VALUE / 4).toLong()
 
     /** Per-platform package size budgets (docs/WORLD-FORMAT.md). */
     const val FLIP_PHONE_PACKAGE_BUDGET_BYTES = 16L * 1024 * 1024
@@ -326,7 +328,6 @@ object WorldValidator {
                 )
             }
         }
-
         // Asset reference integrity: every reference resolves in-package or
         // is declared external. Never silently dangling, including UUIDs inside TextureEntry blobs.
         val known = pkg.assetIds + m.externalAssets.toSet()
@@ -445,21 +446,32 @@ object WorldValidator {
             return
         }
         val (sx, sy) = c.regionSize
-        if (sx <= 0 || sy <= 0) {
+        val regionSizeValid = sx > 0 && sy > 0
+        if (!regionSizeValid) {
             err(
                 "region-size",
                 "regionSize must be positive, was ${c.regionSize}",
                 "The region dimensions must be greater than zero.",
                 "Set classic.regionSize to positive meter values such as [256, 256].",
             )
-        }
-        if (sx % 16 != 0 || sy % 16 != 0) {
-            warn(
-                "region-size",
-                "regionSize ${c.regionSize} is not a multiple of 16 m (terrain patch size)",
-                "The region size (${sx}x${sy} m) is not a multiple of 16 meters, which can cause terrain seam issues.",
-                "Resize the region to multiples of 16 meters, such as 256x256 or 512x512.",
-            )
+        } else {
+            if (sx % 16 != 0 || sy % 16 != 0) {
+                warn(
+                    "region-size",
+                    "regionSize ${c.regionSize} is not a multiple of 16 m (terrain patch size)",
+                    "The region size (${sx}x${sy} m) is not a multiple of 16 meters, which can cause terrain seam issues.",
+                    "Resize the region to multiples of 16 meters, such as 256x256 or 512x512.",
+                )
+            }
+            val expected = sx.toLong() * sy.toLong()
+            if (expected > MAX_TERRAIN_SAMPLES) {
+                err(
+                    "region-size",
+                    "regionSize ${c.regionSize} exceeds max terrain sample cap of $MAX_TERRAIN_SAMPLES",
+                    "The region size (${sx}x${sy} m) exceeds the maximum supported terrain heightmap size.",
+                    "Reduce classic.regionSize so width * height stays within $MAX_TERRAIN_SAMPLES samples.",
+                )
+            }
         }
         if (!c.waterHeight.isFinite() || c.waterHeight < -10.0 || c.waterHeight > 1000.0) {
             err(
@@ -471,7 +483,7 @@ object WorldValidator {
         }
         if (spawnPosValid) {
             val p = m.spawn.position
-            if (p[0] !in 0.0..sx.toDouble() || p[1] !in 0.0..sy.toDouble()) {
+            if (regionSizeValid && (p[0] !in 0.0..sx.toDouble() || p[1] !in 0.0..sy.toDouble())) {
                 err(
                     "spawn",
                     "spawn $p is outside the ${sx}x$sy region (classic worlds are Z-up meters)",
@@ -495,15 +507,17 @@ object WorldValidator {
                 "Add scene objects or terrain, or set classic.remoteGrid to point to a live grid.",
             )
         }
-        pkg.terrainSamples?.let { samples ->
-            val expected = sx * sy
-            if (samples != expected) {
-                err(
-                    "terrain",
-                    "heightmap has $samples samples, expected $expected for ${sx}x$sy (1 sample/m)",
-                    "The terrain heightmap does not match the ${sx}x${sy} m region size.",
-                    "Export terrain/heightmap.r32 with exactly $expected height samples (1 sample per meter).",
-                )
+        if (regionSizeValid) {
+            pkg.terrainSamples?.let { samples ->
+                val expected = sx.toLong() * sy.toLong()
+                if (samples.toLong() != expected) {
+                    err(
+                        "terrain",
+                        "heightmap has $samples samples, expected $expected for ${sx}x$sy (1 sample/m)",
+                        "The terrain heightmap does not match the ${sx}x${sy} m region size.",
+                        "Export terrain/heightmap.r32 with exactly $expected height samples (1 sample per meter).",
+                    )
+                }
             }
         }
         validateObjects(pkg, sx.toDouble(), sy.toDouble(), err, warn, unverifiedCheck)
@@ -660,7 +674,6 @@ object WorldValidator {
                     )
                 }
             }
-
             if (o.scale.size != 3 || o.scale.any { !it.isFinite() || it <= 0.0 }) {
                 err(
                     "scale",
@@ -693,7 +706,6 @@ object WorldValidator {
                     )
                 }
             }
-
             if (o.rotation.size != 4 || o.rotation.any { !it.isFinite() }) {
                 err(
                     "rotation",
@@ -712,7 +724,6 @@ object WorldValidator {
                     )
                 }
             }
-
             if (o.position.size != 3 || o.position.any { !it.isFinite() }) {
                 err(
                     "position",
@@ -720,7 +731,7 @@ object WorldValidator {
                     "Object '$label' has an invalid 3D position.",
                     "Set the object's position to three finite coordinates [x, y, z] in scene.json.",
                 )
-            } else if (o.parentId.isEmpty() &&
+            } else if (o.parentId.isEmpty() && sx > 0.0 && sy > 0.0 &&
                 (o.position[0] !in -64.0..(sx + 64.0) || o.position[1] !in -64.0..(sy + 64.0))
             ) {
                 // Children are parent-relative; only roots are region-checked.
