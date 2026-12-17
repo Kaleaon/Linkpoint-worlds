@@ -176,6 +176,14 @@
   signed read-only local shells on timeout, cache only BLAKE3-addressed
   ciphertext on disk with LRU eviction, decrypt meshes strictly in RAM, and
   renew session keys at 75% lifetime.
+- **D21. Local 30–60 Hz prediction + asynchronous remote WASM**
+  ([LOCAL-PREDICTION-ASYNC-WASM.md](LOCAL-PREDICTION-ASYNC-WASM.md)):
+  Interactive UGC items (vehicles, combat HUDs, gear) run deterministic
+  30–60 Hz kinematics and HUD visuals locally from signed behavior
+  descriptors, reconcile shared transforms over unreliable QUIC datagrams
+  (never `LoroDoc`), and keep creator-hosted WASM strictly asynchronous
+  (event-driven + <= 1–2 Hz batched heartbeats) with deterministic rollback,
+  visual smoothing, and safe `OfflineLocal` degradation.
 
 ## Open questions for Joe
 
