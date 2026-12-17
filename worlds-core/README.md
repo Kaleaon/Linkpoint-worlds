@@ -1,14 +1,33 @@
 # worlds-core
 
-Rust core crate for Linkpoint Worlds implementing:
+Rust networking, state-sync, encrypted asset, and local-prediction core for **Linkpoint Worlds** (Track B manifold worlds), implementing:
 
 - **Canonical Track B core**: `f64` spherical manifold & seeded terrain (`src/manifold.rs`, `src/terrain.rs`), 48-byte avatar packet (`src/packet.rs`), Loro world document with admission & bounded `CrdtWorker` actor (`src/world_doc.rs`, `src/crdt_worker.rs`), and `iroh` ticket host/join transport (`src/net.rs`, `src/session.rs`, `src/identity.rs`).
+- **Dual-channel P2P avatar mesh**: AoI-tiered direct QUIC datagrams (`src/aoi.rs`, `src/mesh.rs`, `src/mesh_packet.rs`, `src/sim.rs`).
 - **Encrypted asset & forensic watermarking pipeline**: shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking.
 - **Interactive UGC split execution**: local 30–60 Hz deterministic prediction, spherical manifold kinematics, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs (spec: [../docs/LOCAL-PREDICTION-ASYNC-WASM.md](../docs/LOCAL-PREDICTION-ASYNC-WASM.md)).
 
 ## Architecture
 
-### Encrypted Blobs, Key Envelopes & Watermarking
+### Dual-Channel P2P Avatar Mesh
+
+Implements the dual-channel P2P architecture for 1–30 peer serverless personal worlds:
+
+- **Persistent state (`iroh-gossip` + `LoroDoc`)**:
+  - `MSG_CRDT_DIFF` (`0x01`): incremental `LoroDoc` deltas and snapshots.
+  - `MSG_PRESENCE` (`0x02`): 1–2 Hz coarse presence heartbeat (`EndpointId`, `pos`, `seq`).
+  - `MSG_SYNC_REQ` (`0x03`): snapshot request for newly joined peers.
+  - High-frequency avatar movement is **never** written into `LoroDoc` or broadcast over gossip.
+- **Ephemeral avatar movement (direct `iroh` QUIC unreliable datagrams)**:
+  - Dedicated ALPN: `linkpoint-worlds/avatar-dgram/1`.
+  - 32-byte little-endian `AvatarPacket` (`pos: [f32; 3]`, `rot: [f32; 4]`, `tick: u32`), well below QUIC minimum MTU (1200 B).
+  - Tiered Area-of-Interest (AoI) with deterministic hysteresis (enter/exit Close at 14 m / 16 m; enter/exit Mid at 48 m / 52 m) and `K = 6` max direct peer links:
+    - `0–15 m` (`Close`): 20–30 Hz direct datagrams.
+    - `15–50 m` (`Mid`): 10 Hz direct datagrams.
+    - `50 m+` (`Far`): 1–2 Hz gossip presence only; idle direct links close after a grace period.
+  - Monotonic `TickFilter` drops stale or out-of-order datagrams (`pkt.tick <= last_tick`) without blocking newer frames.
+
+### Encrypted Asset Distribution & Forensic Watermarking
 
 - **Single encrypted base blob (`src/blob.rs`)**: `CreatorUploadPipeline` encrypts each UGC `.glb` mesh once with a random 32-byte Content Encryption Key (ChaCha20-Poly1305), computes a perceptual 3D geometry hash, signs the canonical header and ciphertext with the creator's Ed25519 `did:key`, and derives a single shared BLAKE3 `AssetHash`.
 - **CRDT scene compatibility (`src/crdt.rs`)**: `WorldCrdt` uses `loro::LoroDoc` and `LoroTree` (`"scene"` tree) with the single shared `"asset_hash"` metadata field so all peers fetch the exact same content-addressed blob.
@@ -22,13 +41,23 @@ Rust core crate for Linkpoint Worlds implementing:
 - `src/manifest.rs` — Two-layer item manifest separating signed local behavior descriptors from remote WASM endpoints, with provenance & federated licensing verification and <= 2 Hz RPC rate-cap admission.
 - `src/manifold.rs` — `f64` spherical planet gravity and parallel-transport orientation math (pole-safe, camera-relative `f32` projection).
 - `src/prediction.rs` — Non-blocking 30–60 Hz vehicle & combat HUD local predictor, 128-tick rollback ring buffer, deterministic replay, exponential visual smoothing, and `LoroDoc` zero-write guard.
-- `src/datagram.rs` — 84-byte little-endian `ItemTransformDatagram` codec and `WorldHostReconciler` (sender-bound authentication, stale drop).
+- `src/datagram.rs` — 48-byte `AvatarDatagram` codec, 84-byte little-endian `ItemTransformDatagram` codec, and `WorldHostReconciler` (sender-bound authentication, stale drop).
 - `src/remote_wasm.rs` — Per-item rate limiter, RPC batcher, simulated RTT async transport, and `OfflineLocal` circuit breaker.
 - `tests/acceptance_tests.rs` — Automated ABI, provenance, 40/120/220 ms RTT latency benchmarks, 1,000-buyer load test, rollback reconciliation, and offline degradation verification.
+
+## Layout
+
+- `src/mesh_packet.rs` — 32-byte `AvatarPacket` codec, `TickFilter`, and `GossipMessage` framing.
+- `src/aoi.rs` — pairwise distance calculation, hysteresis tiering, `K`-peer cap, and grace-period teardown.
+- `src/mesh.rs` — live `AvatarMeshNode` wiring `iroh`, `iroh-gossip`, `AVATAR_DATAGRAM_ALPN`, and `LoroDoc`.
+- `src/sim.rs` — multi-peer bandwidth scaling model and lossy-link jitter/HOL simulator.
+- `src/bin/swarm_bench.rs` — CLI benchmark for 8, 16, and 30 peers plus lossy-link metrics.
+- `tests/integration_mesh.rs` — unit, simulation, and live loopback `iroh` + `LoroDoc` integration tests.
 
 ## Verify
 
 ```sh
 cargo test -p worlds-core --locked
+cargo run -p worlds-core --bin swarm_bench
 cargo run --release -p worlds-core --example benchmark_p2p_egress
 ```

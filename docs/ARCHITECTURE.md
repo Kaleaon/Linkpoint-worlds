@@ -1,6 +1,6 @@
 # Linkpoint Worlds — Architecture
 
-> **Status note**: This document defines the foundational architecture of `Kaleaon/Linkpoint-worlds` across both **Track A (Classic protocol-native worlds)** and **Track B (Manifold federated worlds)**. Throughout this document, **confirmed Linkpoint Viewer contracts** (existing behavior in `Kaleaon/linkpoint-base`, `Linkpoint-Android`, and desktop/iOS/XR shells) and the **implemented A2 `world-format` scaffold** are explicitly distinguished from **planned Linkpoint Worlds phases**.
+> **Status note**: This document defines the foundational architecture of `Kaleaon/Linkpoint-worlds` across both **Track A (Classic protocol-native worlds)** and **Track B (Manifold federated worlds)**. Throughout this document, **confirmed Linkpoint Viewer contracts** (existing behavior in `Kaleaon/linkpoint-base`, `Linkpoint-Android`, and desktop/iOS/XR shells) and **implemented modules on `main`** (`world-format`, `world-host`, `world-directory`, `explorer` CLI, and `worlds-core` B1 + B2 core) are explicitly distinguished from **pending Linkpoint Worlds phases**. Implementation-ready contracts for upcoming subsystems (B2 FFI/JNI, B3 swarm & blobs, B4 ring worlds/daemon/moderation/federated directories, and A4 Explorer GUI + mDNS) live in [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md).
 
 ---
 
@@ -89,39 +89,41 @@ Kaleaon/Linkpoint-worlds
 ├── world-format/      [KMP — A2 scaffold landed (JVM+KMP layout)]
 │                      Manifest (`world.json`), `.lpworld` zip reader/writer,
 │                      compatibility validator (`WorldValidator` / `ViewerLimits`),
-│                      OpenSim `.oar` importer/exporter with explicit loss reports,
-│                      glTF 2.0 (.glb) → LLMesh + GltfMaterial converter (planned).
-├── world-host/        [KMP / JVM+Native — Planned (Phase 2 / A3)]
+│                      OpenSim `.oar` importer/exporter with explicit loss reports;
+│                      real `.oar` CI fixture & glTF 2.0 `.glb` → LLMesh transcoder pending.
+├── world-host/        [KMP / JVM — A3 host + CLI landed; viewer hookup pending]
 │                      Tier 1 classic world server (evolved from `MockGrid`):
 │                      XML-RPC `/login` & `/get_grid_info`, LLSD capabilities,
 │                      UDP region/terrain/scene/avatar loop, LAN invite-code auth,
-│                      edit persistence back to `.lpworld`.
-├── world-directory/   [KMP — Planned (Phase 2–3 / A4)]
+│                      `/directory.json` + `/directory/join`; Android viewer hookup pending.
+├── world-directory/   [KMP — A4 catalog + HTTP announce/join landed]
 │                      Unified catalog for local `.lpworld` packages, LAN-hosted
 │                      invite sessions, live SL/OpenSim grid bookmarks, and
-│                      federated directory feeds; manifest signature verification;
-│                      SLURL / deep-link handoff (`secondlife://`, `hop://`, `linkpoint://`).
+│                      manifold tickets; mDNS discovery & federated directory feeds
+│                      pending (see SUBSYSTEM-SPECS.md §3.4, §4.3).
 ├── world-render/      [KMP + Filament 1.81.0 bindings — Planned (Phase 2–3)]
 │                      Tier 2 direct `WorldRenderEngine` adapter binding
 │                      `world-format` + `linkpoint-base` (`SceneStore`, `SimObject`,
 │                      `GltfMaterial`, `LlMesh`, `TerrainDecoder`, `Environment`)
 │                      to precompiled Filament 1.81.0 `.filamat` pipelines for
 │                      standalone and embedded preview.
-├── worlds-core/       [Rust crate + C ABI / JNI / UniFFI — Planned (Track B / B1)]
-│                      Track B manifold math (sphere/ring/flat), deterministic seed
-│                      terrain generation, Loro CRDT schema + admission control,
-│                      iroh QUIC transport (streams, gossip, blobs, tickets),
-│                      48-byte avatar datagram codec and interpolation buffers.
+├── worlds-core/       [Rust crate — B1 + B2 core landed (canonical per D11)]
+│                      f64 manifold math (`sphere`/`ring`/`flat`), deterministic seed
+│                      terrain (`LocalPlanet`), 48 B / 80 B avatar packet codec,
+│                      Loro CRDT `WorldDoc` + admission control + delta sync,
+│                      persistent `Identity`, and multi-peer iroh `HostSession`/`PeerSession`
+│                      (`worlds-host` CLI); FFI/JNI bridge + chat (B2), swarm/blobs (B3),
+│                      and ring terrain/daemon/moderation (B4) specified in SUBSYSTEM-SPECS.md §1–§3.
 ├── worlds-identity/   [Rust crate — Landed (zero-dependency reference)]
 │                      Root DID (`did:key`), 24-word BIP-39 recovery phrase,
 │                      encrypted vault (`lpvault/v1`: Argon2id/Passkey PRF +
 │                      XChaCha20-Poly1305), QR/`iroh` delegated device pairing,
 │                      Root-signed BLAKE3 `KeyStateLog`, and backup verification gate.
-└── explorer/          [Standalone World Explorer App — Planned (Phase 3 / A4)]
-                       Browse, search, validate, preview (Filament 1.81.0), import
-                       `.oar`/`.glb`, host locally/LAN, and launch into Linkpoint
-                       Viewer; UI built with `Kaleaon/linkpoint-design` Ktheme +
-                       layout packs.
+└── explorer/          [Standalone World Explorer — A4 CLI seed landed; GUI pending]
+                       CLI library, `.oar`/`.lpworld` import, LAN host/join, and live
+                       grid bookmarks landed; GUI (`linkpoint-design` Ktheme + layout packs),
+                       map tiles, Filament preview, mDNS, and "Open in Linkpoint" handoff
+                       specified in SUBSYSTEM-SPECS.md §4.
 ```
 
 ### 3.2 Dependency Flow Alongside `linkpoint-base` and `linkpoint-design`
@@ -207,9 +209,7 @@ A manifold world names its geometry in the manifest and CRDT `world` map; `world
 | `flat` | Constant `+Y` (starter/home world) | Planned (B2) |
 | `torus`, hyperbolic, portal-linked | — | Design only |
 
-- **Parallel transport & `SphericalController`**: Implemented in `worlds-core/src/controller.rs`, character orientation is rotated by the shortest arc from its current up vector to the new surface normal (`ManifoldUp::Sphere` or `ManifoldUp::RingWorld`), then yawed around the new up — eliminating gimbal lock and pole flips. `SphericalController` stays engine-agnostic via a `PhysicsQuery` trait (`sphere_cast` for camera collision and `ground_cast` for surface contact, ignoring self-colliders) and a structured `ControllerInput`:
-  - *Collision-aware camera & view modes*: adjustable clamped-pitch orbit boom zoom, immediate inward pull-in on `sphere_cast` hits (clamped to `0.0` within `skin_margin` for tight corners) with smooth exponential recovery, automatic (`< 0.4 m`) and manual first-person (mouselook) toggle, and free-orbit look (`free_orbit_held`) that smoothly resets on release.
-  - *Grounded locomotion, jump, stances & flight*: pre-integration `ground_cast` along `-target_up` zeroes downward radial velocity on walkable slopes, projects movement onto steep slopes so avatars slide rather than launch, applies `jump_speed` along `target_up` when grounded, clamps fall velocity to `max_fall_speed`, and supports `Walk`, `Run`, `Crouch`, and `Flying` modes.
+- **Parallel transport & `LocalPlanet` locomotion**: Implemented in `worlds-core/src/manifold.rs` (`transport_and_yaw`, `Manifold::up_at`) and `worlds-core/src/terrain.rs` (`LocalPlanet::tick`, `MoveInput`, `AvatarState`), character orientation is rotated by the shortest arc from its current up vector to the new surface normal (`Manifold::Sphere`, `Manifold::Ring`, or `Manifold::Flat`), then yawed around the new up — eliminating gimbal lock and pole flips. Camera collision/modes and `PhysicsQuery` extensions are planned on top of this f64 core as part of B2 (see [DECISIONS.md](DECISIONS.md) D11 and [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1).
 - **Coordinate boundary**: Manifold core math uses **right-handed Y-up** (`glam`/Filament native) with **`f64` world-space positions** and camera-relative `f32` rendering (preventing `f32` ~1 mm precision loss beyond ~8.4 km from origin). Classic worlds remain **Z-up meters**; conversion happens only at explicit import boundaries (D4).
 - **Default planet**: Radius ~64 m working assumption (~400 m equator walk; parameter per world, not hardcoded; see [DECISIONS.md](DECISIONS.md) Q3).
 - **Deterministic generation**: `world_seed: u64`, `gen_version: u32`, `manifold`, and `radius` live in the CRDT `world` map. Cubesphere subdivision displaced by seeded 3D simplex noise provides both the render mesh and the analytic collision heightfield so rendering and walking never disagree.
@@ -248,9 +248,9 @@ Authority is split per component, never held by one layer for everything:
 
 | Tier | Population | Transport | Status |
 |---|---|---|---|
-| **Solo** | 1 (offline) | Local `.lpworld` snapshot file | Planned (B0) |
-| **Personal** | 1–16 invited | Direct iroh QUIC connections, host = owner's viewer | Planned (B1–B2) |
-| **Hybrid / Swarm** | 17–64 | iroh-gossip 1.0 (per-sender trees + authorized topics, slow-peer backpressure) or hosted anchor (`linkpoint-worlds-host`) | Planned (B3–B4) |
+| **Solo** | 1 (offline) | Local `.lpworld` snapshot file | Core landed (`worlds-core`); viewer B0/B2 hookup pending |
+| **Personal** | 1–16 invited | Direct iroh QUIC connections, host = owner's viewer (`HostSession` / `PeerSession`) | **B1 + B2 core landed**; FFI/JNI + chat + viewer hookup pending ([SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1) |
+| **Hybrid / Swarm** | 17–64 | iroh-gossip 1.0 (per-sender trees + authorized topics, slow-peer backpressure) or hosted anchor (`linkpoint-worlds-host`) | Planned (B3–B4; [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §2–§3) |
 | **Mesh** | 65+ / hundreds–thousands | Spatial cells + AoI tiers (full IK → simplified → impostors) | Design only |
 
 - *Gossip cliff mitigation*: Pre-1.0 `iroh-gossip` shares a single PlumTree across publishers, which fractures under concurrent senders. Track B targets per-sender trees + authorized topics (gossip 1.0), slow-peer backpressure, and hosted handoff well before ~64 avatars. Until authorized topics ship, a topic ID is a rotatable secret — anyone who knows it and one online member can join, and eviction means a new topic epoch with members re-invited; every gossip message is signed by its author key (the forwarding neighbor is not the author), with nonce/replay windows per sender. iroh core is 1.0 but gossip/blobs/docs are pre-1.0 with a planned gossip wire break: versions stay pinned, gossip sits behind an internal `worlds-core` trait, and Linkpoint keeps its own copies of snapshot bytes until blobs is production-grade (D12). Official iroh FFI exposes QUIC streams only, confirming D2.
@@ -275,10 +275,10 @@ The roadmap below aligns with the detailed acceptance criteria in [MVP-PLAN.md](
 
 | Phase | Scope | Track Mapping | Status |
 |---|---|---|---|
-| **Phase 1 — Foundational Design & Format Contract** | Author architecture, `.lpworld` specification, Filament 1.81.0 viewer compatibility contract, integration seams, and `world-format` KMP-shaped scaffold (`Manifest`, `WorldValidator`, `LpWorldPackage`, synthetic `.oar` import/export). | Track A: A1 (Design lock), A2 (`world-format` scaffold) | **In progress / A2 scaffold landed** (real OpenSim `.oar` CI fixture & `.glb` transcoder pending) |
-| **Phase 2 — Local Hosting & Tier 1 Viewer Compatibility** | Build `world-host` (evolving `MockGrid` to production XML-RPC, LLSD caps, UDP `RegionHandshake`/`LayerData`/`ObjectUpdate`/`0x4175`/`AgentUpdate`), real `.oar` round-trip in CI, glTF 2.0 `.glb` → `LLMesh` + `GltfMaterial` converter, and embedded localhost launch in Linkpoint Viewer (`Android` first, verified on a second shell). Begin Track B offline planet spike (`B0`). | Track A: A2 remainder + A3 (`world-host`); Track B: B0 | **Planned** |
-| **Phase 3 — Standalone Explorer, LAN Sharing & Tier 2 Preview** | Deliver `world-directory` (local bundles, LAN invite-code sessions, live SL/OpenSim grid bookmarks + SLURL handoff), `world-render` (Tier 2 Filament 1.81.0 preview via `linkpoint-base` models), and standalone `explorer/` app using `Kaleaon/linkpoint-design` Ktheme + layout packs. Build `worlds-core` Rust crate + 2-peer ticket join (`B1`–`B2`). | Track A: A4 (Explorer + LAN); Track B: B1–B2 | **Planned** |
-| **Phase 4 — Federated Directories, Hosted Nodes & Manifold Expansion** | Launch federated internet-hosted world directory protocol with Ed25519 signed manifests, community always-on hosts (`world-host` remote + `linkpoint-worlds-host`), moderation (kick/ban by key, editor grants), swarm sync (`B3`), and ring manifold (`B4`). | Track A: Federated directory; Track B: B3–B4 | **Planned** |
+| **Phase 1 — Foundational Design & Format Contract** | Author architecture, `.lpworld` specification, Filament 1.81.0 viewer compatibility contract, integration seams, subsystem specifications ([SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md)), and `world-format` KMP-shaped scaffold (`Manifest`, `WorldValidator`, `LpWorldPackage`, synthetic `.oar` import/export). | Track A: A1 (Design lock), A2 (`world-format` scaffold) | **Landed** (real OpenSim `.oar` CI fixture & `.glb` transcoder pending) |
+| **Phase 2 — Local Hosting & Tier 1 Viewer Compatibility** | Build `world-host` (XML-RPC, LLSD caps, UDP `RegionHandshake`/`LayerData`/`ObjectUpdate`/`0x4175`/`AgentUpdate`), real `.oar` round-trip in CI, glTF 2.0 `.glb` → `LLMesh` + `GltfMaterial` converter, and embedded localhost launch in Linkpoint Viewer (`Android` first, verified on a second shell). Begin Track B offline planet spike (`B0`). | Track A: A2 remainder + A3 (`world-host`); Track B: B0 | **In progress — A3 `world-host` + CLI landed** (Android viewer hookup, real `.oar` CI fixture, `.glb` transcoder, and B0 viewer spike pending) |
+| **Phase 3 — Standalone Explorer, LAN Sharing & Tier 2 Preview** | Deliver `world-directory` (local bundles, LAN invite-code sessions, live SL/OpenSim grid bookmarks + SLURL handoff), `world-render` (Tier 2 Filament 1.81.0 preview via `linkpoint-base` models), and standalone `explorer/` app using `Kaleaon/linkpoint-design` Ktheme + layout packs. Build `worlds-core` Rust crate + 2-peer ticket join (`B1`–`B2`). | Track A: A4 (Explorer + LAN); Track B: B1–B2 | **In progress — A4 `world-directory` + `explorer` CLI and B1 + B2 `worlds-core` core landed** (A4 GUI/mDNS/deep-link, `world-render`, and B2 FFI/JNI + chat + viewer hookup pending; see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1, §4) |
+| **Phase 4 — Federated Directories, Hosted Nodes & Manifold Expansion** | Launch federated internet-hosted world directory protocol with Ed25519 signed manifests, community always-on hosts (`world-host` remote + `linkpoint-worlds-host`), moderation (kick/ban by key, editor grants), swarm sync (`B3`), and ring manifold (`B4`). | Track A: Federated directory; Track B: B3–B4 | **Planned** (specified in [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §2–§3) |
 
 > **Explicitly deferred beyond Phase 4**: Server meshing for thousands of avatars, AoI impostors, portals, hyperbolic worlds, encrypted asset streaming + geometric watermarking, WASM scripting, marketplace payments, and Media-over-QUIC voice.
 
