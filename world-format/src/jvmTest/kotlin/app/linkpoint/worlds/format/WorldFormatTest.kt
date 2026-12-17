@@ -2,6 +2,8 @@ package app.linkpoint.worlds.format
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Base64
 import java.util.UUID
 import java.util.zip.GZIPInputStream
@@ -216,7 +218,7 @@ fun main() {
     val texId = UUID.randomUUID().toString()
     val scene = WorldScene(
         objects = listOf(
-            WorldObject("o1", "Box", listOf(128.0, 128.0, 25.0), scale = listOf(2.0, 2.0, 2.0), faces = 6, assetRefs = listOf(texId)),
+            WorldObject("o1", "Box", listOf(128.0, 128.0, 25.0), scale = listOf(2.0, 2.0, 2.0), faces = 6, maxJointWeightsPerVertex = 4, assetRefs = listOf(texId)),
             WorldObject("o2", "Child", listOf(0.0, 0.0, 1.5), linkNum = 2, parentId = "o1"),
         ),
         parcels = listOf(Parcel("p1", "Whole region")),
@@ -298,7 +300,7 @@ fun main() {
         classic.copy(title = "", spawn = Spawn(listOf(999.0, 128.0, 5.0), listOf(0.0, 0.0, 0.0))),
         WorldScene(
             listOf(
-                WorldObject("dup", "TooManyFaces", listOf(10.0, 10.0, 25.0), faces = 99, materials = 12, maxVerticesPerFace = 70000, scale = listOf(300.0, 1.0, 1.0), assetRefs = listOf("missing-asset")),
+                WorldObject("dup", "TooManyFaces", listOf(10.0, 10.0, 25.0), faces = 99, materials = 12, maxVerticesPerFace = 70000, maxJointWeightsPerVertex = 5, scale = listOf(300.0, 1.0, 1.0), assetRefs = listOf("missing-asset")),
                 WorldObject("dup", "BadQuat", listOf(10.0, 10.0, 25.0), rotation = listOf(0.0, 0.0, 0.0, 2.0)),
                 WorldObject("orphan", "Orphan", listOf(0.0, 0.0, 1.0), parentId = "nope"),
             ),
@@ -312,6 +314,7 @@ fun main() {
     check("validator: face cap", "faces" in codes)
     check("validator: materials cap (8/part)", "materials" in codes)
     check("validator: vertices cap (65534/face)", "vertices" in codes)
+    check("validator: joint weights cap (4/vertex)", "joint-weights" in codes)
     check("validator: extent cap (256m OpenSim)", "scale" in codes)
     check("validator: duplicate id", "object-id" in codes)
     check("validator: unnormalized rotation", "rotation" in codes)
@@ -337,6 +340,11 @@ fun main() {
     check("oar import: terrain carried", imported.pkg.entries.containsKey("terrain/heightmap.r32"))
     check("oar import: asset carried", imported.pkg.assetIds().contains(texId))
     check(
+        "oar import: TextureEntry face UUIDs extracted into assetRefs without duplicates",
+        imported.pkg.scene.objects.all { it.assetRefs == listOf(texId) },
+        "${imported.pkg.scene.objects.map { it.assetRefs }}",
+    )
+    check(
         "oar import: loss report names parcel media + settings",
         imported.loss.entries.any { it.contains("MediaURL") } && imported.loss.entries.any { it.contains("settings/") },
         imported.loss.render(),
@@ -357,6 +365,11 @@ fun main() {
             reimported.pkg.scene.objects.first { it.name == "Child" }.position == listOf(0.0, 0.0, 1.5) &&
             reimported.pkg.scene.objects.first { it.name == "Root Box" }.scale == listOf(2.0, 2.0, 2.0),
         "${reimported.pkg.scene.objects}",
+    )
+    check(
+        "oar round-trip: TextureEntry preserved verbatim",
+        reimported.pkg.scene.objects.first { it.name == "Root Box" }.textureEntry ==
+            imported.pkg.scene.objects.first { it.name == "Root Box" }.textureEntry,
     )
     check("oar round-trip validates", reimported.pkg.validate().ok, reimported.pkg.validate().render())
 
@@ -600,7 +613,110 @@ fun main() {
     }
     check("oar export: short rotation list throws IndexOutOfBoundsException", threwForShortRot)
 
-    // 6. Unsigned 64-bit seed helper + sealed Destination round-trips.
+    // 6. TextureEntry decoding: missing face textures, built-ins, and malformed blobs.
+    val missingDefaultId = UUID.randomUUID().toString()
+    val missingFaceId = UUID.randomUUID().toString()
+    val missingTexPkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject(
+                    "te-missing",
+                    "MissingFaceTextures",
+                    listOf(128.0, 128.0, 25.0),
+                    // Face bitfield 0x400 exercises 2-byte continuation varint encoding.
+                    textureEntry = encodeTextureEntry(missingDefaultId, listOf(0x400L to missingFaceId)),
+                ),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val missingTexReport = missingTexPkg.validate()
+    val missingAssetMessages = missingTexReport.errors.filter { it.code == "asset-ref" }.map { it.message }
+    check(
+        "validator: TextureEntry missing default + override UUIDs caught as asset-ref",
+        missingAssetMessages.any { missingDefaultId in it } && missingAssetMessages.any { missingFaceId in it },
+        missingTexReport.render(),
+    )
+
+    val builtinTexPkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject(
+                    "te-builtin",
+                    "StockPrim",
+                    listOf(128.0, 128.0, 25.0),
+                    textureEntry = encodeTextureEntry(
+                        "89556747-24cb-43ed-920b-47caed15465f", // default plywood
+                        listOf(
+                            0x01L to "5748decc-f629-461c-9a36-a35a221fe21f", // blank
+                            0x02L to "8dcd4a48-2d37-4909-9f78-f7a9eb4ef903", // transparent
+                            0x04L to WorldValidator.ZERO_UUID,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val builtinReport = builtinTexPkg.validate()
+    check("validator: built-in SL textures and ZERO_UUID skipped", builtinReport.ok, builtinReport.render())
+
+    val malformedBlobs = listOf(
+        "bad-base64" to "not-valid-base64!!!",
+        "too-short" to "dGV4dHVyZQ==",
+        "missing-terminator" to Base64.getEncoder().encodeToString(uuidBytes(texId)),
+        "truncated-override" to Base64.getEncoder().encodeToString(uuidBytes(texId) + byteArrayOf(0x01, 1, 2, 3)),
+    )
+    for ((label, blob) in malformedBlobs) {
+        val badTePkg = LpWorldPackage(
+            classic,
+            WorldScene(listOf(WorldObject("te-$label", "BadTE", listOf(128.0, 128.0, 25.0), textureEntry = blob))),
+            mapOf("map.png" to byteArrayOf(1)),
+        )
+        val rep = badTePkg.validate()
+        check("validator: malformed TextureEntry ($label)", rep.errors.any { it.code == "texture-entry" }, rep.render())
+    }
+
+    // 7. Texture dimension checks: PNG, JP2, J2C, KTX2, non-positive, valid 2048px, and non-image assets.
+    val validTexturesPkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject("tex-ok", "Textured", listOf(128.0, 128.0, 25.0), assetRefs = listOf("png-ok", "jp2-ok", "j2c-ok", "ktx2-ok", "mesh-bin")),
+            ),
+        ),
+        mapOf(
+            "assets/png-ok" to pngHeader(2048, 2048),
+            "assets/jp2-ok" to jp2Header(2048, 1024),
+            "assets/j2c-ok" to j2cHeader(2048, 2048),
+            "assets/ktx2-ok" to ktx2Header(1024, 2048),
+            "assets/mesh-bin" to byteArrayOf(0x4C, 0x4C, 0x4D, 0x65, 0x73, 0x68), // non-image bytes
+            "map.png" to byteArrayOf(1),
+        ),
+    )
+    val validTexReport = validTexturesPkg.validate()
+    check("validator: valid 2048px PNG/JP2/J2C/KTX2 + non-image pass", validTexReport.ok, validTexReport.render())
+
+    val oversizedCases = listOf(
+        "png-oversized" to pngHeader(2049, 512),
+        "jp2-oversized" to jp2Header(1024, 4096),
+        "j2c-oversized" to j2cHeader(4096, 2048),
+        "ktx2-oversized" to ktx2Header(2049, 2049),
+        "png-zero" to pngHeader(0, 256),
+    )
+    for ((label, headerBytes) in oversizedCases) {
+        val badTexPkg = LpWorldPackage(
+            classic,
+            WorldScene(listOf(WorldObject("o-$label", "Obj", listOf(128.0, 128.0, 25.0), assetRefs = listOf(label)))),
+            mapOf("assets/$label" to headerBytes, "map.png" to byteArrayOf(1)),
+        )
+        val rep = badTexPkg.validate()
+        check("validator: rejects texture ($label)", rep.errors.any { it.code == "texture-size" }, rep.render())
+    }
+
+    // 8. Unsigned 64-bit seed helper + sealed Destination round-trips.
     check("seed helper accepts 0", WorldSeeds.isValid("0") && WorldSeeds.parseOrNull("0") == 0UL)
     check(
         "seed helper accepts values above signed Long max",
@@ -706,7 +822,7 @@ fun main() {
     }
     check("ManifoldWorld JSON rejects numeric seed (requires string)", rejectsNumericJsonSeed)
 
-    // 7. Platform-tier classification (FLIP_PHONE, PHONE, DESKTOP) + plain-language validator feedback.
+    // 9. Platform-tier classification (FLIP_PHONE, PHONE, DESKTOP) + plain-language validator feedback.
     fun reportForSize(bytes: Long): ValidationReport {
         val chunkSize = 32L * 1024 * 1024
         val sizes = LinkedHashMap<String, Long>()
@@ -780,7 +896,7 @@ fun main() {
         userRendered,
     )
 
-    // 8. Structured OAR LossReport covering parcel fields, settings, missing terrain, and task inventory.
+    // 10. Structured OAR LossReport covering parcel fields, settings, missing terrain, and task inventory.
     val lossyOar = syntheticLossyOar()
     val lossyImported = OarImporter.importOar(lossyOar, title = "Lossy OAR", id = "oar-lossy")
     val lossCategories = lossyImported.loss.items.map { it.category }.toSet()
@@ -816,7 +932,7 @@ fun main() {
             lossyImported.loss.entries.any { it.contains("TaskInventory") || it.contains("task inventory") },
     )
 
-    // 9. Shared field asset ref extraction (sculptTexture / soundId) in helper, validation, and OAR import.
+    // 11. Shared field asset ref extraction (sculptTexture / soundId) in helper, validation, and OAR import.
     val sculptId = UUID.randomUUID().toString()
     val soundId = UUID.randomUUID().toString()
     check(
@@ -1496,6 +1612,7 @@ private fun syntheticOar(texId: String): ByteArray {
         "archive.xml",
         "<archive major_version=\"0\" minor_version=\"8\"><creation_info><datetime>1700000000</datetime><id>x</id></creation_info><region_info><is_megaregion>false</is_megaregion></region_info></archive>".toByteArray(),
     )
+    val encodedTe = encodeTextureEntry(texId, listOf(0x01L to texId))
     fun part(
         name: String,
         uuid: String,
@@ -1511,7 +1628,7 @@ private fun syntheticOar(texId: String): ByteArray {
             "<OffsetPosition><X>$x</X><Y>$y</Y><Z>$z</Z></OffsetPosition>" +
             "<RotationOffset><X>${rot[0]}</X><Y>${rot[1]}</Y><Z>${rot[2]}</Z><W>${rot[3]}</W></RotationOffset>" +
             "<LinkNum>$link</LinkNum><Shape><ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>" +
-            "<TextureEntry>dGV4dHVyZQ==</TextureEntry>" +
+            "<TextureEntry>$encodedTe</TextureEntry>" +
             "<SculptTexture><Guid>${WorldValidator.ZERO_UUID}</Guid></SculptTexture><SculptType>0</SculptType></Shape>" +
             "<Scale><X>2</X><Y>2</Y><Z>2</Z></Scale>$extra</SceneObjectPart>"
     val rootId = UUID.randomUUID().toString()
@@ -1574,3 +1691,87 @@ private fun malformedCoordsOar(): ByteArray {
     GZIPOutputStream(out).use { it.write(tar.finish()) }
     return out.toByteArray()
 }
+
+private fun uuidBytes(uuid: String): ByteArray {
+    val parsed = UUID.fromString(uuid)
+    return ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
+        .putLong(parsed.mostSignificantBits)
+        .putLong(parsed.leastSignificantBits)
+        .array()
+}
+
+private fun encodeFaceBitfield(bits: Long): ByteArray {
+    require(bits > 0L)
+    val chunks = mutableListOf<Int>()
+    var v = bits
+    while (v > 0L) {
+        chunks += (v and 0x7FL).toInt()
+        v = v ushr 7
+    }
+    chunks.reverse()
+    return ByteArray(chunks.size) { idx ->
+        val b = chunks[idx]
+        if (idx < chunks.lastIndex) (b or 0x80).toByte() else b.toByte()
+    }
+}
+
+private fun encodeTextureEntry(defaultUuid: String, overrides: List<Pair<Long, String>> = emptyList()): String {
+    val out = ByteArrayOutputStream()
+    out.write(uuidBytes(defaultUuid))
+    for ((faceBits, uuid) in overrides) {
+        out.write(encodeFaceBitfield(faceBits))
+        out.write(uuidBytes(uuid))
+    }
+    out.write(0) // 0x00 face-override terminator
+    return Base64.getEncoder().encodeToString(out.toByteArray())
+}
+
+private fun pngHeader(width: Int, height: Int): ByteArray =
+    ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN)
+        .put(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        .putInt(13)
+        .put("IHDR".toByteArray())
+        .putInt(width)
+        .putInt(height)
+        .array()
+
+private fun j2cHeader(width: Int, height: Int, xOffset: Int = 0, yOffset: Int = 0): ByteArray =
+    ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN)
+        .put(byteArrayOf(0xFF.toByte(), 0x4F, 0xFF.toByte(), 0x51))
+        .putShort(38) // Lsiz
+        .putShort(0) // Rsiz
+        .putInt(width + xOffset) // Xsiz
+        .putInt(height + yOffset) // Ysiz
+        .putInt(xOffset) // XOsiz
+        .putInt(yOffset) // YOsiz
+        .array()
+
+private fun jp2Header(width: Int, height: Int): ByteArray {
+    val ihdr = ByteBuffer.allocate(22).order(ByteOrder.BIG_ENDIAN)
+        .putInt(22)
+        .put("ihdr".toByteArray())
+        .putInt(height) // JP2 ihdr: height first
+        .putInt(width)  // then width
+        .putShort(3) // num components
+        .put(7) // bpc
+        .put(7) // compression
+        .put(0) // colorspace unknown
+        .put(0) // ipr
+        .array()
+    val jp2h = ByteBuffer.allocate(8 + ihdr.size).order(ByteOrder.BIG_ENDIAN)
+        .putInt(8 + ihdr.size)
+        .put("jp2h".toByteArray())
+        .put(ihdr)
+        .array()
+    val sig = byteArrayOf(0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87.toByte(), 0x0A)
+    return sig + jp2h
+}
+
+private fun ktx2Header(width: Int, height: Int): ByteArray =
+    ByteBuffer.allocate(28).order(ByteOrder.LITTLE_ENDIAN)
+        .put(byteArrayOf(0xAB.toByte(), 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB.toByte(), 0x0D, 0x0A, 0x1A, 0x0A))
+        .putInt(37) // vkFormat (R8G8B8A8_UNORM)
+        .putInt(1) // typeSize
+        .putInt(width)
+        .putInt(height)
+        .array()

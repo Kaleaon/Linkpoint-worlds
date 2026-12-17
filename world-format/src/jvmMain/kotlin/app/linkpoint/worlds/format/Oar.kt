@@ -380,14 +380,14 @@ object OarImporter {
             val pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16
             val textureEntry = tag(part, "TextureEntry") ?: ""
             val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
-            if (textureEntry.isNotEmpty()) {
+            if (textureEntry.isNotBlank()) {
                 when (val decoded = TextureEntryDecoder.decode(textureEntry)) {
                     is TextureEntryDecodeResult.Decoded -> {
                         for (assetId in decoded.allAssetIds) {
                             if (assetId !in refs) refs += assetId
                         }
                     }
-                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator warns
+                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator reports error
                 }
             }
             val faces = PrimGeometry.estimateFaces(
