@@ -8,14 +8,14 @@
 //! (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
 //! per-viewer key envelopes, 3D forensic watermarking, and the hybrid
 //! remote-WASM + DID-signed local-fallback script runtime:
-//! - [`aoi`]: Area-of-Interest tiered peer selection and connection lifecycle.
+//! - [`aoi`]: Tiered Area-of-Interest (AoI) distance hysteresis, direct-link cap, and teardown lifecycle.
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
 //! - [`mesh`]: Direct P2P QUIC datagram avatar mesh with `iroh-gossip` + `LoroDoc` sync.
-//! - [`mesh_packet`]: 32 B avatar datagram packet codec, monotonic `TickFilter`, and gossip wire messages.
+//! - [`mesh_packet`]: 32 B avatar datagram codec, monotonic `TickFilter`, and gossip presence/CRDT messages.
 //! - [`net`]: `iroh` ticket host/join transport.
 //! - [`packet`]: 48 B avatar state packet codec.
-//! - [`sim`]: Swarm bandwidth and lossy-link head-of-line blocking simulations.
+//! - [`sim`]: Multi-peer swarm bandwidth scaling and lossy-link jitter/HOL simulator.
 //! - [`terrain`]: Deterministic seeded planetary terrain.
 //! - [`world_doc`]: Loro world document with host-side admission.
 //! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
@@ -99,7 +99,8 @@ pub use mesh::{
     DEFAULT_PLANET_TOPIC,
 };
 pub use mesh_packet::{
-    GossipMessage, PresenceHeartbeat, TickFilter, AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
+    AvatarPacket as MeshAvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter,
+    AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
 };
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,

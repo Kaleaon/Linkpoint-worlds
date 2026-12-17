@@ -39,6 +39,10 @@ tempfile = "3.14"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 wat = "1"
 
+[[bin]]
+name = "swarm_bench"
+path = "src/bin/swarm_bench.rs"
+
 [[bench]]
 name = "avatar_jitter"
 harness = false
