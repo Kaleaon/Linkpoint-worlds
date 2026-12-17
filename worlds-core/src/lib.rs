@@ -2,11 +2,12 @@
 //!
 //! One implementation (DECISIONS D11): f64 manifold math and seeded
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
-//! Loro world document with host-side admission, bounded
-//! [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join transport,
-//! encrypted blob distribution, per-viewer key envelopes, 3D forensic
-//! watermarking, deep-link world invites, passkey DID backup primitives,
-//! and the hybrid remote-WASM + DID-signed local-fallback script runtime:
+//! Loro world document with host-side admission, host-signed capability
+//! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
+//! transport, encrypted blob distribution, per-viewer key envelopes, 3D
+//! forensic watermarking, deep-link world invites, passkey DID backup
+//! primitives, and the hybrid remote-WASM + DID-signed local-fallback
+//! script runtime:
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
 //! - [`net`]: `iroh` ticket host/join transport.
@@ -26,6 +27,8 @@
 //! - HTTPS invite URLs place encoded payloads strictly in the URL fragment (`#...`).
 //! - User-facing errors and prompts use plain language without protocol jargon.
 
+pub mod acl;
+pub mod avatar;
 pub mod backup;
 pub mod blob;
 pub mod checkpoint;
@@ -48,21 +51,28 @@ pub mod runtime;
 pub mod sandbox;
 pub mod session;
 pub mod terrain;
+pub mod verify;
 pub mod watermark;
 pub mod world_doc;
 
+pub use acl::{AclState, CapabilityToken, Role};
+pub use avatar::{AvatarFrame, AvatarPacket};
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
 };
-pub use crdt::{IntoAssetHash, WorldCrdt};
+pub use crdt::{
+    peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, IntoAssetHash,
+    WorldCrdt, WorldError,
+};
 pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
 pub use envelope::{
-    LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, WatermarkIssuanceRecord,
-    MAX_ENVELOPE_BYTES,
+    DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
+    WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
+    MSG_CHECKPOINT_RESTORE, MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 pub use error::AssetError;
 pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
@@ -74,6 +84,7 @@ pub use loader::{ClientAssetLoader, LoadedAsset};
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
+pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
 pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
