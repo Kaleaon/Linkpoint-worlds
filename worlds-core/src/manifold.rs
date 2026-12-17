@@ -4,9 +4,8 @@
 //! `tests/vectors.rs`. Camera-relative f32 conversion happens only at render
 //! upload in shells, never here.
 //!
-//! Also provides parameterized [`ManifoldSurface`] and parallel-transport
-//! kinematic stepping (`step_kinematics`) used by client-side prediction and
-//! safe avatar dismount (`docs/HYBRID-WASM-RESILIENCE.md`).
+//! Also provides parameterized [`ManifoldSurface`] projection and parallel-transport
+//! kinematic stepping for hybrid client prediction (`docs/HYBRID-WASM-RESILIENCE.md`).
 
 use std::ops::{Add, Mul, Neg, Sub};
 
@@ -300,8 +299,7 @@ pub fn transport_and_yaw(orientation: Quatd, target_up: Vec3d, yaw_delta: f64) -
 }
 
 /// Parameterized world manifold surface defining local gravity, up vector,
-/// and nominal surface clamping for client-side kinematic prediction and safe
-/// avatar dismount.
+/// and nominal surface projection for hybrid client kinematic prediction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ManifoldSurface {
     /// Spherical planetoid with center and nominal surface radius (meters).
@@ -313,8 +311,8 @@ pub enum ManifoldSurface {
 }
 
 impl ManifoldSurface {
-    /// Returns the canonical [`Manifold`] topology tag.
-    pub fn topology(&self) -> Manifold {
+    /// Returns the canonical [`Manifold`] kind for this surface.
+    pub fn kind(&self) -> Manifold {
         match *self {
             ManifoldSurface::Sphere { .. } => Manifold::Sphere,
             ManifoldSurface::Ring { .. } => Manifold::Ring,
@@ -325,7 +323,7 @@ impl ManifoldSurface {
     /// Computes the unit local up vector at `position`.
     pub fn local_up(&self, position: Vec3d) -> Vec3d {
         match *self {
-            ManifoldSurface::Sphere { center, .. } => (position - center).normalize_or(Vec3d::Y),
+            ManifoldSurface::Sphere { center, .. } => (position - center).normalized(Vec3d::Y),
             ManifoldSurface::Ring { .. } => Manifold::Ring.up_at(position),
             ManifoldSurface::Flat { .. } => Manifold::Flat.up_at(position),
         }
@@ -339,7 +337,7 @@ impl ManifoldSurface {
                 let offset = position - center;
                 let dist = offset.length();
                 if dist <= radius {
-                    let up = offset.normalize_or(Vec3d::Y);
+                    let up = offset.normalized(Vec3d::Y);
                     (center + up * radius, true)
                 } else {
                     (position, false)
@@ -349,7 +347,7 @@ impl ManifoldSurface {
                 let radial_xz = Vec3d::new(position.x, 0.0, position.z);
                 let dist = radial_xz.length();
                 if dist >= radius {
-                    let out = radial_xz.normalize_or(Vec3d::X);
+                    let out = radial_xz.normalized(Vec3d::X);
                     (Vec3d::new(out.x * radius, position.y, out.z * radius), true)
                 } else {
                     (position, false)
@@ -441,8 +439,8 @@ pub fn step_kinematics(
         parallel_transport_orientation(state.orientation, target_up, input.yaw_delta_rad);
 
     // Tangent-plane velocity projection (-Z forward, +X right).
-    let forward = orientation.mul_vec3(Vec3d::NEG_Z);
-    let right = orientation.mul_vec3(Vec3d::X);
+    let forward = orientation.rotate(Vec3d::NEG_Z);
+    let right = orientation.rotate(Vec3d::X);
     let wish_raw = right * input.strafe.clamp(-1.0, 1.0) + forward * input.forward.clamp(-1.0, 1.0);
     let wish_len = wish_raw.length();
     let tangent_vel = if wish_len > 1.0 {
@@ -497,7 +495,7 @@ mod tests {
         };
         let params = KinematicParams::default();
         // Walk continuously over the North Pole and beyond (~half circumference).
-        let mut prev_forward = state.orientation.mul_vec3(Vec3d::NEG_Z);
+        let mut prev_forward = state.orientation.rotate(Vec3d::NEG_Z);
         for _ in 0..1200 {
             state = step_kinematics(
                 &planet,
@@ -513,7 +511,7 @@ mod tests {
             );
             assert!(state.position.is_finite());
             assert!(state.orientation.is_finite());
-            let cur_forward = state.orientation.mul_vec3(Vec3d::NEG_Z);
+            let cur_forward = state.orientation.rotate(Vec3d::NEG_Z);
             // Forward vector must vary smoothly (no 180-degree pole flip).
             assert!(
                 prev_forward.dot(cur_forward) > 0.99,

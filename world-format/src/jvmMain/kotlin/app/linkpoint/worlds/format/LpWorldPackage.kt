@@ -28,6 +28,10 @@ class LpWorldPackage(
         entrySizes = entries.mapValues { it.value.size.toLong() },
         hasMapTile = entries.containsKey("map.png"),
         terrainSamples = entries["terrain/heightmap.r32"]?.let { it.size / 4 },
+        textureDimensions = entries
+            .filterKeys { it.startsWith("assets/") }
+            .mapNotNull { (path, data) -> TextureHeaderReader.readDimensions(data)?.let { path to it } }
+            .toMap(),
     )
 
     fun validate(): ValidationReport = WorldValidator.validate(contents())
@@ -36,8 +40,8 @@ class LpWorldPackage(
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
             fun add(path: String, data: ByteArray) {
-                val normalized = validateEntryPath(path)
-                zip.putNextEntry(ZipEntry(normalized))
+                val safePath = validateEntryPath(path)
+                zip.putNextEntry(ZipEntry(safePath))
                 zip.write(data)
                 zip.closeEntry()
             }
@@ -49,27 +53,34 @@ class LpWorldPackage(
     }
 
     companion object {
-        internal fun validateEntryPath(rawPath: String): String {
-            val normalized = rawPath.replace('\\', '/')
-            val segments = normalized.split('/')
-            val valid = normalized.isNotEmpty() &&
-                !normalized.startsWith("/") &&
-                !normalized.endsWith("/") &&
-                ':' !in normalized &&
-                normalized.none { it.isISOControl() } &&
-                segments.none { it.isEmpty() || it == "." || it == ".." }
-            require(valid) { "unsafe package entry path: $rawPath" }
-            return normalized
-        }
+        internal fun validateEntryPath(rawPath: String): String =
+            validateArchiveEntryPath(rawPath)
 
-        fun fromBytes(bytes: ByteArray): LpWorldPackage {
+        @JvmOverloads
+        fun fromBytes(bytes: ByteArray, limits: ArchiveLimits = ArchiveLimits.DEFAULT): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
+            var entryCount = 0
+            var totalBytes = 0L
             ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
                 var e = zip.nextEntry
                 while (e != null) {
+                    entryCount++
+                    if (entryCount > limits.maxEntries) {
+                        throw IllegalArgumentException(
+                            "archive exceeds max entry count of ${limits.maxEntries}",
+                        )
+                    }
                     if (!e.isDirectory) {
                         val name = validateEntryPath(e.name)
-                        raw[name] = zip.readBytes()
+                        val data = readBounded(
+                            input = zip,
+                            maxEntryBytes = limits.maxEntryBytes,
+                            remainingTotalBytes = limits.maxTotalBytes - totalBytes,
+                            entryName = name,
+                            maxTotalBytes = limits.maxTotalBytes,
+                        )
+                        totalBytes += data.size
+                        raw[name] = data
                     }
                     e = zip.nextEntry
                 }
