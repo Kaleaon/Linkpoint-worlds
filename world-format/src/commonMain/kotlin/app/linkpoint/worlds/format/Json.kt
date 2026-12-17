@@ -233,7 +233,7 @@ sealed class Json {
                                     if (d < 0) fail("bad \\u escape")
                                     code = (code shl 4) or d
                                 }
-                                sb.append(code.toChar())
+                                sb.append(Char(code))
                                 pos += 4
                             }
                             else -> fail("bad escape \\$e")

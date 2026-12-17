@@ -56,7 +56,8 @@ class LpWorldPackage(
         internal fun validateEntryPath(rawPath: String): String =
             validateArchiveEntryPath(rawPath)
 
-        fun fromBytes(bytes: ByteArray, limits: ArchiveLimits = ArchiveLimits()): LpWorldPackage {
+        @JvmOverloads
+        fun fromBytes(bytes: ByteArray, limits: ArchiveLimits = ArchiveLimits.DEFAULT): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
             val counting = CountingInputStream(ByteArrayInputStream(bytes))
             val budget = ArchiveBudget(limits) { counting.bytesRead }

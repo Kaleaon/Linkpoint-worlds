@@ -5,31 +5,6 @@ import java.io.FilterInputStream
 import java.io.InputStream
 
 /**
- * Resource and safety bounds enforced while streaming untrusted .lpworld (zip)
- * and .oar (tar.gz) archives.
- */
-data class ArchiveLimits(
-    val maxEntryBytes: Long = ViewerLimits.MAX_ASSET_BYTES,
-    val maxTotalBytes: Long = WorldValidator.MAX_PACKAGE_BYTES_WARNING,
-    val maxEntries: Int = 10_000,
-    val maxCompressionRatio: Int = 100,
-    /**
-     * Minimum total decompressed bytes before enforcing [maxCompressionRatio],
-     * so small valid archives with repetitive XML or flat heightmaps are not
-     * rejected as decompression bombs.
-     */
-    val minBytesForRatioCheck: Long = 1024L * 1024L,
-) {
-    init {
-        require(maxEntryBytes > 0L) { "maxEntryBytes must be positive, was $maxEntryBytes" }
-        require(maxTotalBytes > 0L) { "maxTotalBytes must be positive, was $maxTotalBytes" }
-        require(maxEntries > 0) { "maxEntries must be positive, was $maxEntries" }
-        require(maxCompressionRatio > 0) { "maxCompressionRatio must be positive, was $maxCompressionRatio" }
-        require(minBytesForRatioCheck >= 0L) { "minBytesForRatioCheck must be non-negative, was $minBytesForRatioCheck" }
-    }
-}
-
-/**
  * Normalizes and validates an archive entry path, rejecting blank paths,
  * ISO control characters (including null bytes), leading/trailing slashes,
  * colons / Windows drive prefixes, empty segments, and `.` / `..` traversal
@@ -88,6 +63,8 @@ internal class ArchiveBudget(
 ) {
     var totalDecompressedBytes: Long = 0L
         private set
+    var totalStreamBytes: Long = 0L
+        private set
     var entryCount: Int = 0
         private set
 
@@ -100,6 +77,20 @@ internal class ArchiveBudget(
         }
     }
 
+    fun addStreamBytes(delta: Long) {
+        if (delta <= 0L) return
+        totalStreamBytes += delta
+        if (totalStreamBytes >= limits.minBytesForRatioCheck) {
+            val compressed = maxOf(1L, compressedBytesRead())
+            val ratio = totalStreamBytes.toDouble() / compressed.toDouble()
+            if (ratio > limits.maxCompressionRatio.toDouble()) {
+                throw IllegalArgumentException(
+                    "archive exceeds max compression ratio (${limits.maxCompressionRatio}x)",
+                )
+            }
+        }
+    }
+
     fun addDecompressedBytes(delta: Long) {
         if (delta <= 0L) return
         totalDecompressedBytes += delta
@@ -108,15 +99,7 @@ internal class ArchiveBudget(
                 "archive exceeds max total decompressed size (${limits.maxTotalBytes} bytes)",
             )
         }
-        if (totalDecompressedBytes >= limits.minBytesForRatioCheck) {
-            val compressed = maxOf(1L, compressedBytesRead())
-            val ratio = totalDecompressedBytes.toDouble() / compressed.toDouble()
-            if (ratio > limits.maxCompressionRatio.toDouble()) {
-                throw IllegalArgumentException(
-                    "archive exceeds max compression ratio (${limits.maxCompressionRatio}x)",
-                )
-            }
-        }
+        addStreamBytes(delta)
     }
 }
 
@@ -157,7 +140,7 @@ internal fun readFullyOrEof(
         val n = input.read(buffer, total, buffer.size - total)
         if (n < 0) break
         if (n == 0) continue
-        budget.addDecompressedBytes(n.toLong())
+        budget.addStreamBytes(n.toLong())
         total += n
     }
     return total
@@ -202,12 +185,13 @@ internal fun discardExactBounded(
     count: Long,
     budget: ArchiveBudget,
     context: String,
+    countAgainstTotal: Boolean = true,
 ) {
     if (count < 0L) {
         throw IllegalArgumentException("negative skip count ($count) while skipping $context")
     }
     if (count == 0L) return
-    if (count > budget.limits.maxTotalBytes) {
+    if (countAgainstTotal && count > budget.limits.maxTotalBytes) {
         throw IllegalArgumentException(
             "archive exceeds max total decompressed size (${budget.limits.maxTotalBytes} bytes) while skipping $context",
         )
@@ -223,7 +207,11 @@ internal fun discardExactBounded(
             )
         }
         if (n == 0) continue
-        budget.addDecompressedBytes(n.toLong())
+        if (countAgainstTotal) {
+            budget.addDecompressedBytes(n.toLong())
+        } else {
+            budget.addStreamBytes(n.toLong())
+        }
         remaining -= n.toLong()
     }
 }
