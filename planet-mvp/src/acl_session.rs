@@ -13,9 +13,7 @@ use worlds_core::{
     ModerationEvent, SignedDiffEnvelope, MSG_CAPABILITY_GRANT, MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 
-pub const ALPN: &[u8] = b"planet-mvp/1";
-
-/// High-level commands sent into `run_session` (from CLI stdin or tests).
+/// High-level commands sent into `run_authorized_session` (from CLI stdin or tests).
 #[derive(Debug, Clone)]
 pub enum SessionCommand {
     /// Host-only: promote a connected visitor to `Builder` and send them a signed capability token.
@@ -66,7 +64,7 @@ pub enum SessionEvent {
 
 /// Run a 1-to-1 `planet-mvp` session with signed CRDT diff envelopes, capability token
 /// grants, pre-import verification, and fast-path unreliable avatar datagrams.
-pub async fn run_session(
+pub async fn run_authorized_session(
     world: Arc<Mutex<AuthorizedWorldCrdt>>,
     conn: Connection,
     mut send: SendStream,
@@ -197,7 +195,7 @@ pub async fn run_session(
     let datagram_conn = conn.clone();
     let datagram_events = event_tx.clone();
     let datagram_task = tokio::spawn(async move {
-        let _ = run_datagram_loop(datagram_conn, datagram_events).await;
+        let _ = run_authorized_datagram_loop(datagram_conn, datagram_events).await;
     });
 
     // Command loop for host moderation, checkpoints, and local edits.
@@ -330,7 +328,7 @@ pub async fn run_session(
 }
 
 /// 20 Hz unreliable avatar datagram loop. Free of CRDT capability verification overhead.
-pub async fn run_datagram_loop(
+pub async fn run_authorized_datagram_loop(
     conn: Connection,
     event_tx: Option<mpsc::UnboundedSender<SessionEvent>>,
 ) -> Result<()> {

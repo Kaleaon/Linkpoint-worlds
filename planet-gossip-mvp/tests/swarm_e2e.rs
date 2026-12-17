@@ -7,8 +7,7 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, RelayMode, SecretKey};
 use iroh_gossip::Gossip;
 use loro::{ExportMode, LoroDoc};
-use planet_gossip_mvp::authorized::run_planet_swarm;
-use planet_gossip_mvp::{SwarmCommand, SwarmEvent, PLANET_TOPIC};
+use planet_gossip_mvp::{run_authorized_planet_swarm, SwarmCommand, SwarmEvent, PLANET_TOPIC};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use worlds_core::{AuthorizedWorldCrdt, ImportOutcome, MSG_CRDT_DIFF};
@@ -103,7 +102,7 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
 
     let hw = Arc::clone(&host_world);
     let host_task = tokio::spawn(async move {
-        run_planet_swarm(
+        run_authorized_planet_swarm(
             hw,
             host_sender,
             host_receiver,
@@ -115,7 +114,7 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
     });
     let bw = Arc::clone(&builder_world);
     let builder_task = tokio::spawn(async move {
-        run_planet_swarm(
+        run_authorized_planet_swarm(
             bw,
             builder_sender,
             builder_receiver,
@@ -127,7 +126,7 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
     });
     let ow = Arc::clone(&observer_world);
     let observer_task = tokio::spawn(async move {
-        run_planet_swarm(
+        run_authorized_planet_swarm(
             ow,
             observer_sender,
             observer_receiver,

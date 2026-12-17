@@ -3,10 +3,10 @@
 //! One implementation (DECISIONS D11): f64 manifold math and seeded
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
 //! Loro world document with host-side admission, host-signed capability
-//! tokens and role-based write ACLs, bounded [`crdt_worker::CrdtWorker`]
-//! actor, iroh ticket host/join transport, encrypted blob distribution,
-//! per-viewer key envelopes, 3D forensic watermarking, and the hybrid
-//! remote-WASM + DID-signed local-fallback script runtime:
+//! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
+//! transport, encrypted blob distribution, per-viewer key envelopes, 3D
+//! forensic watermarking, and the hybrid remote-WASM + DID-signed
+//! local-fallback script runtime:
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
 //! - [`net`]: `iroh` ticket host/join transport.

@@ -40,7 +40,7 @@ repository = "https://github.com/Kaleaon/Linkpoint-worlds"
 
 [workspace.dependencies]
 anyhow = "1"
-blake3 = "1"
+blake3 = "1.8"
 bytes = "1"
 glam = "0.34"
 godot = { version = "0.5", default-features = false, features = ["api-4-4"] }

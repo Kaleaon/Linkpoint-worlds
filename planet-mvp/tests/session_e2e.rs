@@ -5,8 +5,7 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayMode, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use loro::{ExportMode, LoroDoc};
-use planet_mvp::authorized::run_session;
-use planet_mvp::{SessionCommand, SessionEvent, ALPN};
+use planet_mvp::{run_authorized_session, SessionCommand, SessionEvent, ALPN};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use worlds_core::{AuthorizedWorldCrdt, MSG_CRDT_DIFF};
@@ -70,7 +69,7 @@ async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_data
         let incoming = host_ep.accept().await.unwrap();
         let conn = incoming.await.unwrap();
         let (send, recv) = conn.accept_bi().await.unwrap();
-        run_session(
+        run_authorized_session(
             host_world_clone,
             conn,
             send,
@@ -90,7 +89,7 @@ async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_data
             .await
             .unwrap();
         let (send, recv) = conn.open_bi().await.unwrap();
-        run_session(
+        run_authorized_session(
             joiner_world_clone,
             conn,
             send,

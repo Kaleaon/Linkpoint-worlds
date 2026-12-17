@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use bytes::Bytes;
 use iroh::EndpointId;
-use iroh_gossip::{Event, GossipReceiver, GossipSender, TopicId};
+use iroh_gossip::{Event, GossipReceiver, GossipSender};
 use n0_future::StreamExt;
 use tokio::sync::mpsc;
 use worlds_core::acl::current_unix_secs;
@@ -15,9 +15,7 @@ use worlds_core::{
     MSG_SYNC_REQ,
 };
 
-pub const PLANET_TOPIC: TopicId = TopicId::from_bytes([7u8; 32]);
-
-/// High-level commands sent into `run_planet_swarm`.
+/// High-level commands sent into `run_authorized_planet_swarm`.
 #[derive(Debug, Clone)]
 pub enum SwarmCommand {
     /// Host-only: promote a visitor to `Builder` and broadcast ACL + capability grant.
@@ -74,7 +72,7 @@ pub enum SwarmEvent {
 
 /// Run the multi-peer `iroh-gossip` swarm loop with host-signed capability verification,
 /// host-only `MSG_SYNC_REQ` authoritative snapshot responses, and fast-path `MSG_AVATAR_POS`.
-pub async fn run_planet_swarm(
+pub async fn run_authorized_planet_swarm(
     world: Arc<Mutex<AuthorizedWorldCrdt>>,
     sender: GossipSender,
     mut receiver: GossipReceiver,
