@@ -145,6 +145,8 @@ data class PackageContents(
     val hasMapTile: Boolean = false,
     /** Classic terrain heightmap sample count, when present (256x256 = 65536). */
     val terrainSamples: Int? = null,
+    /** Image texture dimensions (width to height) by package path, when known. */
+    val textureDimensions: Map<String, Pair<Int, Int>> = emptyMap(),
 )
 
 /**
@@ -168,6 +170,8 @@ object ViewerLimits {
 object WorldValidator {
     const val MAX_FACES_PER_OBJECT = 45
     const val MAX_PRIM_SCALE = ViewerLimits.MAX_MESH_EXTENT_SL
+    /** Safe upper bound for 1-sample/m float32 heightmaps (< 2 GiB). */
+    const val MAX_TERRAIN_SAMPLES = (Int.MAX_VALUE / 4).toLong()
 
     /** Per-platform package size budgets (docs/WORLD-FORMAT.md). */
     const val FLIP_PHONE_PACKAGE_BUDGET_BYTES = 16L * 1024 * 1024
@@ -295,7 +299,7 @@ object WorldValidator {
             WorldKind.MANIFOLD -> validateManifold(pkg, spawnPosValid, ::err, ::warn)
         }
 
-        // Per-asset byte limit applies to both Classic and Manifold worlds.
+        // Per-asset byte limit and texture dimension limits apply to both Classic and Manifold worlds.
         for ((path, size) in pkg.entrySizes) {
             if (path.startsWith("assets/") && size >= ViewerLimits.MAX_ASSET_BYTES) {
                 err(
@@ -306,7 +310,24 @@ object WorldValidator {
                 )
             }
         }
-
+        for ((path, dims) in pkg.textureDimensions) {
+            val (width, height) = dims
+            if (width <= 0 || height <= 0) {
+                err(
+                    "texture-size",
+                    "$path has non-positive texture dimensions ${width}x$height",
+                    "Texture '$path' has invalid dimensions (${width}x$height px).",
+                    "Replace '$path' with a valid image whose width and height are both greater than zero.",
+                )
+            } else if (width > ViewerLimits.MAX_TEXTURE_DIMENSION || height > ViewerLimits.MAX_TEXTURE_DIMENSION) {
+                err(
+                    "texture-size",
+                    "$path is ${width}x$height px, texture cap is ${ViewerLimits.MAX_TEXTURE_DIMENSION} px",
+                    "Texture '$path' (${width}x$height px) exceeds the ${ViewerLimits.MAX_TEXTURE_DIMENSION} px maximum texture dimension.",
+                    "Resize '$path' to ${ViewerLimits.MAX_TEXTURE_DIMENSION}x${ViewerLimits.MAX_TEXTURE_DIMENSION} px or smaller.",
+                )
+            }
+        }
         // Asset reference integrity: every reference resolves in-package or
         // is declared external. Never silently dangling, including UUIDs inside TextureEntry blobs.
         val known = pkg.assetIds + m.externalAssets.toSet()
@@ -315,14 +336,14 @@ object WorldValidator {
             val label = o.name.ifBlank { o.id.ifBlank { "Unnamed object" } }
             refs += o.assetRefs
             refs += WorldObject.extractFieldAssetRefs(o.sculptTexture, o.soundId)
-            if (o.textureEntry.isNotEmpty()) {
+            if (o.textureEntry.isNotBlank()) {
                 when (val decoded = TextureEntryDecoder.decode(o.textureEntry)) {
                     is TextureEntryDecodeResult.Decoded -> refs += decoded.allAssetIds
-                    is TextureEntryDecodeResult.Malformed -> warn(
+                    is TextureEntryDecodeResult.Malformed -> err(
                         "texture-entry",
-                        "'${o.name}' (${o.id}) textureEntry could not be decoded: ${decoded.reason}",
-                        "Object '$label' has texture data that could not be decoded.",
-                        "Re-export the object from OpenSim or verify its base64 textureEntry field in scene.json.",
+                        "'${o.name}' (${o.id}) has malformed TextureEntry: ${decoded.reason}",
+                        "Object '$label' has a malformed or truncated texture entry.",
+                        "Re-export the object's textures or repair its base64 TextureEntry payload in scene.json.",
                     )
                 }
             }
@@ -340,6 +361,18 @@ object WorldValidator {
         }
 
         val total = pkg.entrySizes.values.sum()
+        for (path in pkg.entrySizes.keys.sorted()) {
+            try {
+                validateArchiveEntryPath(path)
+            } catch (e: IllegalArgumentException) {
+                err(
+                    "entry-path",
+                    e.message ?: "unsafe package entry path: $path",
+                    "Package entry '$path' uses an unsafe file path.",
+                    "Use relative forward-slash paths inside the package without '..', leading slashes, drive prefixes, or control characters.",
+                )
+            }
+        }
         if (total > DESKTOP_PACKAGE_BUDGET_BYTES) {
             warn(
                 "size",
@@ -413,21 +446,32 @@ object WorldValidator {
             return
         }
         val (sx, sy) = c.regionSize
-        if (sx <= 0 || sy <= 0) {
+        val regionSizeValid = sx > 0 && sy > 0
+        if (!regionSizeValid) {
             err(
                 "region-size",
                 "regionSize must be positive, was ${c.regionSize}",
                 "The region dimensions must be greater than zero.",
                 "Set classic.regionSize to positive meter values such as [256, 256].",
             )
-        }
-        if (sx % 16 != 0 || sy % 16 != 0) {
-            warn(
-                "region-size",
-                "regionSize ${c.regionSize} is not a multiple of 16 m (terrain patch size)",
-                "The region size (${sx}x${sy} m) is not a multiple of 16 meters, which can cause terrain seam issues.",
-                "Resize the region to multiples of 16 meters, such as 256x256 or 512x512.",
-            )
+        } else {
+            if (sx % 16 != 0 || sy % 16 != 0) {
+                warn(
+                    "region-size",
+                    "regionSize ${c.regionSize} is not a multiple of 16 m (terrain patch size)",
+                    "The region size (${sx}x${sy} m) is not a multiple of 16 meters, which can cause terrain seam issues.",
+                    "Resize the region to multiples of 16 meters, such as 256x256 or 512x512.",
+                )
+            }
+            val expected = sx.toLong() * sy.toLong()
+            if (expected > MAX_TERRAIN_SAMPLES) {
+                err(
+                    "region-size",
+                    "regionSize ${c.regionSize} exceeds max terrain sample cap of $MAX_TERRAIN_SAMPLES",
+                    "The region size (${sx}x${sy} m) exceeds the maximum supported terrain heightmap size.",
+                    "Reduce classic.regionSize so width * height stays within $MAX_TERRAIN_SAMPLES samples.",
+                )
+            }
         }
         if (!c.waterHeight.isFinite() || c.waterHeight < -10.0 || c.waterHeight > 1000.0) {
             err(
@@ -439,7 +483,7 @@ object WorldValidator {
         }
         if (spawnPosValid) {
             val p = m.spawn.position
-            if (p[0] !in 0.0..sx.toDouble() || p[1] !in 0.0..sy.toDouble()) {
+            if (regionSizeValid && (p[0] !in 0.0..sx.toDouble() || p[1] !in 0.0..sy.toDouble())) {
                 err(
                     "spawn",
                     "spawn $p is outside the ${sx}x$sy region (classic worlds are Z-up meters)",
@@ -463,15 +507,17 @@ object WorldValidator {
                 "Add scene objects or terrain, or set classic.remoteGrid to point to a live grid.",
             )
         }
-        pkg.terrainSamples?.let { samples ->
-            val expected = sx * sy
-            if (samples != expected) {
-                err(
-                    "terrain",
-                    "heightmap has $samples samples, expected $expected for ${sx}x$sy (1 sample/m)",
-                    "The terrain heightmap does not match the ${sx}x${sy} m region size.",
-                    "Export terrain/heightmap.r32 with exactly $expected height samples (1 sample per meter).",
-                )
+        if (regionSizeValid) {
+            pkg.terrainSamples?.let { samples ->
+                val expected = sx.toLong() * sy.toLong()
+                if (samples.toLong() != expected) {
+                    err(
+                        "terrain",
+                        "heightmap has $samples samples, expected $expected for ${sx}x$sy (1 sample/m)",
+                        "The terrain heightmap does not match the ${sx}x${sy} m region size.",
+                        "Export terrain/heightmap.r32 with exactly $expected height samples (1 sample per meter).",
+                    )
+                }
             }
         }
         validateObjects(pkg, sx.toDouble(), sy.toDouble(), err, warn, unverifiedCheck)
@@ -618,7 +664,16 @@ object WorldValidator {
                     "Populate maxVerticesPerFace in scene.json or inspect the mesh asset to ensure no face exceeds ${ViewerLimits.MAX_VERTICES_PER_FACE} vertices.",
                 )
             }
-
+            o.maxJointWeightsPerVertex?.let {
+                if (it > ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX) {
+                    err(
+                        "joint-weights",
+                        "'${o.name}' has $it joint weights/vertex, cap is ${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX}",
+                        "Object '$label' uses $it joint weights per vertex, exceeding the ${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX}-weight limit.",
+                        "Re-rig or normalize vertex weights so each vertex is influenced by at most ${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX} joints.",
+                    )
+                }
+            }
             if (o.scale.size != 3 || o.scale.any { !it.isFinite() || it <= 0.0 }) {
                 err(
                     "scale",
@@ -651,7 +706,6 @@ object WorldValidator {
                     )
                 }
             }
-
             if (o.rotation.size != 4 || o.rotation.any { !it.isFinite() }) {
                 err(
                     "rotation",
@@ -670,7 +724,6 @@ object WorldValidator {
                     )
                 }
             }
-
             if (o.position.size != 3 || o.position.any { !it.isFinite() }) {
                 err(
                     "position",
@@ -678,7 +731,7 @@ object WorldValidator {
                     "Object '$label' has an invalid 3D position.",
                     "Set the object's position to three finite coordinates [x, y, z] in scene.json.",
                 )
-            } else if (o.parentId.isEmpty() &&
+            } else if (o.parentId.isEmpty() && sx > 0.0 && sy > 0.0 &&
                 (o.position[0] !in -64.0..(sx + 64.0) || o.position[1] !in -64.0..(sy + 64.0))
             ) {
                 // Children are parent-relative; only roots are region-checked.
@@ -690,7 +743,6 @@ object WorldValidator {
                 )
             }
         }
-
         // Linkset hierarchy validation: no self-parenting, no dangling parents,
         // no parent cycles, no multi-level nesting (depth > 1), and <= 255 parts per root.
         val byId = pkg.scene.objects.filter { it.id.isNotBlank() }.associateBy { it.id }
@@ -776,5 +828,207 @@ object WorldValidator {
     }
 
     const val ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+    /**
+     * Built-in Second Life / OpenSim stock texture UUIDs that viewers resolve
+     * natively without requiring an asset entry inside the package.
+     */
+    val BUILTIN_TEXTURE_UUIDS: Set<String> = setOf(
+        "89556747-24cb-43ed-920b-47caed15465f", // default plywood
+        "5748decc-f629-461c-9a36-a35a221fe21f", // blank (white)
+        "8dcd4a48-2d37-4909-9f78-f7a9eb4ef903", // transparent
+        "8b5fec65-8d8d-9dc5-cda8-8fdf2716e361", // media
+        "c228d1cf-4b5d-4ba8-84f4-899a0796aa97", // default sculpt
+        "38b86f85-2575-52a9-a531-23108d8da837", // default invisible
+    )
     private val UUID_RE = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+}
+
+/**
+ * Normalizes `\` to `/` and validates that an archive/package entry path is a
+ * safe relative path (non-blank, no colons / Windows drive prefixes, no ISO
+ * control characters including NUL, no leading or trailing `/`, and no empty,
+ * `.`, or `..` segments).
+ */
+internal fun validateArchiveEntryPath(path: String): String {
+    val normalized = path.replace('\\', '/')
+    val segments = normalized.split('/')
+    val valid = normalized.isNotBlank() &&
+        !normalized.startsWith("/") &&
+        !normalized.endsWith("/") &&
+        ':' !in normalized &&
+        normalized.none { it.isISOControl() } &&
+        segments.none { it.isEmpty() || it == "." || it == ".." }
+    require(valid) { "unsafe package entry path: $path" }
+    return normalized
+}
+
+/**
+ * Pure-Kotlin texture header reader for PNG, JPEG2000 (JP2 & J2C), and KTX2.
+ * Returns null for non-image payloads (meshes, audio, unknown binary assets).
+ */
+object TextureHeaderReader {
+
+    private val PNG_MAGIC = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    )
+    private val JP2_MAGIC = byteArrayOf(
+        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87.toByte(), 0x0A,
+    )
+    private val J2C_MAGIC = byteArrayOf(
+        0xFF.toByte(), 0x4F, 0xFF.toByte(), 0x51,
+    )
+    private val KTX2_MAGIC = byteArrayOf(
+        0xAB.toByte(), 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB.toByte(), 0x0D, 0x0A, 0x1A, 0x0A,
+    )
+
+    fun readDimensions(bytes: ByteArray): Pair<Int, Int>? = when {
+        hasPrefix(bytes, PNG_MAGIC) -> readPng(bytes)
+        hasPrefix(bytes, JP2_MAGIC) -> readJp2(bytes)
+        hasPrefix(bytes, J2C_MAGIC) -> readJ2c(bytes, 0)
+        hasPrefix(bytes, KTX2_MAGIC) -> readKtx2(bytes)
+        else -> null
+    }
+
+    private fun readPng(bytes: ByteArray): Pair<Int, Int>? {
+        if (bytes.size < 24) return null
+        if (bytes[12] != 'I'.code.toByte() || bytes[13] != 'H'.code.toByte() ||
+            bytes[14] != 'D'.code.toByte() || bytes[15] != 'R'.code.toByte()
+        ) return null
+        val w = clampDimension(u32Be(bytes, 16))
+        val h = clampDimension(u32Be(bytes, 20))
+        return w to h
+    }
+
+    private fun readJ2c(bytes: ByteArray, offset: Int): Pair<Int, Int>? {
+        if (offset + 24 > bytes.size) return null
+        if (bytes[offset] != 0xFF.toByte() || bytes[offset + 1] != 0x4F.toByte() ||
+            bytes[offset + 2] != 0xFF.toByte() || bytes[offset + 3] != 0x51.toByte()
+        ) return null
+        val xSiz = u32Be(bytes, offset + 8)
+        val ySiz = u32Be(bytes, offset + 12)
+        val xOsiz = u32Be(bytes, offset + 16)
+        val yOsiz = u32Be(bytes, offset + 20)
+        val w = clampDimension(xSiz - xOsiz)
+        val h = clampDimension(ySiz - yOsiz)
+        return w to h
+    }
+
+    private fun readJp2(bytes: ByteArray): Pair<Int, Int>? {
+        var pos = 0
+        val end = bytes.size
+        while (pos + 8 <= end) {
+            val lBox = u32Be(bytes, pos)
+            val headerSize: Int
+            val boxEnd: Long
+            when {
+                lBox == 0L -> {
+                    headerSize = 8
+                    boxEnd = end.toLong()
+                }
+                lBox == 1L -> {
+                    if (pos + 16 > end) return null
+                    headerSize = 16
+                    val xlBox = u64Be(bytes, pos + 8)
+                    if (xlBox < 16L) return null
+                    boxEnd = pos.toLong() + xlBox
+                }
+                lBox < 8L -> return null
+                else -> {
+                    headerSize = 8
+                    boxEnd = pos.toLong() + lBox
+                }
+            }
+            if (boxEnd > end.toLong() || boxEnd <= pos.toLong()) return null
+            val payloadStart = pos + headerSize
+            val payloadEnd = boxEnd.toInt()
+            if (matchBoxType(bytes, pos + 4, 'j', 'p', '2', 'h')) {
+                readJp2HeaderBox(bytes, payloadStart, payloadEnd)?.let { return it }
+            } else if (matchBoxType(bytes, pos + 4, 'j', 'p', '2', 'c')) {
+                readJ2c(bytes, payloadStart)?.let { return it }
+            }
+            pos = payloadEnd
+        }
+        return null
+    }
+
+    private fun readJp2HeaderBox(bytes: ByteArray, start: Int, end: Int): Pair<Int, Int>? {
+        var pos = start
+        while (pos + 8 <= end) {
+            val lBox = u32Be(bytes, pos)
+            val headerSize: Int
+            val boxEnd: Long
+            when {
+                lBox == 0L -> {
+                    headerSize = 8
+                    boxEnd = end.toLong()
+                }
+                lBox == 1L -> {
+                    if (pos + 16 > end) return null
+                    headerSize = 16
+                    val xlBox = u64Be(bytes, pos + 8)
+                    if (xlBox < 16L) return null
+                    boxEnd = pos.toLong() + xlBox
+                }
+                lBox < 8L -> return null
+                else -> {
+                    headerSize = 8
+                    boxEnd = pos.toLong() + lBox
+                }
+            }
+            if (boxEnd > end.toLong() || boxEnd <= pos.toLong()) return null
+            val payloadStart = pos + headerSize
+            val payloadEnd = boxEnd.toInt()
+            if (matchBoxType(bytes, pos + 4, 'i', 'h', 'd', 'r')) {
+                if (payloadStart + 8 > payloadEnd) return null
+                // JP2 ihdr stores height first, then width (big-endian uint32).
+                val h = clampDimension(u32Be(bytes, payloadStart))
+                val w = clampDimension(u32Be(bytes, payloadStart + 4))
+                return w to h
+            }
+            pos = payloadEnd
+        }
+        return null
+    }
+
+    private fun readKtx2(bytes: ByteArray): Pair<Int, Int>? {
+        if (bytes.size < 28) return null
+        val w = clampDimension(u32Le(bytes, 20))
+        val h = clampDimension(u32Le(bytes, 24))
+        return w to h
+    }
+
+    private fun hasPrefix(bytes: ByteArray, prefix: ByteArray): Boolean {
+        if (bytes.size < prefix.size) return false
+        for (i in prefix.indices) {
+            if (bytes[i] != prefix[i]) return false
+        }
+        return true
+    }
+
+    private fun matchBoxType(bytes: ByteArray, offset: Int, c0: Char, c1: Char, c2: Char, c3: Char): Boolean =
+        bytes[offset] == c0.code.toByte() &&
+            bytes[offset + 1] == c1.code.toByte() &&
+            bytes[offset + 2] == c2.code.toByte() &&
+            bytes[offset + 3] == c3.code.toByte()
+
+    private fun u32Be(bytes: ByteArray, offset: Int): Long =
+        ((bytes[offset].toLong() and 0xFF) shl 24) or
+            ((bytes[offset + 1].toLong() and 0xFF) shl 16) or
+            ((bytes[offset + 2].toLong() and 0xFF) shl 8) or
+            (bytes[offset + 3].toLong() and 0xFF)
+
+    private fun u64Be(bytes: ByteArray, offset: Int): Long =
+        (u32Be(bytes, offset) shl 32) or u32Be(bytes, offset + 4)
+
+    private fun u32Le(bytes: ByteArray, offset: Int): Long =
+        (bytes[offset].toLong() and 0xFF) or
+            ((bytes[offset + 1].toLong() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toLong() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toLong() and 0xFF) shl 24)
+
+    private fun clampDimension(raw: Long): Int = when {
+        raw <= 0L -> 0
+        raw > Int.MAX_VALUE.toLong() -> Int.MAX_VALUE
+        else -> raw.toInt()
+    }
 }
