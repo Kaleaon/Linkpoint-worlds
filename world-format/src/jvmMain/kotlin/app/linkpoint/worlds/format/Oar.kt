@@ -12,6 +12,8 @@ import java.util.zip.GZIPOutputStream
 import javax.imageio.ImageIO
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.stream.XMLOutputFactory
+import javax.xml.stream.XMLStreamWriter
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.w3c.dom.Node
@@ -111,9 +113,15 @@ object OarImporter {
         "TextureEntry", "ExtraParams", "Scale",
     )
 
-    fun importOar(bytes: ByteArray, title: String, id: String = UUID.randomUUID().toString()): OarImportResult {
+    @JvmOverloads
+    fun importOar(
+        bytes: ByteArray,
+        title: String,
+        id: String = UUID.randomUUID().toString(),
+        limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+    ): OarImportResult {
         val loss = mutableListOf<LossEntry>()
-        val files = readTarGz(bytes)
+        val files = readTarGz(bytes, limits)
         val objects = mutableListOf<WorldObject>()
         val parcels = mutableListOf<Parcel>()
         val entries = LinkedHashMap<String, ByteArray>()
@@ -124,6 +132,7 @@ object OarImporter {
 
         for ((rawPath, data) in files) {
             val path = rawPath.removePrefix("./")
+            requireSafeTarPath(path)
             val lower = path.lowercase(Locale.ROOT)
             when {
                 path == "archive.xml" -> {
@@ -154,15 +163,16 @@ object OarImporter {
                 }
                 path.startsWith("assets/") -> {
                     val file = path.removePrefix("assets/")
+                    require(!file.contains('/')) { "unsafe asset path: $path" }
                     val underscore = file.indexOf('_')
                     if (underscore > 0 && underscore < file.lastIndex) {
-                        val assetId = file.substring(0, underscore)
-                        val suffix = file.substring(underscore + 1)
+                        val assetId = requireSafeSegment(file.substring(0, underscore), "asset id")
+                        val suffix = requireSafeSegment(file.substring(underscore + 1), "asset suffix")
                         val assetKey = validateArchiveEntryPath("assets/$assetId")
                         entries[assetKey] = data
                         assetTypes[assetId] = suffix
                     } else {
-                        val assetId = file.substringBefore('_')
+                        val assetId = requireSafeSegment(file.substringBefore('_'), "asset id")
                         val assetKey = validateArchiveEntryPath("assets/$assetId")
                         entries[assetKey] = data
                         loss += LossEntry(
@@ -352,49 +362,64 @@ object OarImporter {
         val c = pkg.manifest.classic ?: ClassicSpec()
         tar.add(
             "archive.xml",
-            ("<archive major_version=\"0\" minor_version=\"8\"><creation_info>" +
-                "<datetime>${System.currentTimeMillis() / 1000}</datetime><id>${escape(pkg.manifest.id)}</id></creation_info>" +
-                "<region_info><is_megaregion>false</is_megaregion>" +
-                "<size_x>${c.regionSize[0]}</size_x><size_y>${c.regionSize[1]}</size_y></region_info></archive>")
-                .toByteArray(Charsets.UTF_8),
+            writeXmlBytes(includeDeclaration = false) {
+                writeStartElement("archive")
+                writeAttribute("major_version", "0")
+                writeAttribute("minor_version", "8")
+                element("creation_info") {
+                    textElement("datetime", (System.currentTimeMillis() / 1000).toString())
+                    textElement("id", pkg.manifest.id)
+                }
+                element("region_info") {
+                    textElement("is_megaregion", "false")
+                    textElement("size_x", c.regionSize[0].toString())
+                    textElement("size_y", c.regionSize[1].toString())
+                }
+                writeEndElement()
+            },
         )
         val roots = pkg.scene.objects.filter { it.parentId.isEmpty() }
         val children = pkg.scene.objects.filter { it.parentId.isNotEmpty() }.groupBy { it.parentId }
         for (root in roots) {
-            val group = buildString {
-                append("<?xml version=\"1.0\" encoding=\"utf-8\"?><SceneObjectGroup><RootPart>")
-                append(partXml(root, isRoot = true, groupPosition = root.position))
-                append("</RootPart>")
-                val kids = children[root.id].orEmpty()
-                if (kids.isEmpty()) append("<OtherParts />") else {
-                    append("<OtherParts>")
-                    for (kid in kids) {
-                        append("<Part>").append(partXml(kid, isRoot = false, groupPosition = root.position)).append("</Part>")
+            val group = writeXmlBytes(includeDeclaration = true) {
+                element("SceneObjectGroup") {
+                    element("RootPart") {
+                        writePartXml(root, isRoot = true, groupPosition = root.position)
                     }
-                    append("</OtherParts>")
+                    val kids = children[root.id].orEmpty()
+                    if (kids.isEmpty()) {
+                        writeEmptyElement("OtherParts")
+                    } else {
+                        element("OtherParts") {
+                            for (kid in kids) {
+                                element("Part") {
+                                    writePartXml(kid, isRoot = false, groupPosition = root.position)
+                                }
+                            }
+                        }
+                    }
                 }
-                append("</SceneObjectGroup>")
             }
-            validateTarId("object id", root.id)
+            val safeId = requireSafeSegment(root.id, "object id")
             val pos = "${root.position[0].toInt()}-${root.position[1].toInt()}-${root.position[2].toInt()}"
-            val suffix = "_${pos}__${root.id}.xml"
+            val suffix = "_${pos}__${safeId}.xml"
             val maxSafeBytes = TarWriter.MAX_NAME_BYTES - "objects/".length - suffix.toByteArray(Charsets.UTF_8).size
             require(maxSafeBytes >= 0) {
-                "object id '${root.id}' exceeds ustar 100-byte entry name limit"
+                "object id '$safeId' exceeds ustar 100-byte entry name limit"
             }
-            val safe = root.name.replace(Regex("[^A-Za-z0-9_-]"), "_").take(minOf(MAX_OBJECT_NAME_PREFIX, maxSafeBytes))
-            tar.add("objects/$safe$suffix", group.toByteArray(Charsets.UTF_8))
+            val safe = sanitizeFilename(root.name).take(minOf(MAX_OBJECT_NAME_PREFIX, maxSafeBytes))
+            tar.add("objects/$safe$suffix", group)
         }
         for ((path, data) in pkg.entries) {
+            requireSafeTarPath(path)
             val safePath = validateArchiveEntryPath(path)
             when {
                 safePath.startsWith("assets/") -> {
-                    val assetId = safePath.removePrefix("assets/")
-                    validateTarId("asset id", assetId)
+                    val assetId = requireSafeSegment(safePath.removePrefix("assets/"), "asset id")
                     val suffix = pkg.manifest.assetTypes[assetId]
                     if (!suffix.isNullOrEmpty()) {
-                        validateTarId("asset suffix", suffix)
-                        tar.add("assets/${assetId}_$suffix", data)
+                        val safeSuffix = requireSafeSegment(suffix, "asset suffix")
+                        tar.add("assets/${assetId}_$safeSuffix", data)
                     } else {
                         val entryPath = "assets/${assetId}_asset.bin"
                         require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
@@ -432,16 +457,20 @@ object OarImporter {
             }
         }
         for (p in pkg.scene.parcels) {
-            validateTarId("parcel id", p.id)
-            val entryPath = "landdata/${p.id}.xml"
+            val parcelId = requireSafeSegment(p.id, "parcel id")
+            val entryPath = "landdata/${parcelId}.xml"
             require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
-                "parcel id '${p.id}' exceeds ustar 100-byte entry name limit"
+                "parcel id '$parcelId' exceeds ustar 100-byte entry name limit"
             }
             tar.add(
                 entryPath,
-                ("<?xml version=\"1.0\" encoding=\"utf-8\"?><LandData><GlobalID>${escape(p.id)}</GlobalID>" +
-                    "<Name>${escape(p.name)}</Name><Description>${escape(p.description)}</Description></LandData>")
-                    .toByteArray(Charsets.UTF_8),
+                writeXmlBytes(includeDeclaration = true) {
+                    element("LandData") {
+                        textElement("GlobalID", parcelId)
+                        textElement("Name", p.name)
+                        textElement("Description", p.description)
+                    }
+                },
             )
             loss += LossEntry(
                 category = LossCategory.PARCEL_FIELD,
@@ -715,48 +744,6 @@ object OarImporter {
         }
     }
 
-    private fun partXml(o: WorldObject, isRoot: Boolean, groupPosition: List<Double>): String = buildString {
-        val offsetPos = if (isRoot) listOf(0.0, 0.0, 0.0) else o.position
-        append("<SceneObjectPart xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">")
-        append("<UUID><Guid>${escape(o.id)}</Guid></UUID><Name>${escape(o.name)}</Name>")
-        append(coordsXml("GroupPosition", VEC3_AXES, groupPosition))
-        append(coordsXml("OffsetPosition", VEC3_AXES, offsetPos))
-        append(coordsXml("RotationOffset", QUAT_AXES, o.rotation))
-        append("<LinkNum>${o.linkNum}</LinkNum>")
-        if (o.flags.isNotEmpty()) append("<Flags>${escape(o.flags)}</Flags>")
-        append("<Shape>")
-        append("<ProfileCurve>${o.profileCurve}</ProfileCurve>")
-        append("<PathCurve>${o.pathCurve}</PathCurve>")
-        append("<PathBegin>${o.pathBegin}</PathBegin>")
-        append("<PathEnd>${o.pathEnd}</PathEnd>")
-        append("<PathScaleX>${o.pathScale.getOrElse(0) { 100 }}</PathScaleX>")
-        append("<PathScaleY>${o.pathScale.getOrElse(1) { 100 }}</PathScaleY>")
-        append("<PathShearX>${o.pathShear.getOrElse(0) { 0 }}</PathShearX>")
-        append("<PathShearY>${o.pathShear.getOrElse(1) { 0 }}</PathShearY>")
-        append("<PathTwist>${o.pathTwist}</PathTwist>")
-        append("<PathTwistBegin>${o.pathTwistBegin}</PathTwistBegin>")
-        append("<PathTaperX>${o.pathTaper.getOrElse(0) { 0 }}</PathTaperX>")
-        append("<PathTaperY>${o.pathTaper.getOrElse(1) { 0 }}</PathTaperY>")
-        append("<PathRevolutions>${o.pathRevolutions}</PathRevolutions>")
-        append("<PathRadiusOffset>${o.pathRadiusOffset}</PathRadiusOffset>")
-        append("<PathSkew>${o.pathSkew}</PathSkew>")
-        append("<ProfileBegin>${o.profileBegin}</ProfileBegin>")
-        append("<ProfileEnd>${o.profileEnd}</ProfileEnd>")
-        append("<ProfileHollow>${o.profileHollow}</ProfileHollow>")
-        append("<HollowShape>${escape(o.hollowShape.ifEmpty { "Same" })}</HollowShape>")
-        append("<PCode>${o.pCode}</PCode>")
-        if (o.textureEntry.isNotEmpty()) append("<TextureEntry>${escape(o.textureEntry)}</TextureEntry>")
-        if (o.extraParams.isNotEmpty()) append("<ExtraParams>${escape(o.extraParams)}</ExtraParams>")
-        append("<SculptTexture><Guid>${escape(o.sculptTexture.ifEmpty { WorldValidator.ZERO_UUID })}</Guid></SculptTexture>")
-        append("<SculptType>${o.sculptType}</SculptType>")
-        append("</Shape>")
-        append(coordsXml("Scale", VEC3_AXES, o.scale))
-        if (o.text.isNotEmpty()) append("<Text>${escape(o.text)}</Text>")
-        if (o.particleSystem.isNotEmpty()) append("<ParticleSystem>${escape(o.particleSystem)}</ParticleSystem>")
-        if (o.soundId.isNotEmpty()) append("<SoundID><Guid>${escape(o.soundId)}</Guid></SoundID>")
-        append("</SceneObjectPart>")
-    }
-
     // --- Linear XML fallback (for malformed non-DOCTYPE .oar XML) ---
 
     private fun parseObjectGroupLinear(xml: String, path: String, loss: MutableList<LossEntry>): List<WorldObject>? {
@@ -845,6 +832,102 @@ object OarImporter {
         }
     }
 
+    private fun XMLStreamWriter.writePartXml(
+        o: WorldObject,
+        isRoot: Boolean,
+        groupPosition: List<Double>,
+    ) {
+        val offsetPos = if (isRoot) listOf(0.0, 0.0, 0.0) else o.position
+        writeStartElement("SceneObjectPart")
+        writeNamespace("xsi", "http://www.w3.org/2001/XMLSchema-instance")
+        writeNamespace("xsd", "http://www.w3.org/2001/XMLSchema")
+        element("UUID") { textElement("Guid", o.id) }
+        textElement("Name", o.name)
+        coordsElement("GroupPosition", VEC3_AXES, groupPosition)
+        coordsElement("OffsetPosition", VEC3_AXES, offsetPos)
+        coordsElement("RotationOffset", QUAT_AXES, o.rotation)
+        textElement("LinkNum", o.linkNum.toString())
+        if (o.flags.isNotEmpty()) textElement("Flags", o.flags)
+        element("Shape") {
+            textElement("ProfileCurve", o.profileCurve.toString())
+            textElement("PathCurve", o.pathCurve.toString())
+            textElement("PathBegin", o.pathBegin.toString())
+            textElement("PathEnd", o.pathEnd.toString())
+            textElement("PathScaleX", o.pathScale.getOrElse(0) { 100 }.toString())
+            textElement("PathScaleY", o.pathScale.getOrElse(1) { 100 }.toString())
+            textElement("PathShearX", o.pathShear.getOrElse(0) { 0 }.toString())
+            textElement("PathShearY", o.pathShear.getOrElse(1) { 0 }.toString())
+            textElement("PathTwist", o.pathTwist.toString())
+            textElement("PathTwistBegin", o.pathTwistBegin.toString())
+            textElement("PathTaperX", o.pathTaper.getOrElse(0) { 0 }.toString())
+            textElement("PathTaperY", o.pathTaper.getOrElse(1) { 0 }.toString())
+            textElement("PathRevolutions", o.pathRevolutions.toString())
+            textElement("PathRadiusOffset", o.pathRadiusOffset.toString())
+            textElement("PathSkew", o.pathSkew.toString())
+            textElement("ProfileBegin", o.profileBegin.toString())
+            textElement("ProfileEnd", o.profileEnd.toString())
+            textElement("ProfileHollow", o.profileHollow.toString())
+            textElement("HollowShape", o.hollowShape.ifEmpty { "Same" })
+            textElement("PCode", o.pCode.toString())
+            if (o.textureEntry.isNotEmpty()) textElement("TextureEntry", o.textureEntry)
+            if (o.extraParams.isNotEmpty()) textElement("ExtraParams", o.extraParams)
+            element("SculptTexture") { textElement("Guid", o.sculptTexture.ifEmpty { WorldValidator.ZERO_UUID }) }
+            textElement("SculptType", o.sculptType.toString())
+        }
+        coordsElement("Scale", VEC3_AXES, o.scale)
+        if (o.text.isNotEmpty()) textElement("Text", o.text)
+        if (o.particleSystem.isNotEmpty()) textElement("ParticleSystem", o.particleSystem)
+        if (o.soundId.isNotEmpty()) element("SoundID") { textElement("Guid", o.soundId) }
+        writeEndElement()
+    }
+
+    private fun writeXmlBytes(
+        includeDeclaration: Boolean = true,
+        block: XMLStreamWriter.() -> Unit,
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        val writer = XMLOutputFactory.newInstance().createXMLStreamWriter(out, "UTF-8")
+        try {
+            if (includeDeclaration) {
+                writer.writeStartDocument("utf-8", "1.0")
+            }
+            writer.block()
+            if (includeDeclaration) {
+                writer.writeEndDocument()
+            }
+            writer.flush()
+        } finally {
+            writer.close()
+        }
+        return out.toByteArray()
+    }
+
+    private fun XMLStreamWriter.element(name: String, block: XMLStreamWriter.() -> Unit) {
+        writeStartElement(name)
+        block()
+        writeEndElement()
+    }
+
+    private fun XMLStreamWriter.textElement(name: String, value: String) {
+        writeStartElement(name)
+        writeCharacters(value)
+        writeEndElement()
+    }
+
+    private fun XMLStreamWriter.coordsElement(name: String, axes: List<String>, values: List<Double>) {
+        element(name) {
+            for (i in axes.indices) {
+                textElement(axes[i], values[i].toString())
+            }
+        }
+    }
+
+    private val safeFilenameRegex = Regex("[^A-Za-z0-9_-]")
+
+    private fun sanitizeFilename(s: String): String =
+        s.replace(safeFilenameRegex, "_")
+
+    // --- tiny XML helpers (for linear fallback on malformed non-DOCTYPE XML) ---
     private fun tag(xml: String, name: String): String? =
         between(xml, "<$name>", "</$name>")?.trim()
 
@@ -916,15 +999,6 @@ object OarImporter {
     private fun coords(parent: Element, name: String, axes: List<String>, fallback: List<Double>): List<Double> =
         coordsOrNull(parent, name, axes) ?: fallback
 
-    private fun coordsXml(name: String, axes: List<String>, values: List<Double>): String = buildString {
-        append('<').append(name).append('>')
-        for (i in axes.indices) {
-            val axis = axes[i]
-            append('<').append(axis).append('>').append(values[i]).append("</").append(axis).append('>')
-        }
-        append("</").append(name).append('>')
-    }
-
     /** Returns true when an unmapped XML element holds only an empty or OpenSim default value. */
     private fun isDefaultElement(el: Element): Boolean {
         val kids = childElements(el)
@@ -955,12 +1029,35 @@ object OarImporter {
         return kids.all { isDefaultElement(it) }
     }
 
-    private fun escape(s: String) = s
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("'", "&apos;")
+    // --- path safety ---
+
+    private val SAFE_SEGMENT_RE = Regex("^[A-Za-z0-9._-]+$")
+
+    internal fun requireSafeSegment(value: String, label: String): String {
+        require(value.isNotBlank() && value != "." && value != ".." && SAFE_SEGMENT_RE.matches(value)) {
+            "unsafe $label: '$value'"
+        }
+        return value
+    }
+
+    internal fun requireSafeTarPath(name: String, maxBytes: Int? = null) {
+        require(name.isNotBlank()) { "unsafe tar entry path: blank name" }
+        require(name.none { it == '\u0000' || it.isISOControl() } && !name.contains('\\')) {
+            "unsafe tar entry path: '$name'"
+        }
+        require(!name.startsWith("/") && !name.endsWith("/")) {
+            "unsafe tar entry path: '$name'"
+        }
+        val segments = name.split('/')
+        require(segments.none { it.isEmpty() || it == "." || it == ".." }) {
+            "unsafe tar entry path: '$name'"
+        }
+        if (maxBytes != null) {
+            require(name.toByteArray(Charsets.UTF_8).size <= maxBytes) {
+                "tar entry path exceeds $maxBytes-byte ustar name limit: '$name'"
+            }
+        }
+    }
 
     // --- Terrain codecs (.raw 13-channel LLRAW, .png/.bmp via ImageIO) ---
 
@@ -1011,76 +1108,131 @@ object OarImporter {
 
     // --- tar.gz (USTAR prefix + GNU LongLink 'L' + POSIX PAX 'x'/'g') ---
 
-    internal fun readTarGz(bytes: ByteArray): List<Pair<String, ByteArray>> {
-        val tar = GZIPInputStream(ByteArrayInputStream(bytes)).readBytes()
+    internal fun readTarGz(
+        bytes: ByteArray,
+        limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+    ): List<Pair<String, ByteArray>> {
         val out = mutableListOf<Pair<String, ByteArray>>()
         val globalPax = LinkedHashMap<String, String>()
         var nextPax: Map<String, String>? = null
         var gnuLongName: String? = null
-        var off = 0
-        while (off <= tar.size - 512) {
-            val header = tar.copyOfRange(off, off + 512)
-            if (header.all { it == 0.toByte() }) break
-            val rawName = readTrimmedUtf8(header, 0, 100)
-            val headerSize = parseTarSize(header, 124, 12, rawName)
-            val type = header[156].toInt().toChar()
-            val dataStart = off + 512
-            val effectiveSizeLong = if (type == '0' || type == '\u0000') {
-                val paxSizeText = nextPax?.get("size") ?: globalPax["size"]
-                if (paxSizeText != null) {
-                    val parsed = paxSizeText.toLongOrNull()
-                    require(parsed != null && parsed >= 0L && parsed <= Int.MAX_VALUE.toLong()) {
-                        "Invalid PAX tar entry size for '$rawName': '$paxSizeText'"
+        var entryCount = 0
+        var totalBytes = 0L
+        val header = ByteArray(512)
+
+        GZIPInputStream(ByteArrayInputStream(bytes)).use { gz ->
+            while (true) {
+                val headerRead = readUpTo(gz, header)
+                if (headerRead < 512) break
+                if (header.all { it == 0.toByte() }) break
+
+                entryCount++
+                if (entryCount > limits.maxEntries) {
+                    throw IllegalArgumentException(
+                        "archive exceeds max entry count of ${limits.maxEntries}",
+                    )
+                }
+
+                val rawName = readTrimmedUtf8(header, 0, 100)
+                val headerSize = parseTarSize(header, 124, 12, rawName)
+                val type = Char(header[156].toInt() and 0xFF)
+                val effectiveSize = if (type == '0' || type == '\u0000') {
+                    val paxSizeText = nextPax?.get("size") ?: globalPax["size"]
+                    if (paxSizeText != null) {
+                        val parsed = paxSizeText.toLongOrNull()
+                        require(parsed != null && parsed >= 0L && parsed <= Int.MAX_VALUE.toLong()) {
+                            "Invalid PAX tar entry size for '$rawName': '$paxSizeText'"
+                        }
+                        parsed
+                    } else {
+                        headerSize
                     }
-                    parsed
                 } else {
                     headerSize
                 }
-            } else {
-                headerSize
-            }
-            val remaining = (tar.size - dataStart).toLong()
-            require(effectiveSizeLong <= remaining) {
-                "Tar entry '$rawName' size $effectiveSizeLong exceeds remaining archive bytes ($remaining)"
-            }
-            val effectiveSize = effectiveSizeLong.toInt()
-            val dataEnd = dataStart + effectiveSize
 
-            when (type) {
-                'L' -> {
-                    gnuLongName = readTrimmedUtf8(tar, dataStart, effectiveSize)
+                val magic = readNullTerminatedUtf8(header, 257, 6)
+                val prefix = if (magic.startsWith("ustar")) readTrimmedUtf8(header, 345, 155) else ""
+                val ustarFull = if (prefix.isNotEmpty()) "$prefix/$rawName" else rawName
+                val displayName = if (type == '0' || type == '\u0000') {
+                    nextPax?.get("path") ?: gnuLongName ?: globalPax["path"] ?: ustarFull
+                } else {
+                    ustarFull
                 }
-                'x' -> {
-                    nextPax = parsePaxHeaders(tar.copyOfRange(dataStart, dataEnd))
+
+                if (effectiveSize > limits.maxEntryBytes) {
+                    throw IllegalArgumentException(
+                        "archive entry '$displayName' exceeds max entry size of ${limits.maxEntryBytes} bytes",
+                    )
                 }
-                'g' -> {
-                    globalPax.putAll(parsePaxHeaders(tar.copyOfRange(dataStart, dataEnd)))
+                if (effectiveSize > limits.maxTotalBytes - totalBytes) {
+                    throw IllegalArgumentException(
+                        "archive exceeds max total decompressed size of ${limits.maxTotalBytes} bytes (while reading '$displayName')",
+                    )
                 }
-                '0', '\u0000' -> {
-                    val magic = readNullTerminatedUtf8(header, 257, 6)
-                    val prefix = if (magic.startsWith("ustar")) readTrimmedUtf8(header, 345, 155) else ""
-                    val ustarFull = if (prefix.isNotEmpty()) "$prefix/$rawName" else rawName
-                    val rawFull = nextPax?.get("path") ?: gnuLongName ?: globalPax["path"] ?: ustarFull
-                    if (rawFull.isNotEmpty()) {
-                        val full = validateArchiveEntryPath(rawFull)
-                        out += full to tar.copyOfRange(dataStart, dataEnd)
+
+                when (type) {
+                    'L' -> {
+                        val data = readExactBounded(gz, effectiveSize)
+                        require(data.size.toLong() == effectiveSize) {
+                            "Tar entry '$displayName' size $effectiveSize exceeds remaining archive bytes (${data.size})"
+                        }
+                        totalBytes += data.size
+                        gnuLongName = readTrimmedUtf8(data, 0, data.size)
                     }
-                    nextPax = null
-                    gnuLongName = null
+                    'x' -> {
+                        val data = readExactBounded(gz, effectiveSize)
+                        require(data.size.toLong() == effectiveSize) {
+                            "Tar entry '$displayName' size $effectiveSize exceeds remaining archive bytes (${data.size})"
+                        }
+                        totalBytes += data.size
+                        nextPax = parsePaxHeaders(data)
+                    }
+                    'g' -> {
+                        val data = readExactBounded(gz, effectiveSize)
+                        require(data.size.toLong() == effectiveSize) {
+                            "Tar entry '$displayName' size $effectiveSize exceeds remaining archive bytes (${data.size})"
+                        }
+                        totalBytes += data.size
+                        globalPax.putAll(parsePaxHeaders(data))
+                    }
+                    '0', '\u0000' -> {
+                        val rawFull = nextPax?.get("path") ?: gnuLongName ?: globalPax["path"] ?: ustarFull
+                        if (rawFull.isNotEmpty()) {
+                            val safeFull = validateArchiveEntryPath(rawFull)
+                            val data = readExactBounded(gz, effectiveSize)
+                            require(data.size.toLong() == effectiveSize) {
+                                "Tar entry '$safeFull' size $effectiveSize exceeds remaining archive bytes (${data.size})"
+                            }
+                            totalBytes += data.size
+                            out += safeFull to data
+                        } else {
+                            val skipped = skipExact(gz, effectiveSize)
+                            require(skipped == effectiveSize) {
+                                "Tar entry '$displayName' size $effectiveSize exceeds remaining archive bytes ($skipped)"
+                            }
+                            totalBytes += skipped
+                        }
+                        nextPax = null
+                        gnuLongName = null
+                    }
+                    else -> {
+                        // Directories ('5'), symlinks, etc. consume any pending per-entry extended headers.
+                        val skipped = skipExact(gz, effectiveSize)
+                        require(skipped == effectiveSize) {
+                            "Tar entry '$displayName' size $effectiveSize exceeds remaining archive bytes ($skipped)"
+                        }
+                        totalBytes += skipped
+                        nextPax = null
+                        gnuLongName = null
+                    }
                 }
-                else -> {
-                    // Directories ('5'), symlinks, etc. consume any pending per-entry extended headers.
-                    nextPax = null
-                    gnuLongName = null
+
+                val padding = (512L - (effectiveSize % 512L)) % 512L
+                if (padding > 0L) {
+                    if (skipExact(gz, padding) < padding) break
                 }
             }
-            val padded = ((effectiveSizeLong + 511L) / 512L) * 512L
-            val nextOff = dataStart.toLong() + padded
-            require(nextOff > off.toLong()) {
-                "Tar parser failed to advance offset at $off for '$rawName'"
-            }
-            if (nextOff > tar.size.toLong()) break
-            off = nextOff.toInt()
         }
         return out
     }
@@ -1151,15 +1303,6 @@ object OarImporter {
 
     private const val MAX_OBJECT_NAME_PREFIX = 32
 
-    private fun validateTarId(label: String, id: String) {
-        require(id.isNotBlank()) { "$label must not be blank" }
-        require(id != "." && id != "..") { "$label must not be '.' or '..': '$id'" }
-        require('/' !in id && '\\' !in id) { "$label must not contain path separators: '$id'" }
-        require(id.none { it == '\u0000' || it.isISOControl() }) {
-            "$label must not contain control characters or null bytes"
-        }
-    }
-
     internal class TarWriter {
         companion object {
             const val MAX_NAME_BYTES = 100
@@ -1169,6 +1312,7 @@ object OarImporter {
         private val out = ByteArrayOutputStream()
 
         fun add(name: String, data: ByteArray) {
+            requireSafeTarPath(name)
             val safeName = validateArchiveEntryPath(name)
             val nameBytes = safeName.toByteArray(Charsets.UTF_8)
             if (nameBytes.size <= MAX_NAME_BYTES) {
