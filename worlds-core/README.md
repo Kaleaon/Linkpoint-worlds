@@ -1,8 +1,8 @@
 # `worlds-core`
 
-Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds, DECISIONS D11), implementing hardened 1-to-1 P2P (`iroh` + `loro`) and multi-peer swarm (`iroh-gossip`) lifecycle management alongside the dual-channel P2P avatar mesh, shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline, hybrid client prediction and resilient remote WASM fallback modules (DECISIONS D20; specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)), plus interactive UGC split execution (DECISIONS D21: local 30–60 Hz deterministic prediction, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs).
+Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds, DECISIONS D11), implementing hardened 1-to-1 P2P (`iroh` + `loro`) and multi-peer swarm (`iroh-gossip`) lifecycle management alongside the dual-channel AoI avatar mesh, shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline, hybrid client prediction and resilient remote WASM fallback modules (DECISIONS D20; specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)), plus interactive UGC split execution (DECISIONS D21: local 30–60 Hz deterministic prediction, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs).
 
-## P2P & Gossip Modules
+## Networking & Sync Modules
 
 - **`worlds_core::direct`** (Section 6 — 1-to-1 P2P):
   - Preserves `ALPN = b"planet-mvp/1"`, 32-byte `AvatarPacket` wire format, and `LoroDoc` (`world`, `props`) schema.
@@ -87,10 +87,11 @@ Implements the dual-channel P2P architecture for 1–30 peer serverless personal
 - `src/bin/swarm_bench.rs` — CLI benchmark for 8, 16, and 30 peers plus lossy-link metrics.
 - `tests/integration_mesh.rs` — unit, simulation, and live loopback `iroh` + `LoroDoc` integration tests.
 
-## Verify
+## Running & Testing
 
 ```sh
 bash worlds-core/verify.sh
+cargo test -p worlds-core
 cargo test --manifest-path worlds-core/Cargo.toml
 cargo run --manifest-path worlds-core/Cargo.toml --bin swarm_bench
 cargo run --release --manifest-path worlds-core/Cargo.toml --example benchmark_p2p_egress

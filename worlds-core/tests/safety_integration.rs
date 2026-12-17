@@ -107,22 +107,26 @@ fn test_world_session_mute_and_block_and_prop_hiding() {
         "Safety Test",
         &peer_a.to_string(),
     ));
-    world.spawn_object(
-        None,
-        "blake3:prop_by_a",
-        [1.0, 64.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-        [1.0, 1.0, 1.0],
-        &format_ed25519_key(peer_a),
-    );
-    world.spawn_object(
-        None,
-        "blake3:prop_by_b",
-        [2.0, 64.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-        [1.0, 1.0, 1.0],
-        &peer_b.to_string(),
-    );
+    world
+        .spawn_object(
+            None,
+            "blake3:prop_by_a",
+            [1.0, 64.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            &format_ed25519_key(peer_a),
+        )
+        .expect("spawn prop_by_a");
+    world
+        .spawn_object(
+            None,
+            "blake3:prop_by_b",
+            [2.0, 64.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            &peer_b.to_string(),
+        )
+        .expect("spawn prop_by_b");
 
     let safety = Arc::new(PeerSafetyStore::new());
     let session = WorldSession::new(Arc::clone(&world), Arc::clone(&safety));

@@ -6,35 +6,33 @@ import java.io.InputStream
 
 /**
  * Normalizes and validates an archive entry path, rejecting blank paths,
- * null bytes, leading slashes, Windows drive prefixes, empty segments, and
- * `.` / `..` traversal segments. Leading `./` segments (common in OpenSim
- * `.oar` archives) are stripped before segment validation.
+ * ISO control characters (including null bytes), leading/trailing slashes,
+ * colons / Windows drive prefixes, empty segments, and `.` / `..` traversal
+ * segments. Leading `./` segments (common in OpenSim `.oar` archives) are
+ * stripped before segment validation.
  */
 fun sanitizeArchivePath(rawPath: String): String {
-    if (rawPath.contains('\u0000') || rawPath.isBlank()) {
+    if (rawPath.isBlank() || rawPath.any { it.isISOControl() }) {
         throw IllegalArgumentException("unsafe archive entry path: $rawPath")
     }
     var normalized = rawPath.replace('\\', '/')
-    if (normalized.startsWith("/") || hasWindowsDrivePrefix(normalized)) {
+    if (normalized.startsWith("/") || ':' in normalized) {
         throw IllegalArgumentException("unsafe archive entry path: $rawPath")
     }
     while (normalized.startsWith("./")) {
         normalized = normalized.removePrefix("./")
     }
-    if (normalized.isEmpty() || normalized.startsWith("/") || hasWindowsDrivePrefix(normalized)) {
+    if (normalized.isEmpty() || normalized.startsWith("/") || normalized.endsWith("/") || ':' in normalized) {
         throw IllegalArgumentException("unsafe archive entry path: $rawPath")
     }
     val segments = normalized.split('/')
     for (segment in segments) {
-        if (segment.isEmpty() || segment == "." || segment == ".." || hasWindowsDrivePrefix(segment)) {
+        if (segment.isEmpty() || segment == "." || segment == "..") {
             throw IllegalArgumentException("unsafe archive entry path: $rawPath")
         }
     }
     return segments.joinToString("/")
 }
-
-private fun hasWindowsDrivePrefix(path: String): Boolean =
-    path.length >= 2 && path[0].isLetter() && path[1] == ':'
 
 internal class CountingInputStream(input: InputStream) : FilterInputStream(input) {
     var bytesRead: Long = 0L
@@ -98,12 +96,13 @@ internal class RatioCheckingInputStream(
         return skipped
     }
 }
-
 internal class ArchiveBudget(
     val limits: ArchiveLimits,
     private val compressedBytesRead: () -> Long,
 ) {
     var totalDecompressedBytes: Long = 0L
+        private set
+    var totalStreamBytes: Long = 0L
         private set
     var entryCount: Int = 0
         private set
@@ -117,6 +116,19 @@ internal class ArchiveBudget(
         }
     }
 
+    fun addStreamBytes(delta: Long) {
+        if (delta <= 0L) return
+        totalStreamBytes += delta
+        if (totalStreamBytes >= limits.minBytesForRatioCheck) {
+            val compressed = maxOf(1L, compressedBytesRead())
+            val ratio = totalStreamBytes.toDouble() / compressed.toDouble()
+            if (ratio > limits.maxCompressionRatio.toDouble()) {
+                throw IllegalArgumentException(
+                    "archive exceeds max compression ratio (${limits.maxCompressionRatio}x)",
+                )
+            }
+        }
+    }
     fun addDecompressedBytes(delta: Long) {
         if (delta <= 0L) return
         totalDecompressedBytes += delta
@@ -125,15 +137,7 @@ internal class ArchiveBudget(
                 "archive exceeds max total decompressed size (${limits.maxTotalBytes} bytes)",
             )
         }
-        if (totalDecompressedBytes >= limits.minBytesForRatioCheck) {
-            val compressed = maxOf(1L, compressedBytesRead())
-            val ratio = totalDecompressedBytes.toDouble() / compressed.toDouble()
-            if (ratio > limits.maxCompressionRatio.toDouble()) {
-                throw IllegalArgumentException(
-                    "archive exceeds max compression ratio (${limits.maxCompressionRatio}x)",
-                )
-            }
-        }
+        addStreamBytes(delta)
     }
 }
 
@@ -174,7 +178,7 @@ internal fun readFullyOrEof(
         val n = input.read(buffer, total, buffer.size - total)
         if (n < 0) break
         if (n == 0) continue
-        budget.addDecompressedBytes(n.toLong())
+        budget.addStreamBytes(n.toLong())
         total += n
     }
     return total
@@ -219,12 +223,13 @@ internal fun discardExactBounded(
     count: Long,
     budget: ArchiveBudget,
     context: String,
+    countAgainstTotal: Boolean = true,
 ) {
     if (count < 0L) {
         throw IllegalArgumentException("negative skip count ($count) while skipping $context")
     }
     if (count == 0L) return
-    if (count > budget.limits.maxTotalBytes) {
+    if (countAgainstTotal && count > budget.limits.maxTotalBytes) {
         throw IllegalArgumentException(
             "archive exceeds max total decompressed size (${budget.limits.maxTotalBytes} bytes) while skipping $context",
         )
@@ -240,7 +245,11 @@ internal fun discardExactBounded(
             )
         }
         if (n == 0) continue
-        budget.addDecompressedBytes(n.toLong())
+        if (countAgainstTotal) {
+            budget.addDecompressedBytes(n.toLong())
+        } else {
+            budget.addStreamBytes(n.toLong())
+        }
         remaining -= n.toLong()
     }
 }

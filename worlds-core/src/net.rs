@@ -13,10 +13,14 @@ use iroh::endpoint::{presets, Connection, SendStream};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 
-use crate::packet::{flags, AvatarPacket};
+use crate::packet::{flags, is_newer_tick, AvatarPacket};
 use crate::world_doc::WorldDoc;
+
+/// Bounded capacity of the remote avatar pose stream. Slow consumers drop older
+/// poses rather than blocking network receive or growing memory unboundedly.
+pub const AVATAR_CHANNEL_CAPACITY: usize = 256;
 
 pub const ALPN: &[u8] = b"linkpoint-worlds/1";
 
@@ -212,14 +216,16 @@ pub async fn host_once(
     let dgram_conn = conn.clone();
     let dgrams = tokio::spawn(async move {
         let mut count = 0usize;
-        let mut last_tick = 0u32;
+        let mut last_tick: Option<u32> = None;
         while let Ok(bytes) = dgram_conn.read_datagram().await {
             if let Some(pkt) = AvatarPacket::decode(&bytes) {
-                count += 1;
-                last_tick = pkt.tick;
+                if is_newer_tick(last_tick, pkt.tick) {
+                    count += 1;
+                    last_tick = Some(pkt.tick);
+                }
             }
         }
-        (count, last_tick)
+        (count, last_tick.unwrap_or(0))
     });
 
     let mut report = HostReport {
@@ -502,13 +508,18 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
         },
     );
 
-    // Avatar datagrams: validate, then relay origin-stamped.
+    // Avatar datagrams: validate finite/quaternion norm and monotonic tick,
+    // then relay origin-stamped from the authenticated connection.
     let dgram_state = state.clone();
     let dgram_conn = conn.clone();
     let dgrams = tokio::spawn(async move {
+        let mut last_tick: Option<u32> = None;
         while let Ok(bytes) = dgram_conn.read_datagram().await {
             if let Some(pkt) = AvatarPacket::decode(&bytes) {
-                dgram_state.relay_datagram(&peer_id, &pkt).await;
+                if is_newer_tick(last_tick, pkt.tick) {
+                    last_tick = Some(pkt.tick);
+                    dgram_state.relay_datagram(&peer_id, &pkt).await;
+                }
             }
         }
     });
@@ -578,7 +589,8 @@ pub struct PeerSession {
     conn: Connection,
     send: Arc<Mutex<SendStream>>,
     status_rx: Mutex<mpsc::Receiver<String>>,
-    avatar_rx: Mutex<mpsc::Receiver<(String, AvatarPacket)>>,
+    avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
+    avatar_rx: Mutex<broadcast::Receiver<(String, AvatarPacket)>>,
 }
 
 impl PeerSession {
@@ -656,18 +668,24 @@ impl PeerSession {
             }
         });
 
-        let (avatar_tx, avatar_rx) = mpsc::channel::<(String, AvatarPacket)>(256);
+        let (avatar_tx, avatar_rx) =
+            broadcast::channel::<(String, AvatarPacket)>(AVATAR_CHANNEL_CAPACITY);
+        let dgram_tx = avatar_tx.clone();
         let dgram_conn = conn.clone();
         tokio::spawn(async move {
+            let mut last_ticks: HashMap<String, u32> = HashMap::new();
             while let Ok(bytes) = dgram_conn.read_datagram().await {
-                if let Some(relayed) = decode_relayed(&bytes) {
+                if let Some((origin, pkt)) = decode_relayed(&bytes) {
                     if let Some(store) = &safety {
-                        if store.is_blocked_key_str(&relayed.0) {
+                        if store.is_blocked_key_str(&origin) {
                             continue;
                         }
                     }
-                    if avatar_tx.send(relayed).await.is_err() {
-                        break;
+                    let prev = last_ticks.get(&origin).copied();
+                    if is_newer_tick(prev, pkt.tick) {
+                        last_ticks.insert(origin.clone(), pkt.tick);
+                        // Bounded broadcast never blocks; slow consumers lag and drop oldest poses.
+                        let _ = dgram_tx.send((origin, pkt));
                     }
                 }
             }
@@ -682,6 +700,7 @@ impl PeerSession {
             conn,
             send,
             status_rx: Mutex::new(status_rx),
+            avatar_tx,
             avatar_rx: Mutex::new(avatar_rx),
         })
     }
@@ -705,11 +724,26 @@ impl PeerSession {
         Ok(())
     }
 
+    /// Subscribe to the bounded async stream of decoded, tick-ordered remote avatar poses.
+    /// Slow subscribers drop older poses (`RecvError::Lagged`) rather than growing memory.
+    pub fn subscribe_avatars(&self) -> broadcast::Receiver<(String, AvatarPacket)> {
+        self.avatar_tx.subscribe()
+    }
+
     /// Next relayed avatar datagram: (origin endpoint id, packet). The
     /// origin was stamped by the host from the sender's connection.
+    /// If the consumer lagged behind the bounded channel, skips dropped older poses
+    /// and returns the freshest available pose.
     pub async fn recv_avatar(&self, window: Duration) -> Option<(String, AvatarPacket)> {
         let mut rx = self.avatar_rx.lock().await;
-        tokio::time::timeout(window, rx.recv()).await.ok()?
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(pose)) => return Some(pose),
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return None,
+            }
+        }
     }
 
     pub async fn close(self) {
