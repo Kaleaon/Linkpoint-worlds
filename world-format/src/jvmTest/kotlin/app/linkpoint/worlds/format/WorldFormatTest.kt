@@ -1,7 +1,9 @@
 package app.linkpoint.worlds.format
 
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -680,7 +682,7 @@ fun main() {
         oarMissingErrors.toString(),
     )
 
-    // 7. Malformed tar entry sizes in .oar fail fast with IllegalArgumentException (no infinite loop).
+    // 10. Malformed tar entry sizes in .oar fail fast with IllegalArgumentException (no infinite loop).
     fun checkInvalidOar(label: String, bytes: ByteArray) {
         val startMs = System.currentTimeMillis()
         val thrown = try {
@@ -726,7 +728,207 @@ fun main() {
         "${dirEntries.map { it.first }}",
     )
 
-    // 10. JSON \uXXXX escape decoding (ASCII, BMP, surrogates, malformed signed).
+    // 11. Ustar header bounds regression tests.
+    fun expectIllegalArg(label: String, block: () -> Unit) {
+        val ok = try {
+            block()
+            false
+        } catch (_: IllegalArgumentException) {
+            true
+        } catch (t: Throwable) {
+            check(label, false, "expected IllegalArgumentException, got ${t::class.simpleName}: ${t.message}")
+            return
+        }
+        check(label, ok, "expected IllegalArgumentException")
+    }
+
+    fun inspectTarHeaders(oarGz: ByteArray): List<ByteArray> {
+        val raw = GZIPInputStream(ByteArrayInputStream(oarGz)).readBytes()
+        val headers = mutableListOf<ByteArray>()
+        var off = 0
+        while (off + 512 <= raw.size) {
+            val h = raw.copyOfRange(off, off + 512)
+            if (h.all { it == 0.toByte() }) break
+            headers += h
+            val sizeText = h.copyOfRange(124, 136).decodeToString().trimEnd('\u0000').trim()
+            val size = sizeText.toLongOrNull(8)?.toInt() ?: 0
+            off += 512 + ((size + 511) / 512) * 512
+        }
+        return headers
+    }
+
+    // 11a. 520-char object name: must not throw ArrayIndexOutOfBoundsException and must round-trip full name.
+    val longName520 = "A".repeat(520)
+    val pkg520 = LpWorldPackage.fromBytes(
+        LpWorldPackage(
+            classic,
+            WorldScene(listOf(WorldObject(UUID.randomUUID().toString(), longName520, listOf(128.0, 128.0, 25.0)))),
+        ).toBytes(),
+    )
+    val (oar520, _) = OarImporter.exportOar(pkg520)
+    val reimport520 = OarImporter.importOar(oar520, title = "Long520", id = "long-520")
+    check(
+        "oar export/import: 520-char object name round-trips without overflow",
+        reimport520.pkg.scene.objects.singleOrNull()?.name == longName520,
+        "got len=${reimport520.pkg.scene.objects.singleOrNull()?.name?.length}",
+    )
+
+    // 11b. 359-char object name containing SMUGGLED_PREFIX_MARKER: no overwritten linkname/prefix, intact round-trip.
+    val marker = "SMUGGLED_PREFIX_MARKER"
+    val smuggledName = "B".repeat(337) + marker
+    val pkg359 = LpWorldPackage.fromBytes(
+        LpWorldPackage(
+            classic,
+            WorldScene(listOf(WorldObject(UUID.randomUUID().toString(), smuggledName, listOf(128.0, 128.0, 25.0)))),
+        ).toBytes(),
+    )
+    val (oar359, _) = OarImporter.exportOar(pkg359)
+    val headers359 = inspectTarHeaders(oar359)
+    check("oar export: 359-char tar headers present", headers359.size >= 2, "headers=${headers359.size}")
+    check(
+        "oar export: 359-char name does not overwrite ustar linkname[157..256]",
+        headers359.all { h -> h.copyOfRange(157, 257).all { it == 0.toByte() } },
+    )
+    check(
+        "oar export: 359-char name does not smuggle marker into ustar prefix[345..499]",
+        headers359.all { h ->
+            val prefixBytes = h.copyOfRange(345, 500)
+            prefixBytes.all { it == 0.toByte() } && !prefixBytes.decodeToString().contains(marker)
+        },
+    )
+    check(
+        "oar export: ustar magic intact on all headers",
+        headers359.all { h -> h.copyOfRange(257, 265).decodeToString() == "ustar\u000000" },
+    )
+    val reimport359 = OarImporter.importOar(oar359, title = "Smuggle359", id = "smuggle-359")
+    check(
+        "oar export/import: 359-char object name with marker round-trips intact",
+        reimport359.pkg.scene.objects.singleOrNull()?.name == smuggledName,
+    )
+
+    // 11c. TarWriter direct ustar bounds, UTF-8 byte counting, prefix/name split, and control-char rejection.
+    expectIllegalArg("tar writer: rejects multi-byte UTF-8 name > 100 bytes even if length <= 100") {
+        OarImporter.TarWriter().add("\u00e9".repeat(60), byteArrayOf(1))
+    }
+    expectIllegalArg("tar writer: rejects unsplittable path > 256 UTF-8 bytes") {
+        OarImporter.TarWriter().add("a/".repeat(130) + "x.xml", byteArrayOf(1))
+    }
+    expectIllegalArg("tar writer: rejects null byte in entry name") {
+        OarImporter.TarWriter().add("objects/bad\u0000name.xml", byteArrayOf(1))
+    }
+    expectIllegalArg("tar writer: rejects control char in entry name") {
+        OarImporter.TarWriter().add("objects/bad\nname.xml", byteArrayOf(1))
+    }
+    val splitPath = "dir/" + "p".repeat(80) + "/file_" + "x".repeat(40) + ".xml"
+    val splitTar = OarImporter.TarWriter()
+    splitTar.add(splitPath, "payload".toByteArray())
+    val splitGz = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(splitTar.finish()) } }.toByteArray()
+    val splitEntries = OarImporter.readTarGz(splitGz)
+    val splitHeaders = inspectTarHeaders(splitGz)
+    check(
+        "tar writer: splits >100-byte path across ustar prefix and name",
+        splitEntries.singleOrNull()?.first == splitPath &&
+            splitHeaders.single().copyOfRange(157, 257).all { it == 0.toByte() } &&
+            splitHeaders.single().copyOfRange(345, 500).decodeToString().trimEnd('\u0000') == "dir/" + "p".repeat(80),
+        "got=${splitEntries.singleOrNull()?.first}",
+    )
+
+    // 11d. exportOar caller ID validation (path separators and oversized IDs).
+    expectIllegalArg("exportOar: rejects object id with path separator") {
+        OarImporter.exportOar(LpWorldPackage(classic, WorldScene(listOf(WorldObject("bad/id", "Obj", listOf(1.0, 1.0, 1.0))))))
+    }
+    expectIllegalArg("exportOar: rejects oversized object id") {
+        OarImporter.exportOar(LpWorldPackage(classic, WorldScene(listOf(WorldObject("o".repeat(95), "Obj", listOf(1.0, 1.0, 1.0))))))
+    }
+    expectIllegalArg("exportOar: rejects asset id with path separator") {
+        OarImporter.exportOar(LpWorldPackage(classic, WorldScene(), mapOf("assets/nested/id" to byteArrayOf(1))))
+    }
+    expectIllegalArg("exportOar: rejects oversized asset id") {
+        OarImporter.exportOar(LpWorldPackage(classic, WorldScene(), mapOf("assets/${"a".repeat(90)}" to byteArrayOf(1))))
+    }
+    expectIllegalArg("exportOar: rejects parcel id with path separator") {
+        OarImporter.exportOar(LpWorldPackage(classic, WorldScene(parcels = listOf(Parcel("../escape", "P")))))
+    }
+    expectIllegalArg("exportOar: rejects oversized parcel id") {
+        OarImporter.exportOar(LpWorldPackage(classic, WorldScene(parcels = listOf(Parcel("p".repeat(95), "P")))))
+    }
+
+    // 12. OarImporter linear XML scanning and limits regressions.
+    fun singleFileOar(entryPath: String, content: ByteArray): ByteArray {
+        val tar = OarImporter.TarWriter()
+        tar.add(entryPath, content)
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(tar.finish()) }
+        return out.toByteArray()
+    }
+
+    // 12a. Leading orphan </Part> tags must not cause duplicate object amplification or quadratic copying.
+    val orphanCloseXml = "<SceneObjectGroup><OtherParts>" +
+        "</Part>".repeat(5000) +
+        "<Part><Name>x</Name></Part></OtherParts></SceneObjectGroup>"
+    val orphanStartNs = System.nanoTime()
+    val orphanRes = OarImporter.importOar(singleFileOar("objects/a.xml", orphanCloseXml.toByteArray()), "test", "orphan-1")
+    val orphanMs = (System.nanoTime() - orphanStartNs) / 1_000_000L
+    check(
+        "oar import: orphan </Part> tags do not amplify objects",
+        orphanRes.pkg.scene.objects.size == 1 && orphanRes.pkg.scene.objects.single().name == "x",
+        "size=${orphanRes.pkg.scene.objects.size}, names=${orphanRes.pkg.scene.objects.map { it.name }}",
+    )
+    check("oar import: orphan </Part> scan completes fast (< 200ms)", orphanMs < 200, "took ${orphanMs}ms")
+
+    // 12b. Thousands of unclosed <Name> tags must not trigger regex backtracking.
+    val unclosedLandOar = singleFileOar("landdata/a.xml", "<Name>".repeat(9000).toByteArray())
+    // Warm up once, then measure.
+    OarImporter.importOar(unclosedLandOar, "warmup", "n2-warm")
+    val unclosedStartNs = System.nanoTime()
+    val unclosedRes = OarImporter.importOar(unclosedLandOar, "n2", "n2-1")
+    val unclosedMs = (System.nanoTime() - unclosedStartNs) / 1_000_000L
+    check("oar import: 9000 unclosed <Name> tags parsed cleanly", unclosedRes.pkg.scene.parcels.size == 1)
+    check("oar import: 9000 unclosed <Name> tags linear time (< 50ms)", unclosedMs < 50, "took ${unclosedMs}ms")
+
+    // 12c. Malformed unclosed <Part> tag terminates cleanly without error.
+    val unclosedPartXml = "<SceneObjectGroup><RootPart><Name>Root</Name></RootPart><OtherParts><Part><Name>Unclosed</Name></OtherParts></SceneObjectGroup>"
+    val unclosedPartRes = OarImporter.importOar(singleFileOar("objects/unclosed.xml", unclosedPartXml.toByteArray()), "unclosed", "u-1")
+    check("oar import: unclosed <Part> ignored safely", unclosedPartRes.pkg.scene.objects.size == 1)
+
+    // 12d. Valid linkset at ViewerLimits.MAX_LINKED_PARTS (255 = 1 root + 254 children) succeeds.
+    val maxPartsXml = buildString {
+        append("<SceneObjectGroup><RootPart><Name>Root</Name></RootPart><OtherParts>")
+        repeat(ViewerLimits.MAX_LINKED_PARTS - 1) { i -> append("<Part><Name>Child$i</Name></Part>") }
+        append("</OtherParts></SceneObjectGroup>")
+    }
+    val maxPartsRes = OarImporter.importOar(singleFileOar("objects/max.xml", maxPartsXml.toByteArray()), "max", "m-1")
+    check(
+        "oar import: linkset at MAX_LINKED_PARTS (255) succeeds",
+        maxPartsRes.pkg.scene.objects.size == ViewerLimits.MAX_LINKED_PARTS,
+        "size=${maxPartsRes.pkg.scene.objects.size}",
+    )
+
+    // 12e. Linkset exceeding MAX_PARTS_PER_GROUP (256 parts) is rejected with IllegalArgumentException.
+    val tooManyPartsXml = buildString {
+        append("<SceneObjectGroup><RootPart><Name>Root</Name></RootPart><OtherParts>")
+        repeat(ViewerLimits.MAX_LINKED_PARTS) { i -> append("<Part><Name>Child$i</Name></Part>") }
+        append("</OtherParts></SceneObjectGroup>")
+    }
+    val tooManyPartsRejected = try {
+        OarImporter.importOar(singleFileOar("objects/too_many.xml", tooManyPartsXml.toByteArray()), "too-many", "tm-1")
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("oar import: linkset exceeding MAX_PARTS_PER_GROUP throws IllegalArgumentException", tooManyPartsRejected)
+
+    // 12f. Oversized XML entry (> MAX_XML_ENTRY_BYTES) is rejected with IllegalArgumentException.
+    val oversizedXmlBytes = ByteArray(OarImporter.MAX_XML_ENTRY_BYTES + 1) { ' '.code.toByte() }
+    val oversizedRejected = try {
+        OarImporter.importOar(singleFileOar("objects/huge.xml", oversizedXmlBytes), "huge", "h-1")
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("oar import: oversized XML entry throws IllegalArgumentException", oversizedRejected)
+
+    // 13. JSON \uXXXX escape decoding (ASCII, BMP, surrogates, malformed signed).
     val unicodeObj = Json.parse("""{"ascii":"\u0041\u0000","bmp":"\u00e9\u2603\uFFFF","surrogate":"\uD83D\uDE00"}""") as Json.Obj
     check("json \\uXXXX ASCII escape", unicodeObj.str("ascii") == "A\u0000", "${unicodeObj.str("ascii")}")
     check("json \\uXXXX BMP escape", unicodeObj.str("bmp") == "\u00e9\u2603\uFFFF", "${unicodeObj.str("bmp")}")
@@ -739,7 +941,7 @@ fun main() {
     }
     check("json \\uXXXX rejects malformed negative escape", badSignedEscapeThrew)
 
-    // 11. Tar header typeflags (normal '0', null '\u0000', non-file '5', high-bit signed bytes).
+    // 14. Tar header typeflags (normal '0', null '\u0000', non-file '5', high-bit signed bytes).
     val tarEntries = OarImporter.readTarGz(
         syntheticTarGz(
             listOf(
