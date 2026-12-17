@@ -468,3 +468,169 @@ fn zero_plaintext_glb_or_fbx_files_on_disk_and_distinct_forensic_watermarks() {
     assert_eq!(record_2.viewer_did, viewer_2.did());
     assert_eq!(record_2.buyer_receipt_id, "buyer-receipt-bob");
 }
+
+#[test]
+fn warm_disk_cache_hit_skips_swarm_fetch_and_preserves_watermark() {
+    let creator = IdentityKeypair::from_seed([0x61; 32]);
+    let authority_id = IdentityKeypair::from_seed([0x62; 32]);
+    let viewer = IdentityKeypair::from_seed([0x63; 32]);
+
+    let base_mesh = VolatileMesh::generate_sphere_mesh(512, 256);
+    let base_glb = base_mesh.to_glb_bytes().unwrap();
+    let published = CreatorUploadPipeline::publish_glb(&creator, &base_glb, BASE_TIME).unwrap();
+
+    let mut swarm = IrohBlobsSwarm::new();
+    swarm.publish_on_origin(published.serialized_blob.clone());
+
+    let mut authority = LicenseAuthority::new(authority_id, 300);
+    authority.register_asset(
+        published.asset_hash,
+        published.content_encryption_key.clone(),
+    );
+
+    let disk = TempDir::new().unwrap();
+    let cache = EncryptedDiskBlobCache::open(disk.path()).unwrap();
+    let session = ViewerSessionKeypair::generate();
+    let (envelope, _) = authority
+        .issue_envelope(
+            &published.asset_hash,
+            &viewer.did(),
+            &session.public_key_bytes(),
+            None,
+            BASE_TIME,
+        )
+        .unwrap();
+
+    let loader = ClientAssetLoader::new(viewer.did(), session, Some(cache));
+
+    // Cold load fetches once from origin and populates the encrypted disk cache.
+    let cold = loader
+        .load_by_hash(&published.asset_hash, &mut swarm, &envelope, BASE_TIME + 5)
+        .unwrap();
+    assert_eq!(cold.fetch_source, FetchSource::Origin);
+    assert_eq!(swarm.metrics().origin_fetches, 1);
+    assert_eq!(swarm.metrics().total_requests, 1);
+
+    // Warm repeat load serves from LocalDiskCache with zero new swarm fetches.
+    let warm = loader
+        .load_by_hash(&published.asset_hash, &mut swarm, &envelope, BASE_TIME + 5)
+        .unwrap();
+    assert_eq!(warm.fetch_source, FetchSource::LocalDiskCache);
+    assert_eq!(swarm.metrics().origin_fetches, 1);
+    assert_eq!(swarm.metrics().total_requests, 1);
+    assert_eq!(
+        warm.gpu_buffer.vertex_positions,
+        cold.gpu_buffer.vertex_positions
+    );
+    assert_eq!(warm.gpu_buffer.uvs, cold.gpu_buffer.uvs);
+    assert_eq!(warm.gpu_buffer.texture_bytes, cold.gpu_buffer.texture_bytes);
+}
+
+#[test]
+fn tampered_disk_cache_blob_is_rejected_with_hash_mismatch() {
+    let creator = IdentityKeypair::from_seed([0x71; 32]);
+    let authority_id = IdentityKeypair::from_seed([0x72; 32]);
+    let viewer = IdentityKeypair::from_seed([0x73; 32]);
+
+    let base_mesh = VolatileMesh::generate_sphere_mesh(256, 128);
+    let base_glb = base_mesh.to_glb_bytes().unwrap();
+    let published = CreatorUploadPipeline::publish_glb(&creator, &base_glb, BASE_TIME).unwrap();
+
+    let mut swarm = IrohBlobsSwarm::new();
+    swarm.publish_on_origin(published.serialized_blob.clone());
+
+    let mut authority = LicenseAuthority::new(authority_id, 300);
+    authority.register_asset(
+        published.asset_hash,
+        published.content_encryption_key.clone(),
+    );
+
+    let disk = TempDir::new().unwrap();
+    let cache = EncryptedDiskBlobCache::open(disk.path()).unwrap();
+    let cached_path = cache
+        .blobs_dir()
+        .join(format!("{}.encblob", published.asset_hash.to_hex()));
+
+    let session = ViewerSessionKeypair::generate();
+    let (envelope, _) = authority
+        .issue_envelope(
+            &published.asset_hash,
+            &viewer.did(),
+            &session.public_key_bytes(),
+            None,
+            BASE_TIME,
+        )
+        .unwrap();
+
+    let loader = ClientAssetLoader::new(viewer.did(), session, Some(cache));
+
+    // Populate cache via cold load.
+    let _ = loader
+        .load_by_hash(&published.asset_hash, &mut swarm, &envelope, BASE_TIME + 5)
+        .unwrap();
+    assert!(cached_path.exists());
+
+    // Corrupt a byte in the cached .encblob file on disk.
+    let mut on_disk = fs::read(&cached_path).unwrap();
+    on_disk[0] ^= 0xFF;
+    fs::write(&cached_path, &on_disk).unwrap();
+
+    // Subsequent load must fail closed with AssetError::HashMismatch and make no swarm fetch.
+    let err = loader.load_by_hash(&published.asset_hash, &mut swarm, &envelope, BASE_TIME + 5);
+    assert!(matches!(err, Err(AssetError::HashMismatch { .. })));
+    assert_eq!(swarm.metrics().total_requests, 1);
+}
+
+#[test]
+fn standalone_decrypt_in_ram_rejects_invalid_creator_signature() {
+    let creator = IdentityKeypair::from_seed([0x81; 32]);
+    let attacker = IdentityKeypair::from_seed([0x82; 32]);
+
+    let mesh = VolatileMesh::generate_sphere_mesh(256, 128);
+    let glb = mesh.to_glb_bytes().unwrap();
+    let published = CreatorUploadPipeline::publish_glb(&creator, &glb, BASE_TIME).unwrap();
+
+    // Tampered creator signature must be rejected by standalone decrypt_in_ram.
+    let mut bad_sig_blob = EncryptedAssetBlob::from_bytes(&published.serialized_blob).unwrap();
+    bad_sig_blob.creator_signature[0] ^= 0xFF;
+    let res = bad_sig_blob.decrypt_in_ram(&published.content_encryption_key);
+    assert!(matches!(res, Err(AssetError::InvalidCreatorSignature)));
+
+    // Mismatched DID vs creator_public_key must also fail closed.
+    let mut bad_did_blob = EncryptedAssetBlob::from_bytes(&published.serialized_blob).unwrap();
+    bad_did_blob.header.creator_did = attacker.did();
+    let res_did = bad_did_blob.decrypt_in_ram(&published.content_encryption_key);
+    assert!(matches!(res_did, Err(AssetError::DidKeyMismatch)));
+}
+
+#[test]
+fn into_gpu_upload_buffer_moves_mesh_buffers_without_reallocation() {
+    let mesh = VolatileMesh::generate_sphere_mesh(512, 1024);
+    let pos_ptr = mesh.positions.as_ptr();
+    let pos_len = mesh.positions.len();
+    let pos_cap = mesh.positions.capacity();
+
+    let uv_ptr = mesh.uvs.as_ptr();
+    let uv_len = mesh.uvs.len();
+    let uv_cap = mesh.uvs.capacity();
+
+    let tex_ptr = mesh.texture_bytes.as_ptr();
+    let tex_len = mesh.texture_bytes.len();
+    let tex_cap = mesh.texture_bytes.capacity();
+
+    let asset_hash = [0x42u8; 32];
+    let gpu = mesh.into_gpu_upload_buffer(asset_hash);
+
+    assert_eq!(gpu.asset_hash, asset_hash);
+    assert_eq!(gpu.vertex_positions.as_ptr(), pos_ptr);
+    assert_eq!(gpu.vertex_positions.len(), pos_len);
+    assert_eq!(gpu.vertex_positions.capacity(), pos_cap);
+
+    assert_eq!(gpu.uvs.as_ptr(), uv_ptr);
+    assert_eq!(gpu.uvs.len(), uv_len);
+    assert_eq!(gpu.uvs.capacity(), uv_cap);
+
+    assert_eq!(gpu.texture_bytes.as_ptr(), tex_ptr);
+    assert_eq!(gpu.texture_bytes.len(), tex_len);
+    assert_eq!(gpu.texture_bytes.capacity(), tex_cap);
+}

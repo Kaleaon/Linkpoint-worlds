@@ -40,7 +40,16 @@ impl EncryptedDiskBlobCache {
                 actual: actual.to_hex(),
             });
         }
-        let path = self.blob_path(expected_hash);
+        self.put_verified_encrypted_blob(expected_hash, encrypted_bytes)
+    }
+
+    /// Writes an encrypted base blob whose BLAKE3 content hash has already been verified.
+    pub(crate) fn put_verified_encrypted_blob(
+        &self,
+        verified_hash: &AssetHash,
+        encrypted_bytes: &[u8],
+    ) -> Result<PathBuf, AssetError> {
+        let path = self.blob_path(verified_hash);
         if !path.exists() {
             fs::write(&path, encrypted_bytes)?;
         }
@@ -72,9 +81,10 @@ impl EncryptedDiskBlobCache {
     }
 }
 
-/// Source from which a peer obtained an encrypted base blob in the `iroh-blobs` swarm.
+/// Source from which a peer obtained an encrypted base blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchSource {
+    LocalDiskCache,
     Origin,
     Peer(String),
 }
