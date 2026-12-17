@@ -3,7 +3,7 @@ name = "worlds-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, host-signed capability ACLs, bounded CrdtWorker actor, iroh ticket host/join (canonical Track B core, DECISIONS D11), AoI direct QUIC datagram avatar mesh, encrypted blob distribution, per-viewer key envelopes, 3D forensic watermarking, hybrid remote WASM runtime with DID-signed local fallback, hybrid client prediction, resilient WASM fallback, encrypted ciphertext cache, session key management (DECISIONS D20), deep-link invites, and passkey DID backup"
+description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, host-signed capability ACLs, bounded CrdtWorker actor, iroh ticket host/join, DID identity, deep-link invites, passkey backup (canonical Track B core, DECISIONS D11), AoI direct QUIC datagram avatar mesh, encrypted blob distribution, per-viewer key envelopes, 3D forensic watermarking, hybrid remote WASM runtime with DID-signed local fallback, hybrid client prediction, resilient WASM fallback, encrypted ciphertext cache, session key management (DECISIONS D20), plus deterministic 30-60 Hz local prediction, QUIC datagram reconciliation, and async remote WASM RPC scheduling (DECISIONS D21)"
 
 [dependencies]
 aes-gcm = "0.10"

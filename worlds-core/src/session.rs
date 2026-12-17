@@ -1,8 +1,8 @@
 //! First-run onboarding state machine, world hosting (1-to-1 & iroh-gossip),
 //! deep-link joining, non-blocking post-session identity backup prompts,
-//! client-side B2/B3 [`WorldSession`] safety coordinator, and 1-to-1 P2P session
-//! (`iroh` QUIC streams + unreliable datagrams) with all `LoroDoc` operations
-//! offloaded to [`CrdtWorker`].
+//! client-side B2/B3 [`WorldSession`] safety coordinator, and 1-to-1 P2P
+//! sessions (`iroh` QUIC streams + unreliable datagrams) with all `LoroDoc`
+//! operations offloaded to [`CrdtWorker`].
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -335,10 +335,6 @@ impl WorldClient {
         Ok(verified)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Client-side B2/B3 safety coordinator (`WorldSession`).
-// ---------------------------------------------------------------------------
 
 /// Ephemeral chat message attributed to an authenticated sender key.
 #[derive(Debug, Clone, PartialEq, Eq)]

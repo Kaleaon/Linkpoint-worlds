@@ -1,25 +1,26 @@
-//! Persistent federated identity, on-disk state (B2 core side), Ed25519/X25519
-//! DID/receipt primitives for the encrypted asset pipeline, and player DID
-//! identity generation, verification, and segregated OS keychain storage.
+//! Player DID identity generation, segregated OS keychain storage,
+//! persistent federated iroh identity + on-disk world state (B2 core), and
+//! Ed25519/X25519 DID/receipt primitives for the encrypted asset pipeline.
 //!
-//! - **B2 persistent endpoint identity**: an iroh keypair belonging to Linkpoint
-//!   Worlds only (never derived from, linked to, or presented as a Second Life /
-//!   OpenSim credential — TPV isolation, ARCHITECTURE §9). The secret key lives
-//!   in the state dir with owner-only permissions and is never printed or logged;
-//!   only the public endpoint id is ever shown.
-//!   State dir layout (default `~/.linkpoint-worlds`, `--state` overrides):
-//!   - `identity.key` — 32 raw secret bytes, mode 0600, created once.
-//!   - `profile.name` — display name, one line (optional).
-//!   - `world.loro` — hosted world snapshot (host side).
-//!   - `world.editors` — granted editor endpoint ids, one per line (host side;
-//!     admission state is host-local, never taken from the CRDT).
-//!   - `guest-world.loro` — last joined world's document (joiner side), so a
-//!     rejoin syncs by version-vector delta instead of full snapshot.
-//! - **Player DID identity (`did:key:z6Mk...`)**: starts from a 128-bit CSPRNG
-//!   `MasterSeed`. The Ed25519 signing key is derived deterministically via
-//!   HKDF-SHA256 so that a 12-word BIP-39 recovery phrase or passkey-encrypted
-//!   seed backup always reconstructs the exact same `did:key:z6Mk...` identifier
-//!   and keypair.
+//! Each player DID identity starts from a 128-bit CSPRNG `MasterSeed`. The Ed25519
+//! signing key is derived deterministically via HKDF-SHA256 so that a 12-word
+//! BIP-39 recovery phrase or passkey-encrypted seed backup always reconstructs
+//! the exact same `did:key:z6Mk...` identifier and keypair.
+//!
+//! The B2 persistent iroh identity is an iroh keypair that belongs to Linkpoint
+//! Worlds only: it is never derived from, linked to, or presented as a Second
+//! Life / OpenSim credential (TPV isolation, ARCHITECTURE §9). The secret key
+//! lives in the state dir with owner-only permissions and is never printed or
+//! logged; only the public endpoint id is ever shown.
+//!
+//! State dir layout (default `~/.linkpoint-worlds`, `--state` overrides):
+//! - `identity.key` — 32 raw secret bytes, mode 0600, created once.
+//! - `profile.name` — display name, one line (optional).
+//! - `world.loro` — hosted world snapshot (host side).
+//! - `world.editors` — granted editor endpoint ids, one per line (host
+//!   side; admission state is host-local, never taken from the CRDT).
+//! - `guest-world.loro` — last joined world's document (joiner side), so
+//!   a rejoin syncs by version-vector delta instead of full snapshot.
 
 use std::collections::HashMap;
 use std::fs;
@@ -320,7 +321,7 @@ impl DidIdentity {
         secret_bytes.zeroize();
 
         let verifying_key = signing_key.verifying_key();
-        let did = encode_did_key(verifying_key.as_bytes());
+        let did = encode_did_verifying_key(&verifying_key);
 
         Self {
             seed,
@@ -351,7 +352,7 @@ impl DidIdentity {
         let mut challenge = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut challenge);
         let sig = self.sign(&challenge);
-        verify_did_challenge_signature(&self.did, &challenge, &sig)
+        verify_did_identity_signature(&self.did, &challenge, &sig)
     }
 }
 
@@ -361,6 +362,11 @@ impl std::fmt::Debug for DidIdentity {
             .field("did", &self.did)
             .finish_non_exhaustive()
     }
+}
+
+/// Encodes an Ed25519 `VerifyingKey` into a W3C `did:key:z6Mk...` string.
+pub fn encode_did_verifying_key(verifying_key: &VerifyingKey) -> String {
+    encode_did_key(verifying_key.as_bytes())
 }
 
 /// Decodes a `did:key:z6Mk...` string back into an Ed25519 `VerifyingKey`.
@@ -380,8 +386,8 @@ pub fn decode_did_verifying_key(did: &str) -> Result<VerifyingKey, IdentityError
     VerifyingKey::from_bytes(&pk_bytes).map_err(|_| IdentityError::InvalidPublicKey)
 }
 
-/// Verifies a signature against a `did:key:z6Mk...` identifier.
-pub fn verify_did_challenge_signature(
+/// Verifies a signature against a `did:key:z6Mk...` identifier using `IdentityError`.
+pub fn verify_did_identity_signature(
     did: &str,
     message: &[u8],
     signature_bytes: &[u8; 64],
