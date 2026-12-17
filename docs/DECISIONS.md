@@ -185,3 +185,11 @@
   version so incompatible peers refuse cleanly (Croquet). Role
   ladder (owner/editor/builder/visitor/banned) is owner-signed
   state with epochs, resolved before content.
+- **D19. Root DID separated from delegated device & creator subkeys**
+  ([IDENTITY-RECOVERY.md](IDENTITY-RECOVERY.md)): players back up one
+  recoverable Root DID via a 24-word BIP-39 phrase and an encrypted vault
+  (`lpvault/v1`, Argon2id / Passkey PRF + XChaCha20-Poly1305); devices pair
+  via QR + `iroh` tickets with scoped `EndpointId` subkeys and zero root-key
+  export; a Root-signed append-only key-state log replicates over `iroh-blobs`
+  for revocation and creator provenance across rotations. Custodial recovery
+  is explicitly out of scope.

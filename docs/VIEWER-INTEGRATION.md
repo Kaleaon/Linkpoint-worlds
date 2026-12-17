@@ -53,44 +53,101 @@ The other two options:
 
 ### 1. Destination model
 
-Minimal, backwards-compatible change to `Grid`:
+The canonical picker contract lives in `world-format` (`commonMain`,
+`app.linkpoint.worlds.format.Destination`) as a zero-dependency sealed type
+shared across Linkpoint Viewer shells and the standalone explorer:
 
 ```kotlin
-enum class DestinationKind { LINDEN_GRID, LINKPOINT_WORLD }
+sealed class Destination {
+    abstract val key: String
+    abstract val label: String
+    abstract val description: String
+    abstract val mapTileUri: String
 
-data class Grid(
-    … existing fields unchanged …,
-    val kind: DestinationKind = DestinationKind.LINDEN_GRID,
-    /** Worlds only: saved ticket string (host key + world metadata). */
-    val worldTicket: String = "",
-    /** Worlds only: seed for a local/offline world. */
-    val worldSeed: Long = 0,
-)
+    data class LindenGrid(
+        override val key: String,
+        override val label: String,
+        val loginUrl: String,
+        val splashUrl: String = "",
+        val destinationsUrl: String = "",
+        val gridInfoUrl: String = "",
+        val statusApiUrl: String = "",
+        val termsUrl: String = "",
+        val regionName: String = "",
+        val slurl: String = "",
+        override val mapTileUri: String = "",
+        override val description: String = "",
+    ) : Destination()
+
+    data class ClassicPackage(
+        override val key: String,
+        override val label: String,
+        /** Local file path or content URI for a `.lpworld` or `.oar` file. */
+        val packageUri: String,
+        val sourceFormat: ClassicSourceFormat = ClassicSourceFormat.LPWORLD,
+        /** Optional live SL/OpenSim login URI or SLURL pointer (`classic.remoteGrid`). */
+        val remoteGrid: String = "",
+        override val mapTileUri: String = "",
+        override val description: String = "",
+        val tierBadge: PlatformTierBadge = PlatformTierBadge.UNKNOWN,
+        val validationSummary: ValidationSummary? = null,
+        val importLossSummaries: List<String> = emptyList(),
+    ) : Destination()
+
+    data class ManifoldWorld(
+        override val key: String,
+        override val label: String,
+        /** Unsigned 64-bit decimal seed (`0`..`18446744073709551615`), validated via `WorldSeeds` / `toULongOrNull()`. */
+        val seed: String = WorldSeeds.MIN_SEED,
+        /** Optional saved iroh invite ticket (host key + world metadata). */
+        val ticket: String = "",
+        val shape: ManifoldShape = ManifoldShape.SPHERE,
+        val genVersion: Int = 1,
+        val radius: Double = 64.0,
+        val ownerKey: String = "",
+        override val mapTileUri: String = "",
+        override val description: String = "",
+    ) : Destination()
+}
 ```
 
-- Default `LINDEN_GRID` + the existing `ignoreUnknownKeys` JSON means every
-  stored custom grid decodes exactly as before. No migration.
-- `decodeCustomList` gains a branch: world entries validate the ticket
-  shape instead of `normalizeLoginUri` (which would reject a ticket).
-  Preset keys stay reserved; world keys are namespaced (`world:…`).
-- Presets added: **"My World"** (offline planet, seed stored in prefs) and
-  **"Join a World…"** (paste/scan a ticket, then optionally save it as a
-  named destination, exactly like a custom grid today).
-- Longer term, `linkpoint-base` should model this as a sealed
-  `Destination` type; the Android-first field addition is the smallest step
-  that proves the UX. The mirror carries whichever shape lands.
+- **Full `u64` seed safety**: `ManifoldWorld.seed` is stored as an unsigned
+  64-bit decimal `String` matching `Manifest.kt` (`ManifoldSpec.seed`),
+  validated through `WorldSeeds` (`toULongOrNull()`). Seeds above
+  `Long.MAX_VALUE` (`9223372036854775807`) up to `18446744073709551615`
+  never overflow or round in JSON.
+- **No Linden protocol leakage**: `ManifoldWorld` deliberately excludes
+  Linden login URLs, passwords, and `ViewerSession` state.
+- **Honest Classic listing**: `ClassicPackage` carries `packageUri`,
+  optional `remoteGrid`, `mapTileUri`, `tierBadge` (`Flip-phone ready`,
+  `Phone ready`, `Desktop only`, `Exceeds desktop budget`, `Needs fixes`),
+  `validationSummary`, and plain-language `importLossSummaries` so packages
+  with warnings or validation errors still list visibly per
+  `docs/WORLD-FORMAT.md`.
+- **Backwards compatibility**: `Destination.fromJson` defaults an omitted
+  `"kind"` to `linden_grid` and ignores unknown keys, so every stored custom
+  grid decodes cleanly without migration. Preset keys stay reserved; local
+  Classic and Manifold keys are namespaced (`classic:…`, `world:…`).
+- **Presets**: Alongside Agni, Aditi, OSgrid, and Kitely, the picker offers
+  **"Open world file…"** (`ClassicPackage` from `.lpworld` or `.oar`),
+  **"My World"** (`ManifoldWorld` offline planet, seed stored as an unsigned
+  decimal string), and **"Join a World…"** (paste/scan an invite ticket,
+  then optionally save it as a named destination).
 
-### 2. Login screen branches on kind
+### 2. Login screen branches on destination variant
 
-`LoginScreen.kt` already renders the grid picker from presets + custom
-grids; world entries appear in the same list with a planet glyph. Selecting
-one swaps the form:
+`LoginScreen.kt` renders the unified picker from presets + saved
+destinations; each variant displays its icon/map tile and swaps the form:
 
-- Linden: username, password, MFA, ToS — unchanged.
-- World: display name (prefilled from profile), and either *Enter my world*
-  / *Host my world* (shows ticket + QR) / ticket field for joining. No
-  password field — identity is the device keypair, generated on first use
-  and stored in the Android Keystore.
+- `Destination.LindenGrid`: username, password, MFA, ToS — unchanged.
+- `Destination.ClassicPackage`: map tile, platform-tier badge (for example,
+  *Phone ready* or *Desktop only*), plain-language validation summary and
+  any `.oar` import loss notes before launch, with *Open locally* (via
+  `world-host`) or *Open on grid* when `remoteGrid` is set.
+- `Destination.ManifoldWorld`: display name (prefilled from profile), and
+  either *Enter my world* / *Host my world* (shows ticket + QR) / ticket
+  field for joining. No password field — identity is the device Ed25519
+  keypair, generated on first use and stored in the Android Keystore.
 
 ### 3. Session routing
 

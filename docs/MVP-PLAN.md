@@ -128,11 +128,15 @@ closed by the B2 core slice below.
 ### B2. Viewer joins a hosted planet
 
 Ticket/QR join from the picker, two avatars, chat in existing UI, synced
-prop placement, identity keypair + backup/export, local peer safety store
-in `worlds-core` + `WorldSession` (mute chat/voice, block avatars and
-authored props locally, stored in the segregated federated vault), and
-Ed25519-signed abuse reports.
-Done when: two phones on different networks share one planet by ticket.
+prop placement, Root DID encrypted recovery vault (`worlds-identity/`),
+delegated QR/`iroh` device pairing, key-state log revocation, backup
+verification gate ([IDENTITY-RECOVERY.md](IDENTITY-RECOVERY.md)), local
+peer safety store in `worlds-core` + `WorldSession` (mute chat/voice,
+block avatars and authored props locally, stored in the segregated
+federated vault), and Ed25519-signed abuse reports.
+Done when: two phones on different networks share one planet by ticket, a
+player restores their Root DID and receipts after a local wipe, and revoking
+a device rejects its `EndpointId` within one sync cycle.
 
 Core side DONE (Dec 13, 2026): `identity` module — persistent iroh
 keypair + display name in a state dir (default `~/.linkpoint-worlds`,
