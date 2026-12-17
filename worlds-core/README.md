@@ -1,6 +1,6 @@
 # `worlds-core`
 
-Rust core crate for Linkpoint Worlds (Track B manifold networking & CRDT sync), implementing hardened 1-to-1 P2P (`iroh` + `loro`) and multi-peer swarm (`iroh-gossip`) lifecycle management alongside the shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline.
+Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds), implementing hardened 1-to-1 P2P (`iroh` + `loro`) and multi-peer swarm (`iroh-gossip`) lifecycle management alongside the dual-channel AoI avatar mesh, shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline.
 
 ## Networking & Sync Modules
 
@@ -17,16 +17,46 @@ Rust core crate for Linkpoint Worlds (Track B manifold networking & CRDT sync), 
 
 ## Encrypted Assets & Forensic Watermarking
 
+### Dual-Channel P2P Avatar Mesh
+
+Implements the dual-channel P2P architecture for 1–30 peer serverless personal worlds:
+
+- **Persistent state (`iroh-gossip` + `LoroDoc`)**:
+  - `MSG_CRDT_DIFF` (`0x01`): incremental `LoroDoc` deltas and snapshots.
+  - `MSG_PRESENCE` (`0x02`): 1–2 Hz coarse presence heartbeat (`EndpointId`, `pos`, `seq`).
+  - `MSG_SYNC_REQ` (`0x03`): snapshot request for newly joined peers.
+  - High-frequency avatar movement is **never** written into `LoroDoc` or broadcast over gossip.
+- **Ephemeral avatar movement (direct `iroh` QUIC unreliable datagrams)**:
+  - Dedicated ALPN: `linkpoint-worlds/avatar-dgram/1`.
+  - 32-byte little-endian `AvatarPacket` (`pos: [f32; 3]`, `rot: [f32; 4]`, `tick: u32`), well below QUIC minimum MTU (1200 B).
+  - Tiered Area-of-Interest (AoI) with deterministic hysteresis (enter/exit Close at 14 m / 16 m; enter/exit Mid at 48 m / 52 m) and `K = 6` max direct peer links:
+    - `0–15 m` (`Close`): 20–30 Hz direct datagrams.
+    - `15–50 m` (`Mid`): 10 Hz direct datagrams.
+    - `50 m+` (`Far`): 1–2 Hz gossip presence only; idle direct links close after a grace period.
+  - Monotonic `TickFilter` drops stale or out-of-order datagrams (`pkt.tick <= last_tick`) without blocking newer frames.
+
+### Encrypted Asset Distribution & Forensic Watermarking
+
 - **Single encrypted base blob (`src/blob.rs`)**: `CreatorUploadPipeline` encrypts each UGC `.glb` mesh once with a random 32-byte Content Encryption Key (ChaCha20-Poly1305), computes a perceptual 3D geometry hash, signs the canonical header and ciphertext with the creator's Ed25519 `did:key`, and derives a single shared BLAKE3 `AssetHash`.
 - **CRDT scene compatibility (`src/crdt.rs`)**: `WorldCrdt` uses `loro::LoroDoc` and `LoroTree` (`"scene"` tree) with the single shared `"asset_hash"` metadata field so all peers fetch the exact same content-addressed blob.
 - **Content-addressed P2P caching (`src/p2p_blobs.rs`)**: `IrohBlobsSwarm` serves the encrypted base blob from the origin once and from peer caches thereafter (O(1) origin bulk egress; 93.75% hit rate at 16 viewers, 99.90% at 1,000 viewers). `EncryptedDiskBlobCache` stores only encrypted `.encblob` files under partitioned `cache/federated/blobs/` (TPV isolation; never plaintext `.glb` or `.fbx`).
 - **Short-lived per-viewer key & watermark envelope (`src/envelope.rs`)**: `LicenseAuthority` wraps the CEK under each viewer's ephemeral X25519 session key (ECDH + HKDF-SHA256 + ChaCha20-Poly1305), attaches a compact `WatermarkPatch` tied to the viewer DID and buyer receipt, signs with the authority DID, and enforces `< 4 KB` envelope size (`< 0.1%` of bulk mesh bandwidth).
 - **Volatile-RAM decryption & forensic watermarking (`src/loader.rs`, `src/watermark.rs`, `src/glb.rs`)**: `ClientAssetLoader` verifies the BLAKE3 hash and creator DID signature *before* decrypting, decrypts exclusively in `Zeroizing<Vec<u8>>` RAM, embeds an imperceptible spread-spectrum geometric/UV micro-shift watermark (`<= 1e-4` displacement) before GPU upload, and drops/zeroizes plaintext immediately. `extract_watermark` recovers the 128-bit viewer/buyer identifier with CRC-16 validation from ripped GPU vertex buffers.
 
+## Layout
+
+- `src/mesh_packet.rs` — 32-byte `AvatarPacket` codec, `TickFilter`, and `GossipMessage` framing.
+- `src/aoi.rs` — pairwise distance calculation, hysteresis tiering, `K`-peer cap, and grace-period teardown.
+- `src/mesh.rs` — live `AvatarMeshNode` wiring `iroh`, `iroh-gossip`, `AVATAR_DATAGRAM_ALPN`, and `LoroDoc`.
+- `src/sim.rs` — multi-peer bandwidth scaling model and lossy-link jitter/HOL simulator.
+- `src/bin/swarm_bench.rs` — CLI benchmark for 8, 16, and 30 peers plus lossy-link metrics.
+- `tests/integration_mesh.rs` — unit, simulation, and live loopback `iroh` + `LoroDoc` integration tests.
+
 ## Running & Testing
 
 ```bash
 cargo test -p worlds-core
+cargo run --manifest-path worlds-core/Cargo.toml --bin swarm_bench
 cargo run --release --manifest-path worlds-core/Cargo.toml --example benchmark_p2p_egress
 ```
 
