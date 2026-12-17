@@ -4,7 +4,9 @@
 //! `tests/vectors.rs`. Camera-relative f32 conversion happens only at render
 //! upload in shells, never here.
 //!
-//! Also provides parameterized [`ManifoldSurface`] projection and parallel-transport
+//! Also provides `SphereManifold` helpers for local 30–60 Hz interactive item
+//! prediction with parallel transport (`docs/LOCAL-PREDICTION-ASYNC-WASM.md`)
+//! and parameterized [`ManifoldSurface`] projection and parallel-transport
 //! kinematic stepping for hybrid client prediction (`docs/HYBRID-WASM-RESILIENCE.md`).
 
 use std::ops::{Add, Mul, Neg, Sub};
@@ -16,7 +18,7 @@ pub use crate::controller::{
     SphericalController, WorldCollider,
 };
 
-/// Double-precision 3D vector (`f64` world-space coordinates).
+/// Double-precision 3D vector (`f64` world-space manifold coordinates).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vec3d {
     pub x: f64,
@@ -30,9 +32,31 @@ impl Vec3d {
     pub const Y: Self = Self::new(0.0, 1.0, 0.0);
     pub const Z: Self = Self::new(0.0, 0.0, 1.0);
     pub const NEG_Z: Self = Self::new(0.0, 0.0, -1.0);
+    pub const UNIT_Y: Self = Self::Y;
+    pub const UNIT_Z: Self = Self::Z;
 
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Self { x, y, z }
+    }
+
+    pub const fn to_array(self) -> [f64; 3] {
+        [self.x, self.y, self.z]
+    }
+
+    pub const fn from_array(a: [f64; 3]) -> Self {
+        Self {
+            x: a[0],
+            y: a[1],
+            z: a[2],
+        }
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+
+    pub fn scale(self, s: f64) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
     }
 
     pub fn dot(self, o: Self) -> f64 {
@@ -45,6 +69,10 @@ impl Vec3d {
             self.z * o.x - self.x * o.z,
             self.x * o.y - self.y * o.x,
         )
+    }
+
+    pub fn length_sq(self) -> f64 {
+        self.dot(self)
     }
 
     pub fn length_squared(self) -> f64 {
@@ -68,16 +96,27 @@ impl Vec3d {
         }
     }
 
+    pub fn normalize_or_y(self) -> Self {
+        let len = self.length();
+        if len > 1e-12 && len.is_finite() {
+            self.scale(1.0 / len)
+        } else {
+            Self::UNIT_Y
+        }
+    }
+
+    /// Convert world-space `f64` position to camera-relative `f32` for Filament.
+    pub fn camera_relative_f32(self, camera_pos: Self) -> [f32; 3] {
+        let d = self - camera_pos;
+        [d.x as f32, d.y as f32, d.z as f32]
+    }
+
     pub fn normalize_or(self, fallback: Self) -> Self {
         self.normalized(fallback)
     }
 
     pub fn normalize_or_zero(self) -> Self {
         self.normalized(Self::ZERO)
-    }
-
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
 }
 
@@ -130,6 +169,23 @@ impl Quatd {
         Self { x, y, z, w }
     }
 
+    pub const fn to_array(self) -> [f64; 4] {
+        [self.x, self.y, self.z, self.w]
+    }
+
+    pub const fn to_f32_array(self) -> [f32; 4] {
+        [self.x as f32, self.y as f32, self.z as f32, self.w as f32]
+    }
+
+    pub const fn from_array(a: [f64; 4]) -> Self {
+        Self {
+            x: a[0],
+            y: a[1],
+            z: a[2],
+            w: a[3],
+        }
+    }
+
     pub fn from_axis_angle(axis: Vec3d, angle: f64) -> Self {
         let a = axis.normalized(Vec3d::Y);
         let s = (angle / 2.0).sin();
@@ -171,13 +227,17 @@ impl Quatd {
         v + t * self.w + u.cross(t)
     }
 
+    pub fn rotate_vec(self, v: Vec3d) -> Vec3d {
+        self.rotate(v)
+    }
+
     pub fn mul_vec3(self, v: Vec3d) -> Vec3d {
         self.rotate(v)
     }
 
     pub fn normalized(self) -> Self {
         let l = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
-        if l > 1e-12 {
+        if l > 1e-12 && l.is_finite() {
             Self {
                 x: self.x / l,
                 y: self.y / l,
@@ -191,6 +251,14 @@ impl Quatd {
 
     pub fn normalize(self) -> Self {
         self.normalized()
+    }
+
+    pub fn local_up(self) -> Vec3d {
+        self.rotate(Vec3d::UNIT_Y)
+    }
+
+    pub fn local_forward(self) -> Vec3d {
+        self.rotate(Vec3d::UNIT_Z)
     }
 
     pub fn conjugate(self) -> Self {
@@ -326,6 +394,58 @@ pub fn world_pose_to_camera_relative_f32(
 pub fn vec3d_to_camera_relative_f32(world_pos: Vec3d, camera_pos: Vec3d) -> [f32; 3] {
     let rel = world_pos - camera_pos;
     [rel.x as f32, rel.y as f32, rel.z as f32]
+}
+
+/// Spherical planet manifold (default radius 64.0 m per `docs/ARCHITECTURE.md` §2).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SphereManifold {
+    pub center: Vec3d,
+    pub radius: f64,
+}
+
+impl Default for SphereManifold {
+    fn default() -> Self {
+        Self {
+            center: Vec3d::ZERO,
+            radius: 64.0,
+        }
+    }
+}
+
+impl SphereManifold {
+    pub fn new(radius: f64) -> Self {
+        Self {
+            center: Vec3d::ZERO,
+            radius: radius.max(1.0),
+        }
+    }
+
+    /// Outward surface normal ("up" vector) at `pos`.
+    pub fn surface_normal(&self, pos: Vec3d) -> Vec3d {
+        (pos - self.center).normalize_or_y()
+    }
+
+    /// Project a world position onto the sphere surface plus `hover_offset_m`.
+    pub fn snap_to_surface(&self, pos: Vec3d, hover_offset_m: f64) -> Vec3d {
+        let n = self.surface_normal(pos);
+        self.center + n.scale(self.radius + hover_offset_m)
+    }
+
+    /// Parallel-transport an orientation quaternion onto the new surface normal
+    /// and apply yaw around that normal.
+    pub fn parallel_transport_yaw(
+        &self,
+        current_rot: Quatd,
+        new_pos: Vec3d,
+        yaw_rad: f64,
+    ) -> Quatd {
+        let cur_up = current_rot.local_up();
+        let new_up = self.surface_normal(new_pos);
+        let align = Quatd::from_rotation_arc(cur_up, new_up);
+        let transported = (align * current_rot).normalize();
+        let yaw_q = Quatd::from_axis_angle(new_up, yaw_rad);
+        (yaw_q * transported).normalize()
+    }
 }
 
 /// Parameterized world manifold surface defining local gravity, up vector,
@@ -510,6 +630,24 @@ pub fn step_kinematics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_transport_crosses_north_pole_without_flip() {
+        let planet = SphereManifold::new(64.0);
+        let mut pos = Vec3d::new(0.0, 64.0, 0.0);
+        let mut rot = Quatd::IDENTITY;
+
+        // Drive smoothly across the pole and around the sphere.
+        for _ in 0..400 {
+            let fwd = rot.local_forward();
+            pos = planet.snap_to_surface(pos + fwd.scale(1.0), 0.0);
+            rot = planet.parallel_transport_yaw(rot, pos, 0.0);
+            let up = rot.local_up();
+            let normal = planet.surface_normal(pos);
+            assert!((up.dot(normal) - 1.0).abs() < 1e-6);
+            assert!(pos.is_finite());
+        }
+    }
 
     #[test]
     fn pole_crossing_has_no_gimbal_flip_or_nan() {
