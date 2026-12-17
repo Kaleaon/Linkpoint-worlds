@@ -1,12 +1,6 @@
 # worlds-core
 
-Rust networking, state-sync, encrypted asset, and local-prediction core for **Linkpoint Worlds** (Track B manifold worlds, DECISIONS D11), implementing:
-
-- **Canonical Track B core**: `f64` spherical manifold & seeded terrain (`src/manifold.rs`, `src/terrain.rs`), 48-byte avatar packet (`src/packet.rs`), Loro world document with admission & bounded `CrdtWorker` actor (`src/world_doc.rs`, `src/crdt_worker.rs`), and `iroh` ticket host/join transport (`src/net.rs`, `src/session.rs`, `src/identity.rs`).
-- **Dual-channel P2P avatar mesh**: AoI-tiered direct QUIC datagrams (`src/aoi.rs`, `src/mesh.rs`, `src/mesh_packet.rs`, `src/sim.rs`).
-- **Encrypted asset & forensic watermarking pipeline**: shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking.
-- **Hybrid client prediction & resilient remote WASM fallback** (DECISIONS D20; spec: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)).
-- **Interactive UGC split execution** (DECISIONS D21): local 30–60 Hz deterministic prediction, spherical manifold kinematics, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs (spec: [../docs/LOCAL-PREDICTION-ASYNC-WASM.md](../docs/LOCAL-PREDICTION-ASYNC-WASM.md)).
+Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds, DECISIONS D11), implementing the dual-channel P2P avatar mesh, shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline, hybrid client prediction and resilient remote WASM fallback modules (DECISIONS D20; specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)), plus interactive UGC split execution (DECISIONS D21: local 30–60 Hz deterministic prediction, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs).
 
 ## Encrypted Blob & Forensic Watermarking Architecture
 
@@ -36,7 +30,17 @@ Implements the dual-channel P2P architecture for 1–30 peer serverless personal
 - **Short-lived per-viewer key & watermark envelope (`src/envelope.rs`)**: `LicenseAuthority` wraps the CEK under each viewer's ephemeral X25519 session key (ECDH + HKDF-SHA256 + ChaCha20-Poly1305), attaches a compact `WatermarkPatch` tied to the viewer DID and buyer receipt, signs with the authority DID, and enforces `< 4 KB` envelope size (`< 0.1%` of bulk mesh bandwidth).
 - **Volatile-RAM decryption & forensic watermarking (`src/loader.rs`, `src/watermark.rs`, `src/glb.rs`)**: `ClientAssetLoader` verifies the BLAKE3 hash and creator DID signature *before* decrypting, decrypts exclusively in `Zeroizing<Vec<u8>>` RAM, embeds an imperceptible spread-spectrum geometric/UV micro-shift watermark (`<= 1e-4` displacement) before GPU upload, and drops/zeroizes plaintext immediately. `extract_watermark` recovers the 128-bit viewer/buyer identifier with CRC-16 validation from ripped GPU vertex buffers.
 
-### Hybrid Client Prediction & WASM Resilience Modules
+### Interactive UGC Split Execution ([`../docs/LOCAL-PREDICTION-ASYNC-WASM.md`](../docs/LOCAL-PREDICTION-ASYNC-WASM.md))
+
+- **`src/abi.rs`**: Exact `#[repr(C)]` ABI boundary between local 30–60 Hz simulation loops and asynchronous remote WASM RPCs.
+- **`src/manifest.rs`**: Two-layer item manifest separating signed local behavior descriptors from remote WASM endpoints, with provenance & federated licensing verification and <= 2 Hz RPC rate-cap admission.
+- **`src/manifold.rs`**: `f64` spherical planet gravity and parallel-transport orientation math (pole-safe, camera-relative `f32` projection).
+- **`src/prediction.rs`**: Non-blocking 30–60 Hz vehicle & combat HUD local predictor, 128-tick rollback ring buffer, deterministic replay, exponential visual smoothing, and `LoroDoc` zero-write guard.
+- **`src/datagram.rs`**: 84-byte little-endian `ItemTransformDatagram` codec and `WorldHostReconciler` (sender-bound authentication, stale drop), alongside the 48-byte `AvatarDatagram` codec.
+- **`src/remote_wasm.rs`**: Per-item rate limiter, RPC batcher, simulated RTT async transport, and `OfflineLocal` circuit breaker.
+- **`tests/acceptance_tests.rs`**: Automated ABI, provenance, 40/120/220 ms RTT latency benchmarks, 1,000-buyer load test, rollback reconciliation, and offline degradation verification.
+
+## Hybrid Client Prediction & WASM Resilience Modules
 
 - `blake3` — spec-compliant pure-Rust BLAKE3 hashing, keyed MAC, and XOF stream
   generation for content-addressed encrypted blobs and integrity checks.
@@ -61,16 +65,6 @@ Implements the dual-channel P2P architecture for 1–30 peer serverless personal
   bounding-box/low-poly placeholder rendering, progress indicator, and
   smooth swap to RAM-decrypted meshes.
 
-### Local 30–60 Hz Prediction & Async Remote WASM
-
-- `src/abi.rs` — Exact `#[repr(C)]` ABI boundary between local 30–60 Hz simulation loops and asynchronous remote WASM RPCs.
-- `src/manifest.rs` — Two-layer item manifest separating signed local behavior descriptors from remote WASM endpoints, with provenance & federated licensing verification and <= 2 Hz RPC rate-cap admission.
-- `src/manifold.rs` — `f64` spherical planet gravity and parallel-transport orientation math (pole-safe, camera-relative `f32` projection).
-- `src/prediction.rs` — Non-blocking 30–60 Hz vehicle & combat HUD local predictor, 128-tick rollback ring buffer, deterministic replay, exponential visual smoothing, and `LoroDoc` zero-write guard.
-- `src/datagram.rs` — 48-byte `AvatarDatagram` codec, 84-byte little-endian `ItemTransformDatagram` codec, and `WorldHostReconciler` (sender-bound authentication, stale drop).
-- `src/remote_wasm.rs` — Per-item rate limiter, RPC batcher, simulated RTT async transport, and `OfflineLocal` circuit breaker.
-- `tests/acceptance_tests.rs` — Automated ABI, provenance, 40/120/220 ms RTT latency benchmarks, 1,000-buyer load test, rollback reconciliation, and offline degradation verification.
-
 ## Layout
 
 - `src/mesh_packet.rs` — 32-byte `AvatarPacket` codec, `TickFilter`, and `GossipMessage` framing.
@@ -83,7 +77,8 @@ Implements the dual-channel P2P architecture for 1–30 peer serverless personal
 ## Verify
 
 ```sh
-cargo test -p worlds-core --locked
-cargo run -p worlds-core --bin swarm_bench
-cargo run --release -p worlds-core --example benchmark_p2p_egress
+bash worlds-core/verify.sh
+cargo test --manifest-path worlds-core/Cargo.toml
+cargo run --manifest-path worlds-core/Cargo.toml --bin swarm_bench
+cargo run --release --manifest-path worlds-core/Cargo.toml --example benchmark_p2p_egress
 ```

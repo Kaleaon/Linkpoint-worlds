@@ -145,7 +145,7 @@ fn ac2_benchmark_local_prediction_latency_under_frame_budget() {
             if tick == 1 {
                 let pos_after_t1 = Vec3d::from_array(snap.pos);
                 assert!(
-                    pos_after_t1.sub(initial_pos).length() > 0.0,
+                    (pos_after_t1 - initial_pos).length() > 0.0,
                     "vehicle must respond on tick 1 without waiting for {rtt_ms} ms RTT"
                 );
             }
@@ -465,7 +465,7 @@ fn ac5_unreachable_creator_node_degrades_safely_to_offline_local() {
     // Basic vehicle physics kept moving smoothly on the planet while offline!
     let pos_after_offline = Vec3d::from_array(rt.predictor.snapshot(false).pos);
     assert!(
-        pos_after_offline.sub(pos_at_outage).length() > 10.0,
+        (pos_after_offline - pos_at_outage).length() > 10.0,
         "vehicle must keep driving smoothly in OfflineLocal mode"
     );
     // Currency was NOT mutated while offline!

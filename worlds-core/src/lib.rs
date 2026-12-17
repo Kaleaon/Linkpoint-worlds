@@ -4,14 +4,11 @@
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
 //! Loro world document with host-side admission, host-signed capability
 //! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
-//! transport, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
+//! transport, federated DID identity, deep-link invite, passkey backup
+//! primitives, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
 //! (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
-//! per-viewer key envelopes, 3D forensic watermarking, the hybrid
-//! remote-WASM + DID-signed local-fallback script runtime, hybrid client
-//! prediction with resilient remote WASM fallback (DECISIONS D20), and
-//! deterministic 30–60 Hz local item prediction with unreliable QUIC
-//! datagram transform reconciliation and asynchronous rate-limited remote
-//! WASM RPC scheduling (DECISIONS D21):
+//! per-viewer key envelopes, 3D forensic watermarking, and the hybrid
+//! remote-WASM + DID-signed local-fallback script runtime:
 //! - [`aoi`]: Tiered Area-of-Interest (AoI) distance hysteresis, direct-link cap, and teardown lifecycle.
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
@@ -27,32 +24,41 @@
 //! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
 //! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
 //! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
-//! - [`abi`], [`datagram`], [`manifest`], [`prediction`], [`remote_wasm`]: Local 30–60 Hz prediction, 84 B unreliable transform datagrams, and async rate-limited remote WASM RPC scheduling (DECISIONS D21).
 //!
 //! Also provides hybrid client prediction with resilient remote WASM
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
 //! ciphertext LRU caching, and proactive session key management
-//! (DECISIONS D20; see `docs/HYBRID-WASM-RESILIENCE.md`).
+//! (DECISIONS D20; see `docs/HYBRID-WASM-RESILIENCE.md`), as well as deterministic
+//! 30–60 Hz local prediction, unreliable QUIC datagram transform
+//! reconciliation, and asynchronous rate-limited remote WASM RPC scheduling
+//! for interactive UGC items (DECISIONS D21; see `docs/LOCAL-PREDICTION-ASYNC-WASM.md`).
+//!
+//! Design invariants:
+//! - Federated DID keys are isolated from Second Life credentials (TPV isolation).
+//! - Raw connection tickets and unencrypted DID private keys are never transmitted to a central server.
+//! - HTTPS invite URLs place encoded payloads strictly in the URL fragment (`#...`).
+//! - User-facing errors and prompts use plain language without protocol jargon.
 
-pub mod abi;
 pub mod acl;
 pub mod aoi;
 pub mod asset_loader;
 pub mod avatar;
+pub mod backup;
 pub mod blake3;
 pub mod blob;
 pub mod checkpoint;
 pub mod crdt;
 pub mod crdt_worker;
 pub mod datagram;
+pub mod deeplink;
 pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
 pub mod glb;
 pub mod health;
 pub mod identity;
+pub mod invite;
 pub mod loader;
-pub mod manifest;
 pub mod manifold;
 pub mod mesh;
 pub mod mesh_packet;
@@ -61,7 +67,6 @@ pub mod p2p_blobs;
 pub mod packet;
 pub mod prediction;
 pub mod protocol;
-pub mod remote_wasm;
 pub mod report;
 pub mod runtime;
 pub mod safety;
@@ -75,6 +80,10 @@ pub mod voice;
 pub mod wasm_session;
 pub mod watermark;
 pub mod world_doc;
+
+pub mod abi;
+pub mod manifest;
+pub mod remote_wasm;
 
 pub use acl::{AclState, CapabilityToken, Role};
 pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};

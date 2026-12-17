@@ -3,12 +3,14 @@ name = "worlds-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, host-signed capability ACLs, bounded CrdtWorker actor, iroh ticket host/join (canonical Track B core, DECISIONS D11), AoI direct QUIC datagram avatar mesh, encrypted blob distribution, per-viewer key envelopes, 3D forensic watermarking, hybrid remote WASM runtime with DID-signed local fallback, hybrid client prediction, resilient WASM fallback, encrypted ciphertext cache, and session key management (DECISIONS D20), and deterministic 30-60 Hz local prediction with async remote WASM RPC scheduling (DECISIONS D21)"
+description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, host-signed capability ACLs, bounded CrdtWorker actor, iroh ticket host/join, DID identity, deep-link invites, passkey backup (canonical Track B core, DECISIONS D11), AoI direct QUIC datagram avatar mesh, encrypted blob distribution, per-viewer key envelopes, 3D forensic watermarking, hybrid remote WASM runtime with DID-signed local fallback, hybrid client prediction, resilient WASM fallback, encrypted ciphertext cache, session key management (DECISIONS D20), plus deterministic 30-60 Hz local prediction, QUIC datagram reconciliation, and async remote WASM RPC scheduling (DECISIONS D21)"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
 bincode = "1.3"
+bip39 = "2.1"
 blake3.workspace = true
 bs58 = "0.5"
 bytes = "1"
@@ -16,13 +18,16 @@ chacha20poly1305 = { version = "0.10", features = ["std"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 hex = "0.4"
 hkdf = "0.12"
+hmac = "0.12"
 iroh = "=1.7.0"
 iroh-gossip = "0.103"
 iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 iroh-tickets = "=1.0.0"
 loro = "=1.20.0"
 n0-future = "0.3"
+pbkdf2 = { version = "0.12", features = ["simple"] }
 postcard.workspace = true
+qrcode = "0.14"
 rand = "0.8"
 serde.workspace = true
 serde_json = "1.0"

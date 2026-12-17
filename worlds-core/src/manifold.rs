@@ -2,14 +2,16 @@
 //! (`core/.../worlds/WorldSession.kt` in the Android scratch) operation for
 //! operation so both implementations agree; shared vectors live in
 //! `tests/vectors.rs`. Camera-relative f32 conversion happens only at render
-//! upload in shells (or explicit projection helpers), never in core state.
+//! upload in shells, never here.
 //!
-//! Also provides parameterized [`ManifoldSurface`] projection and parallel-transport
+//! Also provides `SphereManifold` helpers for local 30–60 Hz interactive item
+//! prediction with parallel transport (`docs/LOCAL-PREDICTION-ASYNC-WASM.md`)
+//! and parameterized [`ManifoldSurface`] projection and parallel-transport
 //! kinematic stepping for hybrid client prediction (`docs/HYBRID-WASM-RESILIENCE.md`).
 
 use std::ops::{Add, Mul, Neg, Sub};
 
-/// Double-precision 3D vector (`f64` world-space coordinates).
+/// Double-precision 3D vector (`f64` world-space manifold coordinates).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vec3d {
     pub x: f64,
@@ -42,19 +44,14 @@ impl Vec3d {
         }
     }
 
-    #[allow(clippy::should_implement_trait)]
-    pub fn add(self, o: Self) -> Self {
-        self + o
-    }
-
-    #[allow(clippy::should_implement_trait)]
-    pub fn sub(self, o: Self) -> Self {
-        self - o
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
 
     pub fn scale(self, s: f64) -> Self {
-        self * s
+        Self::new(self.x * s, self.y * s, self.z * s)
     }
+
     pub fn dot(self, o: Self) -> f64 {
         self.x * o.x + self.y * o.y + self.z * o.z
     }
@@ -82,6 +79,7 @@ impl Vec3d {
     pub fn distance(self, rhs: Self) -> f64 {
         (self - rhs).length()
     }
+
     pub fn normalized(self, fallback: Self) -> Self {
         let l = self.length();
         if l > 1e-12 {
@@ -89,14 +87,6 @@ impl Vec3d {
         } else {
             fallback
         }
-    }
-
-    pub fn normalize_or(self, fallback: Self) -> Self {
-        self.normalized(fallback)
-    }
-
-    pub fn normalize_or_zero(self) -> Self {
-        self.normalized(Self::ZERO)
     }
 
     pub fn normalize_or_y(self) -> Self {
@@ -114,8 +104,12 @@ impl Vec3d {
         [d.x as f32, d.y as f32, d.z as f32]
     }
 
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    pub fn normalize_or(self, fallback: Self) -> Self {
+        self.normalized(fallback)
+    }
+
+    pub fn normalize_or_zero(self) -> Self {
+        self.normalized(Self::ZERO)
     }
 }
 
@@ -236,7 +230,7 @@ impl Quatd {
 
     pub fn normalized(self) -> Self {
         let l = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
-        if l > 1e-12 {
+        if l > 1e-12 && l.is_finite() {
             Self {
                 x: self.x / l,
                 y: self.y / l,
@@ -404,7 +398,7 @@ impl SphereManifold {
     /// Project a world position onto the sphere surface plus `hover_offset_m`.
     pub fn snap_to_surface(&self, pos: Vec3d, hover_offset_m: f64) -> Vec3d {
         let n = self.surface_normal(pos);
-        self.center + n * (self.radius + hover_offset_m)
+        self.center + n.scale(self.radius + hover_offset_m)
     }
 
     /// Parallel-transport an orientation quaternion onto the new surface normal
@@ -418,9 +412,9 @@ impl SphereManifold {
         let cur_up = current_rot.local_up();
         let new_up = self.surface_normal(new_pos);
         let align = Quatd::from_rotation_arc(cur_up, new_up);
-        let transported = (align * current_rot).normalized();
+        let transported = (align * current_rot).normalize();
         let yaw_q = Quatd::from_axis_angle(new_up, yaw_rad);
-        (yaw_q * transported).normalized()
+        (yaw_q * transported).normalize()
     }
 }
 
@@ -616,7 +610,7 @@ mod tests {
         // Drive smoothly across the pole and around the sphere.
         for _ in 0..400 {
             let fwd = rot.local_forward();
-            pos = planet.snap_to_surface(pos.add(fwd.scale(1.0)), 0.0);
+            pos = planet.snap_to_surface(pos + fwd.scale(1.0), 0.0);
             rot = planet.parallel_transport_yaw(rot, pos, 0.0);
             let up = rot.local_up();
             let normal = planet.surface_normal(pos);

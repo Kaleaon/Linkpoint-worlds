@@ -1,12 +1,7 @@
-//! Client-side deterministic local prediction & smooth remote WASM reconciliation.
-//!
-//! Combines:
-//! - [`LocalPredictor`]: Deterministic 30–60 Hz local client predictor with
-//!   rollback replay, exponential visual smoothing, and zero-CRDT-write guard
-//!   (`docs/LOCAL-PREDICTION-ASYNC-WASM.md`, DECISIONS D21).
-//! - [`ClientPredictor`]: Manifold-aware kinematic predictor with smooth
-//!   authoritative remote WASM reconciliation (`docs/HYBRID-WASM-RESILIENCE.md`,
-//!   DECISIONS D20).
+//! Deterministic 30–60 Hz local client predictor (`LocalPredictor`) with
+//! rollback replay, exponential visual smoothing, and zero-CRDT-write guard,
+//! alongside manifold-aware kinematic prediction & smooth remote WASM
+//! reconciliation (`ClientPredictor`).
 
 use std::collections::VecDeque;
 
@@ -246,7 +241,7 @@ impl LocalPredictor {
         // Move along tangent plane, snap to manifold surface, and parallel-transport orientation.
         let yaw_delta = steering * (vp.turn_rate_rad_per_sec as f64) * dt;
         let forward = self.state.rot.local_forward();
-        let displaced = self.state.pos.add(forward.scale(self.state.speed_mps * dt));
+        let displaced = self.state.pos + forward.scale(self.state.speed_mps * dt);
         let new_pos = self
             .manifold
             .snap_to_surface(displaced, vp.surface_hover_offset_m as f64);
@@ -254,7 +249,7 @@ impl LocalPredictor {
             .manifold
             .parallel_transport_yaw(self.state.rot, new_pos, yaw_delta);
 
-        let vel_vec = new_pos.sub(self.state.pos).scale(1.0 / dt);
+        let vel_vec = (new_pos - self.state.pos).scale(1.0 / dt);
         self.state.pos = new_pos;
         self.state.rot = new_rot;
         self.state.vel = [vel_vec.x as f32, vel_vec.y as f32, vel_vec.z as f32];
@@ -405,7 +400,7 @@ impl LocalPredictor {
         }
 
         // Compute visual smoothing error offset so rendering glides smoothly.
-        let delta = prev_visual_pos.sub(self.state.pos);
+        let delta = prev_visual_pos - self.state.pos;
         self.visual_error = [delta.x as f32, delta.y as f32, delta.z as f32];
         self.rollback_count += 1;
         true
@@ -524,6 +519,7 @@ impl LocalPredictor {
         }
     }
 }
+
 /// A recorded client prediction input frame awaiting remote WASM acknowledgment.
 #[derive(Clone, Copy, Debug)]
 pub struct PendingInput {
