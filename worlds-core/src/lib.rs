@@ -4,7 +4,8 @@
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
 //! Loro world document with host-side admission, host-signed capability
 //! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
-//! transport, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
+//! transport, federated DID identity, deep-link invite, passkey backup
+//! primitives, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
 //! (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
 //! per-viewer key envelopes, 3D forensic watermarking, and the hybrid
 //! remote-WASM + DID-signed local-fallback script runtime:
@@ -27,24 +28,33 @@
 //! Also provides hybrid client prediction with resilient remote WASM
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
 //! ciphertext LRU caching, and proactive session key management
-//! (DECISIONS D20, `docs/HYBRID-WASM-RESILIENCE.md`).
+//! (DECISIONS D20; see `docs/HYBRID-WASM-RESILIENCE.md`).
+//!
+//! Design invariants:
+//! - Federated DID keys are isolated from Second Life credentials (TPV isolation).
+//! - Raw connection tickets and unencrypted DID private keys are never transmitted to a central server.
+//! - HTTPS invite URLs place encoded payloads strictly in the URL fragment (`#...`).
+//! - User-facing errors and prompts use plain language without protocol jargon.
 
 pub mod acl;
 pub mod aoi;
 pub mod asset_loader;
 pub mod avatar;
+pub mod backup;
 pub mod blake3;
 pub mod blob;
 pub mod checkpoint;
 pub mod crdt;
 pub mod crdt_worker;
 pub mod datagram;
+pub mod deeplink;
 pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
 pub mod glb;
 pub mod health;
 pub mod identity;
+pub mod invite;
 pub mod loader;
 pub mod manifold;
 pub mod mesh;
@@ -54,7 +64,9 @@ pub mod p2p_blobs;
 pub mod packet;
 pub mod prediction;
 pub mod protocol;
+pub mod report;
 pub mod runtime;
+pub mod safety;
 pub mod sandbox;
 pub mod session;
 pub mod session_keys;
@@ -105,6 +117,11 @@ pub use mesh_packet::{
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
+pub use report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+pub use safety::{
+    format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
+};
+pub use session::{AbuseReportRequest, ChatFrame, RenderedAvatar, VoiceFrame, WorldSession};
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
 pub use voice::{
     compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
@@ -117,3 +134,4 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
+pub use world_doc::SceneProp;

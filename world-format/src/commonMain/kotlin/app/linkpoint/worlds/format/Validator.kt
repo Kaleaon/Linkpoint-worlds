@@ -266,6 +266,20 @@ object WorldValidator {
                 "Set a license such as CC-BY-4.0 in world.json so visitors know how the world can be shared.",
             )
         }
+        when {
+            m.rawMaturity != null -> err(
+                "maturity",
+                "unrecognized maturity rating '${m.rawMaturity}' (expected G, M, or A)",
+                "This world has an unrecognized maturity rating ('${m.rawMaturity}').",
+                "Set maturity in world.json to G (General), M (Moderate), or A (Adult).",
+            )
+            m.maturity == null -> warn(
+                "maturity",
+                "no maturity rating declared; directory will show 'unrated'",
+                "No maturity rating is listed for this world, so directories will treat it as unrated.",
+                "Set maturity in world.json to G (General), M (Moderate), or A (Adult).",
+            )
+        }
         if (!pkg.hasMapTile) {
             warn(
                 "map",

@@ -79,7 +79,7 @@ While Vulkan (Android/Linux/Windows/Quest) and Metal (iOS/macOS) are the primary
 | **Primary (Tier A)** | Vulkan 1.1+ / Metal 2+ | Full PBR (`ResolvedPbr`), reversed-Z, 4-layer terrain splatting, water, bloom, god rays, up to `2048×2048` textures. |
 | **Fallback (Tier B)** | **OpenGL ES 3.0** | Supported by Filament 1.81.0 (`matc -a opengl -p mobile`). Enforce conservative UBO/sampler counts (≤ 16 fragment samplers), ETC2/ASTC or uncompressed RGBA8 fallbacks when BC/DXT is unavailable, disable or downscale god rays and high-tap bloom, cap max texture upload at `1024×1024` on low-RAM devices. |
 | **Constrained / Legacy (Tier C)** | **OpenGL ES 2.0 / Non-Filament** | Filament 1.81.0 requires at least OpenGL ES 3.0 for full PBR; ES 2.0-class devices cannot run the Filament PBR pipeline and must either fall back to reduced unlit/legacy shaders (if supported by a shell) or display a clear capability notice rather than crashing. |
-| **Text / Flip-Phone Tier** | No GPU required | `world-directory` and chat/presence stay text-first (`world.json` metadata + license + validation summary). Worlds remain listable honestly even when the device cannot render 3D. |
+| **Text / Flip-Phone Tier** | No GPU required | `world-directory` and chat/presence stay text-first (`world.json` metadata + maturity rating + content warnings + license + validation summary). Worlds remain listable honestly even when the device cannot render 3D. |
 
 ---
 
@@ -136,6 +136,7 @@ These hard limits reflect **confirmed Linkpoint Viewer / `linkpoint-base` contra
 | `format` | `world.json` `format == 1` | ERROR | **Implemented (A2)** |
 | `id` / `title` | Non-blank world `id` and `title` | ERROR | **Implemented (A2)** |
 | `license` / `map` | Declared `license` and presence of `map.png` | WARNING | **Implemented (A2)** |
+| `maturity` | Optional `maturity` rating (`G`, `M`, `A`): missing emits WARNING (`unrated`); unrecognized value emits ERROR | ERROR / WARNING | **Implemented (A2)** |
 | `region-size` | Positive `regionSize`; multiple of `16 m` for 16×16 DCT patches | ERROR / WARNING | **Implemented (A2)** |
 | `water` | `waterHeight` within `[-10.0, 1000.0]` | ERROR | **Implemented (A2)** |
 | `spawn` | Spawn inside region bounds (classic) / sane distance (manifold); above `waterHeight` | ERROR / WARNING | **Implemented (A2)** |
