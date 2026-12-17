@@ -165,12 +165,7 @@ impl IpcServer {
         let handle = thread::spawn(move || {
             while !shutdown_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        let resp = handle_ipc_connection(&mut stream, &tx);
-                        write_ipc_response(&mut stream, resp);
-                    }
+                    Ok((stream, _)) => serve_ipc_unix_stream(stream, &tx),
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
                     }
@@ -230,12 +225,7 @@ impl IpcServer {
         let handle = thread::spawn(move || {
             while !shutdown_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                        let resp = handle_ipc_connection(&mut stream, &tx);
-                        write_ipc_response(&mut stream, resp);
-                    }
+                    Ok((stream, _)) => serve_ipc_tcp_stream(stream, &tx),
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
                     }
@@ -253,6 +243,26 @@ impl IpcServer {
             rx,
         ))
     }
+}
+
+#[cfg(unix)]
+fn serve_ipc_unix_stream(mut stream: UnixStream, tx: &mpsc::Sender<String>) {
+    // On macOS/BSD, accept() inherits O_NONBLOCK from a non-blocking listener.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let resp = handle_ipc_connection(&mut stream, tx);
+    write_ipc_response(&mut stream, resp);
+}
+
+#[cfg(any(not(unix), test))]
+fn serve_ipc_tcp_stream(mut stream: TcpStream, tx: &mpsc::Sender<String>) {
+    // On macOS/BSD and Windows, accept() inherits non-blocking mode from the listener.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let resp = handle_ipc_connection(&mut stream, tx);
+    write_ipc_response(&mut stream, resp);
 }
 
 fn write_ipc_response<S: Write>(stream: &mut S, resp: IpcResponse) {
@@ -392,5 +402,67 @@ mod tests {
 
         let received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(received, "linkpoint://join#payload_tcp");
+    }
+
+    #[test]
+    fn accepted_nonblocking_tcp_stream_waits_for_delayed_client_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            thread::sleep(Duration::from_millis(40));
+            send_ipc_uri_request(&mut stream, "linkpoint://join#delayed_tcp").unwrap()
+        });
+
+        let (server_stream, _) = listener.accept().unwrap();
+        // Simulate macOS/BSD and Windows inheriting non-blocking mode from the listener.
+        server_stream.set_nonblocking(true).unwrap();
+        serve_ipc_tcp_stream(server_stream, &tx);
+
+        let resp = client.join().unwrap();
+        assert!(resp.accepted, "unexpected IPC rejection: {}", resp.message);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "linkpoint://join#delayed_tcp"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepted_nonblocking_unix_stream_waits_for_delayed_client_write() {
+        let sock = std::env::temp_dir().join(format!(
+            "lp_worlds_ipc_nb_test_{}.sock",
+            crate::crypto::random_u64()
+        ));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        let sock_client = sock.clone();
+
+        let client = thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock_client).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            thread::sleep(Duration::from_millis(40));
+            send_ipc_uri_request(&mut stream, "linkpoint://join#delayed_unix").unwrap()
+        });
+
+        let (server_stream, _) = listener.accept().unwrap();
+        // Simulate macOS/BSD inheriting O_NONBLOCK from a non-blocking UnixListener.
+        server_stream.set_nonblocking(true).unwrap();
+        serve_ipc_unix_stream(server_stream, &tx);
+
+        let resp = client.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+        assert!(resp.accepted, "unexpected IPC rejection: {}", resp.message);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "linkpoint://join#delayed_unix"
+        );
     }
 }

@@ -100,10 +100,8 @@ impl WorldHost {
         let handle = thread::spawn(move || {
             while !shutdown_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, peer_addr)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-                        handle_guest_handshake(&mut stream, peer_addr, host_pubkey, &shared_clone);
+                    Ok((stream, peer_addr)) => {
+                        serve_guest_stream(stream, peer_addr, host_pubkey, &shared_clone);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(20));
@@ -171,6 +169,19 @@ impl Drop for WorldHost {
             let _ = h.join();
         }
     }
+}
+
+fn serve_guest_stream(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    host_pubkey: PublicKey,
+    shared: &Arc<Mutex<HostSharedState>>,
+) {
+    // On macOS/BSD and Windows, accept() inherits non-blocking mode from the listener.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    handle_guest_handshake(&mut stream, peer_addr, host_pubkey, shared);
 }
 
 fn handle_guest_handshake(
@@ -468,5 +479,48 @@ mod tests {
         let fresh_uri = host.create_invite(Some(3600)).to_custom_uri();
         let synced_fresh = join_world_from_input(&fresh_uri, "Dave").unwrap();
         assert_ne!(synced_fresh.config.topic_id, cfg.topic_id);
+    }
+
+    #[test]
+    fn accepted_nonblocking_guest_stream_waits_for_delayed_handshake() {
+        let kp = Keypair::generate();
+        let cfg =
+            WorldConfig::new_random("Delay Test", ManifoldKind::Sphere, 64.0, kp.public).unwrap();
+        let topic_hex = hex_encode(&cfg.topic_id);
+        let shared = Arc::new(Mutex::new(HostSharedState {
+            doc: WorldDoc::new(cfg),
+            connected_guests: Vec::new(),
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_pubkey = kp.public;
+
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            thread::sleep(Duration::from_millis(40));
+            let req = obj(vec![
+                ("version", JsonValue::Number(INVITE_PROTOCOL_VERSION as f64)),
+                ("guest_name", JsonValue::String("DelayedGuest".into())),
+                ("topic_id", JsonValue::String(topic_hex)),
+            ]);
+            send_json_line(&mut stream, &req).unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            line
+        });
+
+        let (server_stream, peer_addr) = listener.accept().unwrap();
+        // Simulate macOS/BSD and Windows inheriting non-blocking mode from the listener.
+        server_stream.set_nonblocking(true).unwrap();
+        serve_guest_stream(server_stream, peer_addr, host_pubkey, &shared);
+
+        let resp_line = client.join().unwrap();
+        let resp = json::parse(resp_line.trim()).expect("host should return valid JSON response");
+        assert_eq!(resp.get("status").and_then(JsonValue::as_str), Some("ok"));
     }
 }
