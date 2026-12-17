@@ -9,8 +9,9 @@
 //! hardened P2P lifecycle ([`direct`]) and multi-peer gossip sync
 //! ([`swarm`]) modules, the Area-of-Interest (AoI) direct QUIC datagram avatar
 //! mesh (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
-//! per-viewer key envelopes, 3D forensic watermarking, and the hybrid
-//! remote-WASM + DID-signed local-fallback script runtime:
+//! per-viewer key envelopes, 3D forensic watermarking, the hybrid
+//! remote-WASM + DID-signed local-fallback script runtime, plus Ed25519
+//! invite links, single-instance IPC, and local world history:
 //! - [`aoi`]: Tiered Area-of-Interest (AoI) distance hysteresis, direct-link cap, and teardown lifecycle.
 //! - [`direct`]: Hardened 1-to-1 P2P host/join lifecycle over `iroh` + `loro`.
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
@@ -56,6 +57,7 @@ pub mod checkpoint;
 pub mod controller;
 pub mod crdt;
 pub mod crdt_worker;
+pub mod crypto;
 pub mod datagram;
 pub mod deeplink;
 pub mod direct;
@@ -64,8 +66,11 @@ pub mod envelope;
 pub mod error;
 pub mod glb;
 pub mod health;
+pub mod history;
 pub mod identity;
 pub mod invite;
+pub mod ipc;
+pub mod json;
 pub mod loader;
 pub mod manifold;
 pub mod mesh;
@@ -83,14 +88,17 @@ pub mod safety;
 pub mod sandbox;
 pub mod session;
 pub mod session_keys;
+pub mod signed_invite;
 pub mod sim;
 pub mod swarm;
 pub mod terrain;
+pub mod transport;
 pub mod undo;
 pub mod verify;
 pub mod voice;
 pub mod wasm_session;
 pub mod watermark;
+pub mod world;
 pub mod world_doc;
 
 pub mod abi;

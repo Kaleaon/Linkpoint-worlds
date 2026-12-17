@@ -65,6 +65,7 @@ cargo test --workspace
 - [**`docs/LOCAL-PREDICTION-ASYNC-WASM.md`**](docs/LOCAL-PREDICTION-ASYNC-WASM.md) — Split contract for interactive UGC items: 30–60 Hz local deterministic prediction, unreliable QUIC datagram reconciliation, and asynchronous rate-limited remote WASM RPCs.
 - [**`docs/DECISIONS.md`**](docs/DECISIONS.md) — Confirmed product calls, design decisions (`D1`–`D21`), and open questions (Q4 relays and Q5 directory trust answered Dec 14, 2026).
 - [**`docs/DEEP-LINK-INVITES-AND-BACKUP.md`**](docs/DEEP-LINK-INVITES-AND-BACKUP.md) — Deep-link world invites (`linkpoint://join` + HTTPS `#fragment` redirect), silent first-launch DIDs, and passkey PRF / local recovery kit backup (`worlds-core/` + `web/invite-client/`).
+- [**`docs/INVITE-LINKS.md`**](docs/INVITE-LINKS.md) — Custom `linkpoint://join` URI deep links, fragment-only HTTPS fallback (`web/invite/`), single-instance IPC, and the built-in Starter Lobby (`worlds-core` + `worlds-lobby`).
 - [**`docs/MARKETPLACE-HUB.md`**](docs/MARKETPLACE-HUB.md) — Managed reference marketplace hub with federated revocable DID licenses ([`marketplace-hub/`](marketplace-hub/)).
 - [**`docs/RESEARCH-2026-12-14.md`**](docs/RESEARCH-2026-12-14.md) — Federated-world research sweep (Soulshale, Reddit, Hypergrid/Third Room/Overte/Janus precedents, iroh/Loro state, lightweight hosts) with adopt/watch/avoid verdicts; distilled into D12–D18, ARCHITECTURE §4–§5, WORLD-FORMAT §10, and the MVP-PLAN next-build queue.
 
