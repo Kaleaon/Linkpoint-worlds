@@ -142,10 +142,16 @@ object OarImporter {
         val seenAssetKeys = HashSet<String>()
         val objects = mutableListOf<WorldObject>()
         val parcels = mutableListOf<Parcel>()
+        val assetSuffixes = LinkedHashMap<String, String>()
         val assetTypes = LinkedHashMap<String, String>()
         var terrainSamples: Int? = null
         var regionSize = listOf(256, 256)
         var hasArchiveRegionSize = false
+        var waterHeight = 20.0
+        var environment = ""
+        var terrainTextures: TerrainTextures? = null
+        var regionSettings: RegionSettings? = null
+        var estateSettings: EstateSettings? = null
 
         forEachTarGzEntry(input, limits) { path, size, stream ->
             requireSafeTarPath(path)
@@ -189,6 +195,7 @@ object OarImporter {
                             throw IllegalArgumentException("duplicate asset entry path: $assetKey")
                         }
                         onBinaryEntry(assetKey, size, stream)
+                        assetSuffixes[assetId] = "_$suffix"
                         assetTypes[assetId] = suffix
                     } else {
                         val assetId = requireSafeSegment(file.substringBefore('_'), "asset id")
@@ -278,51 +285,17 @@ object OarImporter {
                     )
                 }
                 path.startsWith("landdata/") && lower.endsWith(".xml") -> {
-                    val xml = decodeXmlEntry(path, size, stream)
-                    val doc = runCatching { parseXml(xml) }.getOrElse { e ->
-                        loss += LossEntry(
-                            category = LossCategory.PARCEL_FIELD,
-                            subject = path,
-                            userMessage = "Parcel file '$path' could not be parsed and was skipped.",
-                            guidance = "Inspect the parcel XML in the source .oar if expected parcel metadata is missing.",
-                            technicalDetail = "$path: failed to parse parcel XML (${e.message})",
-                        )
-                        null
-                    }
-                    if (doc != null) {
-                        val root = doc.documentElement
-                        val parcelName = childText(root, "Name") ?: ""
-                        val displayParcel = parcelName.ifBlank { path }
-                        val rawParcel = parcelName.ifEmpty { path }
-                        parcels += Parcel(
-                            id = guid(root, "GlobalID") ?: path,
-                            name = parcelName,
-                            description = childText(root, "Description") ?: "",
-                        )
-                        val mappedParcelTags = setOf("GlobalID", "Name", "Description")
-                        val reportedKnown = setOf("MediaURL", "MusicURL", "Bitmap", "OwnerID")
-                        for (dropped in reportedKnown) {
-                            val child = firstChild(root, dropped)
-                            if (child != null && !isDefaultElement(child)) {
-                                loss += parcelFieldLoss(displayParcel, rawParcel, dropped)
-                            }
-                        }
-                        for (child in childElements(root)) {
-                            if (child.tagName in mappedParcelTags || child.tagName in reportedKnown) continue
-                            if (!isDefaultElement(child)) {
-                                loss += parcelFieldLoss(displayParcel, rawParcel, child.tagName)
-                            }
-                        }
-                    }
+                    parseParcel(decodeXmlEntry(path, size, stream), path, loss)?.let { parcels += it }
                 }
-                path.startsWith("settings/") || path.startsWith("estates/") -> {
-                    loss += LossEntry(
-                        category = LossCategory.REGION_SETTINGS,
-                        subject = path,
-                        userMessage = "Region or estate settings from '$path' are not carried into .lpworld v1.",
-                        guidance = "Review water height, environment preset, and region options in world.json after import.",
-                        technicalDetail = "$path: region/estate settings not carried into .lpworld v1",
-                    )
+                path.startsWith("settings/") && lower.endsWith(".xml") -> {
+                    val parsed = parseRegionSettings(decodeXmlEntry(path, size, stream), path, loss)
+                    parsed.waterHeight?.let { waterHeight = it }
+                    parsed.environment?.let { environment = it }
+                    parsed.terrainTextures?.let { terrainTextures = it }
+                    parsed.regionSettings?.let { regionSettings = it }
+                }
+                path.startsWith("estates/") && lower.endsWith(".xml") -> {
+                    parseEstateSettings(decodeXmlEntry(path, size, stream), path, loss)?.let { estateSettings = it }
                 }
                 else -> {
                     loss += LossEntry(
@@ -345,16 +318,25 @@ object OarImporter {
             )
         }
 
+        val spawnZ = if (waterHeight >= 25.0) waterHeight + 5.0 else 25.0
         val manifest = WorldManifest(
             id = id,
             kind = WorldKind.CLASSIC,
             title = title,
             description = "Imported from OpenSim .oar",
             spawn = Spawn(
-                listOf(regionSize[0] / 2.0, regionSize[1] / 2.0, 25.0),
-                listOf(regionSize[0] / 2.0 + 1.0, regionSize[1] / 2.0, 25.0),
+                listOf(regionSize[0] / 2.0, regionSize[1] / 2.0, spawnZ),
+                listOf(regionSize[0] / 2.0 + 1.0, regionSize[1] / 2.0, spawnZ),
             ),
-            classic = ClassicSpec(regionSize = regionSize),
+            classic = ClassicSpec(
+                regionSize = regionSize,
+                waterHeight = waterHeight,
+                environment = environment,
+                terrainTextures = terrainTextures,
+                regionSettings = regionSettings,
+                estateSettings = estateSettings,
+            ),
+            assetSuffixes = assetSuffixes,
             assetTypes = assetTypes,
         )
         return Triple(manifest, WorldScene(objects, parcels), LossReport(loss))
@@ -423,6 +405,12 @@ object OarImporter {
                     writeEndElement()
                 },
             )
+            if (c.regionSettings != null || c.terrainTextures != null || c.environment.isNotEmpty() || c.waterHeight != 20.0) {
+                tar.add("settings/region.xml", regionSettingsXml(c))
+            }
+            c.estateSettings?.let { estate ->
+                tar.add("estates/estate_settings.xml", estateSettingsXml(estate))
+            }
             val roots = scene.objects.filter { it.parentId.isEmpty() }
             val children = scene.objects.filter { it.parentId.isNotEmpty() }.groupBy { it.parentId }
             for (root in roots) {
@@ -461,9 +449,10 @@ object OarImporter {
                 when {
                     safePath.startsWith("assets/") -> {
                         val assetId = requireSafeSegment(safePath.removePrefix("assets/"), "asset id")
-                        val suffix = manifest.assetTypes[assetId]
-                        if (!suffix.isNullOrEmpty()) {
-                            val safeSuffix = requireSafeSegment(suffix, "asset type suffix")
+                        val rawSuffix = manifest.assetSuffixes[assetId]?.takeIf { it.isNotBlank() }
+                            ?: manifest.assetTypes[assetId]?.takeIf { it.isNotBlank() }
+                        if (rawSuffix != null) {
+                            val safeSuffix = requireSafeSegment(rawSuffix.removePrefix("_"), "asset type suffix")
                             val entryPath = "assets/${assetId}_$safeSuffix"
                             require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
                                 "asset id '$assetId' exceeds ustar 100-byte entry name limit"
@@ -474,7 +463,7 @@ object OarImporter {
                             require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
                                 "asset id '$assetId' exceeds ustar 100-byte entry name limit"
                             }
-                            // Type/extension were not recorded in manifest.assetTypes; OpenSim
+                            // Type/extension were not recorded in manifest.assetSuffixes/assetTypes; OpenSim
                             // keys assets by UUID, the suffix is advisory.
                             writeEntry(path, entryPath, tar)
                             loss += LossEntry(
@@ -482,7 +471,7 @@ object OarImporter {
                                 subject = assetId,
                                 userMessage = "Asset '$assetId' was exported with a generic filename because no original .oar type suffix was recorded.",
                                 guidance = "OpenSim matches assets by UUID, so this usually loads fine; verify custom asset types if needed.",
-                                technicalDetail = "asset $assetId exported as ${assetId}_asset.bin (original type suffix not recorded in manifest.assetTypes)",
+                                technicalDetail = "asset $assetId exported as ${assetId}_asset.bin (original type suffix not recorded in manifest)",
                             )
                         }
                     }
@@ -513,59 +502,436 @@ object OarImporter {
                 require(entryPath.toByteArray(Charsets.UTF_8).size <= TarWriter.MAX_NAME_BYTES) {
                     "parcel id '$parcelId' exceeds ustar 100-byte entry name limit"
                 }
-                tar.add(
-                    entryPath,
-                    writeXmlBytes(includeDeclaration = true) {
-                        element("LandData") {
-                            textElement("GlobalID", parcelId)
-                            textElement("Name", p.name)
-                            textElement("Description", p.description)
-                        }
-                    },
-                )
-                loss += LossEntry(
-                    category = LossCategory.PARCEL_FIELD,
-                    subject = p.name.ifBlank { p.id },
-                    userMessage = "Parcel '${p.name.ifBlank { p.id }}' was exported with its name and description only.",
-                    guidance = "Reconfigure parcel media, music, land boundaries, and ownership after loading the .oar in OpenSim.",
-                    technicalDetail = "parcel '${p.name}' exported with name/description only (bitmap, media, owner were not in .lpworld v1)",
-                )
+                tar.add(entryPath, parcelXml(p, parcelId))
             }
             tar.finish()
         }
         return LossReport(loss)
     }
 
-    private fun parcelFieldLoss(displayParcel: String, rawParcel: String, field: String): LossEntry {
-        val (userMessage, guidance) = when (field) {
-            "MediaURL" -> (
-                "Parcel '$displayParcel' had a media stream URL that is not carried into .lpworld v1." to
-                    "Set the parcel media stream again in your host or viewer if you need web or video playback."
-                )
-            "MusicURL" -> (
-                "Parcel '$displayParcel' had a music stream URL that is not carried into .lpworld v1." to
-                    "Configure the parcel audio stream again on your host if you want background music."
-                )
-            "Bitmap" -> (
-                "Parcel '$displayParcel' had custom land-boundary data that is not carried into .lpworld v1." to
-                    "Parcel name and description were preserved; recreate parcel subdivisions later if needed."
-                )
-            "OwnerID" -> (
-                "Parcel '$displayParcel' had an OpenSim owner ID that is not carried into .lpworld v1." to
-                    "Local and federated world ownership is managed by your host or Ed25519 key instead."
-                )
-            else -> (
-                "Parcel '$displayParcel' had setting '$field' that is not carried into .lpworld v1." to
-                    "Review parcel settings after opening the world."
-                )
+    // --- RegionSettings, EstateSettings, LandData XML ---
+
+    private data class ParsedRegionSettings(
+        val waterHeight: Double? = null,
+        val environment: String? = null,
+        val terrainTextures: TerrainTextures? = null,
+        val regionSettings: RegionSettings? = null,
+    )
+
+    private fun unmappedSettingsLoss(path: String, section: String, tagName: String): LossEntry = LossEntry(
+        category = LossCategory.REGION_SETTINGS,
+        subject = path,
+        userMessage = "Unmapped $section tag '<$tagName>' in '$path' is not carried into .lpworld v1.",
+        guidance = "Review custom region or estate settings after import if this option is required.",
+        technicalDetail = "$path: unmapped $section tag '<$tagName>'",
+    )
+
+    private fun parseRegionSettings(xml: String, path: String, loss: MutableList<LossEntry>): ParsedRegionSettings {
+        val doc = runCatching { parseXml(xml) }.getOrElse { e ->
+            loss += LossEntry(
+                category = LossCategory.REGION_SETTINGS,
+                subject = path,
+                userMessage = "Region settings file '$path' could not be parsed and default settings were used.",
+                guidance = "Inspect '$path' in the source .oar if expected region settings are missing.",
+                technicalDetail = "$path: failed to parse RegionSettings XML (${e.message})",
+            )
+            return ParsedRegionSettings()
         }
-        return LossEntry(
-            category = LossCategory.PARCEL_FIELD,
-            subject = displayParcel,
-            userMessage = userMessage,
-            guidance = guidance,
-            technicalDetail = "parcel $rawParcel: $field not carried into .lpworld v1",
+        val root = doc.documentElement
+        val regionEl = if (root.tagName == "RegionSettings") root else firstChild(root, "RegionSettings") ?: return ParsedRegionSettings()
+        val sections = childElements(regionEl)
+        if (sections.isEmpty()) return ParsedRegionSettings()
+
+        var waterHeight: Double? = null
+        var environment: String? = null
+        var terrainTextures: TerrainTextures? = null
+
+        var hasRegionSettings = false
+        var allowDamage = false
+        var allowLandResell = true
+        var allowLandJoinDivide = true
+        var blockFly = false
+        var blockLandShowInSearch = false
+        var blockTerraform = false
+        var disableCollisions = false
+        var disablePhysics = false
+        var disableScripts = false
+        var maturityRating = 0
+        var restrictPushing = false
+        var agentLimit = 100
+        var objectBonus = 1.0
+        var terrainRaiseLimit = 100.0
+        var terrainLowerLimit = -100.0
+        var useEstateSun = true
+        var fixedSun = false
+        var sunPosition = 0.0
+
+        for (section in sections) {
+            when (section.tagName) {
+                "General" -> {
+                    val children = childElements(section)
+                    if (children.isNotEmpty()) hasRegionSettings = true
+                    for (child in children) {
+                        val k = child.tagName
+                        val v = child.textContent.trim()
+                        when (k) {
+                            "AllowDamage" -> parseBool(v)?.let { allowDamage = it }
+                            "AllowLandResell" -> parseBool(v)?.let { allowLandResell = it }
+                            "AllowLandJoinDivide" -> parseBool(v)?.let { allowLandJoinDivide = it }
+                            "BlockFly" -> parseBool(v)?.let { blockFly = it }
+                            "BlockLandShowInSearch" -> parseBool(v)?.let { blockLandShowInSearch = it }
+                            "BlockTerraform" -> parseBool(v)?.let { blockTerraform = it }
+                            "DisableCollisions" -> parseBool(v)?.let { disableCollisions = it }
+                            "DisablePhysics" -> parseBool(v)?.let { disablePhysics = it }
+                            "DisableScripts" -> parseBool(v)?.let { disableScripts = it }
+                            "MaturityRating" -> v.toIntOrNull()?.let { maturityRating = it }
+                            "RestrictPushing" -> parseBool(v)?.let { restrictPushing = it }
+                            "AgentLimit" -> v.toIntOrNull()?.let { agentLimit = it }
+                            "ObjectBonus" -> v.toDoubleOrNull()?.let { objectBonus = it }
+                            else -> if (hasNonEmptyContent(child)) loss += unmappedSettingsLoss(path, "RegionSettings/General", k)
+                        }
+                    }
+                }
+                "GroundTextures" -> {
+                    val texMap = mutableMapOf<Int, String>()
+                    val lowMap = mutableMapOf<String, Double>()
+                    val highMap = mutableMapOf<String, Double>()
+                    for (child in childElements(section)) {
+                        val k = child.tagName
+                        val v = child.textContent.trim()
+                        when (k) {
+                            "Texture1" -> if (v.isNotEmpty()) texMap[0] = v
+                            "Texture2" -> if (v.isNotEmpty()) texMap[1] = v
+                            "Texture3" -> if (v.isNotEmpty()) texMap[2] = v
+                            "Texture4" -> if (v.isNotEmpty()) texMap[3] = v
+                            "ElevationLowSW", "ElevationLowNW", "ElevationLowSE", "ElevationLowNE" ->
+                                v.toDoubleOrNull()?.let { lowMap[k] = it }
+                            "ElevationHighSW", "ElevationHighNW", "ElevationHighSE", "ElevationHighNE" ->
+                                v.toDoubleOrNull()?.let { highMap[k] = it }
+                            else -> if (hasNonEmptyContent(child)) loss += unmappedSettingsLoss(path, "RegionSettings/GroundTextures", k)
+                        }
+                    }
+                    if (texMap.isNotEmpty() || lowMap.isNotEmpty() || highMap.isNotEmpty()) {
+                        val textures = if (texMap.isEmpty()) emptyList() else {
+                            val maxIdx = texMap.keys.maxOrNull() ?: -1
+                            (0..maxIdx).map { idx -> texMap[idx] ?: WorldValidator.ZERO_UUID }
+                        }
+                        val lowKeys = listOf("ElevationLowSW", "ElevationLowNW", "ElevationLowSE", "ElevationLowNE")
+                        val highKeys = listOf("ElevationHighSW", "ElevationHighNW", "ElevationHighSE", "ElevationHighNE")
+                        val elevLow = if (lowMap.isEmpty()) emptyList() else lowKeys.map { lowMap[it] ?: 10.0 }
+                        val elevHigh = if (highMap.isEmpty()) emptyList() else highKeys.map { highMap[it] ?: 60.0 }
+                        terrainTextures = TerrainTextures(textures, elevLow, elevHigh)
+                    }
+                }
+                "Terrain" -> {
+                    for (child in childElements(section)) {
+                        val k = child.tagName
+                        val v = child.textContent.trim()
+                        when (k) {
+                            "WaterHeight" -> v.toDoubleOrNull()?.let { waterHeight = it }
+                            "TerrainRaiseLimit" -> v.toDoubleOrNull()?.let { terrainRaiseLimit = it; hasRegionSettings = true }
+                            "TerrainLowerLimit" -> v.toDoubleOrNull()?.let { terrainLowerLimit = it; hasRegionSettings = true }
+                            "UseEstateSun" -> parseBool(v)?.let { useEstateSun = it; hasRegionSettings = true }
+                            "FixedSun" -> parseBool(v)?.let { fixedSun = it; hasRegionSettings = true }
+                            "SunPosition" -> v.toDoubleOrNull()?.let { sunPosition = it; hasRegionSettings = true }
+                            else -> if (hasNonEmptyContent(child)) loss += unmappedSettingsLoss(path, "RegionSettings/Terrain", k)
+                        }
+                    }
+                }
+                "Environment", "EnvironmentAsset" -> {
+                    val v = (firstChild(section, "Guid") ?: section).textContent.trim()
+                    if (v.isNotEmpty()) environment = v
+                }
+                else -> {
+                    if (hasNonEmptyContent(section)) {
+                        loss += unmappedSettingsLoss(path, "RegionSettings", section.tagName)
+                    }
+                }
+            }
+        }
+
+        val rs = if (hasRegionSettings) {
+            RegionSettings(
+                allowDamage = allowDamage,
+                allowLandResell = allowLandResell,
+                allowLandJoinDivide = allowLandJoinDivide,
+                blockFly = blockFly,
+                blockLandShowInSearch = blockLandShowInSearch,
+                blockTerraform = blockTerraform,
+                disableCollisions = disableCollisions,
+                disablePhysics = disablePhysics,
+                disableScripts = disableScripts,
+                maturityRating = maturityRating,
+                restrictPushing = restrictPushing,
+                agentLimit = agentLimit,
+                objectBonus = objectBonus,
+                terrainRaiseLimit = terrainRaiseLimit,
+                terrainLowerLimit = terrainLowerLimit,
+                useEstateSun = useEstateSun,
+                fixedSun = fixedSun,
+                sunPosition = sunPosition,
+            )
+        } else null
+
+        return ParsedRegionSettings(
+            waterHeight = waterHeight,
+            environment = environment,
+            terrainTextures = terrainTextures,
+            regionSettings = rs,
         )
+    }
+
+    private fun regionSettingsXml(c: ClassicSpec): ByteArray = writeXmlBytes(includeDeclaration = true) {
+        element("RegionSettings") {
+            c.regionSettings?.let { rs ->
+                element("General") {
+                    textElement("AllowDamage", boolXml(rs.allowDamage))
+                    textElement("AllowLandResell", boolXml(rs.allowLandResell))
+                    textElement("AllowLandJoinDivide", boolXml(rs.allowLandJoinDivide))
+                    textElement("BlockFly", boolXml(rs.blockFly))
+                    textElement("BlockLandShowInSearch", boolXml(rs.blockLandShowInSearch))
+                    textElement("BlockTerraform", boolXml(rs.blockTerraform))
+                    textElement("DisableCollisions", boolXml(rs.disableCollisions))
+                    textElement("DisablePhysics", boolXml(rs.disablePhysics))
+                    textElement("DisableScripts", boolXml(rs.disableScripts))
+                    textElement("MaturityRating", rs.maturityRating.toString())
+                    textElement("RestrictPushing", boolXml(rs.restrictPushing))
+                    textElement("AgentLimit", rs.agentLimit.toString())
+                    textElement("ObjectBonus", rs.objectBonus.toString())
+                }
+            }
+            c.terrainTextures?.let { tt ->
+                element("GroundTextures") {
+                    tt.textures.forEachIndexed { idx, tex ->
+                        if (idx < 4) textElement("Texture${idx + 1}", tex)
+                    }
+                    val lowTags = listOf("ElevationLowSW", "ElevationLowNW", "ElevationLowSE", "ElevationLowNE")
+                    tt.elevationLow.forEachIndexed { idx, v ->
+                        if (idx < lowTags.size) textElement(lowTags[idx], v.toString())
+                    }
+                    val highTags = listOf("ElevationHighSW", "ElevationHighNW", "ElevationHighSE", "ElevationHighNE")
+                    tt.elevationHigh.forEachIndexed { idx, v ->
+                        if (idx < highTags.size) textElement(highTags[idx], v.toString())
+                    }
+                }
+            }
+            element("Terrain") {
+                textElement("WaterHeight", c.waterHeight.toString())
+                c.regionSettings?.let { rs ->
+                    textElement("TerrainRaiseLimit", rs.terrainRaiseLimit.toString())
+                    textElement("TerrainLowerLimit", rs.terrainLowerLimit.toString())
+                    textElement("UseEstateSun", boolXml(rs.useEstateSun))
+                    textElement("FixedSun", boolXml(rs.fixedSun))
+                    textElement("SunPosition", rs.sunPosition.toString())
+                }
+            }
+            if (c.environment.isNotEmpty()) {
+                textElement("Environment", c.environment)
+            }
+        }
+    }
+
+    private fun parseEstateSettings(xml: String, path: String, loss: MutableList<LossEntry>): EstateSettings? {
+        val doc = runCatching { parseXml(xml) }.getOrElse { e ->
+            loss += LossEntry(
+                category = LossCategory.REGION_SETTINGS,
+                subject = path,
+                userMessage = "Estate settings file '$path' could not be parsed and was skipped.",
+                guidance = "Inspect '$path' in the source .oar if expected estate settings are missing.",
+                technicalDetail = "$path: failed to parse EstateSettings XML (${e.message})",
+            )
+            return null
+        }
+        val root = doc.documentElement
+        val estateEl = if (root.tagName == "EstateSettings") root else firstChild(root, "EstateSettings") ?: return null
+        val children = childElements(estateEl)
+        if (children.isEmpty()) return null
+
+        var estateName = ""
+        var estateOwner = ""
+        var parentEstateId = 1
+        var publicAccess = true
+        var allowVoice = true
+        var allowDirectTeleport = true
+        var allowLandmark = true
+        var allowParcelChanges = true
+        var allowSetHome = true
+        var allowEnvironmentOverride = true
+        var blockDwell = false
+        var denyAnonymous = false
+        var denyIdentified = false
+        var denyTransacted = false
+        var denyMinors = false
+        var fixedSun = false
+        var sunPosition = 0.0
+        var taxFree = false
+        var abuseEmailToEstateOwner = false
+        var estateSkipScripts = false
+        var resetHomeOnTeleport = false
+        val estateManagers = mutableListOf<String>()
+
+        for (child in children) {
+            val k = child.tagName
+            val v = child.textContent.trim()
+            when (k) {
+                "EstateName" -> estateName = v
+                "EstateOwner" -> estateOwner = (firstChild(child, "Guid") ?: child).textContent.trim()
+                "ParentEstateID" -> v.toIntOrNull()?.let { parentEstateId = it }
+                "PublicAccess" -> parseBool(v)?.let { publicAccess = it }
+                "AllowVoice" -> parseBool(v)?.let { allowVoice = it }
+                "AllowDirectTeleport" -> parseBool(v)?.let { allowDirectTeleport = it }
+                "AllowLandmark" -> parseBool(v)?.let { allowLandmark = it }
+                "AllowParcelChanges" -> parseBool(v)?.let { allowParcelChanges = it }
+                "AllowSetHome" -> parseBool(v)?.let { allowSetHome = it }
+                "AllowEnvironmentOverride" -> parseBool(v)?.let { allowEnvironmentOverride = it }
+                "BlockDwell" -> parseBool(v)?.let { blockDwell = it }
+                "DenyAnonymous" -> parseBool(v)?.let { denyAnonymous = it }
+                "DenyIdentified" -> parseBool(v)?.let { denyIdentified = it }
+                "DenyTransacted" -> parseBool(v)?.let { denyTransacted = it }
+                "DenyMinors" -> parseBool(v)?.let { denyMinors = it }
+                "FixedSun" -> parseBool(v)?.let { fixedSun = it }
+                "SunPosition" -> v.toDoubleOrNull()?.let { sunPosition = it }
+                "TaxFree" -> parseBool(v)?.let { taxFree = it }
+                "AbuseEmailToEstateOwner" -> parseBool(v)?.let { abuseEmailToEstateOwner = it }
+                "EstateSkipScripts" -> parseBool(v)?.let { estateSkipScripts = it }
+                "ResetHomeOnTeleport" -> parseBool(v)?.let { resetHomeOnTeleport = it }
+                "EstateManagers" -> {
+                    for (mgrEl in childElements(child)) {
+                        val mid = if (mgrEl.tagName == "Guid") mgrEl.textContent.trim()
+                        else (firstChild(mgrEl, "Guid") ?: mgrEl).textContent.trim()
+                        if (mid.isNotEmpty()) estateManagers += mid
+                    }
+                }
+                else -> if (hasNonEmptyContent(child)) loss += unmappedSettingsLoss(path, "EstateSettings", k)
+            }
+        }
+
+        return EstateSettings(
+            estateName = estateName,
+            estateOwner = estateOwner,
+            parentEstateId = parentEstateId,
+            publicAccess = publicAccess,
+            allowVoice = allowVoice,
+            allowDirectTeleport = allowDirectTeleport,
+            allowLandmark = allowLandmark,
+            allowParcelChanges = allowParcelChanges,
+            allowSetHome = allowSetHome,
+            allowEnvironmentOverride = allowEnvironmentOverride,
+            blockDwell = blockDwell,
+            denyAnonymous = denyAnonymous,
+            denyIdentified = denyIdentified,
+            denyTransacted = denyTransacted,
+            denyMinors = denyMinors,
+            fixedSun = fixedSun,
+            sunPosition = sunPosition,
+            taxFree = taxFree,
+            abuseEmailToEstateOwner = abuseEmailToEstateOwner,
+            estateSkipScripts = estateSkipScripts,
+            resetHomeOnTeleport = resetHomeOnTeleport,
+            estateManagers = estateManagers,
+        )
+    }
+
+    private fun estateSettingsXml(e: EstateSettings): ByteArray = writeXmlBytes(includeDeclaration = true) {
+        element("EstateSettings") {
+            if (e.estateName.isNotEmpty()) textElement("EstateName", e.estateName)
+            if (e.estateOwner.isNotEmpty()) textElement("EstateOwner", e.estateOwner)
+            textElement("ParentEstateID", e.parentEstateId.toString())
+            textElement("PublicAccess", boolXml(e.publicAccess))
+            textElement("AllowVoice", boolXml(e.allowVoice))
+            textElement("AllowDirectTeleport", boolXml(e.allowDirectTeleport))
+            textElement("AllowLandmark", boolXml(e.allowLandmark))
+            textElement("AllowParcelChanges", boolXml(e.allowParcelChanges))
+            textElement("AllowSetHome", boolXml(e.allowSetHome))
+            textElement("AllowEnvironmentOverride", boolXml(e.allowEnvironmentOverride))
+            textElement("BlockDwell", boolXml(e.blockDwell))
+            textElement("DenyAnonymous", boolXml(e.denyAnonymous))
+            textElement("DenyIdentified", boolXml(e.denyIdentified))
+            textElement("DenyTransacted", boolXml(e.denyTransacted))
+            textElement("DenyMinors", boolXml(e.denyMinors))
+            textElement("FixedSun", boolXml(e.fixedSun))
+            textElement("SunPosition", e.sunPosition.toString())
+            textElement("TaxFree", boolXml(e.taxFree))
+            textElement("AbuseEmailToEstateOwner", boolXml(e.abuseEmailToEstateOwner))
+            textElement("EstateSkipScripts", boolXml(e.estateSkipScripts))
+            textElement("ResetHomeOnTeleport", boolXml(e.resetHomeOnTeleport))
+            if (e.estateManagers.isEmpty()) {
+                writeEmptyElement("EstateManagers")
+            } else {
+                element("EstateManagers") {
+                    for (mgr in e.estateManagers) textElement("Guid", mgr)
+                }
+            }
+        }
+    }
+
+    private fun parseParcel(xml: String, path: String, loss: MutableList<LossEntry>): Parcel? {
+        val doc = runCatching { parseXml(xml) }.getOrElse { e ->
+            loss += LossEntry(
+                category = LossCategory.PARCEL_FIELD,
+                subject = path,
+                userMessage = "Parcel file '$path' could not be parsed and was skipped.",
+                guidance = "Inspect the parcel XML in the source .oar if expected parcel metadata is missing.",
+                technicalDetail = "$path: failed to parse parcel XML (${e.message})",
+            )
+            return null
+        }
+        val root = doc.documentElement
+        val landEl = if (root.tagName == "LandData") root else firstChild(root, "LandData") ?: root
+        var id = path
+        var name = ""
+        var description = ""
+        var ownerId = ""
+        var mediaUrl = ""
+        var musicUrl = ""
+        var bitmap = ""
+
+        val unmapped = mutableListOf<String>()
+        for (child in childElements(landEl)) {
+            val k = child.tagName
+            val v = child.textContent.trim()
+            when (k) {
+                "GlobalID" -> id = (firstChild(child, "Guid") ?: child).textContent.trim().ifEmpty { path }
+                "Name" -> name = child.textContent
+                "Description" -> description = child.textContent
+                "OwnerID" -> ownerId = (firstChild(child, "Guid") ?: child).textContent.trim()
+                "MediaURL" -> mediaUrl = v
+                "MusicURL" -> musicUrl = v
+                "Bitmap" -> bitmap = v
+                else -> if (!isDefaultElement(child)) unmapped += k
+            }
+        }
+        val label = name.ifBlank { path }
+        for (k in unmapped) {
+            loss += LossEntry(
+                category = LossCategory.PARCEL_FIELD,
+                subject = label,
+                userMessage = "Parcel '$label' had unmapped setting '<$k>' that is not carried into .lpworld v1.",
+                guidance = "Review parcel settings after opening the world if '$k' is needed.",
+                technicalDetail = "parcel $label: unmapped LandData tag '<$k>'",
+            )
+        }
+        return Parcel(
+            id = id,
+            name = name,
+            description = description,
+            ownerId = ownerId,
+            mediaUrl = mediaUrl,
+            musicUrl = musicUrl,
+            bitmap = bitmap,
+        )
+    }
+
+    private fun parcelXml(p: Parcel, parcelId: String): ByteArray = writeXmlBytes(includeDeclaration = true) {
+        element("LandData") {
+            textElement("GlobalID", parcelId)
+            textElement("Name", p.name)
+            textElement("Description", p.description)
+            if (p.ownerId.isNotEmpty()) element("OwnerID") { textElement("Guid", p.ownerId) }
+            if (p.mediaUrl.isNotEmpty()) textElement("MediaURL", p.mediaUrl)
+            if (p.musicUrl.isNotEmpty()) textElement("MusicURL", p.musicUrl)
+            if (p.bitmap.isNotEmpty()) textElement("Bitmap", p.bitmap)
+        }
     }
 
     // --- SceneObjectGroup XML (DOM with XXE protections) ---
@@ -661,21 +1027,12 @@ object OarImporter {
             val name = childText(part, "Name") ?: ""
             val displayName = name.ifBlank { path }
             val shape = firstChild(part, "Shape")
+            val taskInventory = parseTaskInventory(part, displayName, loss)
 
             // Audit unmapped non-default fields on SceneObjectPart (no silent drops).
             for (child in childElements(part)) {
                 val tagName = child.tagName
-                if (tagName == "TaskInventory") {
-                    if (childElements(child).isNotEmpty() || child.textContent.isNotBlank()) {
-                        loss += LossEntry(
-                            category = LossCategory.TASK_INVENTORY,
-                            subject = displayName,
-                            userMessage = "Scripts and stored contents inside object '$displayName' are not carried into .lpworld v1.",
-                            guidance = "The object's appearance was imported, but LSL scripts and object inventory do not run in .lpworld v1.",
-                            technicalDetail = "object '$name': task inventory (scripts/contents) not carried into .lpworld v1",
-                        )
-                    }
-                } else if (tagName !in MAPPED_PART_TAGS) {
+                if (tagName !in MAPPED_PART_TAGS) {
                     if (!isDefaultElement(child)) {
                         loss += LossEntry(
                             category = LossCategory.OBJECT_PARSE,
@@ -791,8 +1148,60 @@ object OarImporter {
                 text = childText(part, "Text") ?: "",
                 soundId = sound,
                 assetRefs = refs,
+                taskInventory = taskInventory,
             )
         }
+    }
+
+    private fun parseTaskInventory(part: Element, objectName: String, loss: MutableList<LossEntry>): List<TaskInventoryItem> {
+        val invEl = firstChild(part, "TaskInventory") ?: return emptyList()
+        val children = childElements(invEl)
+        if (children.isEmpty()) {
+            if (invEl.textContent.isNotBlank()) {
+                loss += LossEntry(
+                    category = LossCategory.TASK_INVENTORY,
+                    subject = objectName,
+                    userMessage = "Unmapped text in object '$objectName' scripts and stored contents is not carried into .lpworld v1.",
+                    guidance = "Standard TaskInventoryItem entries are imported, but raw text inside TaskInventory is skipped.",
+                    technicalDetail = "object '$objectName': unmapped TaskInventory text",
+                )
+            }
+            return emptyList()
+        }
+        val items = mutableListOf<TaskInventoryItem>()
+        for (child in children) {
+            val childName = child.tagName
+            if (childName != "TaskInventoryItem") {
+                if (hasNonEmptyContent(child)) {
+                    loss += LossEntry(
+                        category = LossCategory.TASK_INVENTORY,
+                        subject = objectName,
+                        userMessage = "Unmapped tag '<$childName>' in object '$objectName' scripts and stored contents is not carried into .lpworld v1.",
+                        guidance = "Standard task inventory items were imported, but custom '<$childName>' entries are skipped.",
+                        technicalDetail = "object '$objectName': unmapped TaskInventory tag '<$childName>'",
+                    )
+                }
+                continue
+            }
+            items += TaskInventoryItem(
+                itemId = guid(child, "ItemID") ?: UUID.randomUUID().toString(),
+                assetId = guid(child, "AssetID") ?: "",
+                name = childText(child, "Name") ?: "",
+                description = childText(child, "Description") ?: "",
+                type = childInt(child, "Type") ?: 10,
+                invType = childInt(child, "InvType") ?: 10,
+                creatorId = guid(child, "CreatorID") ?: "",
+                ownerId = guid(child, "OwnerID") ?: "",
+                basePermissions = childLong(child, "BasePermissions") ?: 0L,
+                currentPermissions = childLong(child, "CurrentPermissions") ?: 0L,
+                everyonePermissions = childLong(child, "EveryonePermissions") ?: 0L,
+                groupPermissions = childLong(child, "GroupPermissions") ?: 0L,
+                nextPermissions = childLong(child, "NextPermissions") ?: 0L,
+                flags = childInt(child, "Flags") ?: 0,
+                creationDate = childLong(child, "CreationDate") ?: 0L,
+            )
+        }
+        return items
     }
 
     private fun XMLStreamWriter.writePartXml(o: WorldObject, isRoot: Boolean, groupPosition: List<Double>) {
@@ -837,6 +1246,31 @@ object OarImporter {
         if (o.text.isNotEmpty()) textElement("Text", o.text)
         if (o.particleSystem.isNotEmpty()) textElement("ParticleSystem", o.particleSystem)
         if (o.soundId.isNotEmpty()) element("SoundID") { textElement("Guid", o.soundId) }
+        if (o.taskInventory.isEmpty()) {
+            writeEmptyElement("TaskInventory")
+        } else {
+            element("TaskInventory") {
+                for (item in o.taskInventory) {
+                    element("TaskInventoryItem") {
+                        element("AssetID") { textElement("Guid", item.assetId) }
+                        textElement("BasePermissions", item.basePermissions.toString())
+                        textElement("CreationDate", item.creationDate.toString())
+                        if (item.creatorId.isNotEmpty()) element("CreatorID") { textElement("Guid", item.creatorId) }
+                        textElement("Description", item.description)
+                        textElement("EveryonePermissions", item.everyonePermissions.toString())
+                        textElement("Flags", item.flags.toString())
+                        textElement("GroupPermissions", item.groupPermissions.toString())
+                        textElement("InvType", item.invType.toString())
+                        element("ItemID") { textElement("Guid", item.itemId) }
+                        textElement("Name", item.name)
+                        textElement("NextPermissions", item.nextPermissions.toString())
+                        if (item.ownerId.isNotEmpty()) element("OwnerID") { textElement("Guid", item.ownerId) }
+                        textElement("CurrentPermissions", item.currentPermissions.toString())
+                        textElement("Type", item.type.toString())
+                    }
+                }
+            }
+        }
         writeEndElement()
     }
 
@@ -888,6 +1322,17 @@ object OarImporter {
 
     // --- DOM XML helpers ---
 
+    private fun parseBool(s: String?): Boolean? = when (s?.trim()?.lowercase()) {
+        "true", "1" -> true
+        "false", "0" -> false
+        else -> null
+    }
+
+    private fun boolXml(b: Boolean): String = if (b) "True" else "False"
+
+    private fun hasNonEmptyContent(el: Element): Boolean =
+        childElements(el).isNotEmpty() || el.textContent.trim().isNotEmpty()
+
     private fun childElements(parent: Element): List<Element> {
         val result = mutableListOf<Element>()
         var node: Node? = parent.firstChild
@@ -897,6 +1342,9 @@ object OarImporter {
         }
         return result
     }
+
+    private fun childLong(parent: Element, name: String): Long? =
+        childText(parent, name)?.trim()?.toLongOrNull()
 
     private fun firstChild(parent: Element, name: String): Element? {
         var node: Node? = parent.firstChild

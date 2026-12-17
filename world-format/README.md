@@ -52,13 +52,18 @@ Alternatively, run the self-contained Gradle build and verification task (JDK 21
 
 ## Honest limits (A2)
 
-- `.oar` round-trip is proven on a synthetic archive built in-test, not yet
-  on a real OpenSim export (that is the A2 done-when remainder / A3 input).
+- `.oar` round-trip is proven on synthetic and OpenSim 0.8-structured
+  archives built in-test; runtime execution of imported LSL scripts in
+  `world-host` remains out of scope for `world-format`.
 - `TextureEntry` face texture UUIDs are decoded and validated (and
   extracted into `assetRefs` on `.oar` import while preserving the binary
-  blob verbatim for export); non-UUID face fields (repeats, offsets,
-  color, glow, media) remain inside the preserved blob for the host.
-- Asset type suffixes (`_texture.jp2` etc.) are normalized away on import;
-  export names them `_asset.bin` and says so in the loss report.
-- Parcel media/music/bitmap, task inventory/scripts, and region settings
-  are named in the loss report, not carried in v1.
+  blob verbatim for export), alongside sculpt/sound/environment/terrain-texture/task-inventory
+  references; non-UUID face fields (repeats, offsets, color, glow, media)
+  remain inside the preserved blob for the host.
+- Asset type suffixes (`_texture.jp2` etc.) are preserved in
+  `manifest.assetSuffixes` and restored on `.oar` export; assets without a
+  recorded suffix fall back to `_asset.bin` with an explicit loss entry.
+- Region settings, estate settings, terrain textures, parcel
+  owner/media/music/bitmap, and task inventory items are carried in
+  `.lpworld` v1; any remaining unmapped OpenSim XML tags are explicitly
+  named in the loss report.
