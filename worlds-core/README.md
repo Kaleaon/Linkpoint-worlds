@@ -1,6 +1,6 @@
 # `worlds-core`
 
-Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds, DECISIONS D11), implementing hardened 1-to-1 P2P (`iroh` + `loro`) and multi-peer swarm (`iroh-gossip`) lifecycle management alongside the dual-channel AoI avatar mesh, shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline, hybrid client prediction and resilient remote WASM fallback modules (DECISIONS D20; specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)), plus interactive UGC split execution (DECISIONS D21: local 30–60 Hz deterministic prediction, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs).
+Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds, per [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) and DECISIONS D11), implementing host-gated signed build intents, permissions & Loro undo, hardened 1-to-1 P2P (`iroh` + `loro`) and multi-peer swarm (`iroh-gossip`) lifecycle management alongside the dual-channel AoI avatar mesh, shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline, hybrid client prediction and resilient remote WASM fallback modules (DECISIONS D20; specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)), plus interactive UGC split execution (DECISIONS D21: local 30–60 Hz deterministic prediction, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs).
 
 ## Networking & Sync Modules
 
@@ -15,7 +15,48 @@ Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (
   - Surfaces outbound `broadcast` errors, `Event::Lagged`, and stream termination through `SwarmStatus`, triggering delta resync on lag and bounded rejoin on disconnect.
   - Single-responder delta sync: `MSG_SYNC_REQ` carries requester `EndpointId`, retry `attempt`, and Loro `VersionVector`. Only the elected responder (lowest active `EndpointId`, rotating on timeout retry) replies with `ExportMode::updates(&vv)`.
 
-## Encrypted Blob & Forensic Watermarking Architecture
+## What it implements
+
+### Host-gated signed intents, permissions & Loro undo
+- **Cryptographic DID identity (`src/identity.rs`)**: Ed25519 `did:key:z...`
+  encoding/decoding and domain-separated signing/verification.
+- **Access control & Second Life-style permissions (`src/permissions.rs`)**:
+  - World-level `Role` (`Host`, `Moderator`, `Builder`, `Visitor`, `Banned`),
+    default `VisitorRules`, DID-to-role map, and named builder groups.
+  - Per-object `PermissionFlags` bitmask (`PERM_COPY`, `PERM_MODIFY`,
+    `PERM_TRANSFER`, `PERM_LOCKED`).
+  - Parcel and chunk-level `TerrainEditPolicy` (`HostOnly`, `Builders`,
+    `Group`, `AllowedDids`, `Anyone`).
+- **Loro CRDT schema (`src/crdt.rs`)**:
+  - `world` map stores `seed`, `gen_version`, `manifold`, `radius`, `host_did`,
+    visitor rules, DID-to-role map, and full `WorldPolicy`.
+  - `scene` tree stores `asset_hash`, atomic LWW binary transforms (`pos` 12B,
+    `rot` 16B, `scale` 12B), `creator_did`, `owner_did`, optional `group_id`,
+    and `permissions`.
+  - `terrain` map stores sparse 16×16×16 voxel chunk deltas keyed by `"cx,cy,cz"`.
+  - `return_notices` map records host-signed bulk object return receipts.
+- **Host-gated signed intents & SFU delegation (`src/protocol.rs`, `src/authority.rs`)**:
+  - Non-host peers sign build mutations as `SignedIntentEnvelope` (`MSG_BUILD_INTENT`)
+    instead of broadcasting raw `MSG_CRDT_DIFF`.
+  - `HostAuthority` verifies sender DID signature, checks world policy, object
+    permissions, and parcel terrain rules, commits valid intents with `"remote:"`
+    origin tags, and broadcasts host-signed `SignedDiffEnvelope` (`MSG_CRDT_DIFF`).
+  - `DiffVerifier` verifies host or SFU-delegated signatures (via `DelegationToken`
+    when visitor count > 30) on every incoming `MSG_CRDT_DIFF` **before** calling
+    `doc.import`.
+  - `HostAuthority::return_objects_for_owner` bulk-deletes all objects owned by a
+    target visitor DID and emits a signed `ObjectReturnNotice` preserving provenance.
+- **Loro `UndoManager` & optimistic preview rollback (`src/undo.rs`)**:
+  - `BuildUndoController` pairs `WorldCrdt` with `loro::UndoManager`, groups
+    multi-tick drags and multi-voxel brush strokes into single undoable transactions,
+    and excludes `"remote:"` commits from other peers.
+  - `ClientBuildSession` manages optimistic local previews, rolls back cleanly on
+    host rejection or timeout, and emits signed inverse/redo intents on `undo()`/`redo()`.
+- **Hardened networking loops (`src/session.rs`)**:
+  - `run_session` (1-to-1 P2P) and `run_planet_swarm` (multi-peer gossip) both
+    enforce signature verification before `doc.import` while keeping ephemeral
+    20–30 Hz `AvatarPacket` / `AvatarFrame` traffic strictly outside `WorldCrdt`
+    and intent signing.
 
 ### Dual-Channel P2P Avatar Mesh
 
@@ -36,7 +77,6 @@ Implements the dual-channel P2P architecture for 1–30 peer serverless personal
   - Monotonic `TickFilter` drops stale or out-of-order datagrams (`pkt.tick <= last_tick`) without blocking newer frames.
 
 ### Encrypted Asset Distribution & Forensic Watermarking
-
 - **Single encrypted base blob (`src/blob.rs`)**: `CreatorUploadPipeline` encrypts each UGC `.glb` mesh once with a random 32-byte Content Encryption Key (ChaCha20-Poly1305), computes a perceptual 3D geometry hash, signs the canonical header and ciphertext with the creator's Ed25519 `did:key`, and derives a single shared BLAKE3 `AssetHash`.
 - **CRDT scene compatibility (`src/crdt.rs`)**: `WorldCrdt` uses `loro::LoroDoc` and `LoroTree` (`"scene"` tree) with the single shared `"asset_hash"` metadata field so all peers fetch the exact same content-addressed blob.
 - **Content-addressed P2P caching (`src/p2p_blobs.rs`)**: `IrohBlobsSwarm` serves the encrypted base blob from the origin once and from peer caches thereafter (O(1) origin bulk egress; 93.75% hit rate at 16 viewers, 99.90% at 1,000 viewers). `EncryptedDiskBlobCache` stores only encrypted `.encblob` files under partitioned `cache/federated/blobs/` (TPV isolation; never plaintext `.glb` or `.fbx`).
