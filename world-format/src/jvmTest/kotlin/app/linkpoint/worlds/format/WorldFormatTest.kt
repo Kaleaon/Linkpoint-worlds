@@ -3,8 +3,10 @@ package app.linkpoint.worlds.format
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
@@ -83,6 +85,7 @@ private fun classicManifest() = WorldManifest(
     tags = listOf("test"),
     author = Author("Kaleaon", "ed25519:abc"),
     license = "CC-BY-4.0",
+    maturity = MaturityRating.G,
     classic = ClassicSpec(regionSize = listOf(256, 256), waterHeight = 20.0),
 )
 
@@ -1028,6 +1031,86 @@ fun main() {
             lossyImported.loss.entries.any { it.contains("TaskInventory") || it.contains("task inventory") },
     )
 
+    // 8b. Maturity ratings & contentWarnings round-trip + backward compatibility (format=1).
+    for (rating in MaturityRating.values()) {
+        val rated = classic.copy(maturity = rating, contentWarnings = listOf("flashing-lights", "loud-audio"))
+        val roundTripped = WorldManifest.fromJson(Json.parse(rated.toJson().render()))
+        check("manifest round-trip maturity=${rating.name}", roundTripped == rated && roundTripped.format == 1, "$roundTripped")
+    }
+    val legacyJson = Json.parse("""{"format":1,"id":"legacy-1","kind":"classic","title":"Legacy World","license":"MIT","classic":{"regionSize":[256,256]}}""")
+    val legacyManifest = WorldManifest.fromJson(legacyJson)
+    check(
+        "legacy format=1 manifest without maturity defaults safely",
+        legacyManifest.maturity == null && legacyManifest.rawMaturity == null && legacyManifest.contentWarnings.isEmpty(),
+        "$legacyManifest",
+    )
+    val legacyReport = LpWorldPackage(legacyManifest, entries = mapOf("map.png" to byteArrayOf(1))).validate()
+    check(
+        "validator warns on missing maturity",
+        legacyReport.ok && legacyReport.warnings.any { it.code == "maturity" && it.userMessage.isNotBlank() && it.actionHint.isNotBlank() },
+        legacyReport.render(),
+    )
+
+    val invalidMaturityJson = Json.parse("""{"format":1,"id":"bad-mat","kind":"classic","title":"Bad Mat","license":"MIT","maturity":"PG-13","classic":{"regionSize":[256,256]}}""")
+    val invalidMaturityManifest = WorldManifest.fromJson(invalidMaturityJson)
+    val invalidMaturityReport = LpWorldPackage(invalidMaturityManifest, entries = mapOf("map.png" to byteArrayOf(1))).validate()
+    check(
+        "validator errors on unrecognized maturity value",
+        !invalidMaturityReport.ok && invalidMaturityReport.errors.any { it.code == "maturity" && it.userMessage.isNotBlank() && it.actionHint.isNotBlank() },
+        invalidMaturityReport.render(),
+    )
+
+    // 8c. Directory listing maturity filtering and pre-download text summary.
+    val listings = listOf(
+        DirectoryListing.fromManifest(classic.copy(id = "w-g", title = "Park", maturity = MaturityRating.G)),
+        DirectoryListing.fromManifest(classic.copy(id = "w-m", title = "Arena", maturity = MaturityRating.M, contentWarnings = listOf("fantasy-violence"))),
+        DirectoryListing.fromManifest(classic.copy(id = "w-a", title = "Club", maturity = MaturityRating.A, contentWarnings = listOf("adult-themes"))),
+        DirectoryListing.fromManifest(classic.copy(id = "w-u", title = "Mystery", maturity = null)),
+    )
+    val gOnly = DirectoryCatalog.filter(listings, MaturityPreferences(maxMaturity = MaturityRating.G, allowUnrated = false))
+    check("directory filter G-only hides M, A, and unrated", gOnly.map { it.id } == listOf("w-g"), "${gOnly.map { it.id }}")
+    val mAllowUnrated = DirectoryCatalog.filter(listings, MaturityPreferences(maxMaturity = MaturityRating.M, allowUnrated = true))
+    check("directory filter M + allowUnrated includes G, M, unrated and hides A", mAllowUnrated.map { it.id } == listOf("w-g", "w-m", "w-u"), "${mAllowUnrated.map { it.id }}")
+    val summaryM = DirectoryCatalog.formatSummary(listings[1])
+    check(
+        "directory summary displays maturity and content warnings beside author and license",
+        summaryM.contains("M (Moderate)") && summaryM.contains("fantasy-violence") && summaryM.contains("Kaleaon") && summaryM.contains("CC-BY-4.0"),
+        summaryM,
+    )
+    val summaryUnrated = DirectoryCatalog.formatSummary(listings[3])
+    check("directory summary labels unrated worlds clearly", summaryUnrated.contains("Unrated"), summaryUnrated)
+
+    // 8d. Ed25519-signed abuse report round-trip, verification, tamper rejection, and curated queue.
+    val kp = Ed25519ReportSigner.generateKeyPair()
+    val signedReport = Ed25519ReportSigner.sign(
+        privateKey = kp.private,
+        publicKey = kp.public,
+        targetType = ReportTargetType.WORLD,
+        targetId = "w-a",
+        category = ReportCategory.MISRATED_CONTENT,
+        notes = "World tagged G contains adult content",
+        timestampMs = 1734123456789L,
+    )
+    val reportBack = SignedAbuseReport.fromJson(Json.parse(signedReport.toJson().render()))
+    check("signed abuse report JSON round-trip", reportBack == signedReport, "$reportBack")
+    check("signed abuse report Ed25519 signature verifies", Ed25519ReportSigner.verify(reportBack))
+    val tampered = reportBack.copy(payload = reportBack.payload.copy(notes = "Tampered notes"))
+    check("tampered abuse report fails Ed25519 verification", !Ed25519ReportSigner.verify(tampered))
+
+    val queue = CuratedDirectoryModerationQueue(Ed25519ReportSigner::verify)
+    val createdCase = queue.submit(reportBack)
+    check(
+        "curated directory queue accepts verified report for operator review",
+        createdCase.status == ModerationStatus.PENDING_OPERATOR_REVIEW && queue.pendingCases().size == 1,
+    )
+    val tamperedRejected = try {
+        queue.submit(tampered)
+        false
+    } catch (_: IllegalArgumentException) {
+        true
+    }
+    check("curated directory queue rejects tampered report", tamperedRejected)
+
     // 11. Shared field asset ref extraction (sculptTexture / soundId) in helper, validation, and OAR import.
     val sculptId = UUID.randomUUID().toString()
     val soundId = UUID.randomUUID().toString()
@@ -1782,7 +1865,6 @@ fun main() {
             unsafePkg.validate().render(),
         )
     }
-
     // Blank path rejected in LpWorldPackage.toBytes and WorldValidator.
     for ((label, blankPath) in listOf("empty path" to "", "whitespace path" to "   ")) {
         val blankPkg = LpWorldPackage(classic, entries = mapOf(blankPath to canary))
@@ -1993,8 +2075,269 @@ fun main() {
 
     // 20. XMLStreamWriter regression: XML injection payloads across all fields + no double-escaping + safe tar paths.
     verifyOarExportXmlSafety()
+
+    // 21. Hardened validator limits & finite JSON number parsing.
+    // 21a. MANIFOLD asset >= MAX_ASSET_BYTES fails validation.
+    val oversizedManifoldReport = WorldValidator.validate(
+        PackageContents(
+            manifest = manifold,
+            entrySizes = mapOf("assets/huge-asset" to ViewerLimits.MAX_ASSET_BYTES),
+            hasMapTile = true,
+        ),
+    )
+    check(
+        "validator: MANIFOLD oversized asset rejected",
+        !oversizedManifoldReport.ok && oversizedManifoldReport.errors.any { it.code == "asset-size" },
+        oversizedManifoldReport.render(),
+    )
+
+    // 21b. CLASSIC regionSize [65536, 65536] with 0-byte terrain fails (no 32-bit Int overflow).
+    val overflowPkg = LpWorldPackage(
+        classic.copy(classic = ClassicSpec(regionSize = listOf(65536, 65536), waterHeight = 20.0)),
+        WorldScene(),
+        mapOf("terrain/heightmap.r32" to ByteArray(0), "map.png" to byteArrayOf(1)),
+    )
+    val overflowReport = overflowPkg.validate()
+    val overflowCodes = overflowReport.errors.map { it.code }.toSet()
+    check(
+        "validator: regionSize [65536, 65536] rejected without Int overflow",
+        !overflowReport.ok && "region-size" in overflowCodes && "terrain" in overflowCodes,
+        overflowReport.render(),
+    )
+
+    // Non-positive regionSize emits region-size error without misleading terrain mismatch.
+    val zeroRegionReport = LpWorldPackage(
+        classic.copy(classic = ClassicSpec(regionSize = listOf(0, 256), waterHeight = 20.0)),
+        WorldScene(),
+        mapOf("terrain/heightmap.r32" to ByteArray(0), "map.png" to byteArrayOf(1)),
+    ).validate()
+    val zeroRegionCodes = zeroRegionReport.errors.map { it.code }.toSet()
+    check(
+        "validator: non-positive regionSize skips misleading terrain error",
+        !zeroRegionReport.ok && "region-size" in zeroRegionCodes && "terrain" !in zeroRegionCodes,
+        zeroRegionReport.render(),
+    )
+
+    // 21c. Cyclic linksets (self-parent and A <-> B) and 2-level 403-part linkset rejected.
+    val selfCyclePkg = LpWorldPackage(
+        classic,
+        WorldScene(listOf(WorldObject("a", "Self", listOf(10.0, 10.0, 25.0), parentId = "a"))),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val selfCycleReport = selfCyclePkg.validate()
+    check(
+        "validator: self-parent cycle rejected",
+        !selfCycleReport.ok && selfCycleReport.errors.any { it.code == "parent" },
+        selfCycleReport.render(),
+    )
+
+    val cyclePkg = LpWorldPackage(
+        classic,
+        WorldScene(
+            listOf(
+                WorldObject("a", "A", listOf(10.0, 10.0, 25.0), parentId = "b"),
+                WorldObject("b", "B", listOf(10.0, 10.0, 25.0), parentId = "a"),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    )
+    val cycleReport = cyclePkg.validate()
+    check(
+        "validator: A <-> B parent cycle rejected",
+        !cycleReport.ok && cycleReport.errors.any { it.code == "parent" },
+        cycleReport.render(),
+    )
+
+    val multiLevelObjects = mutableListOf(WorldObject("root", "Root", listOf(128.0, 128.0, 25.0), linkNum = 1))
+    for (i in 1..20) {
+        val midId = "mid-$i"
+        multiLevelObjects += WorldObject(midId, "Mid$i", listOf(1.0, 0.0, 0.0), parentId = "root")
+        val leaves = if (i <= 2) 20 else 19 // 1 + 20 + (2*20 + 18*19) = 403 parts
+        for (j in 1..leaves) {
+            multiLevelObjects += WorldObject("leaf-$i-$j", "Leaf$i-$j", listOf(0.0, 1.0, 0.0), parentId = midId)
+        }
+    }
+    val multiLevelPkg = LpWorldPackage(classic, WorldScene(multiLevelObjects), mapOf("map.png" to byteArrayOf(1)))
+    val multiLevelReport = multiLevelPkg.validate()
+    val multiLevelCodes = multiLevelReport.errors.map { it.code }.toSet()
+    check(
+        "validator: 2-level 403-part linkset rejected",
+        !multiLevelReport.ok && "parent" in multiLevelCodes && "linkset" in multiLevelCodes,
+        multiLevelReport.render(),
+    )
+
+    // 21d. Non-finite JSON numbers rejected on parse and render.
+    checkThrows("json: 1e999 rejected on parse") { Json.parse("""{"radius":1e999}""") }
+    checkThrows("json: -1e999 rejected on parse") { Json.parse("-1e999") }
+    checkThrows("json: Num(NaN) rejected on render") { Json.Num(Double.NaN).render() }
+    checkThrows("json: Num(+Infinity) rejected on render") { Json.Num(Double.POSITIVE_INFINITY).render() }
+
+    // 21e. Non-finite numeric fields rejected by WorldValidator even when constructed directly.
+    val nonFiniteClassicReport = LpWorldPackage(
+        classic.copy(
+            spawn = Spawn(listOf(128.0, 128.0, Double.POSITIVE_INFINITY), listOf(Double.NaN, 0.0, 0.0)),
+            classic = ClassicSpec(regionSize = listOf(256, 256), waterHeight = Double.NaN),
+        ),
+        WorldScene(
+            listOf(
+                WorldObject(
+                    "nf", "NonFinite",
+                    position = listOf(Double.NaN, 10.0, 25.0),
+                    rotation = listOf(Double.NaN, 0.0, 0.0, 1.0),
+                    scale = listOf(Double.NaN, 1.0, 1.0),
+                ),
+            ),
+        ),
+        mapOf("map.png" to byteArrayOf(1)),
+    ).validate()
+    val nonFiniteClassicCodes = nonFiniteClassicReport.errors.map { it.code }.toSet()
+    check(
+        "validator: non-finite classic fields rejected",
+        !nonFiniteClassicReport.ok &&
+            setOf("water", "spawn", "position", "rotation", "scale").all { it in nonFiniteClassicCodes },
+        nonFiniteClassicReport.render(),
+    )
+
+    val nonFiniteManifoldReport = WorldValidator.validate(
+        PackageContents(
+            manifest = manifold.copy(
+                spawn = Spawn(listOf(Double.POSITIVE_INFINITY, 0.0, 0.0), listOf(1.0, 0.0, 0.0)),
+                manifold = manifold.manifold!!.copy(radius = Double.POSITIVE_INFINITY),
+            ),
+            hasMapTile = true,
+        ),
+    )
+    val nonFiniteManifoldCodes = nonFiniteManifoldReport.errors.map { it.code }.toSet()
+    check(
+        "validator: non-finite manifold fields rejected",
+        !nonFiniteManifoldReport.ok && "radius" in nonFiniteManifoldCodes && "spawn" in nonFiniteManifoldCodes,
+        nonFiniteManifoldReport.render(),
+    )
+
+    // 22. LpWorldArchive (ZipFile-backed) open, lazy validation, openEntry, and writeTo.
+    val tmpDir = Files.createTempDirectory("lpworld-test-").toFile()
+    try {
+        val pkgFile = File(tmpDir, "world.lpworld")
+        pkgFile.outputStream().use { pkg.writeTo(it) }
+        LpWorldArchive.open(pkgFile).use { archive ->
+            check("archive open: manifest matches", archive.manifest == classic)
+            check("archive open: scene matches", archive.scene == scene)
+            check("archive open: contents match in-memory package", archive.contents() == pkg.contents())
+            val archiveReport = archive.validate()
+            check(
+                "archive open: validates clean",
+                archiveReport.ok && archiveReport.warnings.all { it.code == "unverified" },
+                archiveReport.render(),
+            )
+            val assetBytes = archive.openEntry("assets/$texId")?.use { it.readBytes() }
+            check("archive openEntry: reads asset bytes", assetBytes?.contentEquals(byteArrayOf(1, 2, 3)) == true)
+            check("archive openEntry: missing entry returns null", archive.openEntry("assets/does-not-exist") == null)
+        }
+
+        // Lazy validation proof: corrupt compressed deflate stream of assets/<uuid> while keeping
+        // valid zip central directory; open() + validate() must succeed without decompressing assets/*.
+        val lazyAssetId = UUID.randomUUID().toString()
+        val lazyPayload = ByteArray(128 * 1024) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+        val lazyPkg = LpWorldPackage(
+            classic,
+            WorldScene(listOf(WorldObject("o1", "Box", listOf(128.0, 128.0, 25.0), assetRefs = listOf(lazyAssetId)))),
+            mapOf("assets/$lazyAssetId" to lazyPayload, "map.png" to byteArrayOf(1)),
+        )
+        val zipBytes = lazyPkg.toBytes()
+        val lazyMarker = "assets/$lazyAssetId".toByteArray(Charsets.UTF_8)
+        val localHeaderNamePos = indexOfBytes(zipBytes, lazyMarker)
+        check("lazy test setup: located asset local header", localHeaderNamePos > 0)
+        // Corrupt a byte well inside the compressed asset payload (after local header + name).
+        val corruptPos = localHeaderNamePos + lazyMarker.size + 32
+        zipBytes[corruptPos] = (zipBytes[corruptPos].toInt() xor 0xFF).toByte()
+        val corruptAssetFile = File(tmpDir, "lazy-proof.lpworld")
+        corruptAssetFile.writeBytes(zipBytes)
+        LpWorldArchive.open(corruptAssetFile).use { archive ->
+            val lazyReport = archive.validate()
+            check("archive lazy validate: succeeds without decompressing assets/*", lazyReport.ok, lazyReport.render())
+            check("archive lazy validate: central-directory size matches", archive.entrySizes["assets/$lazyAssetId"] == lazyPayload.size.toLong())
+            val readFailed = try {
+                archive.openEntry("assets/$lazyAssetId")?.use { it.readBytes() }
+                false
+            } catch (_: Exception) {
+                true
+            }
+            check("archive lazy validate: openEntry detects corrupted compressed asset", readFailed)
+        }
+
+        // 23. Unsafe entry path rejection in LpWorldArchive.open.
+        for (badPath in listOf("../escape.txt", "/etc/passwd", "assets/../../escape.bin", "C:\\canary.txt", "assets/foo:stream")) {
+            val evilZip = File(tmpDir, "evil-${UUID.randomUUID()}.lpworld")
+            ZipOutputStream(evilZip.outputStream()).use { z ->
+                z.putNextEntry(ZipEntry("world.json"))
+                z.write(classic.toJson().render().toByteArray(Charsets.UTF_8))
+                z.closeEntry()
+                z.putNextEntry(ZipEntry(badPath))
+                z.write(byteArrayOf(42))
+                z.closeEntry()
+            }
+            val rejected = try {
+                LpWorldArchive.open(evilZip).use { }
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            check("archive rejects unsafe path '$badPath'", rejected)
+        }
+
+        // 24. Streaming importOar -> LpWorldArchive -> streaming exportOar -> re-import parity.
+        val streamedLpWorld = File(tmpDir, "streamed.lpworld")
+        val streamedImportLoss = ByteArrayInputStream(oarBytes).use { input ->
+            streamedLpWorld.outputStream().use { output ->
+                OarImporter.importOar(input, output, title = "Synthetic OAR", id = "oar-1")
+            }
+        }
+        check("streaming importOar: LossReport matches ByteArray API", streamedImportLoss == imported.loss, "${streamedImportLoss.entries} vs ${imported.loss.entries}")
+
+        LpWorldArchive.open(streamedLpWorld).use { archive ->
+            check("streaming importOar: manifest matches ByteArray API", archive.manifest == imported.pkg.manifest)
+            check("streaming importOar: scene matches ByteArray API", archive.scene == imported.pkg.scene)
+            check("streaming importOar: entrySizes match ByteArray API", archive.entrySizes == imported.pkg.contents().entrySizes)
+            val streamedAsset = archive.openEntry("assets/$texId")?.use { it.readBytes() }
+            check("streaming importOar: asset bytes match ByteArray API", streamedAsset?.contentEquals(imported.pkg.entries.getValue("assets/$texId")) == true)
+            val streamedTerrain = archive.openEntry("terrain/heightmap.r32")?.use { it.readBytes() }
+            check("streaming importOar: terrain bytes match ByteArray API", streamedTerrain?.contentEquals(imported.pkg.entries.getValue("terrain/heightmap.r32")) == true)
+            check("streaming importOar: archive validates ok", archive.validate().ok, archive.validate().render())
+
+            val streamedOarFile = File(tmpDir, "exported-from-archive.oar")
+            val archiveExportLoss = streamedOarFile.outputStream().use { out ->
+                OarImporter.exportOar(archive, out)
+            }
+            check("streaming exportOar(archive): LossReport matches ByteArray API", archiveExportLoss == exportLoss, "${archiveExportLoss.entries} vs ${exportLoss.entries}")
+
+            val pkgStreamOar = ByteArrayOutputStream()
+            val pkgStreamLoss = OarImporter.exportOar(imported.pkg, pkgStreamOar)
+            check("streaming exportOar(pkg): LossReport matches ByteArray API", pkgStreamLoss == exportLoss)
+
+            val roundTripFromArchive = OarImporter.importOar(streamedOarFile.readBytes(), title = "Synthetic OAR", id = "oar-1")
+            check("streaming exportOar(archive) round-trip: manifest matches", roundTripFromArchive.pkg.manifest == reimported.pkg.manifest)
+            check("streaming exportOar(archive) round-trip: scene matches", roundTripFromArchive.pkg.scene == reimported.pkg.scene)
+            check(
+                "streaming exportOar(archive) round-trip: asset bytes preserved",
+                roundTripFromArchive.pkg.entries["assets/$texId"]?.contentEquals(byteArrayOf(7, 7, 7)) == true,
+            )
+            check("streaming exportOar(archive) round-trip: validates", roundTripFromArchive.pkg.validate().ok, roundTripFromArchive.pkg.validate().render())
+        }
+    } finally {
+        tmpDir.deleteRecursively()
+    }
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {
+    outer@ for (i in 0..(haystack.size - needle.size)) {
+        for (j in needle.indices) {
+            if (haystack[i + j] != needle[j]) continue@outer
+        }
+        return i
+    }
+    return -1
 }
 
 private fun parseXml(bytes: ByteArray): Document {
