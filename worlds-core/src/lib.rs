@@ -9,15 +9,15 @@
 //! per-viewer key envelopes, 3D forensic watermarking, hardened 1-to-1 P2P
 //! and multi-peer `iroh-gossip` lifecycle/delta-sync modules, and the hybrid
 //! remote-WASM + DID-signed local-fallback script runtime:
-//! - [`aoi`]: Area-of-Interest tiered peer selection and connection lifecycle.
+//! - [`aoi`]: Tiered Area-of-Interest (AoI) distance hysteresis, direct-link cap, and teardown lifecycle.
 //! - [`direct`]: Hardened 1-to-1 P2P lifecycle loop (`iroh` + `loro`).
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
 //! - [`mesh`]: Direct P2P QUIC datagram avatar mesh with `iroh-gossip` + `LoroDoc` sync.
-//! - [`mesh_packet`]: 32 B avatar datagram packet codec, monotonic `TickFilter`, and gossip wire messages.
+//! - [`mesh_packet`]: 32 B avatar datagram codec, monotonic `TickFilter`, and gossip presence/CRDT messages.
 //! - [`net`]: `iroh` ticket host/join transport.
 //! - [`packet`]: 48 B avatar state packet codec.
-//! - [`sim`]: Swarm bandwidth and lossy-link head-of-line blocking simulations.
+//! - [`sim`]: Multi-peer swarm bandwidth scaling and lossy-link jitter/HOL simulator.
 //! - [`swarm`]: Multi-peer `iroh-gossip` lifecycle and single-responder delta-sync loop.
 //! - [`terrain`]: Deterministic seeded planetary terrain.
 //! - [`world_doc`]: Loro world document with host-side admission.
@@ -26,16 +26,24 @@
 //! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
 //! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
 //! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
+//!
+//! Also provides hybrid client prediction with resilient remote WASM
+//! fallback, encrypted streaming placeholder loading, bounded BLAKE3
+//! ciphertext LRU caching, and proactive session key management
+//! (DECISIONS D20, `docs/HYBRID-WASM-RESILIENCE.md`).
 
 pub mod acl;
 pub mod aoi;
+pub mod asset_loader;
 pub mod avatar;
+pub mod blake3;
 pub mod blob;
 pub mod checkpoint;
 pub mod crdt;
 pub mod crdt_worker;
 pub mod datagram;
 pub mod direct;
+pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
 pub mod glb;
@@ -48,15 +56,18 @@ pub mod mesh_packet;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
+pub mod prediction;
 pub mod protocol;
 pub mod runtime;
 pub mod sandbox;
 pub mod session;
+pub mod session_keys;
 pub mod sim;
 pub mod swarm;
 pub mod terrain;
 pub mod verify;
 pub mod voice;
+pub mod wasm_session;
 pub mod watermark;
 pub mod world_doc;
 
@@ -93,7 +104,8 @@ pub use mesh::{
     DEFAULT_PLANET_TOPIC,
 };
 pub use mesh_packet::{
-    GossipMessage, PresenceHeartbeat, TickFilter, AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
+    AvatarPacket as MeshAvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter,
+    AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
 };
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
