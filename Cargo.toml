@@ -1,12 +1,35 @@
+[package]
+name = "linkpoint-worlds"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Kaleaon/Linkpoint-worlds"
+description = "Curved-manifold avatar controller and world primitives for Linkpoint Worlds"
+
+[dependencies]
+glam = "0.29"
+
 [workspace]
 resolver = "2"
 members = [
+    ".",
     "crates/linkpoint-core",
     "crates/linkpoint-gdext",
     "crates/linkpoint-uniffi",
-    "worlds-core",
     "planet-mvp",
     "planet-gossip-mvp",
+    "worlds-core",
+    "worlds-identity",
+]
+default-members = [
+    ".",
+    "crates/linkpoint-core",
+    "crates/linkpoint-gdext",
+    "crates/linkpoint-uniffi",
+    "planet-mvp",
+    "planet-gossip-mvp",
+    "worlds-core",
+    "worlds-identity",
 ]
 
 [workspace.package]
@@ -17,7 +40,7 @@ repository = "https://github.com/Kaleaon/Linkpoint-worlds"
 
 [workspace.dependencies]
 anyhow = "1"
-blake3 = "1"
+blake3 = "1.8"
 bytes = "1"
 glam = "0.34"
 godot = { version = "0.5", default-features = false, features = ["api-4-4"] }
@@ -35,12 +58,3 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 uniffi = "0.33"
 worlds-core = { path = "worlds-core" }
-
-[package]
-name = "linkpoint-worlds"
-version = "0.1.0"
-edition = "2021"
-description = "Curved-manifold avatar controller and world primitives for Linkpoint Worlds"
-
-[dependencies]
-glam = "0.29"
