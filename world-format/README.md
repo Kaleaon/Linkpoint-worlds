@@ -8,16 +8,21 @@ loss report. Spec: [../docs/WORLD-FORMAT.md](../docs/WORLD-FORMAT.md).
 
 - `src/commonMain/` — pure Kotlin, zero dependencies: `Json` (minimal
   parser/writer), `Manifest` (`world.json` + `scene.json` models),
+  `Destination` (sealed `LindenGrid` / `ClassicPackage` / `ManifoldWorld`
+  picker contract + `WorldSeeds` `u64` decimal validator),
   `Validator` (manifest completeness, spawn bounds, asset-reference
-  integrity, face cap, rotation/scale/terrain checks), `LossReport`,
+  integrity, face cap, rotation/scale/terrain checks, `FLIP_PHONE` /
+  `PHONE` / `DESKTOP` tier budgets, and plain-language user feedback),
+  `LossReport` (structured `LossCategory` / `LossEntry` / `LossReport`),
   `LlsdBinary` (LLSD binary/XML + Base64 + deterministic UUIDv5),
   `GlbParser` (glTF 2.0 `.glb` parser + image dimension checks),
   `LlMeshEncoder` (Y-up→Z-up conversion, V-axis UV inversion, LOD/skin
   encoding), and `GltfTranscoder` (`.glb` → `LLMesh` + `GltfMaterial`
   with `0x80` bindings, `0x4175` overrides, and `LossReport`).
 - `src/jvmMain/` — JVM IO: `LpWorldPackage` (zip), `OarImporter`
-  (tar.gz + SceneObjectGroup XML, import and export, loss reports),
-  `GltfImporter` (JVM zlib deflate/inflate hooks + `.lpworld` packaging).
+  (tar.gz + SceneObjectGroup XML, import and export, structured `LossEntry`
+  loss reports), and `GltfImporter` (JVM zlib deflate/inflate hooks +
+  `.lpworld` packaging).
 - `src/jvmTest/` — dependency-free test harness (manifest round-trips,
   package write→read→validate, seeded-defect validator checks, synthetic
   `.oar` import→validate→export→re-import with loss assertions, and

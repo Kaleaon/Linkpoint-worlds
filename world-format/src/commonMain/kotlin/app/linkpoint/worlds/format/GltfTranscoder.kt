@@ -130,7 +130,7 @@ object GltfTranscoder {
             visitNode(rootIdx, identity)
         }
 
-        return GltfTranscodeResult(objects = objects, assets = assets, loss = LossReport(loss))
+        return GltfTranscodeResult(objects = objects, assets = assets, loss = LossReport.fromDetails(loss))
     }
 
     /** Encode SL ExtraParams binary (0x60 Mesh + 0x80 PARAMS_RENDER_MATERIAL) as Base64. */
