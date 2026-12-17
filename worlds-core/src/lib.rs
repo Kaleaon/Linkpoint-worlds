@@ -31,6 +31,7 @@ pub mod blob;
 pub mod checkpoint;
 pub mod crdt;
 pub mod crdt_worker;
+pub mod datagram;
 pub mod envelope;
 pub mod error;
 pub mod glb;
@@ -50,6 +51,7 @@ pub mod session;
 pub mod sim;
 pub mod terrain;
 pub mod verify;
+pub mod voice;
 pub mod watermark;
 pub mod world_doc;
 
@@ -68,6 +70,7 @@ pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
+pub use datagram::{AvatarDatagram, AvatarFlags, AVATAR_DATAGRAM_BYTES};
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
     WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
@@ -91,6 +94,13 @@ pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
+pub use voice::{
+    compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
+    AdmittedPeers, IncomingVoiceSignal, ListenerPose, LocalMicState, PeerVoiceState,
+    SpatialAudioParams, VoiceConfig, VoiceConnectionStatus, VoiceSession, VoiceSignalPayload,
+    VoiceSignalingHandler, VoiceSignalingMetrics, VoiceState, DEFAULT_MAX_SIGNAL_BYTES,
+    DEFAULT_MAX_VOICE_PEERS, VOICE_SIGNAL_ALPN,
+};
 pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
