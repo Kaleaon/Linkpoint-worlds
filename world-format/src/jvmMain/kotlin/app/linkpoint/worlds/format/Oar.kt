@@ -1526,7 +1526,16 @@ object OarImporter {
                 val isRegularFile = type == '0' || type == '\u0000'
                 val headerSize = parseTarSize(header, 124, 12, rawName, isRegularFile)
                 val effectiveSize = if (isRegularFile) {
-                    nextPax?.get("size")?.toLongOrNull() ?: globalPax["size"]?.toLongOrNull() ?: headerSize
+                    val paxSizeText = nextPax?.get("size") ?: globalPax["size"]
+                    if (paxSizeText != null) {
+                        val parsed = paxSizeText.toLongOrNull()
+                        require(parsed != null && parsed >= 0L && parsed <= Int.MAX_VALUE.toLong()) {
+                            "Invalid PAX tar entry size for '$rawName': '$paxSizeText'"
+                        }
+                        parsed
+                    } else {
+                        headerSize
+                    }
                 } else {
                     headerSize
                 }
@@ -1626,8 +1635,14 @@ object OarImporter {
         val first = header[offset].toInt() and 0xFF
         // GNU/POSIX base-256 binary size when high bit is set.
         if ((first and 0x80) != 0) {
+            require((first and 0x40) == 0) {
+                "Negative base-256 tar entry size for '$name'"
+            }
             var v = (first and 0x7F).toLong()
             for (i in 1 until len) {
+                require(v <= (Long.MAX_VALUE ushr 8)) {
+                    "Tar entry size out of range for '$name'"
+                }
                 v = (v shl 8) or (header[offset + i].toLong() and 0xFFL)
             }
             require(v >= 0L && v <= Int.MAX_VALUE.toLong()) {
