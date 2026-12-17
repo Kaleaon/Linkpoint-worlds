@@ -50,6 +50,7 @@ pub mod backup;
 pub mod blake3;
 pub mod blob;
 pub mod checkpoint;
+pub mod controller;
 pub mod crdt;
 pub mod crdt_worker;
 pub mod datagram;
