@@ -4,7 +4,8 @@
 //! terrain matching the B0 Kotlin vectors, the 48 B avatar packet, the
 //! Loro world document with host-side admission, host-signed capability
 //! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
-//! transport, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
+//! transport, federated DID identity, deep-link invite, passkey backup
+//! primitives, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
 //! (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
 //! per-viewer key envelopes, 3D forensic watermarking, and the hybrid
 //! remote-WASM + DID-signed local-fallback script runtime:
@@ -28,23 +29,32 @@
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
 //! ciphertext LRU caching, and proactive session key management
 //! (DECISIONS D20; see `docs/HYBRID-WASM-RESILIENCE.md`).
+//!
+//! Design invariants:
+//! - Federated DID keys are isolated from Second Life credentials (TPV isolation).
+//! - Raw connection tickets and unencrypted DID private keys are never transmitted to a central server.
+//! - HTTPS invite URLs place encoded payloads strictly in the URL fragment (`#...`).
+//! - User-facing errors and prompts use plain language without protocol jargon.
 
 pub mod acl;
 pub mod aoi;
 pub mod asset_loader;
 pub mod avatar;
+pub mod backup;
 pub mod blake3;
 pub mod blob;
 pub mod checkpoint;
 pub mod crdt;
 pub mod crdt_worker;
 pub mod datagram;
+pub mod deeplink;
 pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
 pub mod glb;
 pub mod health;
 pub mod identity;
+pub mod invite;
 pub mod loader;
 pub mod manifold;
 pub mod mesh;
