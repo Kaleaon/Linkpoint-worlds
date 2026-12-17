@@ -16,6 +16,7 @@ bs58 = "0.5"
 bytes = "1"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+glam = "0.29"
 hex = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
@@ -34,6 +35,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 thiserror.workspace = true
 tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
 tracing = "0.1"
 wasmi = "0.40"
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }

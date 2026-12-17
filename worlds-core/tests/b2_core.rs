@@ -108,14 +108,16 @@ async fn b2_identity_persistence_multi_peer_delta_rejoin() {
             "My World",
             &host_id.id(),
         );
-        world.spawn_object(
-            None,
-            "blake3:aa",
-            [0.0, 65.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-            [1.0; 3],
-            &host_id.id(),
-        );
+        world
+            .spawn_object(
+                None,
+                "blake3:aa",
+                [0.0, 65.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                &host_id.id(),
+            )
+            .unwrap();
         world.grant_editor(&editor_id.id());
         save_hosted_world(&host_dir, &world).unwrap();
     }
@@ -185,7 +187,8 @@ async fn b2_identity_persistence_multi_peer_delta_rejoin() {
             [0.0, 0.0, 0.0, 1.0],
             [1.0; 3],
             &editor_id.id(),
-        );
+        )
+        .unwrap();
         d.export_snapshot()
     };
     let verdict = editor
@@ -206,7 +209,8 @@ async fn b2_identity_persistence_multi_peer_delta_rejoin() {
             [0.0, 0.0, 0.0, 1.0],
             [1.0; 3],
             &guest_id.id(),
-        );
+        )
+        .unwrap();
         d.export_snapshot()
     };
     let verdict = guest.send_diff(&guest_diff).await.expect("guest verdict");
@@ -220,7 +224,9 @@ async fn b2_identity_persistence_multi_peer_delta_rejoin() {
     assert_eq!(world.lock().await.scene_entity_count(), 2);
 
     // Avatar datagram: relayed to the observer with the editor's
-    // authenticated id stamped as origin (payload carries no origin).
+    // authenticated id stamped as origin (payload carries no origin),
+    // delivered to broadcast subscribers, and out-of-order ticks dropped.
+    let mut sub = observer.subscribe_avatars();
     editor
         .send_avatar(&AvatarPacket {
             pos: [0.0, 65.0, 0.0],
@@ -236,6 +242,38 @@ async fn b2_identity_persistence_multi_peer_delta_rejoin() {
         .expect("relayed avatar datagram");
     assert_eq!(origin, editor_id.id(), "origin bound to sender key");
     assert_eq!(pkt.tick, 4242);
+    let (sub_origin, sub_pkt) = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+        .await
+        .expect("subscriber timeout")
+        .expect("subscriber recv");
+    assert_eq!(sub_origin, editor_id.id());
+    assert_eq!(sub_pkt.tick, 4242);
+
+    // Stale/out-of-order tick is dropped; strictly newer tick is delivered.
+    editor
+        .send_avatar(&AvatarPacket {
+            pos: [0.0, 65.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            vel: [0.0, 6.0, 0.0],
+            tick: 4241,
+            flags: flags::GROUNDED,
+        })
+        .expect("send stale avatar");
+    editor
+        .send_avatar(&AvatarPacket {
+            pos: [1.0, 65.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            vel: [0.0, 6.0, 0.0],
+            tick: 4243,
+            flags: flags::GROUNDED,
+        })
+        .expect("send newer avatar");
+    let (origin2, pkt2) = observer
+        .recv_avatar(Duration::from_secs(5))
+        .await
+        .expect("newer avatar datagram");
+    assert_eq!(origin2, editor_id.id());
+    assert_eq!(pkt2.tick, 4243, "stale tick 4241 must be dropped");
 
     // Profile: host recorded display names keyed by authenticated id.
     {
@@ -263,14 +301,16 @@ async fn b2_identity_persistence_multi_peer_delta_rejoin() {
         .expect("world persisted through host run");
     assert_eq!(world.scene_entity_count(), 2, "accepted edit persisted");
     assert!(world.can_write(&editor_id.id()));
-    world.spawn_object(
-        None,
-        "blake3:dd",
-        [3.0, 65.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-        [1.0; 3],
-        &host_id.id(),
-    );
+    world
+        .spawn_object(
+            None,
+            "blake3:dd",
+            [3.0, 65.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            &host_id.id(),
+        )
+        .unwrap();
     save_hosted_world(&host_dir, &world).unwrap();
     let snapshot_len = world.export_snapshot().len();
     let world = Arc::new(Mutex::new(world));
