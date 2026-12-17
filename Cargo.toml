@@ -19,6 +19,7 @@ members = [
     "planet-mvp",
     "planet-gossip-mvp",
     "worlds-core",
+    "worlds-identity",
 ]
 default-members = [
     ".",
@@ -28,6 +29,7 @@ default-members = [
     "planet-mvp",
     "planet-gossip-mvp",
     "worlds-core",
+    "worlds-identity",
 ]
 
 [workspace.package]
