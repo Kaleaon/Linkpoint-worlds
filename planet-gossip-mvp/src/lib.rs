@@ -16,6 +16,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
+pub mod acl_swarm;
+
+pub use acl_swarm::{run_authorized_planet_swarm, SwarmCommand, SwarmEvent};
+
 pub const PLANET_TOPIC: TopicId = TopicId::from_bytes([7u8; 32]);
 
 /// ALPN for unicast bidirectional QUIC CRDT version-vector sync.
