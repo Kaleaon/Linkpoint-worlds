@@ -7,9 +7,11 @@
 //! transport, federated DID identity, deep-link invite, passkey backup
 //! primitives, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
 //! (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
-//! per-viewer key envelopes, 3D forensic watermarking, and the hybrid
+//! per-viewer key envelopes, 3D forensic watermarking, hardened 1-to-1 P2P
+//! and multi-peer `iroh-gossip` lifecycle/delta-sync modules, and the hybrid
 //! remote-WASM + DID-signed local-fallback script runtime:
 //! - [`aoi`]: Tiered Area-of-Interest (AoI) distance hysteresis, direct-link cap, and teardown lifecycle.
+//! - [`direct`]: Hardened 1-to-1 P2P lifecycle loop (`iroh` + `loro`).
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
 //! - [`mesh`]: Direct P2P QUIC datagram avatar mesh with `iroh-gossip` + `LoroDoc` sync.
@@ -17,6 +19,7 @@
 //! - [`net`]: `iroh` ticket host/join transport.
 //! - [`packet`]: 48 B avatar state packet codec.
 //! - [`sim`]: Multi-peer swarm bandwidth scaling and lossy-link jitter/HOL simulator.
+//! - [`swarm`]: Multi-peer `iroh-gossip` lifecycle and single-responder delta-sync loop.
 //! - [`terrain`]: Deterministic seeded planetary terrain.
 //! - [`world_doc`]: Loro world document with host-side admission.
 //! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
@@ -51,6 +54,7 @@ pub mod crdt;
 pub mod crdt_worker;
 pub mod datagram;
 pub mod deeplink;
+pub mod direct;
 pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
@@ -74,6 +78,7 @@ pub mod sandbox;
 pub mod session;
 pub mod session_keys;
 pub mod sim;
+pub mod swarm;
 pub mod terrain;
 pub mod verify;
 pub mod voice;
