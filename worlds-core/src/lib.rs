@@ -23,15 +23,23 @@
 //! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
 //! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
 //! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
+//!
+//! Also provides hybrid client prediction with resilient remote WASM
+//! fallback, encrypted streaming placeholder loading, bounded BLAKE3
+//! ciphertext LRU caching, and proactive session key management
+//! (DECISIONS D20, `docs/HYBRID-WASM-RESILIENCE.md`).
 
 pub mod acl;
 pub mod aoi;
+pub mod asset_loader;
 pub mod avatar;
+pub mod blake3;
 pub mod blob;
 pub mod checkpoint;
 pub mod crdt;
 pub mod crdt_worker;
 pub mod datagram;
+pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
 pub mod glb;
@@ -44,14 +52,17 @@ pub mod mesh_packet;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
+pub mod prediction;
 pub mod protocol;
 pub mod runtime;
 pub mod sandbox;
 pub mod session;
+pub mod session_keys;
 pub mod sim;
 pub mod terrain;
 pub mod verify;
 pub mod voice;
+pub mod wasm_session;
 pub mod watermark;
 pub mod world_doc;
 
