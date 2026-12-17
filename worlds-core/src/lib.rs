@@ -5,13 +5,13 @@
 //! Loro world document with host-side admission, host-signed capability
 //! ACLs, bounded [`crdt_worker::CrdtWorker`] actor, iroh ticket host/join
 //! transport, federated DID identity, deep-link invite, passkey backup
-//! primitives, the Area-of-Interest (AoI) direct QUIC datagram avatar mesh
-//! (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
-//! per-viewer key envelopes, 3D forensic watermarking, hardened 1-to-1 P2P
-//! and multi-peer `iroh-gossip` lifecycle/delta-sync modules, and the hybrid
+//! primitives, hardened P2P lifecycle ([`direct`]) and multi-peer gossip sync
+//! ([`swarm`]) modules, the Area-of-Interest (AoI) direct QUIC datagram avatar
+//! mesh (`aoi`, `mesh`, `mesh_packet`, `sim`), encrypted blob distribution,
+//! per-viewer key envelopes, 3D forensic watermarking, and the hybrid
 //! remote-WASM + DID-signed local-fallback script runtime:
 //! - [`aoi`]: Tiered Area-of-Interest (AoI) distance hysteresis, direct-link cap, and teardown lifecycle.
-//! - [`direct`]: Hardened 1-to-1 P2P lifecycle loop (`iroh` + `loro`).
+//! - [`direct`]: Hardened 1-to-1 P2P host/join lifecycle over `iroh` + `loro`.
 //! - [`identity`]: Persistent federated identity, on-disk world state, `did:key` Ed25519 signing, BLAKE3 content verification, ownership receipts, and escrow bundles.
 //! - [`manifold`]: Curved-manifold geometry and surface frame math.
 //! - [`mesh`]: Direct P2P QUIC datagram avatar mesh with `iroh-gossip` + `LoroDoc` sync.
@@ -19,7 +19,7 @@
 //! - [`net`]: `iroh` ticket host/join transport.
 //! - [`packet`]: 48 B avatar state packet codec.
 //! - [`sim`]: Multi-peer swarm bandwidth scaling and lossy-link jitter/HOL simulator.
-//! - [`swarm`]: Multi-peer `iroh-gossip` lifecycle and single-responder delta-sync loop.
+//! - [`swarm`]: Hardened multi-peer `iroh-gossip` swarm with neighbor tracking, failover rejoin, and single-responder delta sync.
 //! - [`terrain`]: Deterministic seeded planetary terrain.
 //! - [`world_doc`]: Loro world document with host-side admission.
 //! - [`protocol`]: Framed `iroh` wire channels (`MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SCRIPT_RPC`).
