@@ -1,10 +1,10 @@
 # worlds-core
 
-Rust networking, state-sync, and asset-distribution core for **Linkpoint Worlds** (Track B manifold worlds).
+Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds).
 
 ## Architecture
 
-### Direct P2P QUIC Datagram Avatar Mesh
+### Dual-Channel P2P Avatar Mesh
 
 Implements the dual-channel P2P architecture for 1–30 peer serverless personal worlds:
 
@@ -22,7 +22,7 @@ Implements the dual-channel P2P architecture for 1–30 peer serverless personal
     - `50 m+` (`Far`): 1–2 Hz gossip presence only; idle direct links close after a grace period.
   - Monotonic `TickFilter` drops stale or out-of-order datagrams (`pkt.tick <= last_tick`) without blocking newer frames.
 
-### Encrypted Blob Distribution & Forensic Watermarking
+### Encrypted Asset Distribution & Forensic Watermarking
 
 - **Single encrypted base blob (`src/blob.rs`)**: `CreatorUploadPipeline` encrypts each UGC `.glb` mesh once with a random 32-byte Content Encryption Key (ChaCha20-Poly1305), computes a perceptual 3D geometry hash, signs the canonical header and ciphertext with the creator's Ed25519 `did:key`, and derives a single shared BLAKE3 `AssetHash`.
 - **CRDT scene compatibility (`src/crdt.rs`)**: `WorldCrdt` uses `loro::LoroDoc` and `LoroTree` (`"scene"` tree) with the single shared `"asset_hash"` metadata field so all peers fetch the exact same content-addressed blob.

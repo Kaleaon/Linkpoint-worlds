@@ -53,15 +53,20 @@ object TextureEntryDecoder {
         // 1. Texture UUIDs
         val defaultTex = reader.readUuid()
             ?: return TextureEntryDecodeResult.Malformed("truncated default texture UUID")
-        if (defaultTex != WorldValidator.ZERO_UUID) textureIds += defaultTex
-        if (!reader.atEnd()) {
-            while (true) {
-                val bits = reader.readFaceBitfield()
-                    ?: return TextureEntryDecodeResult.Malformed("truncated texture face bitfield")
-                if (bits == 0L) break
-                val faceTex = reader.readUuid()
-                    ?: return TextureEntryDecodeResult.Malformed("truncated per-face texture UUID")
-                if (faceTex != WorldValidator.ZERO_UUID) textureIds += faceTex
+        if (defaultTex != WorldValidator.ZERO_UUID && defaultTex !in WorldValidator.BUILTIN_TEXTURE_UUIDS) {
+            textureIds += defaultTex
+        }
+        if (reader.atEnd()) {
+            return TextureEntryDecodeResult.Malformed("truncated TextureEntry: missing 0x00 face-override terminator")
+        }
+        while (true) {
+            val bits = reader.readFaceBitfield()
+                ?: return TextureEntryDecodeResult.Malformed("truncated texture face bitfield")
+            if (bits == 0L) break
+            val faceTex = reader.readUuid()
+                ?: return TextureEntryDecodeResult.Malformed("truncated per-face texture UUID")
+            if (faceTex != WorldValidator.ZERO_UUID && faceTex !in WorldValidator.BUILTIN_TEXTURE_UUIDS) {
+                textureIds += faceTex
             }
         }
 
