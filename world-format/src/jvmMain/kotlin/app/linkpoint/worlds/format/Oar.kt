@@ -84,9 +84,15 @@ object OarImporter {
     /** Maximum parts (root + linked children) allowed in a single SceneObjectGroup. */
     const val MAX_PARTS_PER_GROUP = ViewerLimits.MAX_LINKED_PARTS
 
-    fun importOar(bytes: ByteArray, title: String, id: String = UUID.randomUUID().toString()): OarImportResult {
+    @JvmOverloads
+    fun importOar(
+        bytes: ByteArray,
+        title: String,
+        id: String = UUID.randomUUID().toString(),
+        limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+    ): OarImportResult {
         val loss = mutableListOf<LossEntry>()
-        val files = readTarGz(bytes)
+        val files = readTarGz(bytes, limits)
         val objects = mutableListOf<WorldObject>()
         val parcels = mutableListOf<Parcel>()
         val entries = LinkedHashMap<String, ByteArray>()
@@ -580,41 +586,77 @@ object OarImporter {
 
     // --- tar.gz ---
 
-    internal fun readTarGz(bytes: ByteArray): List<Pair<String, ByteArray>> {
-        val tar = GZIPInputStream(ByteArrayInputStream(bytes)).readBytes()
+    internal fun readTarGz(
+        bytes: ByteArray,
+        limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+    ): List<Pair<String, ByteArray>> {
         val out = mutableListOf<Pair<String, ByteArray>>()
-        var off = 0
-        while (off <= tar.size - 512) {
-            val header = tar.copyOfRange(off, off + 512)
-            if (header.all { it == 0.toByte() }) break
-            val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
-            val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
-            val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000', ' ').trimStart(' ')
-            require(sizeText.all { it in '0'..'7' }) {
-                "Invalid octal tar entry size for '$name': '$sizeText'"
+        var entryCount = 0
+        var totalBytes = 0L
+        val header = ByteArray(512)
+
+        GZIPInputStream(ByteArrayInputStream(bytes)).use { gz ->
+            while (true) {
+                val headerRead = readUpTo(gz, header)
+                if (headerRead < 512) break
+                if (header.all { it == 0.toByte() }) break
+
+                entryCount++
+                if (entryCount > limits.maxEntries) {
+                    throw IllegalArgumentException(
+                        "archive exceeds max entry count of ${limits.maxEntries}",
+                    )
+                }
+
+                val name = header.copyOfRange(0, 100).decodeToString().trimEnd('\u0000').trim()
+                val prefix = header.copyOfRange(345, 500).decodeToString().trimEnd('\u0000').trim()
+                val full = if (prefix.isNotEmpty()) "$prefix/$name" else name
+                val sizeText = header.copyOfRange(124, 136).decodeToString().trimEnd('\u0000', ' ').trimStart(' ')
+                require(sizeText.all { it in '0'..'7' }) {
+                    "Invalid octal tar entry size for '$full': '$sizeText'"
+                }
+                val size = if (sizeText.isEmpty()) {
+                    0L
+                } else {
+                    sizeText.toLongOrNull(8)
+                        ?: throw IllegalArgumentException("Invalid octal tar entry size for '$full': '$sizeText'")
+                }
+                require(size >= 0L && size <= Int.MAX_VALUE.toLong()) {
+                    "Tar entry size out of range for '$full': $size"
+                }
+                if (size > limits.maxEntryBytes) {
+                    throw IllegalArgumentException(
+                        "archive entry '$full' exceeds max entry size of ${limits.maxEntryBytes} bytes",
+                    )
+                }
+                if (size > limits.maxTotalBytes - totalBytes) {
+                    throw IllegalArgumentException(
+                        "archive exceeds max total decompressed size of ${limits.maxTotalBytes} bytes (while reading '$full')",
+                    )
+                }
+
+                val type = Char(header[156].toInt() and 0xFF)
+                if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
+                    val safeFull = validateArchiveEntryPath(full)
+                    val data = readExactBounded(gz, size)
+                    require(data.size.toLong() == size) {
+                        "Tar entry '$safeFull' size $size exceeds remaining archive bytes (${data.size})"
+                    }
+                    totalBytes += data.size
+                    out += safeFull to data
+                } else {
+                    val skipped = skipExact(gz, size)
+                    require(skipped == size) {
+                        "Tar entry '$full' size $size exceeds remaining archive bytes ($skipped)"
+                    }
+                    totalBytes += skipped
+                }
+
+                val padding = (512L - (size % 512L)) % 512L
+                if (padding > 0L) {
+                    if (skipExact(gz, padding) < padding) break
+                }
             }
-            val sizeLong = if (sizeText.isEmpty()) 0L else sizeText.toLong(8)
-            require(sizeLong >= 0L && sizeLong <= Int.MAX_VALUE.toLong()) {
-                "Tar entry size out of range for '$name': $sizeLong"
-            }
-            val type = Char(header[156].toInt() and 0xFF)
-            val dataStart = off + 512
-            val remaining = (tar.size - dataStart).toLong()
-            require(sizeLong <= remaining) {
-                "Tar entry '$name' size $sizeLong exceeds remaining archive bytes ($remaining)"
-            }
-            val size = sizeLong.toInt()
-            if (name.isNotEmpty() && (type == '0' || type == '\u0000')) {
-                val full = validateArchiveEntryPath(if (prefix.isNotEmpty()) "$prefix/$name" else name)
-                out += full to tar.copyOfRange(dataStart, dataStart + size)
-            }
-            val padded = ((sizeLong + 511L) / 512L) * 512L
-            val nextOff = dataStart.toLong() + padded
-            require(nextOff > off.toLong()) {
-                "Tar parser failed to advance offset at $off for '$name'"
-            }
-            if (nextOff > tar.size.toLong()) break
-            off = nextOff.toInt()
         }
         return out
     }
