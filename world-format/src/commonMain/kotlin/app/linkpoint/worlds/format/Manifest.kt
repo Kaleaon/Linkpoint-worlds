@@ -28,6 +28,171 @@ data class Author(val name: String = "", val key: String = "")
 
 data class Spawn(val position: List<Double>, val lookAt: List<Double>)
 
+data class TerrainTextures(
+    /** Up to 4 terrain detail texture UUIDs (OpenSim Texture1..Texture4). */
+    val textures: List<String> = emptyList(),
+    /** Low elevation thresholds for SW, NW, SE, NE corners. */
+    val elevationLow: List<Double> = emptyList(),
+    /** High elevation thresholds for SW, NW, SE, NE corners. */
+    val elevationHigh: List<Double> = emptyList(),
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "textures" to textures.takeIf { it.isNotEmpty() }?.jsonArr(),
+        "elevationLow" to elevationLow.takeIf { it.isNotEmpty() }?.jsonVec(),
+        "elevationHigh" to elevationHigh.takeIf { it.isNotEmpty() }?.jsonVec(),
+    )
+
+    companion object {
+        fun fromJson(o: Json.Obj): TerrainTextures = TerrainTextures(
+            textures = o.arr("textures").mapNotNull { (it as? Json.Str)?.value },
+            elevationLow = o.arr("elevationLow").mapNotNull { (it as? Json.Num)?.value },
+            elevationHigh = o.arr("elevationHigh").mapNotNull { (it as? Json.Num)?.value },
+        )
+    }
+}
+
+data class RegionSettings(
+    val allowDamage: Boolean = false,
+    val allowLandResell: Boolean = true,
+    val allowLandJoinDivide: Boolean = true,
+    val blockFly: Boolean = false,
+    val blockLandShowInSearch: Boolean = false,
+    val blockTerraform: Boolean = false,
+    val disableCollisions: Boolean = false,
+    val disablePhysics: Boolean = false,
+    val disableScripts: Boolean = false,
+    val maturityRating: Int = 0,
+    val restrictPushing: Boolean = false,
+    val agentLimit: Int = 100,
+    val objectBonus: Double = 1.0,
+    val terrainRaiseLimit: Double = 100.0,
+    val terrainLowerLimit: Double = -100.0,
+    val useEstateSun: Boolean = true,
+    val fixedSun: Boolean = false,
+    val sunPosition: Double = 0.0,
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "allowDamage" to allowDamage.json(),
+        "allowLandResell" to allowLandResell.json(),
+        "allowLandJoinDivide" to allowLandJoinDivide.json(),
+        "blockFly" to blockFly.json(),
+        "blockLandShowInSearch" to blockLandShowInSearch.json(),
+        "blockTerraform" to blockTerraform.json(),
+        "disableCollisions" to disableCollisions.json(),
+        "disablePhysics" to disablePhysics.json(),
+        "disableScripts" to disableScripts.json(),
+        "maturityRating" to maturityRating.json(),
+        "restrictPushing" to restrictPushing.json(),
+        "agentLimit" to agentLimit.json(),
+        "objectBonus" to objectBonus.json(),
+        "terrainRaiseLimit" to terrainRaiseLimit.json(),
+        "terrainLowerLimit" to terrainLowerLimit.json(),
+        "useEstateSun" to useEstateSun.json(),
+        "fixedSun" to fixedSun.json(),
+        "sunPosition" to sunPosition.json(),
+    )
+
+    companion object {
+        fun fromJson(o: Json.Obj): RegionSettings = RegionSettings(
+            allowDamage = o.bool("allowDamage") ?: false,
+            allowLandResell = o.bool("allowLandResell") ?: true,
+            allowLandJoinDivide = o.bool("allowLandJoinDivide") ?: true,
+            blockFly = o.bool("blockFly") ?: false,
+            blockLandShowInSearch = o.bool("blockLandShowInSearch") ?: false,
+            blockTerraform = o.bool("blockTerraform") ?: false,
+            disableCollisions = o.bool("disableCollisions") ?: false,
+            disablePhysics = o.bool("disablePhysics") ?: false,
+            disableScripts = o.bool("disableScripts") ?: false,
+            maturityRating = o.num("maturityRating")?.toInt() ?: 0,
+            restrictPushing = o.bool("restrictPushing") ?: false,
+            agentLimit = o.num("agentLimit")?.toInt() ?: 100,
+            objectBonus = o.num("objectBonus") ?: 1.0,
+            terrainRaiseLimit = o.num("terrainRaiseLimit") ?: 100.0,
+            terrainLowerLimit = o.num("terrainLowerLimit") ?: -100.0,
+            useEstateSun = o.bool("useEstateSun") ?: true,
+            fixedSun = o.bool("fixedSun") ?: false,
+            sunPosition = o.num("sunPosition") ?: 0.0,
+        )
+    }
+}
+
+data class EstateSettings(
+    val estateName: String = "",
+    val estateOwner: String = "",
+    val parentEstateId: Int = 1,
+    val publicAccess: Boolean = true,
+    val allowVoice: Boolean = true,
+    val allowDirectTeleport: Boolean = true,
+    val allowLandmark: Boolean = true,
+    val allowParcelChanges: Boolean = true,
+    val allowSetHome: Boolean = true,
+    val allowEnvironmentOverride: Boolean = true,
+    val blockDwell: Boolean = false,
+    val denyAnonymous: Boolean = false,
+    val denyIdentified: Boolean = false,
+    val denyTransacted: Boolean = false,
+    val denyMinors: Boolean = false,
+    val fixedSun: Boolean = false,
+    val sunPosition: Double = 0.0,
+    val taxFree: Boolean = false,
+    val abuseEmailToEstateOwner: Boolean = false,
+    val estateSkipScripts: Boolean = false,
+    val resetHomeOnTeleport: Boolean = false,
+    val estateManagers: List<String> = emptyList(),
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "estateName" to estateName.takeIf { it.isNotEmpty() }.json(),
+        "estateOwner" to estateOwner.takeIf { it.isNotEmpty() }.json(),
+        "parentEstateId" to parentEstateId.json(),
+        "publicAccess" to publicAccess.json(),
+        "allowVoice" to allowVoice.json(),
+        "allowDirectTeleport" to allowDirectTeleport.json(),
+        "allowLandmark" to allowLandmark.json(),
+        "allowParcelChanges" to allowParcelChanges.json(),
+        "allowSetHome" to allowSetHome.json(),
+        "allowEnvironmentOverride" to allowEnvironmentOverride.json(),
+        "blockDwell" to blockDwell.json(),
+        "denyAnonymous" to denyAnonymous.json(),
+        "denyIdentified" to denyIdentified.json(),
+        "denyTransacted" to denyTransacted.json(),
+        "denyMinors" to denyMinors.json(),
+        "fixedSun" to fixedSun.json(),
+        "sunPosition" to sunPosition.json(),
+        "taxFree" to taxFree.json(),
+        "abuseEmailToEstateOwner" to abuseEmailToEstateOwner.json(),
+        "estateSkipScripts" to estateSkipScripts.json(),
+        "resetHomeOnTeleport" to resetHomeOnTeleport.json(),
+        "estateManagers" to estateManagers.takeIf { it.isNotEmpty() }?.jsonArr(),
+    )
+
+    companion object {
+        fun fromJson(o: Json.Obj): EstateSettings = EstateSettings(
+            estateName = o.str("estateName") ?: "",
+            estateOwner = o.str("estateOwner") ?: "",
+            parentEstateId = o.num("parentEstateId")?.toInt() ?: 1,
+            publicAccess = o.bool("publicAccess") ?: true,
+            allowVoice = o.bool("allowVoice") ?: true,
+            allowDirectTeleport = o.bool("allowDirectTeleport") ?: true,
+            allowLandmark = o.bool("allowLandmark") ?: true,
+            allowParcelChanges = o.bool("allowParcelChanges") ?: true,
+            allowSetHome = o.bool("allowSetHome") ?: true,
+            allowEnvironmentOverride = o.bool("allowEnvironmentOverride") ?: true,
+            blockDwell = o.bool("blockDwell") ?: false,
+            denyAnonymous = o.bool("denyAnonymous") ?: false,
+            denyIdentified = o.bool("denyIdentified") ?: false,
+            denyTransacted = o.bool("denyTransacted") ?: false,
+            denyMinors = o.bool("denyMinors") ?: false,
+            fixedSun = o.bool("fixedSun") ?: false,
+            sunPosition = o.num("sunPosition") ?: 0.0,
+            taxFree = o.bool("taxFree") ?: false,
+            abuseEmailToEstateOwner = o.bool("abuseEmailToEstateOwner") ?: false,
+            estateSkipScripts = o.bool("estateSkipScripts") ?: false,
+            resetHomeOnTeleport = o.bool("resetHomeOnTeleport") ?: false,
+            estateManagers = o.arr("estateManagers").mapNotNull { (it as? Json.Str)?.value },
+        )
+    }
+}
+
 data class ClassicSpec(
     val regionSize: List<Int> = listOf(256, 256),
     val waterHeight: Double = 20.0,
@@ -35,6 +200,12 @@ data class ClassicSpec(
     val environment: String = "",
     /** Live-grid pointer: a classic world may be only this. */
     val remoteGrid: String = "",
+    /** Terrain detail textures and elevation bands from OpenSim GroundTextures. */
+    val terrainTextures: TerrainTextures? = null,
+    /** Region flags and limits from OpenSim settings XML. */
+    val regionSettings: RegionSettings? = null,
+    /** Estate access/rules from OpenSim estates XML. */
+    val estateSettings: EstateSettings? = null,
 )
 
 data class ManifoldSpec(
@@ -86,6 +257,8 @@ data class WorldManifest(
     val manifold: ManifoldSpec? = null,
     /** Asset ids intentionally not inside the package (resolved by host/grid). */
     val externalAssets: List<String> = emptyList(),
+    /** Optional OpenSim asset filename suffixes by asset UUID (e.g. "_texture.jp2"). */
+    val assetSuffixes: Map<String, String> = emptyMap(),
     /** Original OpenSim asset filename suffixes keyed by asset id (e.g. "texture.jp2"). */
     val assetTypes: Map<String, String> = emptyMap(),
 ) {
@@ -113,6 +286,9 @@ data class WorldManifest(
                 "waterHeight" to it.waterHeight.json(),
                 "environment" to it.environment.takeIf { e -> e.isNotEmpty() }.json(),
                 "remoteGrid" to it.remoteGrid.takeIf { e -> e.isNotEmpty() }.json(),
+                "terrainTextures" to it.terrainTextures?.toJson()?.takeIf { obj -> obj.fields.isNotEmpty() },
+                "regionSettings" to it.regionSettings?.toJson(),
+                "estateSettings" to it.estateSettings?.toJson(),
             )
         },
         "manifold" to manifold?.let {
@@ -125,6 +301,14 @@ data class WorldManifest(
             )
         },
         "externalAssets" to externalAssets.takeIf { it.isNotEmpty() }?.jsonArr(),
+        "assetSuffixes" to assetSuffixes.takeIf { it.isNotEmpty() }?.let { suffixes ->
+            val map = LinkedHashMap<String, Json>()
+            for (k in suffixes.keys.sorted()) {
+                val v = suffixes[k]
+                if (!v.isNullOrEmpty()) map[k] = Json.Str(v)
+            }
+            Json.Obj(map).takeIf { it.fields.isNotEmpty() }
+        },
         "assetTypes" to assetTypes.takeIf { it.isNotEmpty() }?.let { map ->
             val sorted = LinkedHashMap<String, Json>()
             for (k in map.keys.sorted()) sorted[k] = Json.Str(map.getValue(k))
@@ -171,6 +355,9 @@ data class WorldManifest(
                         waterHeight = it.num("waterHeight") ?: 20.0,
                         environment = it.str("environment") ?: "",
                         remoteGrid = it.str("remoteGrid") ?: "",
+                        terrainTextures = it.obj("terrainTextures")?.let(TerrainTextures::fromJson),
+                        regionSettings = it.obj("regionSettings")?.let(RegionSettings::fromJson),
+                        estateSettings = it.obj("estateSettings")?.let(EstateSettings::fromJson),
                     )
                 },
                 manifold = manifoldObj?.let {
@@ -198,11 +385,90 @@ data class WorldManifest(
                     )
                 },
                 externalAssets = o.strList("externalAssets"),
+                assetSuffixes = o.obj("assetSuffixes")?.fields
+                    ?.mapNotNull { (k, v) -> (v as? Json.Str)?.value?.let { s -> k to s } }
+                    ?.toMap()
+                    .orEmpty(),
                 assetTypes = o.obj("assetTypes")?.fields?.mapNotNull { (k, v) ->
                     (v as? Json.Str)?.value?.let { k to it }
                 }?.toMap() ?: emptyMap(),
             )
         }
+    }
+}
+
+/** One inventory item (script, notecard, texture, etc.) inside an object's TaskInventory. */
+data class TaskInventoryItem(
+    val itemId: String,
+    val assetId: String,
+    val name: String,
+    val description: String = "",
+    val type: Int = 10,
+    val invType: Int = 10,
+    val creatorId: String = "",
+    val ownerId: String = "",
+    val basePermissions: Long = 0L,
+    val currentPermissions: Long = 0L,
+    val everyonePermissions: Long = 0L,
+    val groupPermissions: Long = 0L,
+    val nextPermissions: Long = 0L,
+    val flags: Int = 0,
+    val creationDate: Long = 0L,
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "itemId" to itemId.json(),
+        "assetId" to assetId.json(),
+        "name" to name.json(),
+        "description" to description.takeIf { it.isNotEmpty() }.json(),
+        "type" to type.json(),
+        "invType" to invType.json(),
+        "creatorId" to creatorId.takeIf { it.isNotEmpty() }.json(),
+        "ownerId" to ownerId.takeIf { it.isNotEmpty() }.json(),
+        "basePermissions" to basePermissions.takeIf { it != 0L }?.json(),
+        "currentPermissions" to currentPermissions.takeIf { it != 0L }?.json(),
+        "everyonePermissions" to everyonePermissions.takeIf { it != 0L }?.json(),
+        "groupPermissions" to groupPermissions.takeIf { it != 0L }?.json(),
+        "nextPermissions" to nextPermissions.takeIf { it != 0L }?.json(),
+        "flags" to flags.takeIf { it != 0 }?.json(),
+        "creationDate" to creationDate.takeIf { it != 0L }?.json(),
+    )
+
+    companion object {
+        fun fromJson(o: Json.Obj): TaskInventoryItem = TaskInventoryItem(
+            itemId = o.str("itemId") ?: "",
+            assetId = o.str("assetId") ?: "",
+            name = o.str("name") ?: "",
+            description = o.str("description") ?: "",
+            type = o.num("type")?.toInt() ?: 10,
+            invType = o.num("invType")?.toInt() ?: 10,
+            creatorId = o.str("creatorId") ?: "",
+            ownerId = o.str("ownerId") ?: "",
+            basePermissions = o.num("basePermissions")?.toLong() ?: 0L,
+            currentPermissions = o.num("currentPermissions")?.toLong() ?: 0L,
+            everyonePermissions = o.num("everyonePermissions")?.toLong() ?: 0L,
+            groupPermissions = o.num("groupPermissions")?.toLong() ?: 0L,
+            nextPermissions = o.num("nextPermissions")?.toLong() ?: 0L,
+            flags = o.num("flags")?.toInt() ?: 0,
+            creationDate = o.num("creationDate")?.toLong() ?: 0L,
+        )
+    }
+}
+
+/** Per-face 0x4175 runtime material override (KHR_texture_transform, factor, or texture override). */
+data class MaterialOverride(
+    val face: Int,
+    val gltfOverride: Json.Obj,
+) {
+    fun toJson(): Json.Obj = jsonObj(
+        "face" to face.json(),
+        "gltfOverride" to gltfOverride,
+    )
+
+    companion object {
+        fun fromJson(o: Json.Obj): MaterialOverride = MaterialOverride(
+            face = o.num("face")?.toInt() ?: 0,
+            gltfOverride = o.obj("gltfOverride") ?: Json.Obj(LinkedHashMap()),
+        )
     }
 }
 
@@ -250,6 +516,9 @@ data class WorldObject(
     val text: String = "",
     val soundId: String = "",
     val assetRefs: List<String> = emptyList(),
+    val taskInventory: List<TaskInventoryItem> = emptyList(),
+    /** Optional 0x4175 per-face glTF material overrides (e.g. KHR_texture_transform). */
+    val materialOverrides: List<MaterialOverride> = emptyList(),
 ) {
     fun toJson(): Json.Obj = jsonObj(
         "id" to id.json(),
@@ -289,6 +558,8 @@ data class WorldObject(
         "text" to text.takeIf { it.isNotEmpty() }.json(),
         "soundId" to soundId.takeIf { it.isNotEmpty() }.json(),
         "assetRefs" to assetRefs.takeIf { it.isNotEmpty() }?.jsonArr(),
+        "taskInventory" to taskInventory.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { ti -> ti.toJson() }) },
+        "materialOverrides" to materialOverrides.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { mo -> mo.toJson() }) },
     )
 
     companion object {
@@ -334,6 +605,8 @@ data class WorldObject(
                 text = o.str("text") ?: "",
                 soundId = o.str("soundId") ?: "",
                 assetRefs = o.strList("assetRefs"),
+                taskInventory = o.arr("taskInventory").mapNotNull { (it as? Json.Obj)?.let(TaskInventoryItem::fromJson) },
+                materialOverrides = o.arr("materialOverrides").mapNotNull { (it as? Json.Obj)?.let(MaterialOverride::fromJson) },
             )
         }
     }
@@ -360,13 +633,34 @@ data class WorldScene(
     }
 }
 
-data class Parcel(val id: String, val name: String, val description: String = "") {
+data class Parcel(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val ownerId: String = "",
+    val mediaUrl: String = "",
+    val musicUrl: String = "",
+    val bitmap: String = "",
+) {
     fun toJson(): Json.Obj = jsonObj(
-        "id" to id.json(), "name" to name.json(),
+        "id" to id.json(),
+        "name" to name.json(),
         "description" to description.takeIf { it.isNotEmpty() }.json(),
+        "ownerId" to ownerId.takeIf { it.isNotEmpty() }.json(),
+        "mediaUrl" to mediaUrl.takeIf { it.isNotEmpty() }.json(),
+        "musicUrl" to musicUrl.takeIf { it.isNotEmpty() }.json(),
+        "bitmap" to bitmap.takeIf { it.isNotEmpty() }.json(),
     )
     companion object {
-        fun fromJson(o: Json.Obj) = Parcel(o.str("id") ?: "", o.str("name") ?: "", o.str("description") ?: "")
+        fun fromJson(o: Json.Obj) = Parcel(
+            id = o.str("id") ?: "",
+            name = o.str("name") ?: "",
+            description = o.str("description") ?: "",
+            ownerId = o.str("ownerId") ?: "",
+            mediaUrl = o.str("mediaUrl") ?: "",
+            musicUrl = o.str("musicUrl") ?: "",
+            bitmap = o.str("bitmap") ?: "",
+        )
     }
 }
 
