@@ -27,7 +27,7 @@
 //! Also provides hybrid client prediction with resilient remote WASM
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
 //! ciphertext LRU caching, and proactive session key management
-//! (DECISIONS D20, `docs/HYBRID-WASM-RESILIENCE.md`).
+//! (DECISIONS D20; see `docs/HYBRID-WASM-RESILIENCE.md`).
 
 pub mod acl;
 pub mod aoi;
