@@ -2020,6 +2020,9 @@ fun main() {
     } finally {
         tmpDir.deleteRecursively()
     }
+
+    // 25. Pure-Kotlin glTF 2.0 (.glb) -> LLMesh + GltfMaterial transcoder.
+    runGltfTranscoderTests(::check)
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
