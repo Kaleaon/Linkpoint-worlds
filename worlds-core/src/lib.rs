@@ -27,7 +27,7 @@
 //! Also provides hybrid client prediction with resilient remote WASM
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
 //! ciphertext LRU caching, and proactive session key management
-//! (DECISIONS D20, `docs/HYBRID-WASM-RESILIENCE.md`).
+//! (DECISIONS D20; see `docs/HYBRID-WASM-RESILIENCE.md`).
 
 pub mod acl;
 pub mod aoi;
@@ -55,7 +55,9 @@ pub mod p2p_blobs;
 pub mod packet;
 pub mod prediction;
 pub mod protocol;
+pub mod report;
 pub mod runtime;
+pub mod safety;
 pub mod sandbox;
 pub mod session;
 pub mod session_keys;
@@ -106,6 +108,11 @@ pub use mesh_packet::{
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
+pub use report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+pub use safety::{
+    format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
+};
+pub use session::{AbuseReportRequest, ChatFrame, RenderedAvatar, VoiceFrame, WorldSession};
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
 pub use voice::{
     compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
@@ -118,3 +125,4 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
+pub use world_doc::SceneProp;

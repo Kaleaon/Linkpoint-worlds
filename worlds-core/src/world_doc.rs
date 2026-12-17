@@ -18,7 +18,19 @@ use loro::{
 use tokio::sync::mpsc;
 
 use crate::manifold::Manifold;
+use crate::safety::PeerSafetyStore;
 use crate::terrain::PlanetParams;
+
+/// A scene prop read from `WorldDoc`'s `"scene"` LoroTree for rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneProp {
+    pub node: TreeID,
+    pub asset_hash: String,
+    pub pos: [f64; 3],
+    pub rot: [f32; 4],
+    pub scale: [f32; 3],
+    pub author: Option<String>,
+}
 
 pub const MAX_DIFF_BYTES: usize = 1024 * 1024;
 pub const MAX_SCENE_ENTITIES: usize = 10_000;
@@ -571,6 +583,76 @@ impl WorldDoc {
             .import(bytes)
             .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
         Ok(())
+    }
+
+    /// Return all scene props from the `"scene"` tree, locally hiding any props
+    /// authored by peers blocked in `safety` without mutating the shared CRDT.
+    pub fn visible_objects(&self, safety: &PeerSafetyStore) -> Vec<SceneProp> {
+        let tree = self.doc.get_tree("scene");
+        let mut out = Vec::new();
+        for node in tree.nodes() {
+            let Ok(meta) = tree.get_meta(node) else {
+                continue;
+            };
+            let author =
+                read_meta_string(&meta, "owner").or_else(|| read_meta_string(&meta, "author"));
+            if let Some(ref key) = author {
+                if safety.is_blocked_key_str(key) {
+                    continue;
+                }
+            }
+            let asset_hash = read_meta_string(&meta, "asset_hash").unwrap_or_default();
+            let pos = read_meta_f64s::<3>(&meta, "pos")
+                .or_else(|| {
+                    read_meta_f32s::<3>(&meta, "pos")
+                        .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                })
+                .unwrap_or([0.0; 3]);
+            let rot = read_meta_f32s::<4>(&meta, "rot").unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let scale = read_meta_f32s::<3>(&meta, "scale").unwrap_or([1.0; 3]);
+            out.push(SceneProp {
+                node,
+                asset_hash,
+                pos,
+                rot,
+                scale,
+                author,
+            });
+        }
+        out
+    }
+}
+
+fn read_meta_string(meta: &loro::LoroMap, key: &str) -> Option<String> {
+    match meta.get(key)? {
+        loro::ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn read_meta_f32s<const N: usize>(meta: &loro::LoroMap, key: &str) -> Option<[f32; N]> {
+    match meta.get(key)? {
+        loro::ValueOrContainer::Value(LoroValue::Binary(bytes)) if bytes.len() == N * 4 => {
+            let mut arr = [0.0f32; N];
+            for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                arr[i] = f32::from_le_bytes(*chunk);
+            }
+            Some(arr)
+        }
+        _ => None,
+    }
+}
+
+fn read_meta_f64s<const N: usize>(meta: &loro::LoroMap, key: &str) -> Option<[f64; N]> {
+    match meta.get(key)? {
+        loro::ValueOrContainer::Value(LoroValue::Binary(bytes)) if bytes.len() == N * 8 => {
+            let mut arr = [0.0f64; N];
+            for (i, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                arr[i] = f64::from_le_bytes(*chunk);
+            }
+            Some(arr)
+        }
+        _ => None,
     }
 }
 

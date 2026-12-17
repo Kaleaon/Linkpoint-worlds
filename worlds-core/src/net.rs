@@ -600,6 +600,19 @@ impl PeerSession {
         doc: WorldDoc,
         display_name: Option<&str>,
     ) -> Result<Self, BoxError> {
+        Self::join_with_safety(endpoint, ticket, doc, display_name, None).await
+    }
+
+    /// Join a hosted world with an optional local [`PeerSafetyStore`].
+    /// When provided, relayed avatar datagrams from locally blocked peers
+    /// are dropped at ingress before reaching the session consumer.
+    pub async fn join_with_safety(
+        endpoint: &Endpoint,
+        ticket: &str,
+        doc: WorldDoc,
+        display_name: Option<&str>,
+        safety: Option<Arc<crate::safety::PeerSafetyStore>>,
+    ) -> Result<Self, BoxError> {
         let ticket = EndpointTicket::from_str(ticket)?;
         let conn = endpoint
             .connect(ticket.endpoint_addr().clone(), ALPN)
@@ -663,6 +676,11 @@ impl PeerSession {
             let mut last_ticks: HashMap<String, u32> = HashMap::new();
             while let Ok(bytes) = dgram_conn.read_datagram().await {
                 if let Some((origin, pkt)) = decode_relayed(&bytes) {
+                    if let Some(store) = &safety {
+                        if store.is_blocked_key_str(&origin) {
+                            continue;
+                        }
+                    }
                     let prev = last_ticks.get(&origin).copied();
                     if is_newer_tick(prev, pkt.tick) {
                         last_ticks.insert(origin.clone(), pkt.tick);
