@@ -2665,6 +2665,146 @@ fun main() {
     checkThrows("oar import: rejects duplicate normalized assetId", "duplicate") {
         OarImporter.importOar(dupAssetOar, title = "Dup Asset")
     }
+
+    // 27. OAR XML edge cases, 255-part linkset round-trip, and sanitized export names.
+    run {
+        val tar = OarImporter.TarWriter()
+        tar.add(
+            "archive.xml",
+            "<archive major_version=\"0\" minor_version=\"8\"><region_info><size_x>256</size_x><size_y>256</size_y></region_info></archive>".toByteArray(),
+        )
+        tar.add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
+
+        fun edgePart(name: String, uuid: String, x: Double, y: Double, z: Double, link: Int, extra: String = "") =
+            "<SceneObjectPart><UUID><Guid>$uuid</Guid></UUID><Name>$name</Name>" +
+                "<GroupPosition><X>128.0</X><Y>128.0</Y><Z>25.0</Z></GroupPosition>" +
+                "<OffsetPosition><X>$x</X><Y>$y</Y><Z>$z</Z></OffsetPosition>" +
+                "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+                "<LinkNum>$link</LinkNum><Shape><ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>" +
+                "<SculptTexture><Guid>${WorldValidator.ZERO_UUID}</Guid></SculptTexture><SculptType>0</SculptType></Shape>" +
+                "<Scale><X>1</X><Y>1</Y><Z>1</Z></Scale>$extra</SceneObjectPart>"
+
+        val multiId = UUID.randomUUID().toString()
+        val emptyTagId = UUID.randomUUID().toString()
+        val missingTagId = UUID.randomUUID().toString()
+
+        // Multiline <Text> + special characters in root name.
+        tar.add(
+            "objects/multiline__$multiId.xml",
+            ("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart>" +
+                edgePart("Sign: A/B (v1)!", multiId, 128.0, 128.0, 25.0, 0, "<Text>\n  line 1\n  line 2\n</Text>") +
+                "</RootPart><OtherParts /></SceneObjectGroup>").toByteArray(),
+        )
+        // Empty <Text></Text> tag.
+        tar.add(
+            "objects/empty__$emptyTagId.xml",
+            ("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart>" +
+                edgePart("EmptyText", emptyTagId, 129.0, 128.0, 25.0, 0, "<Text></Text>") +
+                "</RootPart><OtherParts /></SceneObjectGroup>").toByteArray(),
+        )
+        // Missing <Text> and <ParticleSystem> tags.
+        tar.add(
+            "objects/missing__$missingTagId.xml",
+            ("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart>" +
+                edgePart("MissingTags", missingTagId, 130.0, 128.0, 25.0, 0) +
+                "</RootPart><OtherParts /></SceneObjectGroup>").toByteArray(),
+        )
+
+        val edgeOut = ByteArrayOutputStream()
+        GZIPOutputStream(edgeOut).use { it.write(tar.finish()) }
+        val edgeImported = OarImporter.importOar(edgeOut.toByteArray(), title = "Edge OAR", id = "edge-1")
+        val byName = edgeImported.pkg.scene.objects.associateBy { it.name }
+
+        check(
+            "oar edge: multiline <Text> preserved",
+            byName["Sign: A/B (v1)!"]?.text == "\n  line 1\n  line 2\n",
+            "got=${byName["Sign: A/B (v1)!"]?.text?.replace("\n", "\\n")}",
+        )
+        check(
+            "oar edge: empty <Text></Text> returns empty string",
+            byName["EmptyText"]?.text == "",
+            "got=${byName["EmptyText"]?.text}",
+        )
+        check(
+            "oar edge: missing tags fall back to empty",
+            byName["MissingTags"]?.text == "" && byName["MissingTags"]?.particleSystem == "",
+            "got=${byName["MissingTags"]}",
+        )
+
+        // Export and verify sanitized filename + multiline text round-trip.
+        val (edgeExported, _) = OarImporter.exportOar(edgeImported.pkg)
+        val tarPaths = OarImporter.readTarGz(edgeExported).map { it.first }
+        check(
+            "oar export: root name sanitized in tar path",
+            tarPaths.any { it.startsWith("objects/Sign__A_B__v1___128-128-25__$multiId.xml") },
+            "paths=$tarPaths",
+        )
+        val edgeReimported = OarImporter.importOar(edgeExported, title = "Edge OAR", id = "edge-1")
+        val multiBack = edgeReimported.pkg.scene.objects.firstOrNull { it.id == multiId }
+        check(
+            "oar round-trip: multiline text and original name preserved",
+            multiBack?.name == "Sign: A/B (v1)!" && multiBack.text == "\n  line 1\n  line 2\n",
+            "got=$multiBack",
+        )
+    }
+
+    // 255-part linkset (ViewerLimits.MAX_LINKED_PARTS) round-trip.
+    run {
+        val linksetTar = OarImporter.TarWriter()
+        linksetTar.add(
+            "archive.xml",
+            "<archive major_version=\"0\" minor_version=\"8\"><region_info><size_x>256</size_x><size_y>256</size_y></region_info></archive>".toByteArray(),
+        )
+        linksetTar.add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
+
+        val rootId = UUID.randomUUID().toString()
+        fun lsPart(name: String, uuid: String, z: Double, link: Int) =
+            "<SceneObjectPart><UUID><Guid>$uuid</Guid></UUID><Name>$name</Name>" +
+                "<GroupPosition><X>128.0</X><Y>128.0</Y><Z>25.0</Z></GroupPosition>" +
+                "<OffsetPosition><X>0.0</X><Y>0.0</Y><Z>$z</Z></OffsetPosition>" +
+                "<RotationOffset><X>0</X><Y>0</Y><Z>0</Z><W>1</W></RotationOffset>" +
+                "<LinkNum>$link</LinkNum><Shape><ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>" +
+                "<SculptTexture><Guid>${WorldValidator.ZERO_UUID}</Guid></SculptTexture><SculptType>0</SculptType></Shape>" +
+                "<Scale><X>1</X><Y>1</Y><Z>1</Z></Scale></SceneObjectPart>"
+
+        val linksetXml = buildString {
+            append("<?xml version=\"1.0\"?><SceneObjectGroup><RootPart>")
+            append(lsPart("LinkRoot", rootId, 25.0, 1))
+            append("</RootPart><OtherParts>")
+            for (i in 2..ViewerLimits.MAX_LINKED_PARTS) {
+                append("<Part>")
+                append(lsPart("LinkChild_$i", UUID.randomUUID().toString(), i * 0.1, i))
+                append("</Part>")
+            }
+            append("</OtherParts></SceneObjectGroup>")
+        }
+        linksetTar.add("objects/LinkRoot_128-128-25__$rootId.xml", linksetXml.toByteArray())
+
+        val lsOut = ByteArrayOutputStream()
+        GZIPOutputStream(lsOut).use { it.write(linksetTar.finish()) }
+        val lsImported = OarImporter.importOar(lsOut.toByteArray(), title = "255 Linkset", id = "ls-255")
+        check(
+            "oar 255-part linkset import count",
+            lsImported.pkg.scene.objects.size == ViewerLimits.MAX_LINKED_PARTS,
+            "size=${lsImported.pkg.scene.objects.size}",
+        )
+        val lsImportReport = lsImported.pkg.validate()
+        check("oar 255-part linkset validates", lsImportReport.ok, lsImportReport.render())
+
+        val (lsExported, _) = OarImporter.exportOar(lsImported.pkg)
+        val lsReimported = OarImporter.importOar(lsExported, title = "255 Linkset", id = "ls-255")
+        val reObjs = lsReimported.pkg.scene.objects
+        check(
+            "oar 255-part linkset round-trip preserves all parts and parenting",
+            reObjs.size == ViewerLimits.MAX_LINKED_PARTS &&
+                reObjs.count { it.parentId.isEmpty() } == 1 &&
+                reObjs.count { it.parentId == rootId } == ViewerLimits.MAX_LINKED_PARTS - 1 &&
+                reObjs.last().name == "LinkChild_${ViewerLimits.MAX_LINKED_PARTS}",
+            "size=${reObjs.size}, last=${reObjs.lastOrNull()?.name}",
+        )
+        val lsRoundTripReport = lsReimported.pkg.validate()
+        check("oar 255-part linkset round-trip validates", lsRoundTripReport.ok, lsRoundTripReport.render())
+    }
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
