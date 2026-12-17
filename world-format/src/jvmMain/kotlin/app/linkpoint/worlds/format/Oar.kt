@@ -158,11 +158,13 @@ object OarImporter {
                     if (underscore > 0 && underscore < file.lastIndex) {
                         val assetId = file.substring(0, underscore)
                         val suffix = file.substring(underscore + 1)
-                        entries["assets/$assetId"] = data
+                        val assetKey = validateArchiveEntryPath("assets/$assetId")
+                        entries[assetKey] = data
                         assetTypes[assetId] = suffix
                     } else {
                         val assetId = file.substringBefore('_')
-                        entries["assets/$assetId"] = data
+                        val assetKey = validateArchiveEntryPath("assets/$assetId")
+                        entries[assetKey] = data
                         loss += LossEntry(
                             category = LossCategory.ASSET_METADATA,
                             subject = file,
@@ -384,9 +386,10 @@ object OarImporter {
             tar.add("objects/$safe$suffix", group.toByteArray(Charsets.UTF_8))
         }
         for ((path, data) in pkg.entries) {
+            val safePath = validateArchiveEntryPath(path)
             when {
-                path.startsWith("assets/") -> {
-                    val assetId = path.removePrefix("assets/")
+                safePath.startsWith("assets/") -> {
+                    val assetId = safePath.removePrefix("assets/")
                     validateTarId("asset id", assetId)
                     val suffix = pkg.manifest.assetTypes[assetId]
                     if (!suffix.isNullOrEmpty()) {
@@ -407,8 +410,8 @@ object OarImporter {
                         )
                     }
                 }
-                path == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
-                path == "map.png" -> {
+                safePath == "terrain/heightmap.r32" -> tar.add("terrains/terrain.r32", data)
+                safePath == "map.png" -> {
                     loss += LossEntry(
                         category = LossCategory.EXPORT_OMISSION,
                         subject = "map.png",
@@ -420,10 +423,10 @@ object OarImporter {
                 else -> {
                     loss += LossEntry(
                         category = LossCategory.EXPORT_OMISSION,
-                        subject = path,
-                        userMessage = "Package file '$path' has no OpenSim .oar equivalent and was not exported.",
-                        guidance = "Keep the original .lpworld file if you need '$path' preserved.",
-                        technicalDetail = "$path not exported to .oar",
+                        subject = safePath,
+                        userMessage = "Package file '$safePath' has no OpenSim .oar equivalent and was not exported.",
+                        guidance = "Keep the original .lpworld file if you need '$safePath' preserved.",
+                        technicalDetail = "$safePath not exported to .oar",
                     )
                 }
             }
@@ -798,14 +801,14 @@ object OarImporter {
             val pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16
             val textureEntry = tag(part, "TextureEntry") ?: ""
             val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
-            if (textureEntry.isNotEmpty()) {
+            if (textureEntry.isNotBlank()) {
                 when (val decoded = TextureEntryDecoder.decode(textureEntry)) {
                     is TextureEntryDecodeResult.Decoded -> {
                         for (assetId in decoded.allAssetIds) {
                             if (assetId !in refs) refs += assetId
                         }
                     }
-                    is TextureEntryDecodeResult.Malformed -> Unit
+                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator reports error
                 }
             }
             val faces = PrimGeometry.estimateFaces(
@@ -1018,7 +1021,7 @@ object OarImporter {
         while (off <= tar.size - 512) {
             val header = tar.copyOfRange(off, off + 512)
             if (header.all { it == 0.toByte() }) break
-            val rawName = readNullTerminatedUtf8(header, 0, 100)
+            val rawName = readTrimmedUtf8(header, 0, 100)
             val headerSize = parseTarSize(header, 124, 12, rawName)
             val type = header[156].toInt().toChar()
             val dataStart = off + 512
@@ -1045,7 +1048,7 @@ object OarImporter {
 
             when (type) {
                 'L' -> {
-                    gnuLongName = readNullTerminatedUtf8(tar, dataStart, effectiveSize)
+                    gnuLongName = readTrimmedUtf8(tar, dataStart, effectiveSize)
                 }
                 'x' -> {
                     nextPax = parsePaxHeaders(tar.copyOfRange(dataStart, dataEnd))
@@ -1055,10 +1058,11 @@ object OarImporter {
                 }
                 '0', '\u0000' -> {
                     val magic = readNullTerminatedUtf8(header, 257, 6)
-                    val prefix = if (magic.startsWith("ustar")) readNullTerminatedUtf8(header, 345, 155) else ""
+                    val prefix = if (magic.startsWith("ustar")) readTrimmedUtf8(header, 345, 155) else ""
                     val ustarFull = if (prefix.isNotEmpty()) "$prefix/$rawName" else rawName
-                    val full = nextPax?.get("path") ?: gnuLongName ?: globalPax["path"] ?: ustarFull
-                    if (full.isNotEmpty()) {
+                    val rawFull = nextPax?.get("path") ?: gnuLongName ?: globalPax["path"] ?: ustarFull
+                    if (rawFull.isNotEmpty()) {
+                        val full = validateArchiveEntryPath(rawFull)
                         out += full to tar.copyOfRange(dataStart, dataEnd)
                     }
                     nextPax = null
@@ -1086,6 +1090,12 @@ object OarImporter {
         var i = offset
         while (i < end && buf[i] != 0.toByte()) i++
         return String(buf, offset, i - offset, Charsets.UTF_8)
+    }
+
+    private fun readTrimmedUtf8(buf: ByteArray, offset: Int, maxLen: Int): String {
+        var end = minOf(offset + maxLen, buf.size)
+        while (end > offset && buf[end - 1] == 0.toByte()) end--
+        return String(buf, offset, end - offset, Charsets.UTF_8)
     }
 
     private fun parseTarSize(header: ByteArray, offset: Int, len: Int, entryName: String): Long {
@@ -1159,25 +1169,22 @@ object OarImporter {
         private val out = ByteArrayOutputStream()
 
         fun add(name: String, data: ByteArray) {
-            require(name.isNotEmpty()) { "tar entry name must not be empty" }
-            require(name.none { it == '\u0000' || it.isISOControl() }) {
-                "tar entry name must not contain control characters or null bytes"
-            }
-            val nameBytes = name.toByteArray(Charsets.UTF_8)
+            val safeName = validateArchiveEntryPath(name)
+            val nameBytes = safeName.toByteArray(Charsets.UTF_8)
             if (nameBytes.size <= MAX_NAME_BYTES) {
-                writeEntry(name = name, prefix = "", typeFlag = '0', data = data)
+                writeEntry(name = safeName, prefix = "", typeFlag = '0', data = data)
                 return
             }
             // Try standard USTAR prefix/name split at a '/' boundary (prefix <= 155, name <= 100).
-            val split = findUstarSplit(name)
+            val split = findUstarSplit(safeName)
             if (split != null) {
                 writeEntry(name = split.second, prefix = split.first, typeFlag = '0', data = data)
                 return
             }
             // Fall back to POSIX PAX extended header ('x') for arbitrarily long paths (> 255 / > 512 bytes).
-            val paxPayload = paxRecord("path", name)
-            val fallbackName = truncateUtf8(name, MAX_NAME_BYTES)
-            val paxHeaderName = truncateUtf8("PaxHeaders/${name.substringAfterLast('/')}", MAX_NAME_BYTES)
+            val paxPayload = paxRecord("path", safeName)
+            val fallbackName = truncateUtf8(safeName, MAX_NAME_BYTES)
+            val paxHeaderName = truncateUtf8("PaxHeaders/${safeName.substringAfterLast('/')}", MAX_NAME_BYTES)
             writeEntry(name = paxHeaderName, prefix = "", typeFlag = 'x', data = paxPayload)
             writeEntry(name = fallbackName, prefix = "", typeFlag = '0', data = data)
         }
