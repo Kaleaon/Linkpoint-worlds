@@ -86,6 +86,12 @@ data class OarImportResult(val pkg: LpWorldPackage, val loss: LossReport)
  */
 object OarImporter {
 
+    /** Maximum decoded XML entry size (bytes) accepted from an .oar archive. */
+    const val MAX_XML_ENTRY_BYTES = 8 * 1024 * 1024
+
+    /** Maximum parts (root + linked children) allowed in a single SceneObjectGroup. */
+    const val MAX_PARTS_PER_GROUP = ViewerLimits.MAX_LINKED_PARTS
+
     private val MAPPED_PART_TAGS = setOf(
         "UUID", "Name", "GroupPosition", "OffsetPosition", "RotationOffset",
         "Scale", "LinkNum", "Shape", "Text", "ParticleSystem", "SoundID", "Flags",
@@ -121,7 +127,8 @@ object OarImporter {
             val lower = path.lowercase(Locale.ROOT)
             when {
                 path == "archive.xml" -> {
-                    val doc = runCatching { parseXml(data.decodeToString()) }.getOrElse { e ->
+                    val xml = decodeXmlEntry(path, data)
+                    val doc = runCatching { parseXml(xml) }.getOrElse { e ->
                         loss += LossEntry(
                             category = LossCategory.REGION_SETTINGS,
                             subject = "archive.xml",
@@ -143,7 +150,7 @@ object OarImporter {
                     }
                 }
                 path.startsWith("objects/") && lower.endsWith(".xml") -> {
-                    objects += parseObjectGroup(data.decodeToString(), path, loss)
+                    objects += parseObjectGroup(decodeXmlEntry(path, data), path, loss)
                 }
                 path.startsWith("assets/") -> {
                     val file = path.removePrefix("assets/")
@@ -234,14 +241,34 @@ object OarImporter {
                     )
                 }
                 path.startsWith("landdata/") && lower.endsWith(".xml") -> {
-                    val doc = runCatching { parseXml(data.decodeToString()) }.getOrElse { e ->
-                        loss += LossEntry(
-                            category = LossCategory.PARCEL_FIELD,
-                            subject = path,
-                            userMessage = "Parcel file '$path' could not be parsed and was skipped.",
-                            guidance = "Inspect the parcel XML in the source .oar archive if land metadata is missing.",
-                            technicalDetail = "$path: failed to parse parcel XML (${e.message})",
-                        )
+                    val xml = decodeXmlEntry(path, data)
+                    val doc = runCatching { parseXml(xml) }.getOrElse { e ->
+                        if (xml.contains("<!DOCTYPE", ignoreCase = true)) {
+                            loss += LossEntry(
+                                category = LossCategory.PARCEL_FIELD,
+                                subject = path,
+                                userMessage = "Parcel file '$path' could not be parsed and was skipped.",
+                                guidance = "Inspect the parcel XML in the source .oar archive if land metadata is missing.",
+                                technicalDetail = "$path: failed to parse parcel XML (${e.message})",
+                            )
+                        } else {
+                            // Linear fallback for malformed non-DOCTYPE parcel XML.
+                            val rawName = tag(xml, "Name")
+                            val parcelName = unescape(rawName ?: "")
+                            val displayParcel = parcelName.ifBlank { path }
+                            val rawParcel = parcelName.ifEmpty { path }
+                            parcels += Parcel(
+                                id = guid(xml, "GlobalID") ?: path,
+                                name = parcelName,
+                                description = unescape(tag(xml, "Description") ?: ""),
+                            )
+                            for (dropped in listOf("MediaURL", "MusicURL", "Bitmap", "OwnerID")) {
+                                val v = tag(xml, dropped)
+                                if (!v.isNullOrBlank() && v != WorldValidator.ZERO_UUID) {
+                                    loss += parcelFieldLoss(displayParcel, rawParcel, dropped)
+                                }
+                            }
+                        }
                         null
                     }
                     if (doc != null) {
@@ -480,8 +507,19 @@ object OarImporter {
         return builder.parse(InputSource(StringReader(cleaned)))
     }
 
+    private fun decodeXmlEntry(path: String, data: ByteArray): String {
+        require(data.size <= MAX_XML_ENTRY_BYTES) {
+            "$path: XML entry size ${data.size} bytes exceeds maximum of $MAX_XML_ENTRY_BYTES bytes"
+        }
+        return data.decodeToString()
+    }
+
     private fun parseObjectGroup(xml: String, path: String, loss: MutableList<LossEntry>): List<WorldObject> {
         val doc = runCatching { parseXml(xml) }.getOrElse { e ->
+            if (!xml.contains("<!DOCTYPE", ignoreCase = true)) {
+                val fallback = parseObjectGroupLinear(xml, path, loss)
+                if (fallback != null) return fallback
+            }
             loss += LossEntry(
                 category = LossCategory.OBJECT_PARSE,
                 subject = path,
@@ -507,10 +545,16 @@ object OarImporter {
                 for (child in childElements(otherParts)) {
                     when (child.tagName) {
                         "Part" -> {
+                            require(parts.size < MAX_PARTS_PER_GROUP) {
+                                "$path: object group exceeds maximum of $MAX_PARTS_PER_GROUP parts"
+                            }
                             val partEl = firstChild(child, "SceneObjectPart") ?: child
                             parts += partEl to false
                         }
                         "SceneObjectPart" -> {
+                            require(parts.size < MAX_PARTS_PER_GROUP) {
+                                "$path: object group exceeds maximum of $MAX_PARTS_PER_GROUP parts"
+                            }
                             parts += child to false
                         }
                     }
@@ -560,7 +604,6 @@ object OarImporter {
                     }
                 }
             }
-
             // Audit unmapped non-default fields on Shape (no silent drops).
             if (shape != null) {
                 val lightEnabled = childText(shape, "LightEntry")?.equals("true", ignoreCase = true) == true
@@ -585,6 +628,7 @@ object OarImporter {
             }
 
             val sculptTex = (shape?.let { guid(it, "SculptTexture") } ?: guid(part, "SculptTexture")).orEmpty()
+            val sculptType = shape?.let { childInt(it, "SculptType") } ?: 0
             val sound = guid(part, "SoundID") ?: ""
             val rawFlags = childText(part, "Flags")?.trim() ?: ""
             val flags = if (rawFlags.equals("None", ignoreCase = true)) "" else rawFlags
@@ -592,15 +636,43 @@ object OarImporter {
             val partScale = coordsOrNull(part, "Scale", VEC3_AXES)
                 ?: shape?.let { coordsOrNull(it, "Scale", VEC3_AXES) }
                 ?: listOf(1.0, 1.0, 1.0)
+            val profileCurve = shape?.let { childInt(it, "ProfileCurve") } ?: 1
+            val pathCurve = shape?.let { childInt(it, "PathCurve") } ?: 16
+            val pathBegin = shape?.let { childInt(it, "PathBegin") } ?: 0
+            val pathEnd = shape?.let { childInt(it, "PathEnd") } ?: 0
             val pathScaleX = shape?.let { childInt(it, "PathScaleX") } ?: 100
             val pathScaleY = shape?.let { childInt(it, "PathScaleY") } ?: 100
             val pathShearX = shape?.let { childInt(it, "PathShearX") } ?: 0
             val pathShearY = shape?.let { childInt(it, "PathShearY") } ?: 0
             val pathTaperX = shape?.let { childInt(it, "PathTaperX") } ?: 0
             val pathTaperY = shape?.let { childInt(it, "PathTaperY") } ?: 0
+            val profileBegin = shape?.let { childInt(it, "ProfileBegin") } ?: 0
+            val profileEnd = shape?.let { childInt(it, "ProfileEnd") } ?: 0
+            val profileHollow = shape?.let { childInt(it, "ProfileHollow") } ?: 0
+            val textureEntry = shape?.let { childText(it, "TextureEntry")?.trim() } ?: ""
 
-            // TextureEntry asset UUIDs are inside the opaque blob; the blob
-            // is preserved verbatim and the host resolves them at serve time.
+            val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
+            if (textureEntry.isNotEmpty()) {
+                when (val decoded = TextureEntryDecoder.decode(textureEntry)) {
+                    is TextureEntryDecodeResult.Decoded -> {
+                        for (assetId in decoded.allAssetIds) {
+                            if (assetId !in refs) refs += assetId
+                        }
+                    }
+                    is TextureEntryDecodeResult.Malformed -> Unit // preserved verbatim; validator warns
+                }
+            }
+            val faces = PrimGeometry.estimateFaces(
+                profileCurve = profileCurve,
+                pathCurve = pathCurve,
+                sculptType = sculptType,
+                sculptTexture = sculptTex,
+                profileHollow = profileHollow,
+                pathBegin = pathBegin,
+                pathEnd = pathEnd,
+                profileBegin = profileBegin,
+                profileEnd = profileEnd,
+            )
             WorldObject(
                 id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
                 name = name,
@@ -609,10 +681,10 @@ object OarImporter {
                 scale = partScale,
                 linkNum = childInt(part, "LinkNum") ?: 0,
                 parentId = if (isRoot) "" else rootId,
-                profileCurve = shape?.let { childInt(it, "ProfileCurve") } ?: 1,
-                pathCurve = shape?.let { childInt(it, "PathCurve") } ?: 16,
-                pathBegin = shape?.let { childInt(it, "PathBegin") } ?: 0,
-                pathEnd = shape?.let { childInt(it, "PathEnd") } ?: 0,
+                profileCurve = profileCurve,
+                pathCurve = pathCurve,
+                pathBegin = pathBegin,
+                pathEnd = pathEnd,
                 pathScale = listOf(pathScaleX, pathScaleY),
                 pathShear = listOf(pathShearX, pathShearY),
                 pathTwist = shape?.let { childInt(it, "PathTwist") } ?: 0,
@@ -621,20 +693,21 @@ object OarImporter {
                 pathRevolutions = shape?.let { childInt(it, "PathRevolutions") } ?: 0,
                 pathRadiusOffset = shape?.let { childInt(it, "PathRadiusOffset") } ?: 0,
                 pathSkew = shape?.let { childInt(it, "PathSkew") } ?: 0,
-                profileBegin = shape?.let { childInt(it, "ProfileBegin") } ?: 0,
-                profileEnd = shape?.let { childInt(it, "ProfileEnd") } ?: 0,
-                profileHollow = shape?.let { childInt(it, "ProfileHollow") } ?: 0,
+                profileBegin = profileBegin,
+                profileEnd = profileEnd,
+                profileHollow = profileHollow,
                 hollowShape = shape?.let { childText(it, "HollowShape")?.trim()?.ifEmpty { "Same" } } ?: "Same",
                 pCode = shape?.let { childInt(it, "PCode") } ?: 9,
                 flags = flags,
+                faces = faces,
                 sculptTexture = sculptTex,
-                sculptType = shape?.let { childInt(it, "SculptType") } ?: 0,
-                textureEntry = shape?.let { childText(it, "TextureEntry")?.trim() } ?: "",
+                sculptType = sculptType,
+                textureEntry = textureEntry,
                 extraParams = shape?.let { childText(it, "ExtraParams")?.trim() } ?: "",
                 particleSystem = childText(part, "ParticleSystem")?.trim() ?: "",
                 text = childText(part, "Text") ?: "",
                 soundId = sound,
-                assetRefs = WorldObject.extractFieldAssetRefs(sculptTex, sound),
+                assetRefs = refs,
             )
         }
     }
@@ -680,6 +753,120 @@ object OarImporter {
         if (o.soundId.isNotEmpty()) append("<SoundID><Guid>${escape(o.soundId)}</Guid></SoundID>")
         append("</SceneObjectPart>")
     }
+
+    // --- Linear XML fallback (for malformed non-DOCTYPE .oar XML) ---
+
+    private fun parseObjectGroupLinear(xml: String, path: String, loss: MutableList<LossEntry>): List<WorldObject>? {
+        val parts = mutableListOf<Pair<String, Boolean>>() // xml, isRoot
+        val rootXml = between(xml, "<RootPart>", "</RootPart>")
+        if (rootXml != null) parts += rootXml to true
+        val other = between(xml, "<OtherParts>", "</OtherParts>") ?: ""
+        val openTag = "<Part>"
+        val closeTag = "</Part>"
+        var pos = 0
+        while (pos < other.length) {
+            val openIdx = other.indexOf(openTag, pos)
+            if (openIdx < 0) break
+            val openEnd = openIdx + openTag.length
+            val closeIdx = other.indexOf(closeTag, openEnd)
+            if (closeIdx < 0) break
+            require(parts.size < MAX_PARTS_PER_GROUP) {
+                "$path: object group exceeds maximum of $MAX_PARTS_PER_GROUP parts"
+            }
+            parts += other.substring(openEnd, closeIdx) to false
+            pos = closeIdx + closeTag.length
+        }
+        if (parts.isEmpty()) return null
+        val rootId = guid(parts.first().first, "UUID") ?: ""
+        return parts.map { (part, isRoot) ->
+            val name = unescape(tag(part, "Name") ?: "")
+            val displayName = name.ifBlank { path }
+            val inv = between(part, "<TaskInventory>", "</TaskInventory>")?.trim()
+            if (!inv.isNullOrEmpty()) {
+                loss += LossEntry(
+                    category = LossCategory.TASK_INVENTORY,
+                    subject = displayName,
+                    userMessage = "Scripts and stored contents inside object '$displayName' are not carried into .lpworld v1.",
+                    guidance = "The object's appearance was imported, but LSL scripts and object inventory do not run in .lpworld v1.",
+                    technicalDetail = "object '$name': task inventory (scripts/contents) not carried into .lpworld v1",
+                )
+            }
+            val sculptTex = guid(part, "SculptTexture") ?: ""
+            val sculptType = tag(part, "SculptType")?.toIntOrNull() ?: 0
+            val sound = guid(part, "SoundID") ?: ""
+            val profileCurve = tag(part, "ProfileCurve")?.toIntOrNull() ?: 1
+            val pathCurve = tag(part, "PathCurve")?.toIntOrNull() ?: 16
+            val textureEntry = tag(part, "TextureEntry") ?: ""
+            val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
+            if (textureEntry.isNotEmpty()) {
+                when (val decoded = TextureEntryDecoder.decode(textureEntry)) {
+                    is TextureEntryDecodeResult.Decoded -> {
+                        for (assetId in decoded.allAssetIds) {
+                            if (assetId !in refs) refs += assetId
+                        }
+                    }
+                    is TextureEntryDecodeResult.Malformed -> Unit
+                }
+            }
+            val faces = PrimGeometry.estimateFaces(
+                profileCurve = profileCurve,
+                pathCurve = pathCurve,
+                sculptType = sculptType,
+                sculptTexture = sculptTex,
+                profileHollow = tag(part, "ProfileHollow")?.toIntOrNull() ?: 0,
+                pathBegin = tag(part, "PathBegin")?.toIntOrNull() ?: 0,
+                pathEnd = tag(part, "PathEnd")?.toIntOrNull() ?: 0,
+                profileBegin = tag(part, "ProfileBegin")?.toIntOrNull() ?: 0,
+                profileEnd = tag(part, "ProfileEnd")?.toIntOrNull() ?: 0,
+            )
+            WorldObject(
+                id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
+                name = name,
+                position = coordsLinear(part, if (isRoot) "GroupPosition" else "OffsetPosition", VEC3_AXES, listOf(0.0, 0.0, 0.0)),
+                rotation = coordsLinear(part, "RotationOffset", QUAT_AXES, listOf(0.0, 0.0, 0.0, 1.0)),
+                scale = coordsLinear(part, "Scale", VEC3_AXES, listOf(1.0, 1.0, 1.0)),
+                linkNum = tag(part, "LinkNum")?.toIntOrNull() ?: 0,
+                parentId = if (isRoot) "" else rootId,
+                profileCurve = profileCurve,
+                pathCurve = pathCurve,
+                faces = faces,
+                sculptTexture = sculptTex,
+                sculptType = sculptType,
+                textureEntry = textureEntry,
+                extraParams = tag(part, "ExtraParams") ?: "",
+                particleSystem = tag(part, "ParticleSystem") ?: "",
+                text = unescape(tag(part, "Text") ?: ""),
+                soundId = sound,
+                assetRefs = refs,
+            )
+        }
+    }
+
+    private fun tag(xml: String, name: String): String? =
+        between(xml, "<$name>", "</$name>")?.trim()
+
+    private fun guid(xml: String, name: String): String? {
+        val inner = tag(xml, name) ?: return null
+        return tag(inner, "Guid") ?: inner.takeIf { it.isNotEmpty() }
+    }
+
+    private fun between(s: String, open: String, close: String): String? {
+        val a = s.indexOf(open); if (a < 0) return null
+        val b = s.indexOf(close, a + open.length); if (b < 0) return null
+        return s.substring(a + open.length, b)
+    }
+
+    private fun coordsLinear(xml: String, name: String, axes: List<String>, fallback: List<Double>): List<Double> {
+        val block = tag(xml, name) ?: return fallback
+        return axes.map { axis -> tag(block, axis)?.toDoubleOrNull() ?: return fallback }
+    }
+
+    private fun unescape(s: String) = s
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 
     // --- DOM XML helpers ---
 
