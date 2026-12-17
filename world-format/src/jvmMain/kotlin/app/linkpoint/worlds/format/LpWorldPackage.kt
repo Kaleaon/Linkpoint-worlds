@@ -28,6 +28,10 @@ class LpWorldPackage(
         entrySizes = entries.mapValues { it.value.size.toLong() },
         hasMapTile = entries.containsKey("map.png"),
         terrainSamples = entries["terrain/heightmap.r32"]?.let { it.size / 4 },
+        textureDimensions = entries
+            .filterKeys { it.startsWith("assets/") }
+            .mapNotNull { (path, data) -> TextureHeaderReader.readDimensions(data)?.let { path to it } }
+            .toMap(),
     )
 
     fun validate(): ValidationReport = WorldValidator.validate(contents())
@@ -36,8 +40,8 @@ class LpWorldPackage(
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
             fun add(path: String, data: ByteArray) {
-                val normalized = validateEntryPath(path)
-                zip.putNextEntry(ZipEntry(normalized))
+                val safePath = validateEntryPath(path)
+                zip.putNextEntry(ZipEntry(safePath))
                 zip.write(data)
                 zip.closeEntry()
             }
@@ -49,18 +53,8 @@ class LpWorldPackage(
     }
 
     companion object {
-        internal fun validateEntryPath(rawPath: String): String {
-            val normalized = rawPath.replace('\\', '/')
-            val segments = normalized.split('/')
-            val valid = normalized.isNotBlank() &&
-                !normalized.startsWith("/") &&
-                !normalized.endsWith("/") &&
-                ':' !in normalized &&
-                normalized.none { it.isISOControl() } &&
-                segments.none { it.isEmpty() || it == "." || it == ".." }
-            require(valid) { "unsafe package entry path: $rawPath" }
-            return normalized
-        }
+        internal fun validateEntryPath(rawPath: String): String =
+            validateArchiveEntryPath(rawPath)
 
         fun fromBytes(bytes: ByteArray, limits: ArchiveLimits = ArchiveLimits()): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
