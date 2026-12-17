@@ -1,12 +1,18 @@
-//! Persistent federated identity + on-disk state (B2 core side) and
+//! Player DID identity generation, segregated OS keychain storage,
+//! persistent federated iroh identity + on-disk world state (B2 core),
 //! Ed25519 `did:key` signing/verification for host-gated signed intents, and
 //! Ed25519/X25519 DID/receipt primitives for the encrypted asset pipeline.
 //!
-//! The B2 persistent identity is an iroh keypair that belongs to Linkpoint
-//! Worlds only: it is never derived from, linked to, or presented as a
-//! Second Life / OpenSim credential (TPV isolation, ARCHITECTURE §9). The
-//! secret key lives in the state dir with owner-only permissions and is
-//! never printed or logged; only the public endpoint id is ever shown.
+//! Each player DID identity starts from a 128-bit CSPRNG `MasterSeed`. The Ed25519
+//! signing key is derived deterministically via HKDF-SHA256 so that a 12-word
+//! BIP-39 recovery phrase or passkey-encrypted seed backup always reconstructs
+//! the exact same `did:key:z6Mk...` identifier and keypair.
+//!
+//! The B2 persistent iroh identity is an iroh keypair that belongs to Linkpoint
+//! Worlds only: it is never derived from, linked to, or presented as a Second
+//! Life / OpenSim credential (TPV isolation, ARCHITECTURE §9). The secret key
+//! lives in the state dir with owner-only permissions and is never printed or
+//! logged; only the public endpoint id is ever shown.
 //!
 //! State dir layout (default `~/.linkpoint-worlds`, `--state` overrides):
 //! - `identity.key` — 32 raw secret bytes, mode 0600, created once.
@@ -17,12 +23,20 @@
 //! - `guest-world.loro` — last joined world's document (joiner side), so
 //!   a rejoin syncs by version-vector delta instead of full snapshot.
 
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hkdf::Hkdf;
 use iroh::SecretKey;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -31,10 +45,12 @@ use crate::error::AssetError;
 use crate::net::BoxError;
 use crate::world_doc::WorldDoc;
 
-/// Multicodec prefix for Ed25519 public keys in `did:key` (`0xed 0x01`).
+/// Multicodec prefix for Ed25519 public keys in `did:key` (`0xed`, `0x01`) per W3C did:key spec.
 const ED25519_MULTICODEC_PREFIX: [u8; 2] = [0xed, 0x01];
 const DID_KEY_PREFIX: &str = "did:key:z";
 const RECEIPT_DOMAIN: &[u8] = b"linkpoint-worlds:buyer-receipt:v1";
+const DID_HKDF_SALT: &[u8] = b"linkpoint-worlds:did:v1";
+const DID_HKDF_INFO: &[u8] = b"ed25519-root-key";
 
 /// Encodes an Ed25519 public key into a `did:key:z...` identifier.
 pub fn encode_did_key(public_key: &[u8; 32]) -> String {
@@ -282,14 +298,14 @@ pub(crate) mod sig_serde {
     }
 }
 
-/// Cryptographic, DID parsing, and package-validation errors.
+/// Cryptographic, DID parsing, keychain, and package-validation errors.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum IdentityError {
-    #[error("invalid DID format: {0}")]
+    #[error("invalid did:key format: {0}")]
     InvalidDidFormat(String),
     #[error("invalid base58btc encoding in DID: {0}")]
     InvalidBase58(String),
-    #[error("unsupported multicodec prefix in DID")]
+    #[error("unsupported multicodec prefix in did:key")]
     UnsupportedMulticodec,
     #[error("invalid Ed25519 public key bytes")]
     InvalidPublicKey,
@@ -299,6 +315,10 @@ pub enum IdentityError {
     VerificationFailed,
     #[error("signature verification failed for DID {0}")]
     SignatureVerificationFailed(String),
+    #[error("Could not access your device's secure storage: {0}")]
+    KeychainIo(String),
+    #[error("Your saved identity vault could not be unlocked.")]
+    CorruptedVault,
     #[error("WASM content hash mismatch: module bytes were tampered with")]
     ContentHashMismatch,
     #[error("creator DID mismatch: expected {expected}, got {actual}")]
@@ -366,6 +386,305 @@ pub fn verify_domain(
     verifying_key
         .verify(&msg, &sig)
         .map_err(|_| IdentityError::VerificationFailed)
+}
+
+/// Segregated keychain namespace for federated Worlds identities (TPV isolation).
+pub const FEDERATED_KEYCHAIN_NAMESPACE: &str = "linkpoint.worlds.federated.did.v1";
+
+/// 128-bit master seed from which the player's Ed25519 DID root key is derived.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MasterSeed([u8; 16]);
+
+impl MasterSeed {
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl Drop for MasterSeed {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// A player's federated decentralized identity (`did:key:z6Mk...`).
+#[derive(Clone)]
+pub struct DidIdentity {
+    seed: MasterSeed,
+    signing_key: SigningKey,
+    did: String,
+}
+
+impl DidIdentity {
+    /// Generates a brand-new random DID identity.
+    pub fn generate() -> Self {
+        Self::from_seed(MasterSeed::generate())
+    }
+
+    /// Deterministically derives the Ed25519 keypair and `did:key` from a 128-bit master seed.
+    pub fn from_seed(seed: MasterSeed) -> Self {
+        let hk = Hkdf::<Sha256>::new(Some(DID_HKDF_SALT), seed.as_bytes());
+        let mut secret_bytes = [0u8; 32];
+        hk.expand(DID_HKDF_INFO, &mut secret_bytes)
+            .expect("32-byte HKDF expansion never fails");
+
+        let signing_key = SigningKey::from_bytes(&secret_bytes);
+        secret_bytes.zeroize();
+
+        let verifying_key = signing_key.verifying_key();
+        let did = encode_did_verifying_key(&verifying_key);
+
+        Self {
+            seed,
+            signing_key,
+            did,
+        }
+    }
+
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    pub(crate) fn master_seed(&self) -> &MasterSeed {
+        &self.seed
+    }
+
+    /// Signs a message with the DID private key.
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.signing_key.sign(message).to_bytes()
+    }
+
+    /// Verifies that this identity can sign and verify a fresh challenge.
+    pub fn self_verify(&self) -> Result<(), IdentityError> {
+        let mut challenge = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut challenge);
+        let sig = self.sign(&challenge);
+        verify_did_identity_signature(&self.did, &challenge, &sig)
+    }
+}
+
+impl std::fmt::Debug for DidIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DidIdentity")
+            .field("did", &self.did)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Encodes an Ed25519 `VerifyingKey` into a W3C `did:key:z6Mk...` string.
+pub fn encode_did_verifying_key(verifying_key: &VerifyingKey) -> String {
+    encode_did_key(verifying_key.as_bytes())
+}
+
+/// Decodes a `did:key:z6Mk...` string back into an Ed25519 `VerifyingKey`.
+pub fn decode_did_verifying_key(did: &str) -> Result<VerifyingKey, IdentityError> {
+    let encoded = did
+        .strip_prefix("did:key:z")
+        .ok_or_else(|| IdentityError::InvalidDidFormat(did.to_string()))?;
+    let bytes = bs58::decode(encoded)
+        .into_vec()
+        .map_err(|_| IdentityError::InvalidDidFormat(did.to_string()))?;
+    if bytes.len() != 34 || bytes[0..2] != ED25519_MULTICODEC_PREFIX {
+        return Err(IdentityError::InvalidDidFormat(did.to_string()));
+    }
+    let pk_bytes: [u8; 32] = bytes[2..34]
+        .try_into()
+        .map_err(|_| IdentityError::InvalidPublicKey)?;
+    VerifyingKey::from_bytes(&pk_bytes).map_err(|_| IdentityError::InvalidPublicKey)
+}
+
+/// Verifies a signature against a `did:key:z6Mk...` identifier using `IdentityError`.
+pub fn verify_did_identity_signature(
+    did: &str,
+    message: &[u8],
+    signature_bytes: &[u8; 64],
+) -> Result<(), IdentityError> {
+    let verifying_key = decode_did_verifying_key(did)?;
+    let signature = Signature::from_bytes(signature_bytes);
+    verifying_key
+        .verify(message, &signature)
+        .map_err(|_| IdentityError::SignatureVerificationFailed(did.to_string()))
+}
+
+/// Trait representing the OS secure keychain (Android Keystore, Apple Keychain,
+/// Windows DPAPI/Credential Manager, Linux Secret Service).
+///
+/// Always scoped to `FEDERATED_KEYCHAIN_NAMESPACE` so federated Worlds keys
+/// stay strictly segregated from Second Life credentials.
+pub trait KeychainStore: Send + Sync {
+    fn store_federated_seed(&self, namespace: &str, seed: &MasterSeed)
+        -> Result<(), IdentityError>;
+    fn load_federated_seed(&self, namespace: &str) -> Result<Option<MasterSeed>, IdentityError>;
+    fn delete_federated_seed(&self, namespace: &str) -> Result<(), IdentityError>;
+}
+
+/// In-memory keychain implementation for deterministic unit/integration testing.
+#[derive(Default)]
+pub struct MemoryKeychain {
+    entries: Mutex<HashMap<String, [u8; 16]>>,
+}
+
+impl MemoryKeychain {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl KeychainStore for MemoryKeychain {
+    fn store_federated_seed(
+        &self,
+        namespace: &str,
+        seed: &MasterSeed,
+    ) -> Result<(), IdentityError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| IdentityError::KeychainIo("lock poisoned".into()))?;
+        guard.insert(namespace.to_string(), *seed.as_bytes());
+        Ok(())
+    }
+
+    fn load_federated_seed(&self, namespace: &str) -> Result<Option<MasterSeed>, IdentityError> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| IdentityError::KeychainIo("lock poisoned".into()))?;
+        Ok(guard.get(namespace).copied().map(MasterSeed::from_bytes))
+    }
+
+    fn delete_federated_seed(&self, namespace: &str) -> Result<(), IdentityError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| IdentityError::KeychainIo("lock poisoned".into()))?;
+        guard.remove(namespace);
+        Ok(())
+    }
+}
+
+/// Local segregated encrypted file vault (`<data_dir>/federated/keychain.vault`)
+/// used when a platform secret service is unavailable or in headless environments.
+pub struct EncryptedFileKeychain {
+    vault_path: PathBuf,
+    device_wrapping_key: [u8; 32],
+}
+
+impl EncryptedFileKeychain {
+    pub fn new(data_dir: impl AsRef<Path>, device_wrapping_key: [u8; 32]) -> Self {
+        let vault_path = data_dir.as_ref().join("federated").join("keychain.vault");
+        Self {
+            vault_path,
+            device_wrapping_key,
+        }
+    }
+
+    pub fn vault_path(&self) -> &Path {
+        &self.vault_path
+    }
+}
+
+impl KeychainStore for EncryptedFileKeychain {
+    fn store_federated_seed(
+        &self,
+        namespace: &str,
+        seed: &MasterSeed,
+    ) -> Result<(), IdentityError> {
+        if let Some(parent) = self.vault_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
+        }
+        let cipher = Aes256Gcm::new_from_slice(&self.device_wrapping_key)
+            .map_err(|_| IdentityError::CorruptedVault)?;
+        let mut nonce_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(
+                nonce,
+                aes_gcm::aead::Payload {
+                    msg: seed.as_bytes(),
+                    aad: namespace.as_bytes(),
+                },
+            )
+            .map_err(|_| IdentityError::CorruptedVault)?;
+
+        let mut blob = Vec::with_capacity(12 + ciphertext.len());
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&ciphertext);
+
+        fs::write(&self.vault_path, &blob).map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.vault_path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn load_federated_seed(&self, namespace: &str) -> Result<Option<MasterSeed>, IdentityError> {
+        if !self.vault_path.exists() {
+            return Ok(None);
+        }
+        let blob =
+            fs::read(&self.vault_path).map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
+        if blob.len() < 12 + 16 {
+            return Err(IdentityError::CorruptedVault);
+        }
+        let (nonce_bytes, ciphertext) = blob.split_at(12);
+        let cipher = Aes256Gcm::new_from_slice(&self.device_wrapping_key)
+            .map_err(|_| IdentityError::CorruptedVault)?;
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                aes_gcm::aead::Payload {
+                    msg: ciphertext,
+                    aad: namespace.as_bytes(),
+                },
+            )
+            .map_err(|_| IdentityError::CorruptedVault)?;
+        let seed_bytes: [u8; 16] = plaintext
+            .try_into()
+            .map_err(|_| IdentityError::CorruptedVault)?;
+        Ok(Some(MasterSeed::from_bytes(seed_bytes)))
+    }
+
+    fn delete_federated_seed(&self, _namespace: &str) -> Result<(), IdentityError> {
+        if self.vault_path.exists() {
+            fs::remove_file(&self.vault_path)
+                .map_err(|e| IdentityError::KeychainIo(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Automatically generates a player DID keypair on first launch and stores it in
+/// the OS secure keychain. On subsequent launches, loads the existing DID.
+///
+/// Returns `(identity, created_on_this_launch)`.
+pub fn ensure_first_launch_identity(
+    keychain: &dyn KeychainStore,
+) -> Result<(DidIdentity, bool), IdentityError> {
+    if let Some(seed) = keychain.load_federated_seed(FEDERATED_KEYCHAIN_NAMESPACE)? {
+        let identity = DidIdentity::from_seed(seed);
+        return Ok((identity, false));
+    }
+    let identity = DidIdentity::generate();
+    keychain.store_federated_seed(FEDERATED_KEYCHAIN_NAMESPACE, identity.master_seed())?;
+    Ok((identity, true))
 }
 
 pub const IDENTITY_FILE: &str = "identity.key";
@@ -946,6 +1265,45 @@ mod tests {
         assert!(verify_domain(kp.did_str(), b"test-domain:", b"hello world", &sig).is_ok());
         assert!(verify_domain(kp.did_str(), b"other-domain:", b"hello world", &sig).is_err());
         assert!(verify_domain(kp.did_str(), b"test-domain:", b"tampered", &sig).is_err());
+    }
+
+    #[test]
+    fn first_launch_creates_and_persists_did() {
+        let keychain = MemoryKeychain::new();
+        let (first, created_first) = ensure_first_launch_identity(&keychain).unwrap();
+        assert!(created_first);
+        assert!(first.did().starts_with("did:key:z6Mk"));
+        first.self_verify().unwrap();
+
+        let (second, created_second) = ensure_first_launch_identity(&keychain).unwrap();
+        assert!(!created_second);
+        assert_eq!(first.did(), second.did());
+        assert_eq!(first.public_key_bytes(), second.public_key_bytes());
+    }
+
+    #[test]
+    fn encrypted_file_keychain_roundtrip_and_wipe() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "linkpoint-worlds-vault-test-{}",
+            rand::random::<u64>()
+        ));
+        let key = [0x42u8; 32];
+        let vault = EncryptedFileKeychain::new(&temp_dir, key);
+
+        let (id1, created) = ensure_first_launch_identity(&vault).unwrap();
+        assert!(created);
+        assert!(vault.vault_path().exists());
+
+        let (id2, created2) = ensure_first_launch_identity(&vault).unwrap();
+        assert!(!created2);
+        assert_eq!(id1.did(), id2.did());
+
+        vault
+            .delete_federated_seed(FEDERATED_KEYCHAIN_NAMESPACE)
+            .unwrap();
+        assert!(!vault.vault_path().exists());
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     fn temp_state(tag: &str) -> PathBuf {

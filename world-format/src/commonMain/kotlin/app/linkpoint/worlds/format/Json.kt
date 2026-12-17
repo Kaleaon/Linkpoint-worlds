@@ -287,6 +287,7 @@ fun jsonObj(vararg pairs: Pair<String, Json?>): Json.Obj {
 fun String?.json(): Json? = this?.let { Json.Str(it) }
 fun Double.json(): Json = Json.Num(this)
 fun Int.json(): Json = Json.Num(toDouble())
+fun Long.json(): Json = Json.Num(toDouble())
 fun Boolean.json(): Json = Json.Bool(this)
 fun List<Double>.jsonVec(): Json = Json.Arr(map { Json.Num(it) })
 fun List<String>.jsonArr(): Json = Json.Arr(map { Json.Str(it) })

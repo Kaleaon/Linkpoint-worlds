@@ -350,6 +350,9 @@ object WorldValidator {
             val label = o.name.ifBlank { o.id.ifBlank { "Unnamed object" } }
             refs += o.assetRefs
             refs += WorldObject.extractFieldAssetRefs(o.sculptTexture, o.soundId)
+            for (item in o.taskInventory) {
+                if (item.assetId.isNotEmpty() && item.assetId != ZERO_UUID) refs += item.assetId
+            }
             if (o.textureEntry.isNotBlank()) {
                 when (val decoded = TextureEntryDecoder.decode(o.textureEntry)) {
                     is TextureEntryDecodeResult.Decoded -> refs += decoded.allAssetIds
@@ -362,7 +365,10 @@ object WorldValidator {
                 }
             }
         }
-        m.classic?.environment?.takeIf { UUID_RE.matches(it) }?.let { refs += it }
+        m.classic?.environment?.takeIf { UUID_RE.matches(it) && it != ZERO_UUID }?.let { refs += it }
+        m.classic?.terrainTextures?.textures?.forEach { tex ->
+            if (tex.isNotEmpty() && tex != ZERO_UUID) refs += tex
+        }
         for (ref in refs.sorted()) {
             if (ref !in known) {
                 err(
