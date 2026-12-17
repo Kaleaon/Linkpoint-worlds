@@ -36,6 +36,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -727,8 +728,6 @@ fn set_owner_only(_path: &Path) -> Result<(), BoxError> {
 // Creator DID identity (did:key over Ed25519), BLAKE3 content hashing,
 // signed local fallback WASM modules, ownership receipts, and escrow bundles.
 // ---------------------------------------------------------------------------
-
-use thiserror::Error;
 
 const DID_KEY_PREFIX: &str = "did:key:z";
 const MODULE_SIGN_DOMAIN: &[u8] = b"linkpoint-worlds:wasm-module:v1:";
