@@ -1,6 +1,19 @@
-# worlds-core
+# `worlds-core`
 
-Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds, per [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) and DECISIONS D11), implementing host-gated signed build intents, permissions & Loro undo, the dual-channel P2P avatar mesh, shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline, hybrid client prediction and resilient remote WASM fallback modules (DECISIONS D20; specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)), plus interactive UGC split execution (DECISIONS D21: local 30–60 Hz deterministic prediction, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs).
+Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (Track B manifold worlds, per [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) and DECISIONS D11), implementing host-gated signed build intents, permissions & Loro undo, hardened 1-to-1 P2P (`iroh` + `loro`) and multi-peer swarm (`iroh-gossip`) lifecycle management alongside the dual-channel AoI avatar mesh, shared encrypted base blob, per-viewer key envelope, and volatile-RAM forensic watermarking pipeline, hybrid client prediction and resilient remote WASM fallback modules (DECISIONS D20; specification: [../docs/HYBRID-WASM-RESILIENCE.md](../docs/HYBRID-WASM-RESILIENCE.md)), plus interactive UGC split execution (DECISIONS D21: local 30–60 Hz deterministic prediction, unreliable QUIC datagram transform reconciliation, and rate-limited/batched asynchronous remote WASM RPCs).
+
+## Networking & Sync Modules
+
+- **`worlds_core::direct`** (Section 6 — 1-to-1 P2P):
+  - Preserves `ALPN = b"planet-mvp/1"`, 32-byte `AvatarPacket` wire format, and `LoroDoc` (`world`, `props`) schema.
+  - `run_host` / `run_host_with_endpoint`: accepts reconnecting peers in a loop and exits cleanly when `endpoint.accept()` returns `None`.
+  - `run_join` / `run_join_with_endpoint`: reconnects with bounded exponential backoff reusing the cached `EndpointTicket`, preserves local edits buffered while disconnected, and emits `DirectStatus` updates.
+  - `run_session` / `run_datagram_loop`: coordinates `crdt_writer`, `crdt_reader`, `edit_sim`, and datagram send/recv with a shared `CancellationToken`, propagating transport errors and tearing down all sibling tasks cleanly.
+- **`worlds_core::swarm`** (Section 7 — `iroh-gossip` swarm):
+  - Preserves `PLANET_TOPIC`, `MSG_CRDT_DIFF`, `MSG_AVATAR_POS`, `MSG_SYNC_REQ`, 64-byte `AvatarFrame` payload format, and `LoroDoc` schema.
+  - Multi-peer bootstrap (`join <ticket1> [ticket2 ...]`) and dynamic peer tracking via `Event::NeighborUp` / `Event::NeighborDown`.
+  - Surfaces outbound `broadcast` errors, `Event::Lagged`, and stream termination through `SwarmStatus`, triggering delta resync on lag and bounded rejoin on disconnect.
+  - Single-responder delta sync: `MSG_SYNC_REQ` carries requester `EndpointId`, retry `attempt`, and Loro `VersionVector`. Only the elected responder (lowest active `EndpointId`, rotating on timeout retry) replies with `ExportMode::updates(&vv)`.
 
 ## What it implements
 
@@ -114,11 +127,24 @@ Implements the dual-channel P2P architecture for 1–30 peer serverless personal
 - `src/bin/swarm_bench.rs` — CLI benchmark for 8, 16, and 30 peers plus lossy-link metrics.
 - `tests/integration_mesh.rs` — unit, simulation, and live loopback `iroh` + `LoroDoc` integration tests.
 
-## Verify
+## Running & Testing
 
 ```sh
 bash worlds-core/verify.sh
+cargo test -p worlds-core
 cargo test --manifest-path worlds-core/Cargo.toml
 cargo run --manifest-path worlds-core/Cargo.toml --bin swarm_bench
 cargo run --release --manifest-path worlds-core/Cargo.toml --example benchmark_p2p_egress
+```
+
+CLI proofs:
+
+```bash
+# 1-to-1 P2P
+cargo run -p worlds-core --bin planet_mvp -- host
+cargo run -p worlds-core --bin planet_mvp -- join <ticket>
+
+# Multi-peer gossip swarm
+cargo run -p worlds-core --bin planet_gossip_mvp -- host
+cargo run -p worlds-core --bin planet_gossip_mvp -- join <ticket1> [ticket2 ...]
 ```

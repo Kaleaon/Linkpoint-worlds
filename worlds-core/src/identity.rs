@@ -1352,14 +1352,16 @@ mod tests {
             "My World",
             &identity.id(),
         );
-        world.spawn_object(
-            None,
-            "blake3:aa",
-            [0.0, 65.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-            [1.0; 3],
-            &identity.id(),
-        );
+        world
+            .spawn_object(
+                None,
+                "blake3:aa",
+                [0.0, 65.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0; 3],
+                &identity.id(),
+            )
+            .unwrap();
         world.grant_editor("editor-peer-id");
         save_hosted_world(&dir, &world).unwrap();
         drop(world);

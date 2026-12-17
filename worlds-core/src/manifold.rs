@@ -11,6 +11,13 @@
 
 use std::ops::{Add, Mul, Neg, Sub};
 
+use glam::{DQuat, DVec3, Quat, Vec3};
+
+pub use crate::controller::{
+    safe_rotation_arc, FlatCollider, ManifoldKind, MoveInput, RingCollider, SphereCollider,
+    SphericalController, WorldCollider,
+};
+
 /// Double-precision 3D vector (`f64` world-space manifold coordinates).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vec3d {
@@ -364,6 +371,29 @@ pub fn transport_and_yaw(orientation: Quatd, target_up: Vec3d, yaw_delta: f64) -
         o = (Quatd::from_axis_angle(target_up, yaw_delta) * o).normalized();
     }
     o
+}
+
+/// Converts a world-space `f64` pose `(world_pos, world_rot)` into a camera-relative `f32`
+/// pose `(rel_pos, rot)` for rendering, preserving sub-millimeter precision beyond 8.4 km
+/// by subtracting `camera_pos` in `f64` before narrowing to `f32`.
+pub fn world_pose_to_camera_relative_f32(
+    world_pos: DVec3,
+    world_rot: DQuat,
+    camera_pos: DVec3,
+) -> (Vec3, Quat) {
+    let rel = (world_pos - camera_pos).as_vec3();
+    let rot = if world_rot.length_squared() > 1e-12 && world_rot.is_finite() {
+        world_rot.normalize().as_quat().normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    (rel, rot)
+}
+
+/// Converts a `Vec3d` world position into camera-relative `[f32; 3]` coordinates for rendering.
+pub fn vec3d_to_camera_relative_f32(world_pos: Vec3d, camera_pos: Vec3d) -> [f32; 3] {
+    let rel = world_pos - camera_pos;
+    [rel.x as f32, rel.y as f32, rel.z as f32]
 }
 
 /// Spherical planet manifold (default radius 64.0 m per `docs/ARCHITECTURE.md` §2).
