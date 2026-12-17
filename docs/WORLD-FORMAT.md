@@ -69,6 +69,8 @@ A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compre
     "key": "ed25519:base64url-public-key"
   },
   "license": "CC-BY-4.0",
+  "maturity": "G",
+  "contentWarnings": [],
   "spawn": {
     "position": [128.0, 128.0, 25.0],
     "lookAt": [129.0, 128.0, 25.0]
@@ -98,6 +100,8 @@ A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compre
 | `tags` | No | Implemented | Discovery tags (lowercase kebab-case recommended). |
 | `author` | No | Implemented | `{ "name": "...", "key": "ed25519:..." }`. |
 | `license` | Recommended | Implemented | SPDX identifier or license string; blank triggers a validator warning (`license unknown`). |
+| `maturity` | Recommended | Implemented | Optional content rating (`"G"`, `"M"`, or `"A"`). Omitted values default to unrated with a validator warning; unrecognized values fail validation (`format` stays `1` for backward compatibility). |
+| `contentWarnings` | No | Implemented | Optional list of content warning tags displayed beside maturity, author, and license before download. |
 | `spawn` | Yes | Implemented | `{ "position": [x, y, z], "lookAt": [x, y, z] }` in world coordinates (Z-up meters for classic; Y-up for manifold). |
 | `classic.regionSize` | Classic | Implemented | `[widthMeters, heightMeters]`: standard `[256, 256]` or varregion multiples of `16 m` (e.g., `[512, 512]`, `[1024, 1024]`). |
 | `classic.waterHeight` | Classic | Implemented | Water plane Z elevation in meters (valid range `[-10.0, 1000.0]`, default `20.0`). |
