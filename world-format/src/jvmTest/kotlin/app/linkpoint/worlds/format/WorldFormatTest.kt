@@ -2534,11 +2534,13 @@ fun main() {
     for ((label, badPath) in listOf(
         "blank" to "   ",
         "null byte" to "assets/a\u0000b",
+        "control char" to "assets/a\nb",
         "leading slash" to "/etc/passwd",
         "leading backslash" to "\\Windows\\win.ini",
         "drive letter slash" to "C:/evil.txt",
         "drive letter relative" to "c:evil.txt",
         "drive letter after ./" to "./D:/evil.txt",
+        "colon stream" to "assets/foo:stream",
         "parent traversal" to "../evil.txt",
         "nested traversal" to "assets/../../evil.txt",
         "backslash traversal" to "assets\\..\\evil.txt",
@@ -2612,8 +2614,8 @@ fun main() {
     }
 
     val tarDuplicate = buildTarGzWithHeaders(
-        rawTarEntry("archive.xml", "<archive/>".toByteArray()),
-        rawTarEntry("archive.xml", "<archive/>".toByteArray()),
+        rawTarEntry("assets/dup_bin", byteArrayOf(1)),
+        rawTarEntry("assets\\dup_bin", byteArrayOf(2)),
     )
     checkThrows("oar: rejects duplicate normalized paths", "duplicate") { OarImporter.readTarGz(tarDuplicate) }
 

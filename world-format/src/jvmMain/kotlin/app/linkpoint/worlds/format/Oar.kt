@@ -1677,13 +1677,17 @@ object OarImporter {
     private class BoundedInputStream(
         private val delegate: InputStream,
         private var remaining: Long,
+        private val budget: ArchiveBudget? = null,
     ) : InputStream() {
         val remainingBytes: Long get() = remaining
 
         override fun read(): Int {
             if (remaining <= 0L) return -1
             val b = delegate.read()
-            if (b >= 0) remaining--
+            if (b >= 0) {
+                remaining--
+                budget?.addDecompressedBytes(1L)
+            }
             return b
         }
 
@@ -1692,7 +1696,10 @@ object OarImporter {
             if (remaining <= 0L) return -1
             val toRead = minOf(len.toLong(), remaining).toInt()
             val n = delegate.read(b, off, toRead)
-            if (n > 0) remaining -= n.toLong()
+            if (n > 0) {
+                remaining -= n.toLong()
+                budget?.addDecompressedBytes(n.toLong())
+            }
             return n
         }
 
