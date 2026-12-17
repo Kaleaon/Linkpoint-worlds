@@ -16,6 +16,8 @@ enum class PlatformTier(val label: String, val maxPackageBytes: Long) {
     DESKTOP("Desktop", WorldValidator.DESKTOP_PACKAGE_BUDGET_BYTES),
 }
 
+data class UnverifiedCheck(val code: String, val reason: String)
+
 enum class TierStatus(val label: String) {
     COMPATIBLE("Compatible"),
     COMPATIBLE_WITH_WARNINGS("Compatible with warnings"),
@@ -70,6 +72,7 @@ data class ValidationIssue(
 data class ValidationReport(
     val issues: List<ValidationIssue>,
     val tierSummary: PlatformTierSummary = WorldValidator.classifyTiers(0L, issues),
+    val unverifiedChecks: List<UnverifiedCheck> = emptyList(),
 ) {
     val errors: List<ValidationIssue> get() = issues.filter { it.severity == Severity.ERROR }
     val warnings: List<ValidationIssue> get() = issues.filter { it.severity == Severity.WARNING }
@@ -176,7 +179,7 @@ object WorldValidator {
 
     fun classifyTiers(totalPackageBytes: Long, issues: List<ValidationIssue>): PlatformTierSummary {
         val errorCount = issues.count { it.severity == Severity.ERROR }
-        val warningCount = issues.count { it.severity == Severity.WARNING }
+        val warningCount = issues.count { it.severity == Severity.WARNING && it.code != "unverified" }
         val statuses = PlatformTier.entries.map { tier ->
             val budget = tier.maxPackageBytes
             val budgetLabel = formatBytes(budget)
@@ -214,11 +217,16 @@ object WorldValidator {
 
     fun validate(pkg: PackageContents): ValidationReport {
         val issues = mutableListOf<ValidationIssue>()
+        val unverified = mutableListOf<UnverifiedCheck>()
         fun err(code: String, msg: String, userMsg: String, hint: String) {
             issues += ValidationIssue(Severity.ERROR, code, msg, userMsg, hint)
         }
         fun warn(code: String, msg: String, userMsg: String, hint: String) {
             issues += ValidationIssue(Severity.WARNING, code, msg, userMsg, hint)
+        }
+        fun unverifiedCheck(code: String, reason: String, userMsg: String, hint: String) {
+            unverified += UnverifiedCheck(code, reason)
+            warn("unverified", "$code: $reason", userMsg, hint)
         }
         val m = pkg.manifest
 
@@ -277,18 +285,61 @@ object WorldValidator {
             )
         }
 
+        val spawnPosValid = m.spawn.position.size == 3 && m.spawn.position.all { it.isFinite() }
+        if (!spawnPosValid) {
+            err(
+                "spawn",
+                "spawn.position must have 3 finite values, was ${m.spawn.position}",
+                "The arrival position is invalid or incomplete.",
+                "Set spawn.position to three finite numbers [x, y, z] in world.json.",
+            )
+        }
+        val spawnLookAtValid = m.spawn.lookAt.size == 3 && m.spawn.lookAt.all { it.isFinite() }
+        if (!spawnLookAtValid) {
+            err(
+                "spawn",
+                "spawn.lookAt must have 3 finite values, was ${m.spawn.lookAt}",
+                "The arrival look-at direction is invalid or incomplete.",
+                "Set spawn.lookAt to three finite numbers [x, y, z] in world.json.",
+            )
+        }
+
         when (m.kind) {
-            WorldKind.CLASSIC -> validateClassic(pkg, ::err, ::warn)
-            WorldKind.MANIFOLD -> validateManifold(pkg, ::err, ::warn)
+            WorldKind.CLASSIC -> validateClassic(pkg, spawnPosValid, ::err, ::warn, ::unverifiedCheck)
+            WorldKind.MANIFOLD -> validateManifold(pkg, spawnPosValid, ::err, ::warn)
+        }
+
+        // Per-asset byte limit applies to both Classic and Manifold worlds.
+        for ((path, size) in pkg.entrySizes) {
+            if (path.startsWith("assets/") && size >= ViewerLimits.MAX_ASSET_BYTES) {
+                err(
+                    "asset-size",
+                    "$path is $size bytes, asset cap is < ${ViewerLimits.MAX_ASSET_BYTES}",
+                    "Asset '$path' (${formatBytes(size)}) exceeds the 50 MiB single-asset limit.",
+                    "Compress or split '$path' so each file under assets/ stays below 50 MiB.",
+                )
+            }
         }
 
         // Asset reference integrity: every reference resolves in-package or
-        // is declared external. Never silently dangling.
+        // is declared external. Never silently dangling, including UUIDs inside TextureEntry blobs.
         val known = pkg.assetIds + m.externalAssets.toSet()
         val refs = mutableSetOf<String>()
         for (o in pkg.scene.objects) {
+            val label = o.name.ifBlank { o.id.ifBlank { "Unnamed object" } }
             refs += o.assetRefs
             refs += WorldObject.extractFieldAssetRefs(o.sculptTexture, o.soundId)
+            if (o.textureEntry.isNotEmpty()) {
+                when (val decoded = TextureEntryDecoder.decode(o.textureEntry)) {
+                    is TextureEntryDecodeResult.Decoded -> refs += decoded.allAssetIds
+                    is TextureEntryDecodeResult.Malformed -> warn(
+                        "texture-entry",
+                        "'${o.name}' (${o.id}) textureEntry could not be decoded: ${decoded.reason}",
+                        "Object '$label' has texture data that could not be decoded.",
+                        "Re-export the object from OpenSim or verify its base64 textureEntry field in scene.json.",
+                    )
+                }
+            }
         }
         m.classic?.environment?.takeIf { UUID_RE.matches(it) }?.let { refs += it }
         for (ref in refs.sorted()) {
@@ -311,14 +362,50 @@ object WorldValidator {
                 "Compress large textures or meshes and remove unused assets to reduce the package size.",
             )
         }
+        // Binary-only viewer limits cannot be verified from metadata-only PackageContents.
+        unverifiedCheck(
+            "texture-bounds",
+            "MAX_TEXTURE_DIMENSION (${ViewerLimits.MAX_TEXTURE_DIMENSION} px) not verified: PackageContents lacks decoded asset bytes",
+            "Texture pixel dimensions were not checked during metadata-only validation.",
+            "Keep textures at or below ${ViewerLimits.MAX_TEXTURE_DIMENSION}x${ViewerLimits.MAX_TEXTURE_DIMENSION} px or run binary asset inspection.",
+        )
+        unverifiedCheck(
+            "llmesh-skin",
+            "MAX_JOINT_WEIGHTS_PER_VERTEX (${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX}) not verified: PackageContents lacks decoded asset bytes",
+            "Rigged mesh skin weights were not checked during metadata-only validation.",
+            "Limit rigged meshes to ${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX} joint weights per vertex.",
+        )
+        unverifiedCheck(
+            "llmesh-lods",
+            "LLMesh LOD chains not verified: PackageContents lacks decoded asset bytes",
+            "Mesh level-of-detail chains were not checked during metadata-only validation.",
+            "Verify mesh LOD chains in the viewer or asset pipeline before publishing.",
+        )
+        unverifiedCheck(
+            "filament-mat",
+            "Filament material compatibility not verified: PackageContents lacks decoded asset bytes",
+            "Filament material compatibility was not checked during metadata-only validation.",
+            "Test material appearance in the Linkpoint viewer before publishing.",
+        )
+        if (m.kind == WorldKind.CLASSIC) {
+            unverifiedCheck(
+                "environment",
+                "EEP environment preset existence not verified: PackageContents lacks decoded environment assets",
+                "EEP environment preset assets were not verified during metadata-only validation.",
+                "Confirm the referenced environment preset exists and loads in the viewer.",
+            )
+        }
+
         val tierSummary = classifyTiers(total, issues)
-        return ValidationReport(issues, tierSummary)
+        return ValidationReport(issues, tierSummary, unverified)
     }
 
     private fun validateClassic(
         pkg: PackageContents,
+        spawnPosValid: Boolean,
         err: (String, String, String, String) -> Unit,
         warn: (String, String, String, String) -> Unit,
+        unverifiedCheck: (String, String, String, String) -> Unit,
     ) {
         val m = pkg.manifest
         val c = m.classic ?: run {
@@ -327,6 +414,15 @@ object WorldValidator {
                 "kind=classic but no classic block",
                 "This Classic world is missing its region settings.",
                 "Add a classic section with regionSize and waterHeight to world.json.",
+            )
+            return
+        }
+        if (c.regionSize.size != 2) {
+            err(
+                "region-size",
+                "regionSize must have 2 elements, was ${c.regionSize}",
+                "The region dimensions must specify both width and depth.",
+                "Set classic.regionSize to two positive meter values such as [256, 256].",
             )
             return
         }
@@ -347,29 +443,31 @@ object WorldValidator {
                 "Resize the region to multiples of 16 meters, such as 256x256 or 512x512.",
             )
         }
-        if (c.waterHeight < -10.0 || c.waterHeight > 1000.0) {
+        if (!c.waterHeight.isFinite() || c.waterHeight < -10.0 || c.waterHeight > 1000.0) {
             err(
                 "water",
-                "waterHeight ${c.waterHeight} is outside the sane range [-10, 1000]",
+                "waterHeight ${c.waterHeight} must be finite and within [-10, 1000]",
                 "The water height (${c.waterHeight} m) is outside the supported range of -10 m to 1000 m.",
-                "Set classic.waterHeight to a value between -10 and 1000 meters (20 m is standard).",
+                "Set classic.waterHeight to a finite value between -10 and 1000 meters (20 m is standard).",
             )
         }
-        val p = m.spawn.position
-        if (p.size != 3 || p[0] !in 0.0..sx.toDouble() || p[1] !in 0.0..sy.toDouble()) {
-            err(
-                "spawn",
-                "spawn $p is outside the ${sx}x$sy region (classic worlds are Z-up meters)",
-                "The arrival point is outside the ${sx}x${sy} m region boundaries.",
-                "Move spawn.position inside 0..$sx on X and 0..$sy on Y.",
-            )
-        } else if (p[2] < c.waterHeight) {
-            warn(
-                "spawn",
-                "spawn z=${p[2]} is below waterHeight ${c.waterHeight}",
-                "The arrival point is underwater (below the ${c.waterHeight} m water level).",
-                "Raise spawn.position Z above ${c.waterHeight} m so visitors arrive on dry ground.",
-            )
+        if (spawnPosValid) {
+            val p = m.spawn.position
+            if (p[0] !in 0.0..sx.toDouble() || p[1] !in 0.0..sy.toDouble()) {
+                err(
+                    "spawn",
+                    "spawn $p is outside the ${sx}x$sy region (classic worlds are Z-up meters)",
+                    "The arrival point is outside the ${sx}x${sy} m region boundaries.",
+                    "Move spawn.position inside 0..$sx on X and 0..$sy on Y.",
+                )
+            } else if (c.waterHeight.isFinite() && p[2] < c.waterHeight) {
+                warn(
+                    "spawn",
+                    "spawn z=${p[2]} is below waterHeight ${c.waterHeight}",
+                    "The arrival point is underwater (below the ${c.waterHeight} m water level).",
+                    "Raise spawn.position Z above ${c.waterHeight} m so visitors arrive on dry ground.",
+                )
+            }
         }
         if (c.remoteGrid.isEmpty() && pkg.scene.objects.isEmpty() && pkg.terrainSamples == null) {
             warn(
@@ -390,11 +488,12 @@ object WorldValidator {
                 )
             }
         }
-        validateObjects(pkg, sx.toDouble(), sy.toDouble(), err, warn)
+        validateObjects(pkg, sx.toDouble(), sy.toDouble(), err, warn, unverifiedCheck)
     }
 
     private fun validateManifold(
         pkg: PackageContents,
+        spawnPosValid: Boolean,
         err: (String, String, String, String) -> Unit,
         warn: (String, String, String, String) -> Unit,
     ) {
@@ -408,11 +507,11 @@ object WorldValidator {
             )
             return
         }
-        if (mf.radius <= 0.0) {
+        if (!mf.radius.isFinite() || mf.radius <= 0.0) {
             err(
                 "radius",
-                "manifold radius must be positive, was ${mf.radius}",
-                "The planet radius must be greater than zero.",
+                "manifold radius must be finite and positive, was ${mf.radius}",
+                "The planet radius must be a finite number greater than zero.",
                 "Set manifold.radius to a positive size in meters (for example, 64.0).",
             )
         }
@@ -440,10 +539,10 @@ object WorldValidator {
                 "Add your Ed25519 public key to manifold.ownerKey before sharing or hosting.",
             )
         }
-        val p = m.spawn.position
-        if (p.size == 3 && mf.radius > 0) {
+        if (spawnPosValid && mf.radius.isFinite() && mf.radius > 0.0) {
+            val p = m.spawn.position
             val d = sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
-            if (d > mf.radius * 1.5) {
+            if (d.isFinite() && d > mf.radius * 1.5) {
                 warn(
                     "spawn",
                     "spawn is ${d.toInt()} m from center, well above the ${mf.radius} m surface",
@@ -460,6 +559,7 @@ object WorldValidator {
         sy: Double,
         err: (String, String, String, String) -> Unit,
         warn: (String, String, String, String) -> Unit,
+        unverifiedCheck: (String, String, String, String) -> Unit,
     ) {
         val seen = mutableSetOf<String>()
         for (o in pkg.scene.objects) {
@@ -479,70 +579,103 @@ object WorldValidator {
                     "Give each object in scene.json a unique ID.",
                 )
             }
-            o.faces?.let {
-                if (it > MAX_FACES_PER_OBJECT) {
+
+            val nonPrimitive = PrimGeometry.isNonPrimitive(o)
+            if (o.faces != null) {
+                if (o.faces > MAX_FACES_PER_OBJECT) {
                     err(
                         "faces",
-                        "'${o.name}' has $it faces, viewer cap is $MAX_FACES_PER_OBJECT",
-                        "Object '$label' has $it faces, which exceeds the $MAX_FACES_PER_OBJECT-face viewer limit.",
+                        "'${o.name}' has ${o.faces} faces, viewer cap is $MAX_FACES_PER_OBJECT",
+                        "Object '$label' has ${o.faces} faces, which exceeds the $MAX_FACES_PER_OBJECT-face viewer limit.",
                         "Reduce the object to $MAX_FACES_PER_OBJECT faces or fewer, or split it into linked parts.",
                     )
                 }
+            } else if (nonPrimitive) {
+                unverifiedCheck(
+                    "faces",
+                    "face count is null on non-primitive object '${o.name}' (${o.id}); viewer cap is $MAX_FACES_PER_OBJECT",
+                    "Face count for non-primitive object '$label' is not recorded in metadata.",
+                    "Populate faces in scene.json or inspect the mesh asset to ensure it stays within $MAX_FACES_PER_OBJECT faces.",
+                )
             }
-            o.materials?.let {
-                if (it > ViewerLimits.MAX_MATERIALS_PER_PART) {
+            if (o.materials != null) {
+                if (o.materials > ViewerLimits.MAX_MATERIALS_PER_PART) {
                     err(
                         "materials",
-                        "'${o.name}' has $it materials, cap is ${ViewerLimits.MAX_MATERIALS_PER_PART} per part",
-                        "Object '$label' uses $it materials, which exceeds the limit of ${ViewerLimits.MAX_MATERIALS_PER_PART} materials per part.",
+                        "'${o.name}' has ${o.materials} materials, cap is ${ViewerLimits.MAX_MATERIALS_PER_PART} per part",
+                        "Object '$label' uses ${o.materials} materials, which exceeds the limit of ${ViewerLimits.MAX_MATERIALS_PER_PART} materials per part.",
                         "Combine materials or split the mesh into linked parts with at most ${ViewerLimits.MAX_MATERIALS_PER_PART} materials each.",
                     )
                 }
+            } else if (nonPrimitive) {
+                unverifiedCheck(
+                    "materials",
+                    "material count is null on non-primitive object '${o.name}' (${o.id}); cap is ${ViewerLimits.MAX_MATERIALS_PER_PART}",
+                    "Material count for non-primitive object '$label' is not recorded in metadata.",
+                    "Populate materials in scene.json or inspect the mesh asset to ensure it uses at most ${ViewerLimits.MAX_MATERIALS_PER_PART} materials.",
+                )
             }
-            o.maxVerticesPerFace?.let {
-                if (it > ViewerLimits.MAX_VERTICES_PER_FACE) {
+            if (o.maxVerticesPerFace != null) {
+                if (o.maxVerticesPerFace > ViewerLimits.MAX_VERTICES_PER_FACE) {
                     err(
                         "vertices",
-                        "'${o.name}' face has $it vertices, cap is ${ViewerLimits.MAX_VERTICES_PER_FACE}",
-                        "A face on object '$label' has $it vertices, exceeding the ${ViewerLimits.MAX_VERTICES_PER_FACE}-vertex limit.",
+                        "'${o.name}' face has ${o.maxVerticesPerFace} vertices, cap is ${ViewerLimits.MAX_VERTICES_PER_FACE}",
+                        "A face on object '$label' has ${o.maxVerticesPerFace} vertices, exceeding the ${ViewerLimits.MAX_VERTICES_PER_FACE}-vertex limit.",
                         "Decimate or split the mesh so no single face exceeds ${ViewerLimits.MAX_VERTICES_PER_FACE} vertices.",
                     )
                 }
+            } else if (nonPrimitive) {
+                unverifiedCheck(
+                    "vertices",
+                    "maxVerticesPerFace is null on non-primitive object '${o.name}' (${o.id}); cap is ${ViewerLimits.MAX_VERTICES_PER_FACE}",
+                    "Vertex count per face for non-primitive object '$label' is not recorded in metadata.",
+                    "Populate maxVerticesPerFace in scene.json or inspect the mesh asset to ensure no face exceeds ${ViewerLimits.MAX_VERTICES_PER_FACE} vertices.",
+                )
             }
-            if (o.scale.any { it <= 0.0 }) {
+
+            if (o.scale.size != 3 || o.scale.any { !it.isFinite() || it <= 0.0 }) {
                 err(
                     "scale",
-                    "'${o.name}' has non-positive scale ${o.scale}",
-                    "Object '$label' has a zero or negative size.",
-                    "Set all three scale dimensions to positive values of at least ${ViewerLimits.MIN_PART_SIZE} m.",
+                    "'${o.name}' scale must have 3 finite positive values, was ${o.scale}",
+                    "Object '$label' has an invalid, zero, or negative size.",
+                    "Set all three scale dimensions to finite positive values of at least ${ViewerLimits.MIN_PART_SIZE} m.",
                 )
+            } else {
+                if (o.scale.any { it <= ViewerLimits.MIN_PART_SIZE }) {
+                    warn(
+                        "scale",
+                        "'${o.name}' scale ${o.scale} has a dimension at/below the ${ViewerLimits.MIN_PART_SIZE} m minimum part size",
+                        "Object '$label' is extremely thin or small and may flicker or disappear.",
+                        "Increase dimensions above ${ViewerLimits.MIN_PART_SIZE} m if the part should stay visible.",
+                    )
+                }
+                if (o.scale.any { it > ViewerLimits.MAX_MESH_EXTENT_OPENSIM }) {
+                    err(
+                        "scale",
+                        "'${o.name}' scale ${o.scale} exceeds even the ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM} m OpenSim extent",
+                        "Object '$label' is larger than the ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM.toInt()}-meter maximum part size.",
+                        "Scale the object down to ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM.toInt()} m or less (or ${MAX_PRIM_SCALE.toInt()} m for Second Life), or split it into multiple parts.",
+                    )
+                } else if (o.scale.any { it > MAX_PRIM_SCALE }) {
+                    warn(
+                        "scale",
+                        "'${o.name}' scale ${o.scale} exceeds the $MAX_PRIM_SCALE m SL extent (OpenSim allows ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM} m)",
+                        "Object '$label' is larger than Second Life's ${MAX_PRIM_SCALE.toInt()}-meter part limit (OpenSim allows up to ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM.toInt()} m).",
+                        "Keep parts at ${MAX_PRIM_SCALE.toInt()} m or smaller if you need Second Life size compatibility.",
+                    )
+                }
             }
-            if (o.scale.any { it in 0.0..ViewerLimits.MIN_PART_SIZE }) {
-                warn(
-                    "scale",
-                    "'${o.name}' scale ${o.scale} has a dimension at/below the ${ViewerLimits.MIN_PART_SIZE} m minimum part size",
-                    "Object '$label' is extremely thin or small and may flicker or disappear.",
-                    "Increase dimensions above ${ViewerLimits.MIN_PART_SIZE} m if the part should stay visible.",
-                )
-            }
-            if (o.scale.any { it > ViewerLimits.MAX_MESH_EXTENT_OPENSIM }) {
+
+            if (o.rotation.size != 4 || o.rotation.any { !it.isFinite() }) {
                 err(
-                    "scale",
-                    "'${o.name}' scale ${o.scale} exceeds even the ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM} m OpenSim extent",
-                    "Object '$label' is larger than the ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM.toInt()}-meter maximum part size.",
-                    "Scale the object down to ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM.toInt()} m or less (or ${MAX_PRIM_SCALE.toInt()} m for Second Life), or split it into multiple parts.",
+                    "rotation",
+                    "'${o.name}' rotation must have 4 finite values, was ${o.rotation}",
+                    "Object '$label' has an invalid 3D rotation.",
+                    "Re-export or set the object's rotation to four finite quaternion components [x, y, z, w].",
                 )
-            } else if (o.scale.any { it > MAX_PRIM_SCALE }) {
-                warn(
-                    "scale",
-                    "'${o.name}' scale ${o.scale} exceeds the $MAX_PRIM_SCALE m SL extent (OpenSim allows ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM} m)",
-                    "Object '$label' is larger than Second Life's ${MAX_PRIM_SCALE.toInt()}-meter part limit (OpenSim allows up to ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM.toInt()} m).",
-                    "Keep parts at ${MAX_PRIM_SCALE.toInt()} m or smaller if you need Second Life size compatibility.",
-                )
-            }
-            if (o.rotation.size == 4) {
+            } else {
                 val n = sqrt(o.rotation.sumOf { it * it })
-                if (abs(n - 1.0) > 0.01) {
+                if (!n.isFinite() || abs(n - 1.0) > 0.01) {
                     err(
                         "rotation",
                         "'${o.name}' rotation quaternion is not normalized (|q|=$n)",
@@ -551,10 +684,18 @@ object WorldValidator {
                     )
                 }
             }
-            // Children are parent-relative; only roots are region-checked.
-            if (o.parentId.isEmpty() && o.position.size == 3 &&
+
+            if (o.position.size != 3 || o.position.any { !it.isFinite() }) {
+                err(
+                    "position",
+                    "'${o.name}' position must have 3 finite values, was ${o.position}",
+                    "Object '$label' has an invalid 3D position.",
+                    "Set the object's position to three finite coordinates [x, y, z] in scene.json.",
+                )
+            } else if (o.parentId.isEmpty() &&
                 (o.position[0] !in -64.0..(sx + 64.0) || o.position[1] !in -64.0..(sy + 64.0))
             ) {
+                // Children are parent-relative; only roots are region-checked.
                 warn(
                     "position",
                     "'${o.name}' at ${o.position} is outside the region",
@@ -563,37 +704,86 @@ object WorldValidator {
                 )
             }
         }
-        // Linkset size: root + children must stay under 256 parts.
-        val childCounts = pkg.scene.objects.filter { it.parentId.isNotEmpty() }.groupingBy { it.parentId }.eachCount()
-        for ((rootId, kids) in childCounts) {
-            if (kids + 1 > ViewerLimits.MAX_LINKED_PARTS) {
-                err(
-                    "linkset",
-                    "linkset rooted at $rootId has ${kids + 1} parts, cap is ${ViewerLimits.MAX_LINKED_PARTS}",
-                    "A linked object group has ${kids + 1} parts, exceeding the ${ViewerLimits.MAX_LINKED_PARTS}-part limit.",
-                    "Split the linkset into smaller groups of ${ViewerLimits.MAX_LINKED_PARTS} parts or fewer.",
-                )
-            }
-        }
-        for ((path, size) in pkg.entrySizes) {
-            if (path.startsWith("assets/") && size >= ViewerLimits.MAX_ASSET_BYTES) {
-                err(
-                    "asset-size",
-                    "$path is $size bytes, asset cap is < ${ViewerLimits.MAX_ASSET_BYTES}",
-                    "Asset '$path' (${formatBytes(size)}) exceeds the 50 MiB single-asset limit.",
-                    "Compress or split '$path' so each file under assets/ stays below 50 MiB.",
-                )
-            }
-        }
-        val ids = pkg.scene.objects.map { it.id }.toSet()
+
+        // Linkset hierarchy validation: no self-parenting, no dangling parents,
+        // no parent cycles, no multi-level nesting (depth > 1), and <= 255 parts per root.
+        val byId = pkg.scene.objects.filter { it.id.isNotBlank() }.associateBy { it.id }
+        val partsByRoot = LinkedHashMap<String, Int>()
         for (o in pkg.scene.objects) {
+            if (o.parentId.isEmpty()) continue
             val label = o.name.ifBlank { o.id.ifBlank { "Unnamed object" } }
-            if (o.parentId.isNotEmpty() && o.parentId !in ids) {
+            if (o.parentId == o.id) {
+                err(
+                    "parent",
+                    "'${o.name}' (${o.id}) cannot be its own parent",
+                    "Object '$label' is linked to itself as its own parent.",
+                    "Clear parentId on '$label' or point it to a different root object.",
+                )
+                continue
+            }
+            val directParent = byId[o.parentId]
+            if (directParent == null) {
                 err(
                     "parent",
                     "'${o.name}' parent ${o.parentId} is not in the scene",
                     "Object '$label' links to a parent object that is missing from the scene.",
                     "Include the parent object '${o.parentId}' in scene.json or clear parentId to unlink it.",
+                )
+                continue
+            }
+            val visited = mutableSetOf(o.id)
+            var cur: WorldObject? = directParent
+            var depth = 1
+            var cyclic = false
+            var rootId = directParent.id
+            while (cur != null && cur.parentId.isNotEmpty()) {
+                if (!visited.add(cur.id)) {
+                    cyclic = true
+                    break
+                }
+                if (cur.parentId == cur.id) {
+                    cyclic = true
+                    break
+                }
+                val next = byId[cur.parentId]
+                if (next == null) {
+                    rootId = cur.id
+                    break
+                }
+                if (next.id in visited) {
+                    cyclic = true
+                    break
+                }
+                depth++
+                rootId = next.id
+                cur = next
+            }
+            if (cyclic) {
+                err(
+                    "parent",
+                    "'${o.name}' (${o.id}) is part of a cyclic parent chain",
+                    "Object '$label' is part of a circular parent linkset.",
+                    "Break the parent loop in scene.json so every child links directly to a root object.",
+                )
+            } else {
+                if (directParent.parentId.isNotEmpty()) {
+                    err(
+                        "parent",
+                        "'${o.name}' (${o.id}) has multi-level parent nesting (depth $depth); children must link directly to a root object",
+                        "Object '$label' is nested more than one level deep in a linkset.",
+                        "Link '$label' directly to the root object '$rootId' instead of another child part.",
+                    )
+                }
+                partsByRoot[rootId] = (partsByRoot[rootId] ?: 1) + 1
+            }
+        }
+        for ((rootId, totalParts) in partsByRoot) {
+            if (totalParts > ViewerLimits.MAX_LINKED_PARTS) {
+                err(
+                    "linkset",
+                    "linkset rooted at $rootId has $totalParts parts, cap is ${ViewerLimits.MAX_LINKED_PARTS}",
+                    "A linked object group has $totalParts parts, exceeding the ${ViewerLimits.MAX_LINKED_PARTS}-part limit.",
+                    "Split the linkset into smaller groups of ${ViewerLimits.MAX_LINKED_PARTS} parts or fewer.",
                 )
             }
         }
