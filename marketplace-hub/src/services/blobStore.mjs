@@ -9,6 +9,7 @@
 
 import { blake3Hex } from '../crypto/blake3.mjs';
 import { isRawUnencryptedMesh } from '../crypto/encryption.mjs';
+import { codedError } from '../errors.mjs';
 
 export class PinnedBlobStore {
   constructor() {
@@ -35,16 +36,16 @@ export class PinnedBlobStore {
     const buf = Buffer.isBuffer(blobBytes) ? blobBytes : Buffer.from(blobBytes);
     const rawCheck = isRawUnencryptedMesh(buf);
     if (rawCheck.isRaw) {
-      const err = new Error(
+      throw codedError(
+        'RAW_UNENCRYPTED_ASSET_REJECTED',
         `Rejected unencrypted ${rawCheck.format} asset: hub must never store or distribute raw meshes`,
       );
-      err.code = 'RAW_UNENCRYPTED_ASSET_REJECTED';
-      throw err;
     }
     if (buf.length < 30 || buf[0] !== 0x01) {
-      const err = new Error('Blob must be a valid AES-256-GCM encrypted asset envelope');
-      err.code = 'INVALID_ENCRYPTED_ENVELOPE';
-      throw err;
+      throw codedError(
+        'INVALID_ENCRYPTED_ENVELOPE',
+        'Blob must be a valid AES-256-GCM encrypted asset envelope',
+      );
     }
 
     const blake3Hash = blake3Hex(buf);
@@ -84,9 +85,10 @@ export class PinnedBlobStore {
   streamEncryptedAsset(blake3Hash) {
     const record = this.blobs.get(blake3Hash);
     if (!record) {
-      const err = new Error(`Pinned blob not found for BLAKE3 hash ${blake3Hash}`);
-      err.code = 'BLOB_NOT_FOUND';
-      throw err;
+      throw codedError(
+        'BLOB_NOT_FOUND',
+        `Pinned blob not found for BLAKE3 hash ${blake3Hash}`,
+      );
     }
     const creatorOnline = this.isCreatorNodeOnline(record.creatorDid);
     return {
@@ -100,7 +102,6 @@ export class PinnedBlobStore {
       creatorNodeOnline: creatorOnline,
       // Returned as base64 ciphertext stream; never raw unencrypted mesh bytes
       ciphertextBase64: record.blobBytes.toString('base64'),
-      blobBytes: Buffer.from(record.blobBytes),
       headers: {
         'Cache-Control': 'no-store, no-cache, must-revalidate, private',
         'X-Iroh-Blob-Hash': record.blake3Hash,

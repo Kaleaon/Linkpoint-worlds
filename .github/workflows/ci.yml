@@ -20,11 +20,14 @@ jobs:
   repo-checks:
     name: Repo Checks
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       has_cargo: ${{ steps.detect-cargo.outputs.has_cargo }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Validate workflow YAML syntax
         shell: bash
@@ -72,17 +75,21 @@ jobs:
       - repo-checks
     if: ${{ needs.repo-checks.outputs.has_cargo == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies and build outputs
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -103,15 +110,20 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies and build outputs
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit and P2P integration tests
         run: cargo test --workspace
@@ -125,17 +137,21 @@ jobs:
       - repo-checks
     if: ${{ needs.repo-checks.outputs.has_cargo == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: aarch64-linux-android
 
       - name: Cache Cargo dependencies and build outputs
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build linkpoint-uniffi host library & bindgen CLI
         run: cargo build -p linkpoint-uniffi --features bindgen-cli
@@ -156,6 +172,23 @@ jobs:
           cargo build -p linkpoint-core -p linkpoint-uniffi --target aarch64-linux-android
           test -f target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
 
+  web-reflow:
+    name: Web 320px Reflow Check
+    needs:
+      - repo-checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Playwright and Chromium
+        run: |
+          python3 -m pip install --upgrade playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run 320px reflow regression checks
+        run: python3 tests/reflow_check.py
+
   ci-gate:
     name: CI Gate
     needs:
@@ -163,8 +196,10 @@ jobs:
       - rust-ci
       - test-cross-platform
       - uniffi-kotlin-and-android
+      - web-reflow
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Verify required job results
         shell: bash
@@ -173,14 +208,21 @@ jobs:
           RUST_CI_RESULT: ${{ needs.rust-ci.result }}
           TEST_CROSS_PLATFORM_RESULT: ${{ needs.test-cross-platform.result }}
           UNIFFI_ANDROID_RESULT: ${{ needs.uniffi-kotlin-and-android.result }}
+          WEB_REFLOW_RESULT: ${{ needs.web-reflow.result }}
         run: |
           echo "repo-checks: ${REPO_CHECKS_RESULT}"
           echo "rust-ci: ${RUST_CI_RESULT}"
           echo "test-cross-platform: ${TEST_CROSS_PLATFORM_RESULT}"
           echo "uniffi-kotlin-and-android: ${UNIFFI_ANDROID_RESULT}"
+          echo "web-reflow: ${WEB_REFLOW_RESULT}"
 
           if [[ "${REPO_CHECKS_RESULT}" != "success" ]]; then
             echo "::error::repo-checks did not succeed (result: ${REPO_CHECKS_RESULT})."
+            exit 1
+          fi
+
+          if [[ "${WEB_REFLOW_RESULT}" != "success" ]]; then
+            echo "::error::web-reflow did not succeed (result: ${WEB_REFLOW_RESULT})."
             exit 1
           fi
 

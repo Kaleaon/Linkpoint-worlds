@@ -11,6 +11,7 @@ import app.linkpoint.worlds.directory.JoinResult
 import app.linkpoint.worlds.directory.Verification
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.OarImporter
+import app.linkpoint.worlds.format.PlatformTierBadge
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.host.HostConfig
 import app.linkpoint.worlds.host.WorldHost
@@ -43,36 +44,63 @@ class ExplorerHome(val root: File) {
     /**
      * Import a `.lpworld` (copied in) or `.oar` (converted via
      * world-format, loss report returned) into the library and catalog.
+     *
+     * Packages with validation errors are refused unless [allowErrors] is true.
      */
-    fun add(file: File): Pair<DirectoryEntry, String> {
+    fun add(file: File, allowErrors: Boolean = false): Pair<DirectoryEntry, String> {
         require(file.isFile) { "no such file: ${file.path}" }
-        val (pkg, note) = when {
-            file.name.endsWith(".lpworld", ignoreCase = true) ->
-                LpWorldPackage.fromBytes(file.readBytes()) to "imported .lpworld package"
+        val pkg: LpWorldPackage
+        val importNote: String
+        val importLossSummaries: List<String>
+        when {
+            file.name.endsWith(".lpworld", ignoreCase = true) -> {
+                pkg = LpWorldPackage.fromBytes(file.readBytes())
+                importNote = "Imported .lpworld package."
+                importLossSummaries = emptyList()
+            }
             file.name.endsWith(".oar", ignoreCase = true) -> {
                 val title = file.name.removeSuffix(".oar").replace('_', ' ').trim()
                     .ifBlank { "Imported World" }
                 val result = OarImporter.importOar(file.readBytes(), title)
-                result.pkg to "converted .oar\n" + result.loss.render()
+                pkg = result.pkg
+                importNote = "Converted .oar archive.\n" + result.loss.renderUserFacing()
+                importLossSummaries = result.loss.userSummaries()
             }
             else -> throw IllegalArgumentException("expected a .lpworld or .oar file: ${file.name}")
         }
         val report = pkg.validate()
+        val renderedReport = report.renderUserFacing()
+        if (!report.ok && !allowErrors) {
+            throw IllegalArgumentException(
+                buildString {
+                    append("Cannot import '${file.name}' because validation found ${report.errors.size} error(s).\n")
+                    append(renderedReport)
+                    append("\nFix the issues above and try again, or re-run with --allow-errors to save it for inspection.")
+                },
+            )
+        }
         worldsDir.mkdirs()
         val safeId = pkg.manifest.id.replace(Regex("[^A-Za-z0-9._-]"), "-").ifBlank { "world" }
         val dest = File(worldsDir, "$safeId.lpworld")
         dest.writeBytes(pkg.toBytes())
-        val status = when {
-            report.ok && report.issues.isEmpty() -> "ok"
-            report.ok -> "warnings"
-            else -> "errors"
-        }
         val entry = DirectoryEntry.forPackage(
-            pkg.manifest, "worlds/${dest.name}", pkg.entries.containsKey("map.png"), status,
+            manifest = pkg.manifest,
+            path = "worlds/${dest.name}",
+            hasMapTile = pkg.entries.containsKey("map.png"),
+            report = report,
+            importLossSummaries = importLossSummaries,
         )
         save(load().upsert(entry))
-        val validation = if (report.issues.isEmpty()) "" else "\n" + report.render()
-        return entry to note + validation
+        val output = buildString {
+            if (!report.ok) {
+                append("WARNING: Saved with validation errors (--allow-errors). ")
+                append("Fix the issues below before hosting or sharing this world.\n")
+            }
+            append(importNote)
+            append("\n")
+            append(renderedReport)
+        }
+        return entry to output
     }
 
     /** Bookmark a live SL/OpenSim grid beside local worlds (no credentials). */
@@ -156,8 +184,12 @@ class ExplorerHome(val root: File) {
     ): Pair<WorldHost, InviteLink> {
         val entry = load().find(entryIdOrTitle)
             ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
-        require(entry.pkg?.kind != WorldKind.MANIFOLD) {
-            "'${entry.title}' is a manifold world — host it with worlds-core (Track B), not world-host"
+        require(entry.entryKind != EntryKind.MANIFOLD_TICKET && entry.pkg?.kind != WorldKind.MANIFOLD) {
+            "'${entry.title}' is a Manifold world and requires a Manifold host rather than a Classic LAN host."
+        }
+        require(!entry.verification.hasErrors) {
+            "'${entry.title}' cannot be hosted because it still has validation errors " +
+                "(${entry.verification.summaryHeadline()}). Fix the package issues and re-import it before hosting."
         }
         val pkg = LpWorldPackage.fromBytes(packageFile(entry).readBytes())
         val host = WorldHost(
@@ -193,13 +225,14 @@ class ExplorerHome(val root: File) {
     }
 }
 
-private fun usage(): String = """
-    explorer — Linkpoint Worlds local library + LAN directory (A4 CLI seed)
+internal fun usage(): String = """
+    explorer — Linkpoint Worlds local library + LAN directory
 
     usage: explorer [--home DIR] <command> [args]
 
       list [query]                 list catalog entries (optional search)
-      add <file.lpworld|.oar>      import a world into the library
+      add <file.lpworld|.oar> [--allow-errors]
+                                   import a world into the library
       add-grid <name> <loginUri> [region]
                                    bookmark a live SL/OpenSim grid
       rename <entry> <new title>   rename a catalog entry
@@ -212,6 +245,16 @@ private fun usage(): String = """
     Entries are addressed by entryId or exact title. Invite codes are
     never stored. Second Life credentials are never asked for.
 """.trimIndent()
+
+internal fun formatCatalogEntry(e: DirectoryEntry): String = buildString {
+    append("${e.entryId}  [${e.entryKind.label}]  ${e.title}")
+    append("\n    ${e.destinationLine()}")
+    if (e.description.isNotEmpty()) append("\n    ${e.description}")
+    if (e.platformSupport.tierBadge != PlatformTierBadge.UNKNOWN) {
+        append("\n    readiness : ${e.platformSupport.tierBadge.label}")
+    }
+    append("\n    status    : ${e.verification.summaryHeadline()}")
+}
 
 fun main(args: Array<String>) {
     val argv = args.toMutableList()
@@ -236,15 +279,15 @@ fun main(args: Array<String>) {
                     println("catalog is empty — add a .lpworld/.oar or add-grid a bookmark")
                 }
                 for (e in entries) {
-                    println("${e.entryId}  [${e.entryKind.wire}]  ${e.title}")
-                    println("    ${e.destinationLine()}")
-                    if (e.description.isNotEmpty()) println("    ${e.description}")
-                    println("    validation: ${e.verification.validationStatus}")
+                    println(formatCatalogEntry(e))
                 }
             }
             "add" -> {
-                val file = argv.getOrNull(1) ?: throw IllegalArgumentException("add needs a file")
-                val (entry, note) = explorer.add(File(file))
+                val addArgs = argv.drop(1)
+                val allowErrors = "--allow-errors" in addArgs
+                val file = addArgs.firstOrNull { it != "--allow-errors" }
+                    ?: throw IllegalArgumentException("add needs a file")
+                val (entry, note) = explorer.add(File(file), allowErrors = allowErrors)
                 println("added ${entry.entryId}  ${entry.title}")
                 println(note)
             }
@@ -311,8 +354,7 @@ fun main(args: Array<String>) {
                 val port = authority.substringAfter(':', "18805")
                 val doc = DirectoryClient.fetchDirectory("http://$host:$port")
                 for (e in doc.entries) {
-                    println("${e.entryId}  [${e.entryKind.wire}]  ${e.title}")
-                    println("    ${e.destinationLine()}")
+                    println(formatCatalogEntry(e))
                 }
                 if (doc.entries.isEmpty()) println("host announced no worlds")
             }
