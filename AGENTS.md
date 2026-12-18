@@ -49,18 +49,84 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## Kotlin `world-format` verification
+## Module verification harnesses
 
-Run the `world-format` verification harness before committing changes to `world-format/` (resolves `java` and `kotlinc` from `PATH`, or honors explicit `JAVA_HOME` / `KOTLINC` overrides):
+Run the `worlds-core` verification harness before committing changes to `worlds-core/` (resolves `cargo` from `PATH`, running `cargo fmt -- --check` and `cargo test --locked`):
+
+```sh
+bash worlds-core/verify.sh
+```
+
+Run the Kotlin module verification harnesses before committing changes to `world-format/`, `world-host/`, `world-directory/`, or `explorer/` (each script resolves `java` and `kotlinc` from `PATH`, or honors explicit `JAVA_HOME` / `KOTLINC` overrides):
 
 ```sh
 bash world-format/verify.sh
+bash world-host/verify.sh
+bash world-directory/verify.sh
+bash explorer/verify.sh
 ```
 
-Or run the self-contained Gradle build and `verifyFormat` task (JDK 21):
+Or run each module's Gradle build and verification task (`verifyFormat`, `verifyHost`, `verifyDirectory`, `verifyExplorer`) with JDK 21:
 
 ```sh
 (cd world-format && ./gradlew check)
+(cd world-host && ./gradlew check)
+(cd world-directory && ./gradlew check)
+(cd explorer && ./gradlew check)
+```
+
+## UniFFI Kotlin and Android ARM64 verification
+
+Matches the `uniffi-kotlin-and-android` job in `.github/workflows/ci.yml`.
+
+### 1. Generate and compile UniFFI Kotlin bindings
+
+Requires `kotlinc` on `PATH` and a JNA JAR (`net.java.dev.jna:jna`, version `5.12.0` or newer; CI pins `5.16.0`):
+
+```bash
+set -euo pipefail
+
+cargo build -p linkpoint-uniffi --features bindgen-cli
+cargo run -p linkpoint-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
+  generate --library target/debug/liblinkpoint_uniffi.so \
+  --language kotlin --out-dir target/uniffi-kotlin
+
+JNA_VERSION="5.16.0"
+JNA_JAR="${HOME}/.cache/linkpoint-uniffi-kotlin/jna-${JNA_VERSION}.jar"
+mkdir -p "$(dirname "${JNA_JAR}")"
+if [[ ! -f "${JNA_JAR}" ]]; then
+  curl -fsSL \
+    "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.jar" \
+    -o "${JNA_JAR}"
+fi
+
+kotlinc \
+  -cp "${JNA_JAR}" \
+  -d target/uniffi-kotlin/linkpoint_uniffi.jar \
+  target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
+test -s target/uniffi-kotlin/linkpoint_uniffi.jar
+```
+
+### 2. Cross-compile Android ARM64 shared libraries
+
+Requires the `aarch64-linux-android` Rust target (`rustup target add aarch64-linux-android`) and Android NDK (`ANDROID_NDK_LATEST_HOME` or `ANDROID_NDK_HOME`):
+
+```bash
+set -euo pipefail
+
+NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+test -d "${NDK_HOME}"
+NDK_TOOLCHAIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+test -x "${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+test -x "${NDK_TOOLCHAIN}/llvm-ar"
+
+export CC_aarch64_linux_android="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+export AR_aarch64_linux_android="${NDK_TOOLCHAIN}/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+
+cargo build -p linkpoint-core -p linkpoint-uniffi -p linkpoint-gdext --target aarch64-linux-android
+test -s target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
+test -s target/aarch64-linux-android/debug/liblinkpoint_gdext.so
 ```
 
 ## CI Parity Checks
@@ -150,6 +216,7 @@ jar tf /tmp/world-format.jar | grep '^app/linkpoint/worlds/format/.*\.class$'
 
 # 3. linkpoint-worlds Rust crate
 cargo test --locked -p linkpoint-worlds
+cargo package --locked -p linkpoint-worlds --list
 cargo package --locked -p linkpoint-worlds
 ```
 

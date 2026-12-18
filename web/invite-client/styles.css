@@ -4,6 +4,7 @@
   --bg-card: #18223d;
   --bg-subtle: #1f2c4d;
   --border: #2a3a63;
+  --border-control: #7186b4;
   --text: #f1f5f9;
   --text-muted: #94a3b8;
   --accent: #38bdf8;
@@ -79,7 +80,9 @@ body {
 .identity-pill {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  max-width: 100%;
   background: var(--bg-card);
   border: 1px solid var(--border);
   padding: 8px 14px;
@@ -100,6 +103,11 @@ body {
 
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+#profile-did-full {
+  overflow-wrap: anywhere;
 }
 
 .card {
@@ -108,6 +116,7 @@ body {
   border-radius: var(--radius);
   padding: 24px;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
 .card + .card {
@@ -116,8 +125,12 @@ body {
 
 .grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
   gap: 20px;
+}
+
+.grid-2 > * {
+  min-width: 0;
 }
 
 .grid-2 > .card + .card {
@@ -207,7 +220,7 @@ button:active,
 .btn-secondary {
   background: var(--bg-subtle);
   color: var(--text);
-  border-color: var(--border);
+  border-color: var(--border-control);
 }
 
 .btn-secondary:hover {
@@ -217,7 +230,7 @@ button:active,
 .btn-ghost {
   background: transparent;
   color: var(--text-muted);
-  border-color: var(--border);
+  border-color: var(--border-control);
 }
 
 .btn-ghost:hover {
@@ -249,7 +262,7 @@ textarea,
 select {
   width: 100%;
   background: var(--bg-elevated);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   padding: 10px 12px;
   color: var(--text);
@@ -260,8 +273,29 @@ select {
 input:focus,
 textarea:focus,
 select:focus {
-  outline: none;
   border-color: var(--accent);
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible,
+  summary:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }
 
 .mode-pills {
@@ -276,7 +310,7 @@ select:focus {
   align-items: flex-start;
   gap: 3px;
   background: var(--bg-elevated);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   color: var(--text-muted);
   padding: 10px 12px;
   border-radius: var(--radius-sm);
@@ -315,6 +349,10 @@ select:focus {
   gap: 12px;
 }
 
+.world-meta > * {
+  min-width: 0;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;
@@ -337,6 +375,10 @@ select:focus {
   grid-template-columns: 1fr 220px;
   gap: 20px;
   align-items: start;
+}
+
+.invite-layout > * {
+  min-width: 0;
 }
 
 @media (max-width: 720px) {
@@ -392,6 +434,8 @@ details.advanced-box summary {
   font-size: 0.84rem;
   color: var(--text-muted);
   font-weight: 600;
+  min-height: 24px;
+  padding: 4px 0;
 }
 
 .phrase-grid {
@@ -401,12 +445,20 @@ details.advanced-box summary {
   margin: 12px 0;
 }
 
+@media (max-width: 420px) {
+  .phrase-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .phrase-word {
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 10px;
   font-size: 0.86rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .phrase-word span {
@@ -415,15 +467,18 @@ details.advanced-box summary {
   font-size: 0.75rem;
 }
 
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
+dialog.modal-dialog {
+  width: min(580px, calc(100vw - 40px));
+  max-width: 580px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  overflow: visible;
+}
+
+dialog.modal-dialog::backdrop {
   background: rgba(2, 6, 23, 0.75);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  z-index: 50;
 }
 
 .modal-card {
@@ -440,6 +495,7 @@ details.advanced-box summary {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin: 14px 0 18px;
   border-bottom: 1px solid var(--border);

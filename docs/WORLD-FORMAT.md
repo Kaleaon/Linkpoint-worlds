@@ -391,7 +391,7 @@ either direction (D7); `.oar` content carries its own terms.
 
 ## 11. Optional Procedural Generator Block (`procedural`)
 
-> **Implementation status**: The `procedural` manifest schema, Kotlin JSON codec (`Procedural.kt`), and `WorldValidator` guardrails are **implemented** in `world-format/`. Consuming the identical JSON schema in Rust `worlds-core` and executing procedural operators locally in viewer shells are **planned** follow-up work.
+> **Implementation status**: The `procedural` manifest schema, Kotlin JSON codec (`Procedural.kt`), and `WorldValidator` guardrails are **implemented** in `world-format/`. Rust `worlds-core` consumes the identical JSON schema and executes procedural operators (`worlds-core/src/procedural.rs`, `ProceduralEngine`); executing them locally in viewer shells is **planned** follow-up work.
 
 Instead of shipping large pre-baked meshes, textures, and heightmaps inside every `.lpworld` archive, a world manifest (`world.json`) may declare an optional `.kkrieger`-inspired `procedural` block. The block describes a compact, deterministic recipe — a 64-bit seed, explicit safety budgets, a directed acyclic graph (DAG) of typed operators, and output bindings — so clients can synthesize terrain, modular architecture, and surface materials locally alongside any bundled GLB/LLMesh assets or static heightmaps.
 
@@ -522,3 +522,146 @@ Untrusted `.lpworld` archives must not be able to exhaust client CPU, GPU memory
 | Acyclic DAG | No self-references and no directed cycles (verified via 3-color DFS) | `procedural-cycle` |
 | Parameter hygiene | At most `64` params/node; valid keys; finite `Num`/`Vec` only; `Vec` length `1..16`; `Str` length `<= 256` with no ISO control characters | `procedural-param` |
 | Output bindings | Every output references a declared operator ID of matching `kind` (`terrain`, `architecture`, or `material`); no duplicate `architectureMeshes`; valid material slot keys; max `256` meshes / `256` materials | `procedural-output` |
+
+---
+
+## 12. Primitive Programs (`.lpp`)
+
+> **Implementation status (Dec 18, 2026)**: Slice 1 is implemented in
+> Rust `worlds-core` (`worlds-core/src/primitive_program.rs`): signed
+> primitive type, deterministic SDF evaluation, bounded meshing to
+> `ProceduralMesh`, canonical SoA binary codec, and validator budgets,
+> with unit tests including measured encoded sizes. Kotlin mirror,
+> manifest wiring, the inverse compiler, and avatar chunks are later
+> slices; nothing here is viewer-rendered yet.
+
+A primitive program is a data-only list of signed analytic primitives
+forming one asset (prop, building, avatar shell). It complements the
+§11 `procedural` block: §11 recipes are forward-authored and synthesize
+terrain/architecture/materials from a seed, while a primitive program
+*is* an asset, small enough to gossip over iroh and to edit as CRDT
+parameter deltas. The design follows Joe's Dec 18, 2026
+inverse-procedural-compilation research (signed SuperFrusta-style CSG,
+geodesic skin prior, garment panels, curve-codec motion, SoA binary
+container), adopted in stages with measured byte budgets at each stage.
+
+### 12.1 Primitive model
+
+Each primitive carries 8 shape parameters — anisotropic scale (×3
+half-extents, metres), corner rounding, dilation, taper (linear XY
+scale along local Z), bulge (mid-height XY scale), and onion/hollowing
+shell thickness — plus a transform (position + quaternion rotation), a
+CSG sign, and a material slot (`0..=63`). Positive primitives union by
+plain `min`; negative primitives carve by `max(d, -d_neg)`. Plain min
+(not smooth-min) keeps CSG sign semantics exact and evaluation
+deterministic. The field is exact for the rounded-box core; taper and
+bulge are coordinate warps and onion is `abs(d) - t`, so magnitude away
+from the surface is approximate while sign and gradient direction —
+what meshing and physics need — hold. Meshing is marching tetrahedra
+over the field on a capped grid (`4..=64` cells/axis, vertex budget
+enforced); resolution and primitive count are the LOD knobs, so no LOD
+chain is stored.
+
+### 12.2 Binary layout (version 1, GEO chunk only)
+
+| Region | Size | Contents |
+|---|---|---|
+| Header | 36 B | Magic `LPPG`, version `1`, flags/reserved (must be 0), primitive count (u32 LE), bbox frame min (3×f32), bbox extent (3×f32) |
+| GEO chunk header | 8 B | Tag `GEO1`, chunk length (u32 LE, `31 × count`) |
+| GEO body (SoA) | 31 B/primitive | Fields grouped by type: positions (3×u16 quantized in bbox frame, wrapping-delta coded per axis), rotation (4×i16), scale (3×u16 of max extent), rounding/dilation/onion (u16 of max extent), taper (i16, ±2), bulge (i16, ±4), packed sign+material (u8) |
+
+Encoding is canonical (`encode(decode(encode(p))) == encode(p)`), so
+BLAKE3 content addressing is stable. Measured sizes before any outer
+entropy coding (zstd/LZMA2/rANS): **1 primitive = 75 B, 64 = 2,028 B,
+256 = 7,980 B** (asserted in `primitive_program` tests). Later chunks
+(RIG / SKIN / CLOTH / MAT / ANIM) append after GEO under the same
+header; readers must reject unknown flags rather than guess.
+
+### 12.3 Budgets and untrusted-input rules
+
+Decoders enforce, before allocating proportionally to the declared
+count: encoded size ≤ `44 + 4096×31` B, count `1..=4096`, finite
+parameters, scale `0.001..=256` m per component, rounding
+`0..=min(scale)`, dilation/onion `0..=64` m, taper `-1.5..=1.5`,
+bulge `-1.0..=3.0`, quaternion norm near 1, material slot `≤63`,
+exact chunk length with no trailing bytes. Corrupt input returns a
+typed error; it must never panic. A program is data only — no code
+execution from an untrusted `.lpworld`, same posture as §11.5.
+
+### 12.4 Track integration (planned, later slices)
+
+- **Track B (manifold)**: programs are BLAKE3 content-addressed assets
+  (`assets/<blake3>.lpp`) beside GLB, fetched once and cached;
+  presence carries the avatar program hash; CRDT edits are
+  primitive-parameter deltas under the existing owner/editor admission.
+- **Track A (classic)**: a program emits `LLMesh` under the §6.2 caps
+  (8 materials/part, 65,534 verts/face, <256 parts) instead of storing
+  the mesh in the bundle.
+- **Inverse compiler**: v0 implemented (§12.6); glTF input and
+  rotated/tapered fitting are later upgrades.
+- **Avatar program**: RIG chunk (DFS parent indices + delta offsets),
+  skin weights derived at load by a geodesic prior plus sparse
+  residuals, CLOTH as 2D sewing panels, ANIM as error-bounded curves.
+
+### 12.5 Honesty bounds
+
+- The research's ~16 KB rigged-character figure is an illustrative
+  budget excluding the shared runtime, and several cited 2025–26
+  systems are research-grade and unverified here. Size claims ship
+  only as measured encodes (see §12.2).
+- Lossy on chaotic micro-detail (faces, sculpted wrinkles, foliage):
+  the escape hatch is a hybrid residual, not unbounded primitive count.
+- Encode is asymmetric (offline fitting, seconds–minutes) while decode
+  is milliseconds: compile at publish/import, synthesize at join.
+- Cloth determinism across GPUs is not free; clothing stays
+  cosmetic/out of CRDT truth until a deterministic settle exists.
+- No Second Life assets in Worlds (D7). Programs cover Worlds-native
+  assets and imports the creator owns.
+
+### 12.6 Inverse compiler v0 (mesh → primitive program)
+
+`worlds-core/src/inverse_compiler.rs` fits a program to a
+creator-owned triangle mesh without ML. Input is an indexed mesh
+(`InputMesh`, convertible from `ProceduralMesh`) or OBJ text (`v`/`f`
+lines only, polygons fan-triangulated); **glTF input is out of scope
+for v0**. The mesh is sampled into a bounded occupancy grid
+(ray-parity point-in-mesh at cell centres; longest axis
+`8..=64` cells, one padding cell per side, winding-independent so a
+nested shell reads as a cavity). Signed primitives are then added
+greedily in the spirit of ResFit/DualPrim: each step considers
+candidates from the residual (uncovered target) and false-positive
+connected components and their recursive half-splits — positive
+unions and, when enabled, negative carves — picks the one that most
+improves occupancy IoU on the grid, and refines its
+position/scale/rounding by deterministic coordinate descent. Fitting
+stops at the primitive budget (default 64, cap 512), the target IoU
+(default 0.98), or when no candidate improves IoU.
+
+Determinism: candidate generation order and tie-breaking are fixed,
+no hash-map iteration affects output, so the same mesh + options
+compile to identical encoded bytes (asserted in tests).
+
+Every compile returns a measured `CompileReport`: input
+vertices/triangles and raw-buffer byte estimate (12 B/vertex +
+4 B/index, excluding normals/UVs/textures), positive/negative
+primitive counts, encoded bytes via the §12.2 codec, occupancy IoU
+on the sampling grid, mean |program SDF| at input vertices (surface
+error, metres), grid dimensions and cell size, and explicit
+`loss_notes`. Loss is never silent (the `.oar` rule): v0 emits
+axis-aligned rounded boxes only (identity rotation,
+taper/bulge/onion = 0), a single material slot, and does not
+represent materials/UVs/textures, rig, skin weights, clothing, or
+animation; detail below the grid cell size is lost. Neural fitters
+(SuperFit-class) and rotated primitives are upgrade paths, not
+dependencies. Measured synthetic-case results are asserted in the
+`inverse_compiler` tests; no size or error claim ships without a
+measured encode. Sampling is O(cells × triangles) in v0, so very
+large meshes should be decimated before import.
+
+Measured synthetic cases (default options, 32-cell grid, asserted in
+tests): box 2×1×1 m → 1 positive, IoU 1.000, 75 B (raw 240 B);
+two-box union and L-shape → 2 positives, IoU 1.000, 106 B (raw
+480 B); hollow 3 m cube with 1 m cavity → 1 positive + 1 negative,
+IoU 1.000, 106 B (positives-only reaches IoU 0.970); UV sphere
+r = 1 m (800 vertices / 1,536 triangles) → 1 positive, IoU 0.991,
+75 B (raw 28,032 B), mean surface error 0.0027 m.

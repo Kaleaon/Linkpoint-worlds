@@ -478,3 +478,148 @@ fn optional_budgets_and_outputs_default_cleanly() {
     assert!(world.materials.is_empty());
     assert_eq!(world.total_vertices, 0);
 }
+
+#[test]
+fn section_11_recipe_hashes_match_baseline_bit_for_bit() {
+    let world = ProceduralEngine::generate_from_json(SECTION_11_RECIPE_JSON)
+        .expect("Section 11 recipe should generate");
+    assert_eq!(
+        world.content_hash_hex(),
+        "72f4a46ae3dd95093b9da5a70dfe93eb46207fc30194682db5d37bd9350670a4"
+    );
+    assert_eq!(world.node_hashes.len(), 4);
+    assert_eq!(
+        hex::encode(world.node_hashes["base_noise"]),
+        "758b1f6485ab293cc293213dd17c098449d367e581f337637590713d80733c57"
+    );
+    assert_eq!(
+        hex::encode(world.node_hashes["eroded_height"]),
+        "bab7cec6bf0d520121e09d2ed0b8f9ee86e7c5162a8bc30ee32507988dcef641"
+    );
+    assert_eq!(
+        hex::encode(world.node_hashes["harbor_keep"]),
+        "85b34a6b52ee28dca3a6ac3562db19702b9d94aca502aac57a78e24a5dade731"
+    );
+    assert_eq!(
+        hex::encode(world.node_hashes["stone_albedo"]),
+        "a284476a33d6a3f458782dbd98f6daa9a3271caa0557aa22022bd93d055bcf1e"
+    );
+}
+
+#[test]
+fn unreachable_heavy_operators_are_pruned_while_structural_validation_remains_full_graph() {
+    let base = ProceduralEngine::generate_from_json(SECTION_11_RECIPE_JSON).expect("base");
+
+    // Add unreachable heavy operators, including a 2048x2048 material exceeding the 1024 budget
+    // and an unknown-op/heavy architecture branch that would fail if evaluated.
+    let mut with_dead = ProceduralSpec::from_json_str(SECTION_11_RECIPE_JSON).expect("parse");
+    with_dead.operators.push(ProceduralOperator {
+        id: "dead_2k_stone".to_string(),
+        kind: ProceduralOperatorKind::Material,
+        op: "cellular_stone".to_string(),
+        inputs: vec![],
+        params: [
+            ("resolution".to_string(), ProceduralParam::Num(2048.0)),
+            ("scale".to_string(), ProceduralParam::Num(16.0)),
+        ]
+        .into_iter()
+        .collect(),
+    });
+    with_dead.operators.push(ProceduralOperator {
+        id: "dead_terrain".to_string(),
+        kind: ProceduralOperatorKind::Terrain,
+        op: "fbm_heightfield".to_string(),
+        inputs: vec![],
+        params: [("resolution".to_string(), ProceduralParam::Num(512.0))]
+            .into_iter()
+            .collect(),
+    });
+    with_dead.operators.push(ProceduralOperator {
+        id: "dead_keep".to_string(),
+        kind: ProceduralOperatorKind::Architecture,
+        op: "modular_bastion".to_string(),
+        inputs: vec!["dead_terrain".to_string(), "dead_2k_stone".to_string()],
+        params: [("floors".to_string(), ProceduralParam::Num(12.0))]
+            .into_iter()
+            .collect(),
+    });
+
+    // Generation succeeds (proving dead_2k_stone was never evaluated against maxTextureResolution=1024),
+    // produces bit-for-bit identical output and reachable node hashes, and omits dead IDs.
+    let pruned = ProceduralEngine::generate(&with_dead)
+        .expect("unreachable heavy operators should be skipped");
+    assert_eq!(base.content_hash(), pruned.content_hash());
+    assert_eq!(base.node_hashes, pruned.node_hashes);
+    assert_eq!(base.total_vertices, pruned.total_vertices);
+    assert_eq!(base.total_instances, pruned.total_instances);
+    assert!(!pruned.node_hashes.contains_key("dead_2k_stone"));
+    assert!(!pruned.node_hashes.contains_key("dead_terrain"));
+    assert!(!pruned.node_hashes.contains_key("dead_keep"));
+
+    // Structural errors in unreachable nodes MUST still be rejected.
+    let mut bad_dead_param = with_dead.clone();
+    bad_dead_param
+        .operators
+        .iter_mut()
+        .find(|op| op.id == "dead_terrain")
+        .unwrap()
+        .params
+        .insert("amplitude".to_string(), ProceduralParam::Num(f64::INFINITY));
+    assert!(matches!(
+        ProceduralEngine::generate(&bad_dead_param),
+        Err(ProceduralError::InvalidParamValue { .. })
+    ));
+
+    let mut bad_dead_input = with_dead.clone();
+    bad_dead_input
+        .operators
+        .iter_mut()
+        .find(|op| op.id == "dead_keep")
+        .unwrap()
+        .inputs
+        .push("nonexistent_node".to_string());
+    assert!(matches!(
+        ProceduralEngine::generate(&bad_dead_input),
+        Err(ProceduralError::UnknownInput { .. })
+    ));
+
+    let mut bad_dead_budget = with_dead;
+    bad_dead_budget.budgets.as_mut().unwrap().max_operators = Some(4);
+    assert!(matches!(
+        ProceduralEngine::generate(&bad_dead_budget),
+        Err(ProceduralError::InvalidBudget {
+            field: "maxOperators",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn multiple_material_output_slots_bound_to_same_operator_succeed_without_data_loss() {
+    let mut spec = ProceduralSpec::from_json_str(SECTION_11_RECIPE_JSON).expect("parse");
+    spec.outputs
+        .materials
+        .insert("slot_stone_trim".to_string(), "stone_albedo".to_string());
+    spec.outputs
+        .materials
+        .insert("slot_stone_wall".to_string(), "stone_albedo".to_string());
+
+    let world = ProceduralEngine::generate(&spec)
+        .expect("multiple material slots bound to one operator should succeed");
+    assert_eq!(world.materials.len(), 3);
+    let primary = world.materials.get("slot_stone").expect("slot_stone");
+    let trim = world
+        .materials
+        .get("slot_stone_trim")
+        .expect("slot_stone_trim");
+    let wall = world
+        .materials
+        .get("slot_stone_wall")
+        .expect("slot_stone_wall");
+
+    assert_eq!(primary, trim);
+    assert_eq!(primary, wall);
+    assert_eq!(primary.albedo_rgba8.len(), 128 * 128 * 4);
+    assert_eq!(primary.roughness_r8.len(), 128 * 128);
+    assert_eq!(primary.normal_rgb8.len(), 128 * 128 * 3);
+}

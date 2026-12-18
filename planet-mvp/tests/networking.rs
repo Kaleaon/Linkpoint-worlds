@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -14,21 +16,55 @@ use planet_mvp::{
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
+const BIND_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+fn is_addr_in_use(err: &(dyn Error + 'static)) -> bool {
+    let mut current: Option<&(dyn Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == ErrorKind::AddrInUse {
+                return true;
+            }
+        }
+        current = source.source();
+    }
+    false
+}
+
 async fn bind_local_endpoint(
     alpns: Vec<Vec<u8>>,
     secret_key: Option<SecretKey>,
     bind_addr: Option<SocketAddrV4>,
 ) -> Endpoint {
-    let mut builder = Endpoint::builder(presets::Minimal)
-        .relay_mode(RelayMode::Disabled)
-        .alpns(alpns);
-    if let Some(sk) = secret_key {
-        builder = builder.secret_key(sk);
+    let retry_addr_in_use = bind_addr.is_some_and(|addr| addr.port() != 0);
+    let deadline = tokio::time::Instant::now() + BIND_RETRY_TIMEOUT;
+
+    loop {
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(alpns.clone());
+        if let Some(sk) = secret_key.clone() {
+            builder = builder.secret_key(sk);
+        }
+        if let Some(addr) = bind_addr {
+            builder = builder.bind_addr(addr).expect("bind_addr");
+        }
+        match builder.bind().await {
+            Ok(endpoint) => return endpoint,
+            Err(err) if retry_addr_in_use && is_addr_in_use(&err) => {
+                if tokio::time::Instant::now() >= deadline {
+                    panic!(
+                        "bind local endpoint on {} timed out after {:?}: {err}",
+                        bind_addr.expect("non-zero bind_addr"),
+                        BIND_RETRY_TIMEOUT
+                    );
+                }
+                tokio::time::sleep(BIND_RETRY_INTERVAL).await;
+            }
+            Err(err) => panic!("bind local endpoint: {err}"),
+        }
     }
-    if let Some(addr) = bind_addr {
-        builder = builder.bind_addr(addr).expect("bind_addr");
-    }
-    builder.bind().await.expect("bind local endpoint")
 }
 
 async fn wait_for_prop(doc: &LoroDoc, key: &str, expected: i64, timeout: Duration) -> bool {
@@ -445,4 +481,23 @@ async fn host_accepts_multiple_peers_and_joiner_reconnects_with_delta_sync() {
     let _ = host_task2.await;
     join1_ep.close().await;
     host_ep2.close().await;
+}
+
+#[tokio::test]
+async fn bind_local_endpoint_retries_transient_addr_in_use() {
+    let occupied = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .expect("bind temporary UDP socket");
+    let occupied_addr = match occupied.local_addr().expect("temporary UDP local_addr") {
+        std::net::SocketAddr::V4(v4) => v4,
+        std::net::SocketAddr::V6(_) => panic!("expected IPv4 socket addr"),
+    };
+
+    let release_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(occupied);
+    });
+
+    let ep = bind_local_endpoint(vec![ALPN.to_vec()], None, Some(occupied_addr)).await;
+    release_task.await.expect("release task panicked");
+    ep.close().await;
 }
