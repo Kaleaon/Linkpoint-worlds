@@ -48,8 +48,11 @@ speaks viewer-style login/caps/asset/event-queue/UDP circuit checks.
 - Interest list is the whole region — no culling (which also makes the
   blueprint's bogus-first-AgentUpdate trap impossible). Large scenes will
   stream everything to everyone.
-- No economy (balance honestly 0), no inventory contents, no scripting,
-  no physics or movement authority; other agents appear at spawn.
+- No economy (balance honestly 0), no inventory contents, no LSL scripting,
+  no rigid-body prim collision, and no cross-region teleports; multi-avatar
+  kinematic movement (walk/run/fly/turn with terrain clamping), sitting,
+  in-region teleports, terse avatar sync, and logout/timeout `KillObject`
+  cleanup are handled by the 20 Hz simulation loop.
 - Prim shape parameters beyond profile/path curve are not in `.lpworld`
   v1, so defaults are sent; TextureEntry/ExtraParams/ParticleSystem blobs
   are preserved verbatim. Terrain detail textures are not served yet.
