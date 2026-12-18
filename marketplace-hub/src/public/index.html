@@ -38,40 +38,63 @@
     <!-- TAB 1: CATALOG -->
     <section id="tab-catalog" class="panel active">
       <div class="filter-bar card">
-        <input type="text" id="searchQuery" placeholder="Search 3D wearables, vehicles, storefronts..." />
-        <select id="filterCategory">
-          <option value="All">All Categories</option>
-          <option value="Wearables">Wearables</option>
-          <option value="Vehicles">Vehicles</option>
-          <option value="Architecture">Architecture</option>
-        </select>
-        <select id="filterMaturity">
-          <option value="All">All Maturity</option>
-          <option value="General">General</option>
-          <option value="Moderate">Moderate</option>
-          <option value="Adult">Adult</option>
-        </select>
-        <select id="filterStorefront">
-          <option value="">All Storefronts</option>
-        </select>
-        <select id="filterSort" aria-label="Sort listings">
-          <option value="relevance">Sort: Relevance</option>
-          <option value="price_asc">Price: Low to High</option>
-          <option value="price_desc">Price: High to Low</option>
-          <option value="newest">Newest First</option>
-          <option value="rating">Highest Rated</option>
-          <option value="best_selling">Best Selling</option>
-        </select>
-        <div class="price-range-group">
-          <input type="number" id="filterMinPrice" class="price-input" min="0" step="0.01" placeholder="Min $" aria-label="Minimum price (USD)" />
-          <span class="muted">–</span>
-          <input type="number" id="filterMaxPrice" class="price-input" min="0" step="0.01" placeholder="Max $" aria-label="Maximum price (USD)" />
-        </div>
-        <label class="chk"><input type="checkbox" id="filterFreeOnly" /> Free Only</label>
-        <label class="chk"><input type="checkbox" id="filterCopy" /> Copy</label>
-        <label class="chk"><input type="checkbox" id="filterModify" /> Modify</label>
-        <label class="chk"><input type="checkbox" id="filterTransfer" /> Transfer</label>
-        <label class="chk"><input type="checkbox" id="filterDemo" /> Demo Only</label>
+        <label class="field field-compact field-grow" for="searchQuery">
+          <span>Search catalog</span>
+          <input type="text" id="searchQuery" placeholder="e.g., wearables, vehicles, storefronts..." />
+        </label>
+        <label class="field field-compact" for="filterCategory">
+          <span>Category</span>
+          <select id="filterCategory">
+            <option value="All">All Categories</option>
+            <option value="Wearables">Wearables</option>
+            <option value="Vehicles">Vehicles</option>
+            <option value="Architecture">Architecture</option>
+          </select>
+        </label>
+        <label class="field field-compact" for="filterMaturity">
+          <span>Maturity</span>
+          <select id="filterMaturity">
+            <option value="All">All Maturity</option>
+            <option value="General">General</option>
+            <option value="Moderate">Moderate</option>
+            <option value="Adult">Adult</option>
+          </select>
+        </label>
+        <label class="field field-compact" for="filterStorefront">
+          <span>Storefront</span>
+          <select id="filterStorefront">
+            <option value="">All Storefronts</option>
+          </select>
+        </label>
+        <label class="field field-compact" for="filterSort">
+          <span>Sort by</span>
+          <select id="filterSort">
+            <option value="relevance">Relevance</option>
+            <option value="price_asc">Price: Low to High</option>
+            <option value="price_desc">Price: High to Low</option>
+            <option value="newest">Newest First</option>
+            <option value="rating">Highest Rated</option>
+            <option value="best_selling">Best Selling</option>
+          </select>
+        </label>
+        <label class="field field-compact" for="filterMinPrice">
+          <span>Min price (USD)</span>
+          <input type="number" id="filterMinPrice" class="price-input" min="0" step="0.01" placeholder="0.00" />
+        </label>
+        <label class="field field-compact" for="filterMaxPrice">
+          <span>Max price (USD)</span>
+          <input type="number" id="filterMaxPrice" class="price-input" min="0" step="0.01" placeholder="Any" />
+        </label>
+        <fieldset class="filter-group">
+          <legend>Filters &amp; permissions</legend>
+          <div class="filter-group-options">
+            <label class="chk" for="filterFreeOnly"><input type="checkbox" id="filterFreeOnly" /> Free Only</label>
+            <label class="chk" for="filterCopy"><input type="checkbox" id="filterCopy" /> Copy</label>
+            <label class="chk" for="filterModify"><input type="checkbox" id="filterModify" /> Modify</label>
+            <label class="chk" for="filterTransfer"><input type="checkbox" id="filterTransfer" /> Transfer</label>
+            <label class="chk" for="filterDemo"><input type="checkbox" id="filterDemo" /> Demo Only</label>
+          </div>
+        </fieldset>
       </div>
 
       <div id="catalogGrid" class="grid"></div>
@@ -175,7 +198,10 @@
         <div class="card">
           <div class="row-between">
             <h2>Published Fee Schedule &amp; Payout Ledger</h2>
-            <select id="ledgerCreatorSelect"></select>
+            <label class="field field-compact" for="ledgerCreatorSelect">
+              <span>Creator storefront</span>
+              <select id="ledgerCreatorSelect"></select>
+            </label>
           </div>
           <div id="feeScheduleBox" class="schedule-box"></div>
           <div id="creatorBalances" class="kpi-grid"></div>
