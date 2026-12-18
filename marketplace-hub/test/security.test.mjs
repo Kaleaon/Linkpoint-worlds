@@ -55,6 +55,7 @@ function createMockDom() {
       this.style = {};
       this.value = '';
       this.checked = false;
+      this.attrs = Object.create(null);
       this._dataset = Object.create(null);
       this.dataset = new Proxy(this._dataset, {
         set: (target, prop, val) => {
@@ -121,6 +122,26 @@ function createMockDom() {
       throw new Error('Unexpected insertAdjacentHTML call in app.js');
     }
 
+    setAttribute(name, value) {
+      this.attrs[String(name)] = String(value);
+    }
+
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    }
+
+    focus() {}
+
+    scrollIntoView() {}
+
+    showModal() {
+      this.open = true;
+    }
+
+    close() {
+      this.open = false;
+    }
+
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(fn);
@@ -153,6 +174,9 @@ function createMockDom() {
         const attrName = `data-${k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
         attrs.push(`${attrName}="${escapeAttrForSerialization(v)}"`);
       }
+      for (const [k, v] of Object.entries(this.attrs)) {
+        attrs.push(`${k}="${escapeAttrForSerialization(v)}"`);
+      }
       const open = attrs.length ? `<${tag} ${attrs.join(' ')}>` : `<${tag}>`;
       if (tag === 'br') return open;
       return `${open}${this.innerHTML}</${tag}>`;
@@ -168,18 +192,37 @@ function createMockDom() {
   };
 
   register('toast');
-  register('activeBuyerDid', 'code');
+  register('activeBuyerName', 'div');
+  register('roleBuyerBtn', 'button');
+  register('roleCreatorBtn', 'button');
+  register('buyerTabs', 'nav');
+  register('creatorTabs', 'nav');
+  register('devInspectorToggle', 'button');
+  register('closeDevInspectorBtn', 'button');
+  register('devInspectorDrawer', 'aside');
+  register('devSessionDid', 'code');
+  register('devSessionRole', 'code');
+  register('devHubDid', 'code');
+  register('devPaymentTokenSelect', 'select', { value: 'pm_tok_visa_4242' });
+  register('devTestCheckoutBtn', 'button');
+  register('devCheckoutResult');
+  register('devNodeResult');
+  register('devPayoutResult');
   register('crlHubDid', 'code');
   const filterStorefront = register('filterStorefront', 'select', { value: '' });
   const allStorefrontsOpt = new ElementNode('option');
   allStorefrontsOpt.value = '';
-  allStorefrontsOpt.textContent = 'All Storefronts';
+  allStorefrontsOpt.textContent = 'All Creators';
   filterStorefront.appendChild(allStorefrontsOpt);
   register('pubCreatorDid', 'select', { value: '' });
   register('ledgerCreatorSelect', 'select', { value: '' });
   register('searchQuery', 'input', { value: '' });
   register('filterCategory', 'select', { value: 'All' });
   register('filterMaturity', 'select', { value: 'All' });
+  register('filterSort', 'select', { value: 'relevance' });
+  register('filterMinPrice', 'input', { value: '' });
+  register('filterMaxPrice', 'input', { value: '' });
+  register('filterFreeOnly', 'input', { checked: false });
   register('filterCopy', 'input', { checked: false });
   register('filterModify', 'input', { checked: false });
   register('filterTransfer', 'input', { checked: false });
@@ -188,7 +231,8 @@ function createMockDom() {
   register('cartCountBadge', 'span');
   register('cartItemsList');
   register('checkoutTotals');
-  register('paymentTokenSelect', 'select', { value: 'pm_tok_visa_4242' });
+  register('paymentMethodField', 'label');
+  register('paymentMethodSelect', 'select', { value: 'visa_4242' });
   register('checkoutBtn', 'button');
   register('checkoutResult');
   register('creatorNodeToggles');
@@ -215,19 +259,28 @@ function createMockDom() {
   register('verifyLicenseSelect', 'select', { value: '' });
   register('runVerifyBtn', 'button');
   register('verifierResults');
-  register('demoModal');
+  register('demoModal', 'dialog');
   register('demoModalTitle', 'h2');
   register('demoModalMeta', 'p');
   register('demoWatermarkOverlay');
-  register('demoTokenDetails');
+  register('demoItemDetails');
+  register('demoCanvas', 'canvas');
+  register('toggleDemoAnimBtn', 'button');
   register('closeDemoBtn', 'button');
   register('demoBuyNowBtn', 'button');
+  register('giftModal');
+  register('giftModalItemSummary', 'p');
+  register('closeGiftBtn', 'button');
+  register('cancelGiftBtn', 'button');
+  register('giftForm', 'form');
+  register('giftRecipientSelect', 'select', { value: '' });
 
   const document = {
     getElementById: (id) => elementsById.get(id) || null,
     querySelectorAll: () => [],
     createElement: (tag) => new ElementNode(tag),
     createTextNode: (text) => new TextNode(text),
+    addEventListener: () => {},
   };
 
   return { document, elementsById };
@@ -293,6 +346,8 @@ test('Inert HTML canaries submitted via POST /api/listings render safely across 
     const { document, elementsById } = createMockDom();
     const context = vm.createContext({
       document,
+      window: { location: { search: '' } },
+      HTMLElement: class HTMLElement {},
       fetch: (url, opts) => fetch(url.startsWith('http') ? url : `${base}${url}`, opts),
       blake3Hex,
       announceStatus: () => {},
@@ -318,7 +373,7 @@ test('Inert HTML canaries submitted via POST /api/listings render safely across 
     // Execute app.js without top-level auto-init, then drive each view explicitly
     const runnableSource = appJsSource.replace(
       /if \(typeof document !== 'undefined'\)\s*\{\s*init\(\);\s*\}/,
-      'globalThis.__app = { state, api, encryptAssetInBrowser, signObjectInBrowser, init, loadCatalog, addToCart, renderCart, handleCheckout, loadOrders, handleRedelivery, loadCreatorPayouts, loadVerifierView, handleWorldVerify };',
+      'globalThis.__app = { state, api, encryptAssetInBrowser, signObjectInBrowser, init, loadCatalog, addToCart, renderCart, handleBuyerCheckout, loadOrders, handleRedelivery, loadCreatorPayouts, loadVerifierView, handleWorldVerify };',
     );
     vm.runInContext(runnableSource, context);
     const app = context.__app;
@@ -379,7 +434,7 @@ test('Inert HTML canaries submitted via POST /api/listings render safely across 
     assert.ok(cartList.textContent.includes(TITLE_CANARY));
 
     // 3. Checkout & Orders/Inventory view (including receipt JSON <pre>)
-    await app.handleCheckout();
+    await app.handleBuyerCheckout();
     const checkoutResult = elementsById.get('checkoutResult');
     assert.equal(checkoutResult.innerHTML.includes('<b data-xss-canary="1">bold</b>'), false);
     assert.equal(checkoutResult.innerHTML.includes('<img src=x'), false);

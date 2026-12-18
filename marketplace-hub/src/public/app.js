@@ -3,6 +3,17 @@ import { announceStatus, announceAlert } from './announcer.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
+const PAYMENT_METHOD_TOKENS = {
+  visa_4242: 'pm_tok_visa_4242',
+  apple_pay: 'pm_tok_applepay_9911',
+};
+
+const DEV_TEST_PAYMENT_TOKENS = [
+  { value: 'pm_tok_visa_4242', label: 'pm_tok_visa_4242 — Visa ending 4242 (Settles)' },
+  { value: 'pm_tok_applepay_9911', label: 'pm_tok_applepay_9911 — Apple Pay Token (Settles)' },
+  { value: 'pm_tok_decline_0002', label: 'pm_tok_decline_0002 — Declined Card (Tests Atomic Rollback)' },
+];
+
 function base58Encode(bytes) {
   let num = 0n;
   for (const b of bytes) {
@@ -104,17 +115,77 @@ const state = {
   identity: null,
   authToken: null,
   authRole: null,
+  activeRole: 'buyer',
+  activeTabByRole: {
+    buyer: 'catalog',
+    creator: 'creator-publish',
+  },
+  devInspectorOpen: false,
   listings: [],
   lastCatalogCount: null,
   catalogRequestSeq: 0,
-  cart: { items: [], totalCents: 0 },
+  cart: { items: [], totalCents: 0, itemCount: 0 },
   inventory: [],
   demoAnimId: null,
+  demoAnimPaused: false,
+  demoAnimAngle: 0,
+  demoAccentColor: '#38bdf8',
+  demoOpener: null,
+  demoSkipFocusRestore: false,
   activeDemoListingId: null,
+  activeGiftListingId: null,
 };
 
 const fmtUsd = (cents) => `$${(cents / 100).toFixed(2)}`;
-const shortDid = (did) => (did ? `${did.slice(0, 16)}…${did.slice(-8)}` : '—');
+
+function cleanContactLabel(label) {
+  return String(label || '').replace(/\s*\(Gift Recipient\)\s*$/i, '').trim() || 'Friend';
+}
+
+function getGiftContacts() {
+  if (!state.bootstrap?.actors) return [];
+  const contacts = [];
+  if (state.bootstrap.actors.friend) {
+    contacts.push({
+      did: state.bootstrap.actors.friend.did,
+      label: cleanContactLabel(state.bootstrap.actors.friend.label),
+    });
+  }
+  for (const creator of state.bootstrap.actors.creators || []) {
+    contacts.push({
+      did: creator.did,
+      label: creator.label,
+    });
+  }
+  return contacts;
+}
+
+function resolveDisplayName(did) {
+  if (!did) return 'Marketplace Member';
+  const buyerLabel = state.bootstrap?.actors?.buyer?.label || 'Maya Explorer';
+  if (did === state.identity?.did || did === state.bootstrap?.actors?.buyer?.did) {
+    return buyerLabel;
+  }
+  if (did === state.bootstrap?.actors?.friend?.did) {
+    return cleanContactLabel(state.bootstrap.actors.friend.label);
+  }
+  const creator = (state.bootstrap?.actors?.creators || []).find((c) => c.did === did);
+  if (creator) return creator.label;
+  return 'Marketplace Member';
+}
+
+function renderCodeBlock(data, ariaLabel) {
+  const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+  return el('pre', {
+    className: 'code-block',
+    attrs: {
+      tabindex: '0',
+      role: 'region',
+      'aria-label': String(ariaLabel ?? ''),
+    },
+    text,
+  });
+}
 
 const HTML_ESCAPE_MAP = {
   '&': '&amp;',
@@ -160,6 +231,11 @@ function el(tag, options = {}, ...children) {
   if (options.dataset) {
     for (const [key, val] of Object.entries(options.dataset)) {
       node.dataset[key] = String(val);
+    }
+  }
+  if (options.attrs) {
+    for (const [attr, val] of Object.entries(options.attrs)) {
+      node.setAttribute(attr, String(val));
     }
   }
   if (options.onClick) {
@@ -224,26 +300,77 @@ function showToast(msg, isError = false, { announce = true } = {}) {
   }
 }
 
+function switchRole(role) {
+  state.activeRole = role === 'creator' ? 'creator' : 'buyer';
+  const isBuyer = state.activeRole === 'buyer';
+
+  const buyerBtn = document.getElementById('roleBuyerBtn');
+  const creatorBtn = document.getElementById('roleCreatorBtn');
+  buyerBtn.classList.toggle('active', isBuyer);
+  buyerBtn.setAttribute('aria-pressed', String(isBuyer));
+  creatorBtn.classList.toggle('active', !isBuyer);
+  creatorBtn.setAttribute('aria-pressed', String(!isBuyer));
+
+  document.getElementById('buyerTabs').classList.toggle('hidden', !isBuyer);
+  document.getElementById('creatorTabs').classList.toggle('hidden', isBuyer);
+
+  switchTab(state.activeTabByRole[state.activeRole]);
+}
+
 function switchTab(tabId) {
+  state.activeTabByRole[state.activeRole] = tabId;
+
   document.querySelectorAll('.tab').forEach((t) => {
-    t.classList.toggle('active', t.dataset.tab === tabId);
+    const isActive = t.dataset.tab === tabId;
+    t.classList.toggle('active', isActive);
+    t.setAttribute('aria-selected', String(isActive));
   });
   document.querySelectorAll('.panel').forEach((p) => {
     p.classList.toggle('active', p.id === `tab-${tabId}`);
   });
+
   if (tabId === 'cart') loadCart();
   if (tabId === 'orders') loadOrders();
-  if (tabId === 'creator') loadCreatorPayouts();
-  if (tabId === 'verifier') loadVerifierView();
+  if (tabId === 'creator-payouts') loadCreatorPayouts();
+}
+
+async function setDevInspectorOpen(open) {
+  state.devInspectorOpen = Boolean(open);
+  const drawer = document.getElementById('devInspectorDrawer');
+  const toggleBtn = document.getElementById('devInspectorToggle');
+  drawer.classList.toggle('hidden', !state.devInspectorOpen);
+  drawer.setAttribute('aria-hidden', String(!state.devInspectorOpen));
+  toggleBtn.setAttribute('aria-expanded', String(state.devInspectorOpen));
+
+  if (state.devInspectorOpen) {
+    renderDevInspectorStaticInfo();
+    await Promise.all([loadCreatorNodeToggles(), loadVerifierView()]);
+    drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+}
+
+function renderDevInspectorStaticInfo() {
+  document.getElementById('devSessionDid').textContent = state.identity?.did || '—';
+  document.getElementById('devSessionRole').textContent = state.authRole || 'user';
+  document.getElementById('devHubDid').textContent = state.bootstrap?.hubDid || '—';
+  document.getElementById('crlHubDid').textContent = state.bootstrap?.hubDid || '—';
+
+  const tokenSelect = document.getElementById('devPaymentTokenSelect');
+  if (!tokenSelect.children.length) {
+    for (const opt of DEV_TEST_PAYMENT_TOKENS) {
+      tokenSelect.appendChild(createOption(opt.value, opt.label));
+    }
+  }
 }
 
 async function init() {
   state.bootstrap = await api('/api/bootstrap');
   await authenticateBrowserSession();
-  document.getElementById('activeBuyerDid').textContent = shortDid(state.identity.did);
-  document.getElementById('crlHubDid').textContent = state.bootstrap.hubDid;
 
-  // Populate storefront filter and authenticated creator selects
+  const buyerLabel = state.bootstrap.actors.buyer.label;
+  document.getElementById('activeBuyerName').textContent = buyerLabel;
+
+  // Populate storefront filter and creator selects with human-readable names
   const sfSelect = document.getElementById('filterStorefront');
   const pubSelect = document.getElementById('pubCreatorDid');
   const ledSelect = document.getElementById('ledgerCreatorSelect');
@@ -251,42 +378,102 @@ async function init() {
     sfSelect.appendChild(createOption(c.slug, c.label));
   }
   clearChildren(pubSelect);
-  pubSelect.appendChild(
-    createOption(state.identity.did, `My Authenticated DID (${shortDid(state.identity.did)})`),
-  );
+  pubSelect.appendChild(createOption(state.identity.did, `My Storefront (${buyerLabel})`));
   clearChildren(ledSelect);
-  ledSelect.appendChild(
-    createOption(state.identity.did, `My Creator Ledger (${shortDid(state.identity.did)})`),
-  );
+  ledSelect.appendChild(createOption(state.identity.did, `My Storefront (${buyerLabel})`));
 
+  // Role switcher
+  document.getElementById('roleBuyerBtn').addEventListener('click', () => switchRole('buyer'));
+  document.getElementById('roleCreatorBtn').addEventListener('click', () => switchRole('creator'));
+
+  // Role-scoped tabs
   document.querySelectorAll('.tab').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    btn.addEventListener('click', () => {
+      if (btn.dataset.role && btn.dataset.role !== state.activeRole) {
+        switchRole(btn.dataset.role);
+      }
+      switchTab(btn.dataset.tab);
+    });
   });
 
-  ['searchQuery', 'filterCategory', 'filterMaturity', 'filterStorefront', 'filterCopy', 'filterModify', 'filterTransfer', 'filterDemo'].forEach((id) => {
+  // Catalog filters
+  [
+    'searchQuery',
+    'filterCategory',
+    'filterMaturity',
+    'filterStorefront',
+    'filterSort',
+    'filterMinPrice',
+    'filterMaxPrice',
+    'filterFreeOnly',
+    'filterCopy',
+    'filterModify',
+    'filterTransfer',
+    'filterDemo',
+  ].forEach((id) => {
     const el = document.getElementById(id);
     const onFilterChange = () => loadCatalog({ announce: true });
     el.addEventListener('input', onFilterChange);
     el.addEventListener('change', onFilterChange);
   });
 
-  document.getElementById('checkoutBtn').addEventListener('click', handleCheckout);
-  document.getElementById('closeDemoBtn').addEventListener('click', closeDemoModal);
+  // Buyer Checkout & Modals
+  const demoModal = document.getElementById('demoModal');
+  document.getElementById('checkoutBtn').addEventListener('click', handleBuyerCheckout);
+  document.getElementById('toggleDemoAnimBtn').addEventListener('click', toggleDemoAnimation);
+  document.getElementById('closeDemoBtn').addEventListener('click', () => closeDemoModal());
+  demoModal.addEventListener('close', handleDemoModalClose);
+  demoModal.addEventListener('click', (event) => {
+    if (event.target === demoModal) {
+      closeDemoModal();
+    }
+  });
   document.getElementById('demoBuyNowBtn').addEventListener('click', async () => {
     if (state.activeDemoListingId) {
       await addToCart(state.activeDemoListingId, null);
-      closeDemoModal();
+      closeDemoModal({ skipFocusRestore: true });
+      switchRole('buyer');
       switchTab('cart');
     }
   });
+  // Gift Modal
+  document.getElementById('closeGiftBtn').addEventListener('click', closeGiftModal);
+  document.getElementById('cancelGiftBtn').addEventListener('click', closeGiftModal);
+  document.getElementById('giftModal').addEventListener('click', (e) => {
+    if (e.target.id === 'giftModal') closeGiftModal();
+  });
+  document.getElementById('giftForm').addEventListener('submit', handleConfirmGift);
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeGiftModal();
+    }
+  });
+
+  // Creator Studio
   document.getElementById('pubPrice').addEventListener('input', () => updateLiveFeePreview({ announce: true }));
   document.getElementById('publishForm').addEventListener('submit', handlePublishListing);
   document.getElementById('ledgerCreatorSelect').addEventListener('change', loadCreatorPayouts);
+
+  // Developer Inspector
+  document.getElementById('devInspectorToggle').addEventListener('click', () => {
+    setDevInspectorOpen(!state.devInspectorOpen);
+  });
+  document.getElementById('closeDevInspectorBtn').addEventListener('click', () => {
+    setDevInspectorOpen(false);
+  });
+  document.getElementById('devTestCheckoutBtn').addEventListener('click', handleDevTestCheckout);
   document.getElementById('runPayoutBtn').addEventListener('click', handleRunPayout);
   document.getElementById('runVerifyBtn').addEventListener('click', handleWorldVerify);
 
   updateLiveFeePreview();
-  await Promise.all([loadCatalog(), loadCart(), loadOrders(), loadVerifierView()]);
+  await Promise.all([loadCatalog(), loadCart(), loadOrders()]);
+
+  // Open Developer Inspector automatically when ?dev=1 is present
+  const urlParams = new URLSearchParams(window.location.search);
+  if (urlParams.get('dev') === '1') {
+    await setDevInspectorOpen(true);
+  }
 }
 
 async function loadCatalog({ announce = false } = {}) {
@@ -298,6 +485,17 @@ async function loadCatalog({ announce = false } = {}) {
   params.set('maturityRating', document.getElementById('filterMaturity').value);
   const sf = document.getElementById('filterStorefront').value;
   if (sf) params.set('storefront', sf);
+  const sort = document.getElementById('filterSort').value;
+  if (sort) params.set('sort', sort);
+  const minPriceVal = document.getElementById('filterMinPrice').value.trim();
+  if (minPriceVal !== '' && Number.isFinite(Number(minPriceVal)) && Number(minPriceVal) >= 0) {
+    params.set('minPriceCents', String(Math.round(Number(minPriceVal) * 100)));
+  }
+  const maxPriceVal = document.getElementById('filterMaxPrice').value.trim();
+  if (maxPriceVal !== '' && Number.isFinite(Number(maxPriceVal)) && Number(maxPriceVal) >= 0) {
+    params.set('maxPriceCents', String(Math.round(Number(maxPriceVal) * 100)));
+  }
+  if (document.getElementById('filterFreeOnly').checked) params.set('freeOnly', 'true');
   if (document.getElementById('filterCopy').checked) params.set('copy', 'true');
   if (document.getElementById('filterModify').checked) params.set('modify', 'true');
   if (document.getElementById('filterTransfer').checked) params.set('transfer', 'true');
@@ -326,7 +524,7 @@ async function loadCatalog({ announce = false } = {}) {
     grid.appendChild(
       el('div', {
         className: 'card muted',
-        text: 'No creator-signed listings match your filters.',
+        text: 'No listings match your filters.',
       }),
     );
     return;
@@ -339,6 +537,7 @@ async function loadCatalog({ announce = false } = {}) {
       l.permissions.transfer ? 'Transfer' : 'No-Trans',
     ];
     const ratingText = l.averageRating ? `★ ${l.averageRating} (${l.reviewCount})` : 'No reviews yet';
+    const isFree = l.priceCents === 0;
 
     const card = el(
       'article',
@@ -350,7 +549,10 @@ async function loadCatalog({ announce = false } = {}) {
           'div',
           { className: 'listing-header' },
           el('h3', { className: 'listing-title', text: l.title }),
-          el('span', { className: 'price', text: fmtUsd(l.priceCents) }),
+          el('span', {
+            className: isFree ? 'price free' : 'price',
+            text: isFree ? 'FREE' : fmtUsd(l.priceCents),
+          }),
         ),
         el(
           'p',
@@ -363,16 +565,11 @@ async function loadCatalog({ announce = false } = {}) {
         el(
           'div',
           { className: 'tags', style: { marginTop: '8px' } },
+          isFree ? el('span', { className: 'badge green', text: 'Free' }) : null,
           el('span', { className: 'badge', text: l.maturityRating }),
           perms.map((p) => el('span', { className: 'badge purple', text: p })),
-          l.wasmScriptId ? el('span', { className: 'badge amber', text: 'Remote WASM' }) : null,
-          el('span', { className: 'badge green', text: 'DID Signed + Pinned' }),
-        ),
-        el(
-          'p',
-          { className: 'muted', style: { marginTop: '8px', fontSize: '0.78rem' } },
-          'BLAKE3: ',
-          el('code', { text: `${String(l.assetHash || '').slice(0, 18)}…` }),
+          l.wasmScriptId ? el('span', { className: 'badge amber', text: 'Interactive' }) : null,
+          el('span', { className: 'badge green', text: 'Verified Creator' }),
         ),
       ),
       el(
@@ -382,10 +579,10 @@ async function loadCatalog({ announce = false } = {}) {
           ? el('button', {
               className: 'btn secondary',
               dataset: { demo: l.listingId },
-              text: 'Try-On RAM Demo',
-              onClick: () => openDemoModal(l.listingId),
+              text: 'Try On',
+              onClick: (event) => openDemoModal(l.listingId, event.currentTarget),
             })
-          : el('span', { className: 'muted', text: 'Demo disabled' }),
+          : el('span', { className: 'muted', text: 'Preview unavailable' }),
         el('button', {
           className: 'btn primary',
           dataset: { add: l.listingId },
@@ -395,8 +592,8 @@ async function loadCatalog({ announce = false } = {}) {
         el('button', {
           className: 'btn',
           dataset: { gift: l.listingId },
-          text: 'Gift to Friend DID',
-          onClick: () => addToCart(l.listingId, state.bootstrap.actors.friend.did),
+          text: 'Gift',
+          onClick: () => openGiftModal(l.listingId),
         }),
       ),
     );
@@ -404,9 +601,10 @@ async function loadCatalog({ announce = false } = {}) {
   }
 }
 
-async function openDemoModal(listingId) {
+async function openDemoModal(listingId, openerEl = document.activeElement) {
+  const opener = openerEl instanceof HTMLElement ? openerEl : document.activeElement;
   try {
-    const { session, stream } = await api('/api/demos/session', {
+    const { session } = await api('/api/demos/session', {
       method: 'POST',
       body: JSON.stringify({
         listingId,
@@ -414,88 +612,194 @@ async function openDemoModal(listingId) {
       }),
     });
     const listing = state.listings.find((l) => l.listingId === listingId);
+    const listingTitle = listing?.title || listingId;
     state.activeDemoListingId = listingId;
-    document.getElementById('demoModalTitle').textContent = `RAM Try-On Demo — ${listing?.title || listingId}`;
-    document.getElementById('demoModalMeta').textContent = `Session ${session.sessionId} • Expires ${new Date(session.token.expiresAt).toLocaleTimeString()} • Cache-Control: no-store`;
-    document.getElementById('demoWatermarkOverlay').textContent = stream.watermarkText;
+    state.demoOpener = opener instanceof HTMLElement ? opener : null;
+    state.demoSkipFocusRestore = false;
+    const perms = listing
+      ? [
+          listing.permissions.copy ? 'Copy' : 'No-Copy',
+          listing.permissions.modify ? 'Modify' : 'No-Mod',
+          listing.permissions.transfer ? 'Transfer' : 'No-Trans',
+        ].join(' / ')
+      : 'Standard';
 
-    const detailsEl = document.getElementById('demoTokenDetails');
+    document.getElementById('demoModalTitle').textContent = `Try-On Preview — ${listingTitle}`;
+    document.getElementById('demoModalMeta').textContent = `Live preview • Available until ${new Date(session.token.expiresAt).toLocaleTimeString()}`;
+    document.getElementById('demoWatermarkOverlay').textContent = 'PREVIEW';
+
+    const detailsEl = document.getElementById('demoItemDetails');
     clearChildren(detailsEl);
     appendChildren(detailsEl, [
-      el('div', {}, el('strong', { text: 'Policy:' }), ' ', el('code', { text: 'volatile-ram-only' })),
-      el('div', {}, el('strong', { text: 'Disk Save:' }), ' ', el('code', { text: 'false' }), ' (Blocked)'),
-      el(
-        'div',
-        {},
-        el('strong', { text: 'Cipher:' }),
-        ' ',
-        el('code', { text: stream.encryptedStream.algorithm }),
-      ),
-      el(
-        'div',
-        {},
-        el('strong', { text: 'Ephemeral Key:' }),
-        ' ',
-        el('code', { text: `${String(stream.encryptedStream.ephemeralRamKeyBase64Url || '').slice(0, 14)}…` }),
-      ),
+      el('div', {}, el('strong', { text: 'Creator:' }), ` ${listing?.storefrontName || 'Verified Creator'}`),
+      el('div', {}, el('strong', { text: 'Category:' }), ` ${listing?.category || '3D Item'}`),
+      el('div', {}, el('strong', { text: 'Price:' }), ` ${listing ? fmtUsd(listing.priceCents) : '—'}`),
+      el('div', {}, el('strong', { text: 'Permissions:' }), ` ${perms}`),
     ]);
 
-    document.getElementById('demoModal').classList.remove('hidden');
+    const canvas = document.getElementById('demoCanvas');
+    const canvasDesc = `Interactive 3D wireframe preview of ${listingTitle} (${listing?.category || '3D asset'})`;
+    canvas.setAttribute('aria-label', canvasDesc);
+    canvas.textContent = `${canvasDesc}.`;
+
+    const demoModal = document.getElementById('demoModal');
+    if (!demoModal.open) {
+      demoModal.showModal();
+    }
+    document.getElementById('closeDemoBtn').focus();
     startDemoCanvas(listing?.previewMeshSpec?.accentColor || '#38bdf8');
   } catch (err) {
     showToast(err.message, true);
   }
 }
 
+function stopDemoAnimation() {
+  if (state.demoAnimId !== null) {
+    cancelAnimationFrame(state.demoAnimId);
+    state.demoAnimId = null;
+  }
+}
+
+function updateToggleDemoAnimBtn() {
+  const btn = document.getElementById('toggleDemoAnimBtn');
+  if (!btn) return;
+  btn.setAttribute('aria-pressed', String(state.demoAnimPaused));
+  btn.textContent = state.demoAnimPaused ? 'Resume animation' : 'Pause animation';
+}
+
+function drawDemoCanvasFrame(canvas, ctx, accentColor, angle) {
+  ctx.fillStyle = '#020617';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Draw subtle manifold horizon grid
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < canvas.width; x += 32) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
+  }
+  for (let y = 0; y < canvas.height; y += 32) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+  }
+
+  // Draw rotating wireframe 3D wearable mesh preview
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  ctx.strokeStyle = accentColor;
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 6; i++) {
+    const a = angle + (i * Math.PI) / 3;
+    const rx = 95 * Math.cos(a);
+    const ry = 54;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, Math.abs(rx) + 18, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+function stepDemoCanvas() {
+  if (state.demoAnimPaused) {
+    state.demoAnimId = null;
+    return;
+  }
+  const canvas = document.getElementById('demoCanvas');
+  const ctx = canvas.getContext('2d');
+  state.demoAnimAngle += 0.015;
+  drawDemoCanvasFrame(canvas, ctx, state.demoAccentColor, state.demoAnimAngle);
+  state.demoAnimId = requestAnimationFrame(stepDemoCanvas);
+}
+
 function startDemoCanvas(accentColor) {
   const canvas = document.getElementById('demoCanvas');
   const ctx = canvas.getContext('2d');
-  let angle = 0;
-  cancelAnimationFrame(state.demoAnimId);
+  stopDemoAnimation();
+  state.demoAccentColor = accentColor;
+  state.demoAnimAngle = 0;
 
-  function frame() {
-    ctx.fillStyle = '#020617';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const prefersReducedMotion = Boolean(
+    window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  );
+  state.demoAnimPaused = prefersReducedMotion;
+  updateToggleDemoAnimBtn();
 
-    // Draw subtle manifold horizon grid
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
-    ctx.lineWidth = 1;
-    for (let x = 0; x < canvas.width; x += 32) {
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
-    }
-    for (let y = 0; y < canvas.height; y += 32) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
-    }
-
-    // Draw rotating wireframe 3D wearable mesh preview
-    const cx = canvas.width / 2;
-    const cy = canvas.height / 2;
-    ctx.strokeStyle = accentColor;
-    ctx.lineWidth = 2;
-    for (let i = 0; i < 6; i++) {
-      const a = angle + (i * Math.PI) / 3;
-      const rx = 95 * Math.cos(a);
-      const ry = 54;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, Math.abs(rx) + 18, ry, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.beginPath();
-    ctx.arc(cx, cy, 34, 0, Math.PI * 2);
-    ctx.stroke();
-
-    angle += 0.015;
-    state.demoAnimId = requestAnimationFrame(frame);
+  drawDemoCanvasFrame(canvas, ctx, state.demoAccentColor, state.demoAnimAngle);
+  if (!state.demoAnimPaused) {
+    state.demoAnimId = requestAnimationFrame(stepDemoCanvas);
   }
-  frame();
 }
 
-function closeDemoModal() {
-  cancelAnimationFrame(state.demoAnimId);
-  document.getElementById('demoModal').classList.add('hidden');
+function toggleDemoAnimation() {
+  if (state.demoAnimPaused) {
+    state.demoAnimPaused = false;
+    updateToggleDemoAnimBtn();
+    state.demoAnimId = requestAnimationFrame(stepDemoCanvas);
+  } else {
+    state.demoAnimPaused = true;
+    stopDemoAnimation();
+    updateToggleDemoAnimBtn();
+  }
 }
 
-async function addToCart(listingId, giftToDid) {
+function handleDemoModalClose() {
+  stopDemoAnimation();
+  const opener = state.demoOpener;
+  const skipRestore = state.demoSkipFocusRestore;
+  state.demoOpener = null;
+  state.demoSkipFocusRestore = false;
+  if (!skipRestore) {
+    if (opener?.isConnected) {
+      opener.focus();
+    } else {
+      document.getElementById('searchQuery')?.focus();
+    }
+  }
+}
+
+function closeDemoModal({ skipFocusRestore = false } = {}) {
+  state.demoSkipFocusRestore = skipFocusRestore;
+  const demoModal = document.getElementById('demoModal');
+  if (demoModal.open) {
+    demoModal.close();
+  } else {
+    stopDemoAnimation();
+  }
+}
+
+function openGiftModal(listingId) {
+  const listing = state.listings.find((l) => l.listingId === listingId);
+  if (!listing) return;
+  state.activeGiftListingId = listingId;
+
+  const contacts = getGiftContacts();
+  const selectEl = document.getElementById('giftRecipientSelect');
+  clearChildren(selectEl);
+  for (const c of contacts) {
+    selectEl.appendChild(createOption(c.did, c.label));
+  }
+
+  document.getElementById('giftModalItemSummary').textContent = `${listing.title} (${fmtUsd(listing.priceCents)}) — Select a recipient below.`;
+  document.getElementById('giftModal').classList.remove('hidden');
+}
+
+function closeGiftModal() {
+  state.activeGiftListingId = null;
+  document.getElementById('giftModal').classList.add('hidden');
+}
+
+async function handleConfirmGift(e) {
+  e.preventDefault();
+  if (!state.activeGiftListingId) return;
+  const selectEl = document.getElementById('giftRecipientSelect');
+  const recipientDid = selectEl.value;
+  const recipientName = selectEl.options[selectEl.selectedIndex]?.textContent || 'your friend';
+  const listingId = state.activeGiftListingId;
+  closeGiftModal();
+  await addToCart(listingId, recipientDid, recipientName);
+}
+
+async function addToCart(listingId, giftToDid, recipientName = null) {
   try {
     const { cart } = await api('/api/cart/items', {
       method: 'POST',
@@ -506,7 +810,12 @@ async function addToCart(listingId, giftToDid) {
     });
     state.cart = cart;
     renderCart();
-    showToast(giftToDid ? 'Added as Gift-to-DID item in cart!' : 'Added item to cart!');
+    if (giftToDid) {
+      const targetName = recipientName || resolveDisplayName(giftToDid);
+      showToast(`Added gift for ${targetName} to your cart!`);
+    } else {
+      showToast('Added item to your cart!');
+    }
   } catch (err) {
     showToast(err.message, true);
   }
@@ -522,6 +831,8 @@ function renderCart() {
   document.getElementById('cartCountBadge').textContent = String(state.cart.itemCount || 0);
   const listEl = document.getElementById('cartItemsList');
   const totalsEl = document.getElementById('checkoutTotals');
+  const paymentMethodField = document.getElementById('paymentMethodField');
+  const checkoutBtn = document.getElementById('checkoutBtn');
   clearChildren(listEl);
   clearChildren(totalsEl);
 
@@ -529,14 +840,35 @@ function renderCart() {
     listEl.appendChild(
       el('p', {
         className: 'muted',
-        text: 'Your cart is empty. Browse the Marketplace Catalog to try a RAM demo or add items.',
+        text: 'Your cart is empty. Browse the Catalog to try on items or add them to your cart.',
       }),
     );
-    totalsEl.appendChild(el('strong', { text: 'Total: $0.00' }));
+    appendChildren(totalsEl, [
+      el(
+        'div',
+        { className: 'row-between' },
+        el('span', { text: 'Subtotal (0 items)' }),
+        el('span', { text: '$0.00' }),
+      ),
+      el(
+        'div',
+        { className: 'row-between total-divider' },
+        el('strong', { text: 'Total' }),
+        el('strong', { text: '$0.00' }),
+      ),
+    ]);
+    if (paymentMethodField) paymentMethodField.classList.remove('hidden');
+    checkoutBtn.textContent = 'Complete Purchase';
     return;
   }
 
+  const isFreeCart = state.cart.totalCents === 0;
+  if (paymentMethodField) paymentMethodField.classList.toggle('hidden', isFreeCart);
+  checkoutBtn.textContent = isFreeCart ? 'Claim Free Items' : 'Complete Purchase';
+
   for (const i of state.cart.items) {
+    const recipientName = resolveDisplayName(i.recipientDid);
+    const isFree = i.priceCents === 0;
     const card = el(
       'div',
       { className: 'status-card', style: { marginBottom: '10px' } },
@@ -550,15 +882,20 @@ function renderCart() {
           el(
             'div',
             { className: 'muted' },
-            `${i.storefrontName} • Recipient: `,
-            el('code', { text: shortDid(i.recipientDid) }),
-            i.giftToDid ? [' ', el('span', { className: 'badge purple', text: 'Gift-to-DID' })] : null,
+            `${i.storefrontName} • `,
+            i.giftToDid ? 'Gift for: ' : 'For: ',
+            el('strong', { text: recipientName }),
+            i.giftToDid ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
+            isFree ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
           ),
         ),
         el(
           'div',
           { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-          el('span', { className: 'price', text: fmtUsd(i.priceCents) }),
+          el('span', {
+            className: isFree ? 'price free' : 'price',
+            text: isFree ? 'FREE' : fmtUsd(i.priceCents),
+          }),
           el('button', {
             className: 'btn danger',
             dataset: { removeCart: i.cartItemId },
@@ -588,116 +925,106 @@ function renderCart() {
     listEl.appendChild(card);
   }
 
-  const platformFees = state.cart.items.reduce((s, i) => s + i.feeBreakdown.platformFeeCents, 0);
-  const procFees = state.cart.items.reduce((s, i) => s + i.feeBreakdown.processorFeeCents, 0);
-  const creatorNet = state.cart.items.reduce((s, i) => s + i.feeBreakdown.creatorNetCents, 0);
-
+  const itemLabel = state.cart.itemCount === 1 ? '1 item' : `${state.cart.itemCount} items`;
   appendChildren(totalsEl, [
     el(
       'div',
       { className: 'row-between' },
-      el('span', { text: `Items (${state.cart.itemCount})` }),
+      el('span', { text: `Subtotal (${itemLabel})` }),
+      el('span', { text: fmtUsd(state.cart.totalCents) }),
+    ),
+    el(
+      'div',
+      { className: 'row-between total-divider' },
+      el('strong', { text: 'Total' }),
       el('strong', { text: fmtUsd(state.cart.totalCents) }),
-    ),
-    el(
-      'div',
-      { className: 'row-between muted' },
-      el('span', { text: 'Hub Commission (10%)' }),
-      el('span', { text: fmtUsd(platformFees) }),
-    ),
-    el(
-      'div',
-      { className: 'row-between muted' },
-      el('span', { text: 'Delegated Processor Fee' }),
-      el('span', { text: fmtUsd(procFees) }),
-    ),
-    el(
-      'div',
-      { className: 'row-between muted' },
-      el('span', { text: 'Creator Net (7d Escrow)' }),
-      el('span', { text: fmtUsd(creatorNet) }),
     ),
   ]);
 }
 
-async function handleCheckout() {
-  const token = document.getElementById('paymentTokenSelect').value;
-  const resultBox = document.getElementById('checkoutResult');
+async function executeCheckout(paymentMethodToken, targetResultBox) {
+  const resultBox = targetResultBox || document.getElementById('checkoutResult');
   try {
+    const payload = paymentMethodToken ? { paymentMethodToken } : {};
     const data = await api('/api/checkout', {
       method: 'POST',
-      body: JSON.stringify({
-        paymentMethodToken: token,
-      }),
+      body: JSON.stringify(payload),
     });
+    const isFreeOrder = data.order.totalCents === 0;
+    const itemCount = data.licenses.length;
+    const itemWord = itemCount === 1 ? 'item has' : 'items have';
     resultBox.classList.remove('hidden');
     clearChildren(resultBox);
-    const receiptPre = el('pre', { className: 'code-block' });
-    receiptPre.textContent = JSON.stringify(data.licenses[0].receipt, null, 2);
     appendChildren(resultBox, [
-      el('div', { className: 'badge green', text: `Payment Settled (${data.settlement.settlementRef})` }),
+      el('div', {
+        className: 'badge green',
+        text: isFreeOrder ? 'Free Items Claimed' : 'Order Confirmed',
+      }),
       el(
         'p',
         { className: 'muted', style: { marginTop: '8px' } },
-        'Atomically minted ',
-        el('strong', { text: String(data.licenses.length) }),
-        ' Ed25519-signed DID License Receipt(s):',
+        `${isFreeOrder ? 'Your free order' : 'Thank you for your purchase! Order'} `,
+        el('strong', { text: data.order.orderId }),
+        ` is complete, and ${itemCount} ${itemWord} been delivered to your inventory.`,
       ),
-      receiptPre,
+      el(
+        'details',
+        { style: { marginTop: '10px' } },
+        el('summary', { text: 'Order receipt details' }),
+        renderCodeBlock(data.licenses[0].receipt, 'Order receipt JSON'),
+      ),
     ]);
-    const licCount = data.licenses.length;
-    showToast(`Order ${data.order.orderId} settled and DID licenses minted!`, false, { announce: false });
-    announceStatus(
-      `Payment settled for order ${data.order.orderId}. Minted ${licCount} DID ${licCount === 1 ? 'license' : 'licenses'}.`,
+    showToast(
+      isFreeOrder
+        ? `Free items claimed! ${itemCount} ${itemWord} been added to your inventory.`
+        : `Order confirmed! ${itemCount} ${itemWord} been added to your inventory.`,
+      false,
+      { announce: false },
     );
-    await Promise.all([loadCart(), loadOrders(), loadVerifierView()]);
+    announceStatus(
+      `Order ${data.order.orderId} confirmed. ${itemCount} ${itemWord} been delivered to your inventory.`,
+    );
+    await Promise.all([
+      loadCart(),
+      loadOrders(),
+      loadCatalog(),
+      state.devInspectorOpen ? loadVerifierView() : Promise.resolve(),
+    ]);
   } catch (err) {
     resultBox.classList.remove('hidden');
     clearChildren(resultBox);
     appendChildren(resultBox, [
-      el('div', { className: 'badge red', text: 'Checkout Declined — Atomic Rollback' }),
-      el('p', { className: 'muted', text: `${err.message}. Zero DID licenses were minted.` }),
+      el('div', { className: 'badge red', text: 'Payment Declined' }),
+      el('p', {
+        className: 'muted',
+        style: { marginTop: '8px' },
+        text: `${err.message}. Your cart was not charged and no items were issued.`,
+      }),
     ]);
     showToast(err.message, true, { announce: false });
-    announceAlert(`Checkout declined: ${err.message}. Zero DID licenses were minted.`);
+    announceAlert(`Payment declined: ${err.message}. Your cart was not charged and no items were issued.`);
   }
+}
+
+async function handleBuyerCheckout() {
+  const isFreeCart = state.cart.items.length > 0 && state.cart.totalCents === 0;
+  if (isFreeCart) {
+    await executeCheckout(null, document.getElementById('checkoutResult'));
+    return;
+  }
+  const methodKey = document.getElementById('paymentMethodSelect').value;
+  const token = PAYMENT_METHOD_TOKENS[methodKey] || PAYMENT_METHOD_TOKENS.visa_4242;
+  await executeCheckout(token, document.getElementById('checkoutResult'));
+}
+
+async function handleDevTestCheckout() {
+  const token = document.getElementById('devPaymentTokenSelect').value;
+  await executeCheckout(token, document.getElementById('devCheckoutResult'));
 }
 
 async function loadOrders() {
   const data = await api('/api/orders');
   state.inventory = data.inventory;
-
-  // Render creator node online/offline toggles
-  const bootstrapFresh = await api('/api/bootstrap');
-  const toggleEl = document.getElementById('creatorNodeToggles');
-  clearChildren(toggleEl);
-
-  for (const sf of bootstrapFresh.storefronts) {
-    const btn = el(
-      'button',
-      {
-        className: 'btn',
-        dataset: { toggleNode: sf.creatorDid, online: String(sf.creatorNodeOnline) },
-        onClick: async () => {
-          try {
-            const nextOnline = btn.dataset.online !== 'true';
-            await api('/api/creators/node-status', {
-              method: 'POST',
-              body: JSON.stringify({ creatorDid: btn.dataset.toggleNode, online: nextOnline }),
-            });
-            showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
-            await loadOrders();
-          } catch (err) {
-            showToast(err.message, true);
-          }
-        },
-      },
-      el('span', { className: `dot ${sf.creatorNodeOnline ? 'online' : 'offline'}` }),
-      ` ${sf.name} Node: `,
-      el('strong', { text: sf.creatorNodeOnline ? 'ONLINE' : 'OFFLINE' }),
-    );
-    toggleEl.appendChild(btn);
-  }
 
   const listEl = document.getElementById('inventoryList');
   clearChildren(listEl);
@@ -706,16 +1033,13 @@ async function loadOrders() {
     listEl.appendChild(
       el('div', {
         className: 'card muted',
-        text: 'No purchased DID licenses yet. Complete checkout in Tab 2 to test redelivery and refunds.',
+        text: "You haven't purchased any items yet. Browse the Catalog to find something you like.",
       }),
     );
     return;
   }
 
   for (const lic of state.inventory) {
-    const receiptPre = el('pre', { className: 'code-block' });
-    receiptPre.textContent = JSON.stringify(lic.receipt, null, 2);
-
     const card = el(
       'div',
       { className: 'card' },
@@ -731,21 +1055,16 @@ async function loadOrders() {
             `${lic.listingTitle} `,
             el('span', {
               className: `badge ${lic.revoked ? 'red' : 'green'}`,
-              text: lic.revoked ? 'REVOKED (REFUNDED)' : 'ACTIVE DID LICENSE',
+              text: lic.revoked ? 'Refunded' : 'Active',
             }),
-            lic.isGift ? [' ', el('span', { className: 'badge purple', text: 'GIFT' })] : null,
+            lic.priceCents === 0 ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
+            lic.isGift ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
           ),
           el(
             'p',
             { className: 'muted' },
-            'License: ',
-            el('code', { text: lic.licenseId }),
-            ' • Order: ',
-            el('code', { text: lic.orderId }),
-            ' • Owner DID: ',
-            el('code', { text: shortDid(lic.buyerDid) }),
-            ' • Creator Node: ',
-            el('strong', { text: lic.creatorNodeOnline ? 'Online' : 'Offline (Hub Mirror Active)' }),
+            `Order ${lic.orderId} • Owner: `,
+            el('strong', { text: resolveDisplayName(lic.buyerDid) }),
           ),
         ),
         el(
@@ -754,14 +1073,14 @@ async function loadOrders() {
           el('button', {
             className: 'btn primary',
             dataset: { redeliver: lic.licenseId },
-            text: 'Self-Service Redelivery',
+            text: 'Redeliver Item',
             onClick: () => handleRedelivery(lic.licenseId),
           }),
-          !lic.revoked
+          !lic.revoked && lic.priceCents > 0
             ? el('button', {
                 className: 'btn danger',
                 dataset: { refund: lic.licenseId },
-                text: 'Request Refund (Escrow)',
+                text: 'Request Refund',
                 onClick: () => handleRefund(lic.licenseId),
               })
             : null,
@@ -770,14 +1089,8 @@ async function loadOrders() {
       el(
         'details',
         { style: { marginTop: '10px' } },
-        el(
-          'summary',
-          {},
-          'View Signed DID License Receipt (',
-          el('code', { text: 'linkpoint.worlds/license/v1' }),
-          ')',
-        ),
-        receiptPre,
+        el('summary', { text: 'Receipt details' }),
+        renderCodeBlock(lic.receipt, `Receipt JSON for ${lic.listingTitle}`),
       ),
     );
     listEl.appendChild(card);
@@ -794,68 +1107,86 @@ async function handleRedelivery(licenseId) {
     out.classList.remove('hidden');
     clearChildren(out);
     appendChildren(out, [
-      el('div', { className: 'badge green', text: 'Encrypted Stream Delivered from Pinned Mirror' }),
+      el('div', { className: 'badge green', text: 'Item Redelivered' }),
       el('h3', {
         style: { margin: '8px 0 4px' },
-        text: `${res.listingTitle} (Redelivery #${res.redeliveryCount})`,
+        text: `${res.listingTitle} (Delivery #${res.redeliveryCount})`,
       }),
-      el(
-        'p',
-        { className: 'muted' },
-        'Source: ',
-        el('strong', { text: res.servedFrom }),
-        ' • Cipher: ',
-        el('code', { text: res.encryptedStream.algorithm }),
-        ' • BLAKE3: ',
-        el('code', { text: `${String(res.encryptedStream.blake3Hash || '').slice(0, 24)}…` }),
-        ` • Size: ${res.encryptedStream.sizeBytes} bytes`,
-      ),
+      el('p', {
+        className: 'muted',
+        text: 'Your item has been redelivered and is ready to use in your inventory.',
+      }),
     ]);
-    showToast(`Redelivered encrypted asset from ${res.servedFrom}`, false, { announce: false });
+    showToast(`Redelivered "${res.listingTitle}" to your inventory.`, false, { announce: false });
     announceStatus(
-      `Redelivered ${res.listingTitle} from ${res.servedFrom} (redelivery #${res.redeliveryCount}).`,
+      `Redelivered ${res.listingTitle} to your inventory (delivery #${res.redeliveryCount}).`,
     );
     await loadOrders();
   } catch (err) {
     out.classList.remove('hidden');
     clearChildren(out);
     appendChildren(out, [
-      el('div', { className: 'badge red', text: 'Redelivery Blocked' }),
+      el('div', { className: 'badge red', text: 'Redelivery Unavailable' }),
       el('p', { className: 'muted', text: err.message }),
     ]);
     showToast(err.message, true, { announce: false });
-    announceAlert(`Redelivery blocked: ${err.message}`);
+    announceAlert(`Redelivery unavailable: ${err.message}`);
   }
 }
 
 async function handleRefund(licenseId) {
   try {
-    const res = await api(`/api/licenses/${encodeURIComponent(licenseId)}/refund`, {
+    await api(`/api/licenses/${encodeURIComponent(licenseId)}/refund`, {
       method: 'POST',
       body: JSON.stringify({
         reason: 'refund',
-        notes: 'Remote WASM script failure during escrow window',
+        notes: 'Buyer requested refund within 7-day window',
       }),
     });
-    showToast(`Refund ${res.refund.refundId} processed — CRL updated to v${res.revocationList.version}`);
-    await Promise.all([loadOrders(), loadVerifierView(), loadCreatorPayouts()]);
+    showToast('Refund processed and your inventory has been updated.');
+    await Promise.all([
+      loadOrders(),
+      loadCreatorPayouts(),
+      state.devInspectorOpen ? loadVerifierView() : Promise.resolve(),
+    ]);
   } catch (err) {
     showToast(err.message, true);
   }
 }
 
 function updateLiveFeePreview({ announce = false } = {}) {
-  const rawPrice = Number(document.getElementById('pubPrice').value || 0);
-  const cents = Number.isFinite(rawPrice) ? Math.round(rawPrice * 100) : 0;
-  const platformFee = Math.round(cents * 0.1);
-  const procFee = Math.round(cents * 0.029) + 30;
+  const rawStr = document.getElementById('pubPrice').value.trim();
+  const rawPrice = Number(rawStr || 0);
+  const cents = Number.isFinite(rawPrice) && rawPrice > 0 ? Math.round(rawPrice * 100) : 0;
+  const previewEl = document.getElementById('liveFeeSplit');
+
+  if (rawStr !== '' && Number.isFinite(rawPrice) && cents > 0 && cents < 50) {
+    clearChildren(previewEl);
+    appendChildren(previewEl, [
+      el('strong', { text: 'Invalid Price:' }),
+      ' Paid listings must be at least ',
+      el('strong', { text: '$0.50' }),
+      ' (or set ',
+      el('strong', { text: '$0.00' }),
+      ' to publish a freebie).',
+    ]);
+    if (announce) {
+      announceStatus('Invalid price: paid listings must be at least $0.50, or $0.00 for a freebie.', {
+        debounceMs: 350,
+      });
+    }
+    return;
+  }
+
+  const platformFee = cents > 0 ? Math.round(cents * 0.1) : 0;
+  const procFee = cents > 0 ? Math.round(cents * 0.029) + 30 : 0;
   const net = Math.max(0, cents - platformFee - procFee);
-  const feeEl = document.getElementById('liveFeeSplit');
-  clearChildren(feeEl);
-  appendChildren(feeEl, [
-    el('strong', { text: 'Published Fee Split Preview:' }),
-    ` Gross ${fmtUsd(cents)} → Hub Fee (10%): ${fmtUsd(platformFee)} • Processor (2.9%+$0.30): ${fmtUsd(procFee)} • `,
-    el('strong', { text: `Creator Net: ${fmtUsd(net)}` }),
+  const freeLabel = rawStr !== '' && cents === 0 ? ' (Freebie)' : '';
+  clearChildren(previewEl);
+  appendChildren(previewEl, [
+    el('strong', { text: `Estimated Earnings Preview${freeLabel}:` }),
+    ` List Price ${fmtUsd(cents)} → Marketplace Fee (10%): ${fmtUsd(platformFee)} • Processing Fee: ${fmtUsd(procFee)} • `,
+    el('strong', { text: `Your Estimated Earnings: ${fmtUsd(net)}` }),
   ]);
   if (announce) {
     announceStatus(
@@ -868,8 +1199,8 @@ function updateLiveFeePreview({ announce = false } = {}) {
 async function handlePublishListing(e) {
   e.preventDefault();
   try {
-    const title = document.getElementById('pubTitle').value;
-    const description = document.getElementById('pubDesc').value;
+    const title = document.getElementById('pubTitle').value.trim();
+    const description = document.getElementById('pubDesc').value.trim();
     const category = document.getElementById('pubCategory').value;
     const maturityRating = document.getElementById('pubMaturity').value;
     const priceCents = Math.round(Number(document.getElementById('pubPrice').value) * 100);
@@ -915,7 +1246,9 @@ async function handlePublishListing(e) {
         provenanceManifest,
       }),
     });
-    showToast(`Published '${listing.title}' with Ed25519 provenance & pinned BLAKE3 blob!`);
+    showToast(`Published "${listing.title}" to the marketplace!`);
+    document.getElementById('publishForm').reset();
+    updateLiveFeePreview();
     await loadCatalog();
   } catch (err) {
     showToast(err.message, true);
@@ -924,20 +1257,16 @@ async function handlePublishListing(e) {
 
 async function loadCreatorPayouts() {
   const summary = await api('/api/creators/payouts');
-
   const feeScheduleBox = document.getElementById('feeScheduleBox');
   clearChildren(feeScheduleBox);
   appendChildren(feeScheduleBox, [
-    el('strong', { text: `Commission Schedule (${summary.schedule.version}):` }),
-    ` ${summary.schedule.description}`,
+    el('strong', { text: 'Marketplace Commission:' }),
+    ' 10% platform fee plus standard payment processing fees.',
     el('br'),
-    el(
-      'span',
-      { className: 'muted' },
-      'Connected Processor Account: ',
-      el('code', { text: summary.connectedAccount.processorAccountId }),
-      ` (${summary.connectedAccount.kycStatus} • ${summary.connectedAccount.taxFormDelegated})`,
-    ),
+    el('span', {
+      className: 'muted',
+      text: 'Earnings are held for a 7-day refund window before automatic payout to your connected payout account.',
+    }),
   ]);
 
   const balancesEl = document.getElementById('creatorBalances');
@@ -946,13 +1275,13 @@ async function loadCreatorPayouts() {
     el(
       'div',
       { className: 'kpi' },
-      el('div', { className: 'label', text: 'Escrow Held (7d Window)' }),
+      el('div', { className: 'label', text: 'Pending (7-Day Hold)' }),
       el('div', { className: 'val', text: fmtUsd(summary.balances.escrowHeldCents) }),
     ),
     el(
       'div',
       { className: 'kpi' },
-      el('div', { className: 'label', text: 'Paid Out via Processor' }),
+      el('div', { className: 'label', text: 'Paid Out' }),
       el('div', {
         className: 'val',
         style: { color: '#4ade80' },
@@ -962,13 +1291,13 @@ async function loadCreatorPayouts() {
     el(
       'div',
       { className: 'kpi' },
-      el('div', { className: 'label', text: 'Cleared Ready' }),
+      el('div', { className: 'label', text: 'Ready for Payout' }),
       el('div', { className: 'val', text: fmtUsd(summary.balances.clearedReadyCents) }),
     ),
     el(
       'div',
       { className: 'kpi' },
-      el('div', { className: 'label', text: 'Refunded / Reversed' }),
+      el('div', { className: 'label', text: 'Refunded' }),
       el('div', {
         className: 'val',
         style: { color: '#f87171' },
@@ -979,10 +1308,11 @@ async function loadCreatorPayouts() {
   const listEl = document.getElementById('creatorLedgerList');
   clearChildren(listEl);
   if (!summary.ledger.length) {
-    listEl.appendChild(el('p', { className: 'muted', text: 'No sales recorded for this creator yet.' }));
+    listEl.appendChild(el('p', { className: 'muted', text: 'No sales recorded for your storefront yet.' }));
   } else {
     for (const e of summary.ledger) {
-      const badgeTone = e.status === 'paid_out' ? 'green' : e.status === 'refunded' ? 'red' : 'amber';
+      const statusLabel = e.status === 'paid_out' ? 'Paid Out' : e.status === 'refunded' ? 'Refunded' : 'Pending';
+      const statusClass = e.status === 'paid_out' ? 'green' : e.status === 'refunded' ? 'red' : 'amber';
       listEl.appendChild(
         el(
           'div',
@@ -991,33 +1321,74 @@ async function loadCreatorPayouts() {
             'div',
             { className: 'row-between' },
             el('strong', { text: e.listingTitle }),
-            el('span', { className: `badge ${badgeTone}`, text: String(e.status || '').toUpperCase() }),
+            el('span', { className: `badge ${statusClass}`, text: statusLabel }),
           ),
-          el(
-            'div',
-            { className: 'muted' },
-            `Gross ${fmtUsd(e.grossAmountCents)} • Net ${fmtUsd(e.creatorNetCents)} • License `,
-            el('code', { text: e.licenseId }),
-          ),
+          el('div', {
+            className: 'muted',
+            text: `Sale ${fmtUsd(e.grossAmountCents)} • Your Earnings ${fmtUsd(e.creatorNetCents)}`,
+          }),
         ),
       );
     }
   }
 }
 
+/* --- Developer Inspector Controls --- */
+
+async function loadCreatorNodeToggles() {
+  const bootstrapFresh = await api('/api/bootstrap');
+  const toggleEl = document.getElementById('creatorNodeToggles');
+  clearChildren(toggleEl);
+
+  for (const sf of bootstrapFresh.storefronts) {
+    const btn = el(
+      'button',
+      {
+        className: 'btn',
+        dataset: { toggleNode: sf.creatorDid, online: String(sf.creatorNodeOnline) },
+        onClick: async () => {
+          const noteEl = document.getElementById('devNodeResult');
+          try {
+            const nextOnline = btn.dataset.online !== 'true';
+            await api('/api/creators/node-status', {
+              method: 'POST',
+              body: JSON.stringify({ creatorDid: btn.dataset.toggleNode, online: nextOnline }),
+            });
+            noteEl.textContent = `Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}.`;
+            showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
+            await loadCreatorNodeToggles();
+          } catch (err) {
+            noteEl.textContent = `Server response: ${err.message}`;
+            showToast(err.message, true);
+          }
+        },
+      },
+      el('span', { className: `dot ${sf.creatorNodeOnline ? 'online' : 'offline'}` }),
+      ` ${sf.name} Node: `,
+      el('strong', { text: sf.creatorNodeOnline ? 'ONLINE' : 'OFFLINE' }),
+    );
+    toggleEl.appendChild(btn);
+  }
+}
+
 async function handleRunPayout() {
+  const resultEl = document.getElementById('devPayoutResult');
   try {
     const { executed } = await api('/api/creators/payouts/run', {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify({ fastForwardDays: 8 }),
     });
     if (!executed.length) {
+      resultEl.textContent = 'No cleared escrow balances ready to pay out.';
       showToast('No cleared escrow balances ready to pay out.');
     } else {
-      showToast(`Automated payout ${executed[0].payoutId} paid ${fmtUsd(executed[0].amountCents)} to processor account!`);
+      const msg = `Automated payout ${executed[0].payoutId} paid ${fmtUsd(executed[0].amountCents)} to processor account!`;
+      resultEl.textContent = msg;
+      showToast(msg);
     }
     await loadCreatorPayouts();
   } catch (err) {
+    resultEl.textContent = `Server response: ${err.message}`;
     showToast(err.message, true);
   }
 }
@@ -1038,7 +1409,7 @@ async function loadVerifierView() {
     crlList.appendChild(
       el('p', {
         className: 'muted',
-        text: 'No revoked licenses yet. Process a refund in Tab 3 to append to the signed CRL.',
+        text: 'No revoked licenses yet. Process a refund in Inventory to append to the signed CRL.',
       }),
     );
   } else {
@@ -1068,14 +1439,19 @@ async function loadVerifierView() {
       sel.appendChild(
         createOption(
           l.licenseId,
-          `${l.listingTitle} (${l.licenseId}) — ${l.revoked ? 'REVOKED' : 'ACTIVE'}`,
+          `${l.listingTitle} (${l.licenseId}) — ${l.revoked ? 'REVOKED' : 'ACTIVE'}${l.isGift ? ' • GIFT' : ''}`,
         ),
       );
     }
   } else {
     sel.appendChild(createOption('', '(Purchase an item first to test verification)'));
   }
-  if (prev && inventory.some((l) => l.licenseId === prev)) sel.value = prev;
+  if (prev && inventory.some((l) => l.licenseId === prev)) {
+    sel.value = prev;
+  } else {
+    const ownLicense = inventory.find((l) => !l.isGift);
+    if (ownLicense) sel.value = ownLicense.licenseId;
+  }
 }
 
 async function handleWorldVerify() {
@@ -1124,6 +1500,21 @@ async function handleWorldVerify() {
       : `Remote WASM blocked (${w.code})`;
     announceStatus(`Verification for ${data.worldName}: ${keySummary}. ${wasmSummary}.`);
   } catch (err) {
+    const resultsEl = document.getElementById('verifierResults');
+    clearChildren(resultsEl);
+    appendChildren(resultsEl, [
+      el(
+        'div',
+        { className: 'status-card blocked' },
+        el(
+          'div',
+          { className: 'row-between' },
+          el('strong', { text: 'Verification Rejected' }),
+          el('span', { className: 'badge red', text: 'ERROR' }),
+        ),
+        el('p', { className: 'muted', text: err.message }),
+      ),
+    ]);
     showToast(err.message, true);
   }
 }

@@ -10,6 +10,7 @@ import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.roundToInt
 
 /**
  * The Linden/OpenSim wire layer world-host speaks: packet framing, the
@@ -42,13 +43,21 @@ object Msg {
     val StartPingCheck = high(1)
     val CompletePingCheck = high(2)
     val AgentUpdate = high(4)
+    val AgentRequestSit = high(6)
+    val AgentSit = high(7)
     val LayerData = high(11)
     val ObjectUpdate = high(12)
+    val ImprovedTerseObjectUpdate = high(15)
+    val KillObject = high(16)
+    val AvatarSitResponse = high(21)
     val CoarseLocationUpdate = medium(6)
     val ObjectProperties = medium(9)
     val ObjectPropertiesFamily = medium(10)
     val RequestObjectPropertiesFamily = medium(5)
     val UseCircuitCode = low(3)
+    val TeleportLocationRequest = low(63)
+    val TeleportLocal = low(64)
+    val TeleportLandmarkRequest = low(65)
     val ChatFromViewer = low(80)
     val AgentThrottle = low(81)
     val ObjectSelect = low(110)
@@ -162,16 +171,36 @@ class WireWriter {
     fun vec3(x: Float, y: Float, z: Float) = apply { f32(x); f32(y); f32(z) }
     fun bytes(b: ByteArray) = apply { out.write(b) }
     fun str1(s: String) = apply {
-        val b = s.toByteArray(Charsets.UTF_8) + 0
-        require(b.size <= 255) { "Text too long" }; u8(b.size); out.write(b)
+        val b = truncateUtf8(s, 254)
+        u8(b.size + 1)
+        out.write(b)
+        out.write(0)
     }
     fun str2(s: String) = apply {
-        val b = s.toByteArray(Charsets.UTF_8) + 0
-        require(b.size <= 65535) { "Text too long" }; u16(b.size); out.write(b)
+        val b = truncateUtf8(s, 65534)
+        u16(b.size + 1)
+        out.write(b)
+        out.write(0)
     }
-    fun bin1(b: ByteArray) = apply { require(b.size <= 255); u8(b.size); out.write(b) }
+    fun bin1(b: ByteArray) = apply {
+        val len = b.size.coerceAtMost(255)
+        u8(len)
+        out.write(b, 0, len)
+    }
     fun bin2(b: ByteArray) = apply { require(b.size <= 65535); u16(b.size); out.write(b) }
     fun toByteArray(): ByteArray = out.toByteArray()
+
+    companion object {
+        fun truncateUtf8(s: String, maxBytes: Int): ByteArray {
+            val raw = s.toByteArray(Charsets.UTF_8)
+            if (raw.size <= maxBytes) return raw
+            var end = maxBytes
+            while (end > 0 && (raw[end].toInt() and 0xC0) == 0x80) {
+                end--
+            }
+            return raw.copyOf(end)
+        }
+    }
 }
 
 class WireReader(bytes: ByteArray) {
@@ -184,12 +213,15 @@ class WireReader(bytes: ByteArray) {
     fun u8() = guard(1) { buf.get().toInt() and 0xFF }
     fun u16() = guard(2) { buf.short.toInt() and 0xFFFF }
     fun u32() = guard(4) { buf.int.toLong() and 0xFFFFFFFFL }
+    fun u64() = guard(8) { buf.long }
+    fun f32() = guard(4) { buf.float }
     fun uuid(): UUID = guard(16) {
         var msb = 0L; var lsb = 0L
         repeat(8) { msb = (msb shl 8) or (buf.get().toLong() and 0xFF) }
         repeat(8) { lsb = (lsb shl 8) or (buf.get().toLong() and 0xFF) }
         UUID(msb, lsb)
     }
+    fun vec3(): FloatArray = floatArrayOf(f32(), f32(), f32())
     fun bytes(n: Int): ByteArray = guard(n) { ByteArray(n).also { buf.get(it) } }
     fun str1(): String = text(bytes(u8()))
     fun str2(): String = text(bytes(u16()))
@@ -449,10 +481,13 @@ object ObjectUpdateEncoder {
         rotationXyzw: DoubleArray,
         scale: FloatArray,
         obj: WorldObject? = null,
+        velocity: FloatArray = floatArrayOf(0f, 0f, 0f),
     ): ByteArray {
         val motion = WireWriter()
         if (pcode == PCODE_AVATAR) motion.f32(0f).f32(0f).f32(1f).f32(0f) // collision plane
-        motion.vec3(position[0], position[1], position[2]).vec3(0f, 0f, 0f).vec3(0f, 0f, 0f)
+        motion.vec3(position[0], position[1], position[2])
+            .vec3(velocity[0], velocity[1], velocity[2])
+            .vec3(0f, 0f, 0f)
         val sign = if (rotationXyzw[3] < 0) -1.0 else 1.0
         motion.vec3(
             (rotationXyzw[0] * sign).toFloat(),
@@ -487,6 +522,111 @@ object ObjectUpdateEncoder {
             floatArrayOf(o.scale[0].toFloat(), o.scale[1].toFloat(), o.scale[2].toFloat()),
             o,
         )
+    }
+}
+
+/**
+ * Compact ImprovedTerseObjectUpdate (High 15) encoder/decoder with quantized
+ * velocity ([-128, 128]), acceleration ([-64, 64]), rotation ([-1, 1]), and
+ * angular velocity ([-64, 64]) blocks matching the SL/OpenSim wire format.
+ */
+object TerseObjectUpdateCodec {
+    const val VELOCITY_RANGE = 128f
+    const val ACCEL_RANGE = 64f
+    const val ROTATION_RANGE = 1f
+    const val ANGVEL_RANGE = 64f
+    /** Max avatar entries per UDP datagram to keep payloads well under MTU. */
+    const val MAX_ENTRIES_PER_PACKET = 16
+
+    data class Entry(
+        val localId: Long,
+        val isAvatar: Boolean,
+        val position: Vec3,
+        val velocity: Vec3,
+        val rotation: Quat,
+    )
+
+    fun quantizeU16(value: Float, min: Float, max: Float): Int {
+        val clamped = (if (value.isFinite()) value else 0f).coerceIn(min, max)
+        val norm = (clamped - min) / (max - min)
+        return (norm * 65535f).roundToInt().coerceIn(0, 65535)
+    }
+
+    fun dequantizeU16(q: Int, min: Float, max: Float): Float {
+        val norm = (q and 0xFFFF) / 65535f
+        return min + norm * (max - min)
+    }
+
+    fun encode(
+        entries: List<Entry>,
+        regionHandle: Long = (1000L * 256 shl 32) or (1001L * 256),
+        timeDilation: Int = 65535,
+    ): ByteArray {
+        val count = entries.size.coerceAtMost(255)
+        val w = WireWriter().u64(regionHandle).u16(timeDilation).u8(count)
+        for (entry in entries.take(count)) {
+            val data = WireWriter()
+                .u32(entry.localId)
+                .u8(0) // state
+                .u8(if (entry.isAvatar) 1 else 0)
+            if (entry.isAvatar) {
+                data.f32(0f).f32(0f).f32(1f).f32(0f) // collision plane
+            }
+            data.vec3(entry.position.x, entry.position.y, entry.position.z)
+                .u16(quantizeU16(entry.velocity.x, -VELOCITY_RANGE, VELOCITY_RANGE))
+                .u16(quantizeU16(entry.velocity.y, -VELOCITY_RANGE, VELOCITY_RANGE))
+                .u16(quantizeU16(entry.velocity.z, -VELOCITY_RANGE, VELOCITY_RANGE))
+                .u16(quantizeU16(0f, -ACCEL_RANGE, ACCEL_RANGE))
+                .u16(quantizeU16(0f, -ACCEL_RANGE, ACCEL_RANGE))
+                .u16(quantizeU16(0f, -ACCEL_RANGE, ACCEL_RANGE))
+                .u16(quantizeU16(entry.rotation.x, -ROTATION_RANGE, ROTATION_RANGE))
+                .u16(quantizeU16(entry.rotation.y, -ROTATION_RANGE, ROTATION_RANGE))
+                .u16(quantizeU16(entry.rotation.z, -ROTATION_RANGE, ROTATION_RANGE))
+                .u16(quantizeU16(entry.rotation.w, -ROTATION_RANGE, ROTATION_RANGE))
+                .u16(quantizeU16(0f, -ANGVEL_RANGE, ANGVEL_RANGE))
+                .u16(quantizeU16(0f, -ANGVEL_RANGE, ANGVEL_RANGE))
+                .u16(quantizeU16(0f, -ANGVEL_RANGE, ANGVEL_RANGE))
+            w.bin1(data.toByteArray()).bin2(ByteArray(0))
+        }
+        return w.toByteArray()
+    }
+
+    fun decode(body: ByteArray): List<Entry> {
+        val r = WireReader(body)
+        r.u64() // regionHandle
+        r.u16() // timeDilation
+        val count = r.u8()
+        val entries = ArrayList<Entry>(count)
+        repeat(count) {
+            val dataLen = r.u8()
+            val dr = WireReader(r.bytes(dataLen))
+            val localId = dr.u32()
+            dr.u8() // state
+            val isAvatar = dr.u8() != 0
+            if (isAvatar) {
+                dr.bytes(16) // collision plane
+            }
+            val px = dr.f32(); val py = dr.f32(); val pz = dr.f32()
+            val vx = dequantizeU16(dr.u16(), -VELOCITY_RANGE, VELOCITY_RANGE)
+            val vy = dequantizeU16(dr.u16(), -VELOCITY_RANGE, VELOCITY_RANGE)
+            val vz = dequantizeU16(dr.u16(), -VELOCITY_RANGE, VELOCITY_RANGE)
+            dr.u16(); dr.u16(); dr.u16() // accel
+            val rx = dequantizeU16(dr.u16(), -ROTATION_RANGE, ROTATION_RANGE)
+            val ry = dequantizeU16(dr.u16(), -ROTATION_RANGE, ROTATION_RANGE)
+            val rz = dequantizeU16(dr.u16(), -ROTATION_RANGE, ROTATION_RANGE)
+            val rw = dequantizeU16(dr.u16(), -ROTATION_RANGE, ROTATION_RANGE)
+            dr.u16(); dr.u16(); dr.u16() // angvel
+            val teLen = r.u16()
+            if (teLen > 0) r.bytes(teLen)
+            entries += Entry(
+                localId = localId,
+                isAvatar = isAvatar,
+                position = Vec3(px, py, pz),
+                velocity = Vec3(vx, vy, vz),
+                rotation = Quat(rx, ry, rz, rw).normalized(),
+            )
+        }
+        return entries
     }
 }
 

@@ -2,6 +2,7 @@
  * HTTP API & Web UI Server for the Linkpoint Worlds Managed Hub.
  */
 
+import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,6 +38,21 @@ function sendJson(res, status, data, extraHeaders = {}) {
     ...extraHeaders,
   });
   res.end(body);
+}
+
+function etagMatches(ifNoneMatchHeader, currentEtag) {
+  if (typeof ifNoneMatchHeader !== 'string' || !ifNoneMatchHeader.trim()) {
+    return false;
+  }
+  const trimmed = ifNoneMatchHeader.trim();
+  if (trimmed === '*') {
+    return true;
+  }
+  const normalizedTarget = currentEtag.replace(/^W\//, '');
+  return trimmed
+    .split(',')
+    .map((part) => part.trim().replace(/^W\//, ''))
+    .some((tag) => tag === normalizedTarget);
 }
 
 async function readRawBody(req) {
@@ -99,6 +115,7 @@ function errorStatus(err) {
     SANDBOX_SIGNING_DISABLED: 403,
     UNAUTHORIZED_CHARGEBACK: 403,
     INVALID_REFUND_REASON: 400,
+    INVALID_SINCE_VERSION: 400,
     PRESENTER_DID_REQUIRED: 400,
     RAW_UNENCRYPTED_ASSET_REJECTED: 400,
     INVALID_ENCRYPTED_ENVELOPE: 400,
@@ -119,6 +136,8 @@ function errorStatus(err) {
     LICENSE_REVOKED: 403,
     ESCROW_WINDOW_EXPIRED: 409,
     ALREADY_REVOKED: 409,
+    FREEBIE_ALREADY_CLAIMED: 409,
+    FREE_LICENSE_NON_REFUNDABLE: 400,
     PAYMENT_DECLINED: 402,
     LISTING_NOT_FOUND: 404,
     BLOB_NOT_FOUND: 404,
@@ -246,6 +265,8 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       // Catalog search & listings (public read-only)
       if (pathname === '/api/listings' && method === 'GET') {
+        const minPriceParam = url.searchParams.get('minPriceCents');
+        const maxPriceParam = url.searchParams.get('maxPriceCents');
         const filters = {
           q: url.searchParams.get('q') || undefined,
           category: url.searchParams.get('category') || undefined,
@@ -255,6 +276,10 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           transfer: url.searchParams.get('transfer') || undefined,
           demoOnly: url.searchParams.get('demoOnly') || undefined,
           storefront: url.searchParams.get('storefront') || undefined,
+          sort: url.searchParams.get('sort') || undefined,
+          minPriceCents: minPriceParam !== null && minPriceParam !== '' ? Number(minPriceParam) : undefined,
+          maxPriceCents: maxPriceParam !== null && maxPriceParam !== '' ? Number(maxPriceParam) : undefined,
+          freeOnly: url.searchParams.get('freeOnly') || undefined,
         };
         return sendJson(res, 200, {
           listings: hub.catalogService.searchListings(filters),
@@ -262,11 +287,38 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         });
       }
 
-      // Public Signed Cryptographic Revocation List (CRL)
+      // Public Signed Cryptographic Revocation List (CRL) & Delta Sync
       if (pathname === '/api/revocations' && method === 'GET') {
-        return sendJson(res, 200, {
-          revocationList: hub.revocationService.getSignedRevocationList(),
+        const sinceVersionParam = url.searchParams.get('sinceVersion');
+        let bodyBuf;
+        let etag;
+
+        if (sinceVersionParam !== null) {
+          if (!/^\d+$/.test(sinceVersionParam)) {
+            return sendJson(res, 400, {
+              error: 'sinceVersion must be a non-negative integer',
+              code: 'INVALID_SINCE_VERSION',
+            });
+          }
+          const sinceVersion = Number(sinceVersionParam);
+          const delta = hub.revocationService.getSignedRevocationDelta(sinceVersion);
+          bodyBuf = Buffer.from(JSON.stringify({ revocationDelta: delta }), 'utf8');
+          etag = `"${crypto.createHash('sha256').update(bodyBuf).digest('base64url')}"`;
+        } else {
+          ({ bodyBuf, etag } = hub.revocationService.getCompactRevocationSnapshot());
+        }
+
+        if (etagMatches(req.headers['if-none-match'], etag)) {
+          res.writeHead(304, { ETag: etag });
+          return res.end();
+        }
+
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': bodyBuf.length,
+          ETag: etag,
         });
+        return res.end(bodyBuf);
       }
 
       // --- Shared Authentication Middleware for all remaining /api/* routes ---
@@ -414,7 +466,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         assertNoRawCardData(body);
         const result = hub.checkoutService.checkoutCart({
           buyerDid,
-          paymentMethodToken: body.paymentMethodToken || 'pm_tok_visa_4242',
+          paymentMethodToken: body.paymentMethodToken ?? null,
           rawRequestPayload: body,
         });
         return sendJson(res, 201, result);
@@ -532,11 +584,18 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           }
         }
 
+        const verifiedDecision = hub.worldVerifier.verifyLicenseAgainstCrl({
+          licenseReceipt: receipt,
+          signedCrl,
+          presenterDid,
+          expectedAssetHash: receipt?.assetHash,
+        });
         const keyResult = hub.worldVerifier.requestDecryptionKey({
           licenseReceipt: receipt,
           signedCrl,
           presenterDid,
           assetHash: receipt?.assetHash,
+          verifiedDecision,
         });
         const wasmResult = hub.worldVerifier.executeRemoteWasmScript({
           licenseReceipt: receipt,
@@ -544,6 +603,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           presenterDid,
           scriptId: body.scriptId || receipt?.wasmScriptId || 'wasm_runtime_v1',
           action: body.action || 'activate_wearable',
+          verifiedDecision,
         });
         return sendJson(res, 200, {
           worldName: hub.worldVerifier.worldName,
