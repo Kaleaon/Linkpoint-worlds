@@ -10,23 +10,7 @@
 import org.gradle.language.base.plugins.LifecycleBasePlugin
 
 plugins {
-    kotlin("jvm") version "2.4.21"
-}
-
-repositories {
-    mavenCentral()
-}
-
-kotlin {
-    jvmToolchain(21)
-    sourceSets {
-        main {
-            kotlin.srcDirs("src/commonMain/kotlin", "src/jvmMain/kotlin")
-        }
-        test {
-            kotlin.srcDirs("src/jvmTest/kotlin")
-        }
-    }
+    kotlin("jvm")
 }
 
 val verifyFormat by tasks.registering(JavaExec::class) {

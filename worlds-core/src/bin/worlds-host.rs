@@ -12,19 +12,17 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::Mutex;
 use worlds_core::identity::{
     default_state_dir, load_guest_world, load_hosted_world, save_guest_world, save_hosted_world,
-    Identity,
+    HostedWorldPersister, Identity,
 };
 use worlds_core::manifold::Manifold;
 use worlds_core::net::{
-    bind_host_with_key, bind_local_join_with_key, bind_local_with_key, ticket_for, HostSession,
-    PeerSession, MAX_PEERS,
+    bind_host_with_key, bind_local_join_with_key, bind_local_with_key, send_circular_avatar_loop,
+    ticket_for, HostSession, PeerSession, MAX_PEERS,
 };
-use worlds_core::packet::{flags, AvatarPacket};
 use worlds_core::terrain::PlanetParams;
 use worlds_core::world_doc::WorldDoc;
 
@@ -77,20 +75,13 @@ async fn main() {
                 println!("hosting world as {} ({owner})", identity.display_name);
                 println!("ticket: {}", ticket_for(&ep));
                 let world = Arc::new(Mutex::new(world));
-                let save_dir = state_dir.clone();
-                let on_change = Arc::new(move |w: &WorldDoc| {
-                    if let Err(e) = save_hosted_world(&save_dir, w) {
-                        eprintln!("warning: could not persist world: {e}");
-                    }
-                });
+                let persister = HostedWorldPersister::spawn(state_dir.clone(), world.clone());
+                let on_change = persister.on_change_callback();
                 let host = HostSession::start(ep, world.clone(), MAX_PEERS, Some(on_change));
                 println!("accepting up to {MAX_PEERS} peers; Ctrl-C to stop");
                 tokio::signal::ctrl_c().await?;
-                {
-                    let w = world.lock().await;
-                    save_hosted_world(&state_dir, &w)?;
-                }
                 host.shutdown().await;
+                persister.flush().await?;
                 println!("world persisted to {}", state_dir.display());
                 Ok(())
             }
@@ -120,17 +111,7 @@ async fn main() {
                     if session.delta { "delta sync" } else { "snapshot sync" },
                     session.snapshot_entities
                 );
-                for tick in 1..=30u32 {
-                    let angle = tick as f32 * 0.05;
-                    let _ = session.send_avatar(&AvatarPacket {
-                        pos: [angle.cos() * 64.0, angle.sin() * 64.0, 0.0],
-                        rot: [0.0, 0.0, 0.0, 1.0],
-                        vel: [0.0, 6.0, 0.0],
-                        tick,
-                        flags: flags::GROUNDED,
-                    });
-                    tokio::time::sleep(Duration::from_millis(33)).await;
-                }
+                let _ = send_circular_avatar_loop(|pkt| session.send_avatar(pkt)).await;
                 if args.iter().any(|a| a == "--edit") {
                     let diff = {
                         let d = session.doc.lock().await;
