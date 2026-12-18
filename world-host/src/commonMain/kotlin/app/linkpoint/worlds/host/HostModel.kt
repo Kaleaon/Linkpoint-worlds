@@ -30,6 +30,12 @@ data class HostConfig(
      * bounded in-memory diagnostic buffers. Disabled by default in production.
      */
     val captureDiagnostics: Boolean = false,
+    /** Fixed kinematic simulation tick rate in Hz (default 20 Hz). */
+    val tickRateHz: Int = 20,
+    /** Minimum interval between periodic CoarseLocationUpdate broadcasts in ms. */
+    val coarseLocationIntervalMs: Long = 1_000L,
+    /** Inactivity timeout before evicting a silent client with KillObject, in ms. */
+    val clientTimeoutMs: Long = 60_000L,
 ) {
     val authModeLabel: String
         get() = if (inviteCode == null) "open local mode (any name; password ignored)"

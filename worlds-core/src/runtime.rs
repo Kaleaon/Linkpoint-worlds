@@ -1,22 +1,44 @@
-//! Hybrid remote WASM + signed local fallback runtime orchestrator.
+//! Unified interactive item runtime (`InteractiveItemRuntime`) plus the thin
+//! `HybridScriptRuntime` compatibility shim.
 //!
-//! Coordinates:
-//! - Framed `MSG_SCRIPT_RPC` calls with configurable timeout and 30-60 Hz RTT ceiling.
-//! - Automatic failover to the `wasmi` local fallback sandbox on timeout, disconnect,
-//!   or RTT spike.
-//! - Exponential backoff probing and clean state reconciliation when the remote node recovers.
-//! - Manual reconnect trigger from the non-blocking `ItemHealthBadge`.
-//! - Compact `LoroDoc` checkpoint persistence & restoration across P2P-to-SFU escalation
-//!   and spatial cell handoffs (never writing 30 Hz script ticks).
-//! - DID-verified escrow archival activation upon permanent creator retirement.
+//! [`InteractiveItemRuntime`] is the single canonical async prediction runtime
+//! in `worlds-core`:
+//! - Deterministic 30–60 Hz local prediction (`LocalPredictor`) with rollback
+//!   replay, visual smoothing, and zero `LoroDoc` writes on the hot loop.
+//! - Asynchronous rate-limited (`<= 2.0 Hz`) remote WASM RPC client
+//!   (`AsyncWasmClient`) sending framed `MSG_SCRIPT_RPC` batches over any
+//!   [`CreatorRpcTransport`] implementation.
+//! - Folded [`ResilienceStateMachine`] (`Healthy`, `DegradedLatency`,
+//!   `LocalShellFallback`, `Reconnecting`), Ed25519-verified read-only local
+//!   shell descriptors, safe avatar dismount, exponential backoff, and manual
+//!   retry.
+//! - Structured [`BlockedActionNotice`] emission (zero silent drops) and unified
+//!   plain-language [`ItemStatusBadge`] reporting.
+//! - [`LocalWasmSandbox`] reserved strictly for verified creator-retired
+//!   [`EscrowBundle`]s (never executed during normal online play or temporary
+//!   outages).
 
+use crate::abi::{self, ItemDegradationMode, LocalSimSnapshot, LocalTickInput};
 use crate::checkpoint::{
     CheckpointError, CheckpointPolicy, CheckpointReason, ItemCheckpoint, LoroCheckpointStore,
 };
-use crate::health::{FallbackCause, ItemHealthBadge};
-use crate::identity::{EscrowBundle, IdentityError, InteractiveItemPackage, WasmModuleKind};
-use crate::protocol::{ProtocolError, ScriptRpcMessage, ScriptRpcTransport, WireFrame};
+use crate::datagram::{sender_key_hash, ItemTransformDatagram, WorldHostReconciler};
+use crate::health::{BlockedActionNotice, FallbackCause, ItemStatusBadge};
+use crate::identity::{
+    EscrowBundle, IdentityError, InteractiveItemPackage, OwnershipReceipt, WasmModuleKind,
+};
+use crate::manifest::{ItemManifest, ManifestError, ProvenanceVerifier};
+use crate::manifold::{ManifoldSurface, SphereManifold, Vec3d};
+use crate::prediction::LocalPredictor;
+use crate::protocol::{
+    CreatorRpcTransport, ProtocolError, ScriptRpcMessage, ScriptRpcTransport, WireFrame,
+};
+use crate::remote_wasm::AsyncWasmClient;
 use crate::sandbox::{LocalWasmSandbox, SandboxError, SandboxLimits, VerifiedWasmModule};
+use crate::wasm_session::{
+    LatencyBudget, LocalShellDescriptor, ReconnectPolicy, ResilienceStateMachine, SafeDismount,
+    SessionInitError, ShellSignatureVerifier, WasmSessionState,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,17 +83,16 @@ impl Default for BackoffConfig {
     }
 }
 
-/// Configurable budgets and guardrails for the hybrid script runtime.
+/// Configurable budgets and guardrails for the compatibility script runtime shim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScriptRuntimeConfig {
     /// Maximum wait for a remote `MSG_SCRIPT_RPC` response before falling back.
     pub rpc_timeout: Duration,
-    /// Interactive RTT ceiling aligned to the 30-60 Hz close-range AoI budget
-    /// (default 33 ms for 30 Hz; set to 16 ms for 60 Hz).
+    /// Interactive RTT threshold for soft degradation.
     pub rtt_ceiling: Duration,
     /// Hysteresis RTT threshold required during recovery probes to avoid flapping.
     pub rtt_recovery_threshold: Duration,
-    /// Number of consecutive RTT breaches before switching to local fallback.
+    /// Number of consecutive RTT breaches before switching to local mode.
     pub consecutive_rtt_breaches_to_fallback: u32,
     /// Number of consecutive healthy probes required before reconciling back to remote.
     pub consecutive_healthy_probes_to_recover: u32,
@@ -83,9 +104,9 @@ pub struct ScriptRuntimeConfig {
 impl Default for ScriptRuntimeConfig {
     fn default() -> Self {
         Self {
-            rpc_timeout: Duration::from_millis(150),
-            rtt_ceiling: Duration::from_millis(33),
-            rtt_recovery_threshold: Duration::from_millis(25),
+            rpc_timeout: Duration::from_millis(500),
+            rtt_ceiling: Duration::from_millis(150),
+            rtt_recovery_threshold: Duration::from_millis(50),
             consecutive_rtt_breaches_to_fallback: 1,
             consecutive_healthy_probes_to_recover: 1,
             backoff: BackoffConfig::default(),
@@ -112,14 +133,14 @@ impl Clock for SystemClock {
     }
 }
 
-/// Errors returned by `HybridScriptRuntime`.
+/// Errors returned by runtime operations and escrow activation.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error("item '{0}' is not registered")]
     ItemNotFound(String),
     #[error("identity or package verification failed: {0}")]
     Identity(#[from] IdentityError),
-    #[error("local fallback sandbox error: {0}")]
+    #[error("escrow sandbox error: {0}")]
     Sandbox(#[from] SandboxError),
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
@@ -129,7 +150,348 @@ pub enum RuntimeError {
     NoEscrowBundle(String),
 }
 
-/// Outcome of executing an interactive action on an item.
+/// Escrow-only sandbox state attached to an [`InteractiveItemRuntime`] ONLY
+/// after verifying a creator-retired [`EscrowBundle`].
+pub struct EscrowSandboxState {
+    pub reason: String,
+    pub sandbox: LocalWasmSandbox,
+    pub compiled_escrow: VerifiedWasmModule,
+    pub checkpoints: LoroCheckpointStore,
+    pub state_bytes: Vec<u8>,
+    pub state_version: u64,
+}
+
+impl std::fmt::Debug for EscrowSandboxState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EscrowSandboxState")
+            .field("reason", &self.reason)
+            .field("state_version", &self.state_version)
+            .finish()
+    }
+}
+
+/// Canonical end-to-end interactive item runtime binding a verified two-layer
+/// `ItemManifest` to:
+/// - deterministic 30–60 Hz local prediction (`LocalPredictor`),
+/// - rate-limited (`<= 2.0 Hz`) async remote WASM RPC scheduling (`AsyncWasmClient`),
+/// - latency/backoff resilience state machine (`ResilienceStateMachine`) with
+///   Ed25519-verified read-only local shell fallback & safe avatar dismount,
+/// - plain-language [`ItemStatusBadge`] and [`BlockedActionNotice`] reporting,
+/// - and optional creator-retired escrow execution (`LocalWasmSandbox`).
+#[derive(Debug)]
+pub struct InteractiveItemRuntime {
+    pub manifest: ItemManifest,
+    pub sender_hash: u64,
+    pub predictor: LocalPredictor,
+    pub wasm_client: AsyncWasmClient,
+    resilience: ResilienceStateMachine,
+    escrow: Option<EscrowSandboxState>,
+}
+
+impl InteractiveItemRuntime {
+    /// Validate Signed Provenance, Federated Licensing, and rate-cap guardrails
+    /// before instantiating the canonical interactive item runtime.
+    pub fn load<V: ProvenanceVerifier>(
+        manifest: ItemManifest,
+        verifier: &V,
+        active_buyer_key: &[u8; 32],
+        now_unix_ms: u64,
+        manifold: SphereManifold,
+        initial_currency: u32,
+    ) -> Result<Self, ManifestError> {
+        manifest.validate(verifier, active_buyer_key, now_unix_ms)?;
+
+        let predictor = LocalPredictor::new(
+            manifest.item_id,
+            manifest.local_behavior.kind,
+            manifold,
+            manifest.local_behavior.vehicle,
+            manifest.local_behavior.hud,
+            initial_currency,
+        );
+        let wasm_client = AsyncWasmClient::new(manifest.item_id, &manifest.remote_wasm);
+        let sender_hash = sender_key_hash(active_buyer_key);
+        let item_id_str = manifest.item_id.to_string();
+        let resilience = ResilienceStateMachine::new(
+            item_id_str.clone(),
+            format!("Item #{item_id_str}"),
+            LatencyBudget::default(),
+            ReconnectPolicy::default(),
+            0,
+        );
+
+        Ok(Self {
+            manifest,
+            sender_hash,
+            predictor,
+            wasm_client,
+            resilience,
+            escrow: None,
+        })
+    }
+
+    /// Configures a custom latency budget and exponential backoff policy.
+    pub fn with_resilience_config(
+        mut self,
+        display_name: impl Into<String>,
+        budget: LatencyBudget,
+        reconnect_policy: ReconnectPolicy,
+        now_ms: u64,
+    ) -> Self {
+        self.resilience = ResilienceStateMachine::new(
+            self.manifest.item_id.to_string(),
+            display_name,
+            budget,
+            reconnect_policy,
+            now_ms,
+        );
+        self
+    }
+
+    /// Verifies (via Ed25519) and attaches a read-only [`LocalShellDescriptor`].
+    pub fn attach_local_shell(
+        &mut self,
+        shell: LocalShellDescriptor,
+        verifier: &dyn ShellSignatureVerifier,
+    ) -> Result<(), SessionInitError> {
+        self.resilience.attach_shell(shell, verifier)
+    }
+
+    pub fn resilience_state(&self) -> WasmSessionState {
+        self.resilience.state()
+    }
+
+    pub fn set_avatar_seated(&mut self, seated: bool) {
+        self.resilience.set_avatar_seated(seated);
+    }
+
+    pub fn is_avatar_seated(&self) -> bool {
+        self.resilience.is_avatar_seated()
+    }
+
+    /// Safely dismounts a seated avatar onto the active manifold surface along
+    /// the local up vector. Always allowed, including during creator outages.
+    pub fn safe_dismount(
+        &mut self,
+        vehicle_pos: Vec3d,
+        manifold: &ManifoldSurface,
+    ) -> SafeDismount {
+        self.resilience.safe_dismount(vehicle_pos, manifold)
+    }
+
+    /// Returns the unified plain-language [`ItemStatusBadge`] for viewer bindings.
+    pub fn status_badge(&self, now_ms: u64) -> ItemStatusBadge {
+        if self.escrow.is_some() {
+            let id = self.manifest.item_id.to_string();
+            return ItemStatusBadge::escrow_local(&id, &format!("Item #{id}"));
+        }
+        self.resilience.full_status_badge(now_ms)
+    }
+
+    /// Returns the non-blocking [`ItemStatusBadge`] only when visible (degraded,
+    /// offline, reconnecting, or archive mode).
+    pub fn visible_status_badge(&self, now_ms: u64) -> Option<ItemStatusBadge> {
+        let badge = self.status_badge(now_ms);
+        badge.visible.then_some(badge)
+    }
+
+    /// Drains all structured [`BlockedActionNotice`] events emitted when commerce
+    /// or progression actions were blocked while offline.
+    pub fn drain_blocked_actions(&mut self) -> Vec<BlockedActionNotice> {
+        self.wasm_client.drain_blocked_notices()
+    }
+
+    /// Manual retry triggered by the user from the status badge or blocked-action
+    /// notice. Immediately overrides exponential backoff and schedules a probe on
+    /// the next tick.
+    pub fn trigger_manual_retry(&mut self, now_ms: u64) -> bool {
+        if self.resilience.trigger_manual_retry(now_ms) {
+            self.wasm_client
+                .queue_reconnect_probe(self.predictor.current_tick, true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Activates a DID-verified creator-retired [`EscrowBundle`] for permanent
+    /// local execution inside [`LocalWasmSandbox`].
+    ///
+    /// `LocalWasmSandbox` is strictly reserved for verified creator-retired escrow
+    /// bundles and is never used during normal online play or temporary outages.
+    pub fn activate_escrow_bundle(
+        &mut self,
+        item_id_str: &str,
+        creator_did: &str,
+        bundle: &EscrowBundle,
+        ownership_receipt: Option<&OwnershipReceipt>,
+        limits: SandboxLimits,
+        now_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        bundle.verify(item_id_str, creator_did, ownership_receipt, now_ms)?;
+        let sandbox = LocalWasmSandbox::new(limits);
+        let compiled_escrow = sandbox.compile_verified(
+            &bundle.archival_module,
+            item_id_str,
+            creator_did,
+            WasmModuleKind::EscrowArchival,
+        )?;
+        let mut checkpoints = LoroCheckpointStore::new(CheckpointPolicy::default());
+        let cp = ItemCheckpoint::new(item_id_str, 0, Vec::new(), "escrow_archived", None, now_ms);
+        checkpoints.maybe_save_checkpoint(&cp, CheckpointReason::ModeTransition)?;
+        self.escrow = Some(EscrowSandboxState {
+            reason: bundle.retirement_grant.reason.clone(),
+            sandbox,
+            compiled_escrow,
+            checkpoints,
+            state_bytes: Vec::new(),
+            state_version: 0,
+        });
+        Ok(())
+    }
+
+    pub fn is_escrow_active(&self) -> bool {
+        self.escrow.is_some()
+    }
+
+    pub fn escrow_state(&self) -> Option<&EscrowSandboxState> {
+        self.escrow.as_ref()
+    }
+
+    /// Executes an action against an activated creator-retired escrow bundle
+    /// inside [`LocalWasmSandbox`]. Never writes to `LoroDoc` on high-frequency ticks.
+    pub fn execute_escrow_action(
+        &mut self,
+        action: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, RuntimeError> {
+        let escrow = self
+            .escrow
+            .as_mut()
+            .ok_or_else(|| RuntimeError::NoEscrowBundle(self.manifest.item_id.to_string()))?;
+        let mut combined_input = Vec::with_capacity(action.len() + 1 + payload.len());
+        combined_input.extend_from_slice(action.as_bytes());
+        combined_input.push(b':');
+        combined_input.extend_from_slice(payload);
+        let out = escrow.sandbox.execute_compiled(
+            &escrow.compiled_escrow,
+            &combined_input,
+            &escrow.state_bytes,
+        )?;
+        escrow.state_bytes = out.new_state;
+        escrow.state_version += 1;
+        Ok(out.output)
+    }
+
+    /// Execute a single non-blocking 30–60 Hz client tick over any
+    /// [`CreatorRpcTransport`] implementation:
+    /// 1. Drain any ready async remote WASM responses (never blocks) and update
+    ///    the latency state machine.
+    /// 2. If any response rejected/overrode prediction, deterministically roll
+    ///    back, smooth visually, and flag host reconciliation.
+    /// 3. Step local 30–60 Hz vehicle kinematics & HUD visuals (zero `LoroDoc` writes).
+    /// 4. Emit an unreliable QUIC transform datagram to the world host.
+    /// 5. Enqueue low-frequency events onto the rate-limited/batched async
+    ///    `MSG_SCRIPT_RPC` stream (emitting [`BlockedActionNotice`]s if offline).
+    pub fn tick<T: CreatorRpcTransport + ?Sized>(
+        &mut self,
+        input: LocalTickInput,
+        now_ms: u64,
+        host: &mut WorldHostReconciler,
+        transport: &mut T,
+    ) -> (LocalSimSnapshot, ItemTransformDatagram) {
+        // 1. Non-blocking drain of arrived async remote WASM responses.
+        let mut rolled_back = false;
+        for resp in transport.drain_responses(now_ms) {
+            if let Some((r, kind, payload_u32, rtt_ms)) = self.wasm_client.on_response(resp, now_ms)
+            {
+                self.resilience.on_authoritative_response(now_ms, rtt_ms);
+                if self.predictor.apply_async_response(r, kind, payload_u32) {
+                    rolled_back = true;
+                }
+            }
+        }
+
+        // Advance latency/backoff state machine using oldest in-flight RPC age.
+        let oldest_in_flight_age = self.wasm_client.oldest_in_flight_age_ms(now_ms);
+        if self
+            .resilience
+            .tick_with_in_flight(now_ms, oldest_in_flight_age)
+        {
+            self.wasm_client.queue_reconnect_probe(input.tick, true);
+        }
+
+        // Keep degradation mode synchronized between circuit breaker and resilience state.
+        if self.resilience.is_local_shell_mode()
+            || self.wasm_client.mode == ItemDegradationMode::OfflineLocal
+        {
+            self.wasm_client.mode = ItemDegradationMode::OfflineLocal;
+        }
+        self.predictor.set_mode(self.wasm_client.mode);
+
+        // 2. Execute deterministic local 30–60 Hz tick (zero network blocking, zero CRDT writes).
+        let (mut snap, events) = self.predictor.step(input);
+        for (origin_tick, blocked_kind) in self.predictor.drain_blocked_offline_actions() {
+            self.wasm_client
+                .record_blocked_action(origin_tick, blocked_kind);
+        }
+        if rolled_back {
+            snap.flags |= abi::FLAG_ROLLBACK_CORRECTION;
+        }
+
+        // 3. Reconcile transform with active world host over unreliable QUIC datagram.
+        let dgram = self.predictor.build_datagram(self.sender_hash, rolled_back);
+        let encoded = dgram.encode();
+        let _ = host.ingest_datagram(self.sender_hash, &encoded);
+
+        // 4. Queue low-frequency events (emitting BlockedActionNotices if offline)
+        //    and poll rate-limited/batched async RPC flush.
+        for ev in events {
+            let _ = self.wasm_client.enqueue_event(ev);
+        }
+        let allow_heartbeat_probe = self.resilience.is_remote_logic_active()
+            || self.resilience.state() == WasmSessionState::Reconnecting;
+        let poll =
+            self.wasm_client
+                .poll_outbound_detailed(now_ms, input.tick, allow_heartbeat_probe);
+
+        if poll.timed_out_count > 0 {
+            if self.resilience.state() == WasmSessionState::Reconnecting {
+                self.resilience.on_reconnect_failed(now_ms);
+            } else {
+                self.resilience.enter_local_shell(now_ms);
+            }
+        }
+
+        if let Some(batch) = poll.batch {
+            if transport
+                .submit_batch(&self.manifest.remote_wasm.endpoint_id, batch)
+                .is_err()
+            {
+                self.wasm_client.mode = ItemDegradationMode::OfflineLocal;
+                if self.resilience.state() == WasmSessionState::Reconnecting {
+                    self.resilience.on_reconnect_failed(now_ms);
+                } else {
+                    self.resilience.enter_local_shell(now_ms);
+                }
+            }
+        }
+
+        // Re-sync mode in case poll_outbound detected a timeout on this tick.
+        if self.wasm_client.mode != self.predictor.mode {
+            self.predictor.set_mode(self.wasm_client.mode);
+            snap = self.predictor.snapshot(rolled_back);
+        }
+
+        (snap, dgram)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thin compatibility shim: `HybridScriptRuntime`
+// ---------------------------------------------------------------------------
+
+/// Outcome of executing an interactive action on an item via [`HybridScriptRuntime`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionResult {
     pub item_id: String,
@@ -211,7 +573,6 @@ impl BackoffState {
 
 struct ActiveItem {
     package: InteractiveItemPackage,
-    compiled_fallback: VerifiedWasmModule,
     compiled_escrow: Option<VerifiedWasmModule>,
     mode: ExecutionMode,
     state_bytes: Vec<u8>,
@@ -224,7 +585,13 @@ struct ActiveItem {
     active_cell_id: Option<String>,
 }
 
-/// Core hybrid remote-WASM + signed local-fallback runtime.
+/// Thin compatibility shim delegating badge generation, checkpointing, and
+/// escrow-only [`LocalWasmSandbox`] execution to the unified runtime policy.
+///
+/// New code should use [`InteractiveItemRuntime`] directly. During temporary
+/// outages (`LocalFallback`), this shim never executes proprietary or fallback
+/// WASM bytecode locally — [`LocalWasmSandbox`] is reserved strictly for
+/// verified creator-retired [`EscrowBundle`]s.
 pub struct HybridScriptRuntime<T: ScriptRpcTransport> {
     config: ScriptRuntimeConfig,
     transport: Arc<T>,
@@ -301,18 +668,11 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
 
     /// Validates and registers an interactive item package.
     ///
-    /// Rejects packages without a verified DID-signed local fallback WASM module
-    /// or with invalid WASM bytecode.
-    /// If a checkpoint already exists in `LoroDoc` for this item (e.g., after
-    /// escalation or spatial cell handoff), restores the saved state automatically.
+    /// Restores any existing `LoroDoc` checkpoint automatically. Does not
+    /// compile or execute local WASM bytecode until a verified creator-retired
+    /// [`EscrowBundle`] is activated.
     pub fn register_item(&mut self, package: InteractiveItemPackage) -> Result<(), RuntimeError> {
-        let fallback_module = package.validate()?;
-        let compiled_fallback = self.sandbox.compile_verified(
-            fallback_module,
-            &package.item_id,
-            &package.creator_did,
-            WasmModuleKind::LocalFallback,
-        )?;
+        let _ = package.validate()?;
         let restored = self.checkpoints.load_checkpoint(&package.item_id)?;
         let (state_bytes, state_version, restored_cell) = match restored {
             Some(cp) => (cp.state_bytes, cp.state_version, cp.cell_id),
@@ -332,7 +692,6 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
             item_id,
             ActiveItem {
                 package,
-                compiled_fallback,
                 compiled_escrow: None,
                 mode: initial_mode,
                 state_bytes,
@@ -348,7 +707,6 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         Ok(())
     }
 
-    /// Returns the current execution mode for `item_id`.
     pub fn item_mode(&self, item_id: &str) -> Result<ExecutionMode, RuntimeError> {
         let item = self
             .items
@@ -357,7 +715,6 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         Ok(item.mode.clone())
     }
 
-    /// Returns the current in-memory item state bytes.
     pub fn item_state(&self, item_id: &str) -> Result<(&[u8], u64), RuntimeError> {
         let item = self
             .items
@@ -366,50 +723,42 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         Ok((&item.state_bytes, item.state_version))
     }
 
-    /// Returns the non-blocking UI health badge for `item_id`.
-    pub fn health_badge(&self, item_id: &str) -> Result<ItemHealthBadge, RuntimeError> {
+    /// Returns the unified plain-language [`ItemStatusBadge`] for `item_id`.
+    pub fn health_badge(&self, item_id: &str) -> Result<ItemStatusBadge, RuntimeError> {
         let item = self
             .items
             .get(item_id)
             .ok_or_else(|| RuntimeError::ItemNotFound(item_id.to_string()))?;
         let now_ms = self.clock.now_ms();
         let badge = match &item.mode {
-            ExecutionMode::RemoteOnline => ItemHealthBadge::healthy(
-                &item.package.item_id,
-                &item.package.display_name,
-                item.last_rtt_ms,
-            ),
-            ExecutionMode::LocalFallback { cause } => ItemHealthBadge::degraded(
+            ExecutionMode::RemoteOnline => {
+                ItemStatusBadge::healthy(&item.package.item_id, &item.package.display_name)
+            }
+            ExecutionMode::LocalFallback { cause } => ItemStatusBadge::degraded(
                 &item.package.item_id,
                 &item.package.display_name,
                 cause,
-                item.last_rtt_ms,
                 item.backoff.as_ref().map(|b| b.remaining_ms(now_ms)),
             ),
-            ExecutionMode::Reconciling => ItemHealthBadge::reconciling(
-                &item.package.item_id,
-                &item.package.display_name,
-                item.last_rtt_ms,
-            ),
-            ExecutionMode::EscrowArchived { reason } => ItemHealthBadge::escrow_local(
-                &item.package.item_id,
-                &item.package.display_name,
-                reason,
-            ),
+            ExecutionMode::Reconciling => {
+                ItemStatusBadge::reconnecting(&item.package.item_id, &item.package.display_name)
+            }
+            ExecutionMode::EscrowArchived { .. } => {
+                ItemStatusBadge::escrow_local(&item.package.item_id, &item.package.display_name)
+            }
         };
         Ok(badge)
     }
 
-    /// Executes a user action (e.g., vehicle steering or HUD button) on `item_id`.
+    /// Executes an action on `item_id`.
     ///
-    /// - In `RemoteOnline`: sends framed `MSG_SCRIPT_RPC` `InvokeRequest` within
-    ///   `rpc_timeout`. On timeout, disconnect, or RTT ceiling breach, switches
-    ///   automatically to `LocalFallback` and executes locally so the user never stalls.
-    /// - In `LocalFallback` / `Reconciling`: runs the DID-verified local fallback WASM
-    ///   module inside the fuel- and memory-limited `wasmi` sandbox.
-    /// - In `EscrowArchived`: runs the DID-verified archival WASM bundle locally.
-    ///
-    /// High-frequency tick results are NEVER written into `LoroDoc`.
+    /// - `RemoteOnline`: sends framed `MSG_SCRIPT_RPC` `InvokeRequest`. On
+    ///   timeout, disconnect, or RTT breach, switches to read-only local mode
+    ///   without executing any local WASM bytecode.
+    /// - `LocalFallback` / `Reconciling`: preserves read-only local state
+    ///   without running WASM locally.
+    /// - `EscrowArchived`: executes the verified creator-retired escrow bundle
+    ///   inside [`LocalWasmSandbox`].
     pub async fn execute_action(
         &mut self,
         item_id: &str,
@@ -453,124 +802,82 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
 
                     match rpc_result {
-                        Ok(Ok(resp_bytes)) => {
-                            match WireFrame::decode(&resp_bytes) {
-                                Ok(WireFrame::ScriptRpc(ScriptRpcMessage::InvokeResponse {
-                                    output,
-                                    state_patch,
-                                    state_version: remote_ver,
-                                    ..
-                                })) => {
-                                    let rtt_ceiling_ms = self.config.rtt_ceiling.as_millis() as u64;
-                                    let switched_due_to_rtt = {
-                                        let item = self.items.get_mut(item_id).unwrap();
-                                        item.last_rtt_ms = Some(elapsed_ms);
-                                        if elapsed_ms > rtt_ceiling_ms {
-                                            item.consecutive_rtt_breaches += 1;
-                                            item.consecutive_rtt_breaches
-                                                >= self.config.consecutive_rtt_breaches_to_fallback
-                                        } else {
-                                            item.consecutive_rtt_breaches = 0;
-                                            false
-                                        }
-                                    };
-
-                                    if switched_due_to_rtt {
-                                        let cause = FallbackCause::RttCeilingExceeded {
-                                            rtt_ms: elapsed_ms,
-                                            ceiling_ms: rtt_ceiling_ms,
-                                        };
-                                        self.transition_to_local_fallback(item_id, cause)?;
-                                        // Execute locally on this frame so steering stays responsive
-                                        // and does not rubber-band on stale high-RTT responses.
-                                        return self.execute_local_fallback(
-                                            item_id,
-                                            action,
-                                            payload,
-                                            Some(elapsed_ms),
-                                        );
-                                    }
-
+                        Ok(Ok(resp_bytes)) => match WireFrame::decode(&resp_bytes) {
+                            Ok(WireFrame::ScriptRpc(ScriptRpcMessage::InvokeResponse {
+                                output,
+                                state_patch,
+                                state_version: remote_ver,
+                                ..
+                            })) => {
+                                let rtt_ceiling_ms = self.config.rtt_ceiling.as_millis() as u64;
+                                let switched_due_to_rtt = {
                                     let item = self.items.get_mut(item_id).unwrap();
-                                    item.state_bytes = state_patch;
-                                    item.state_version = remote_ver;
-
-                                    // Guard checkpoint allocation/hashing for high-frequency ticks
-                                    // (policy guarantees 0 LoroDoc writes).
-                                    if LoroCheckpointStore::should_checkpoint(
-                                        CheckpointReason::HighFrequencyTick,
-                                    ) {
-                                        let cp = ItemCheckpoint::new(
-                                            item_id,
-                                            item.state_version,
-                                            item.state_bytes.clone(),
-                                            "remote_online",
-                                            item.active_cell_id.clone(),
-                                            self.clock.now_ms(),
-                                        );
-                                        let _ = self.checkpoints.maybe_save_checkpoint(
-                                            &cp,
-                                            CheckpointReason::HighFrequencyTick,
-                                        )?;
+                                    item.last_rtt_ms = Some(elapsed_ms);
+                                    if elapsed_ms > rtt_ceiling_ms {
+                                        item.consecutive_rtt_breaches += 1;
+                                        item.consecutive_rtt_breaches
+                                            >= self.config.consecutive_rtt_breaches_to_fallback
+                                    } else {
+                                        item.consecutive_rtt_breaches = 0;
+                                        false
                                     }
+                                };
 
-                                    Ok(ActionResult {
-                                        item_id: item_id.to_string(),
-                                        output,
-                                        state_version: item.state_version,
-                                        executed_locally: false,
-                                        mode: ExecutionMode::RemoteOnline,
-                                        rtt_ms: Some(elapsed_ms),
-                                    })
+                                if switched_due_to_rtt {
+                                    let cause = FallbackCause::RttCeilingExceeded {
+                                        rtt_ms: elapsed_ms,
+                                        ceiling_ms: rtt_ceiling_ms,
+                                    };
+                                    self.transition_to_local_fallback(item_id, cause)?;
+                                    return self.execute_local_readonly(item_id, Some(elapsed_ms));
                                 }
-                                Ok(WireFrame::ScriptRpc(
-                                    ScriptRpcMessage::CreatorRetiredNotice { reason, .. },
-                                )) => {
-                                    if self.try_activate_escrow_internal(item_id).is_ok() {
-                                        return self.execute_escrow_local(item_id, action, payload);
-                                    }
-                                    self.transition_to_local_fallback(
-                                        item_id,
-                                        FallbackCause::CreatorRetired { reason },
-                                    )?;
-                                    self.execute_local_fallback(
-                                        item_id,
-                                        action,
-                                        payload,
-                                        Some(elapsed_ms),
-                                    )
-                                }
-                                Ok(_) => {
-                                    self.transition_to_local_fallback(
-                                        item_id,
-                                        FallbackCause::RemoteDisconnected {
-                                            reason: "unexpected wire frame on script RPC channel"
-                                                .to_string(),
-                                        },
-                                    )?;
-                                    self.execute_local_fallback(
-                                        item_id,
-                                        action,
-                                        payload,
-                                        Some(elapsed_ms),
-                                    )
-                                }
-                                Err(e) => {
-                                    self.transition_to_local_fallback(
-                                        item_id,
-                                        FallbackCause::RemoteDisconnected {
-                                            reason: e.to_string(),
-                                        },
-                                    )?;
-                                    self.execute_local_fallback(
-                                        item_id,
-                                        action,
-                                        payload,
-                                        Some(elapsed_ms),
-                                    )
-                                }
+
+                                let item = self.items.get_mut(item_id).unwrap();
+                                item.state_bytes = state_patch;
+                                item.state_version = remote_ver;
+
+                                Ok(ActionResult {
+                                    item_id: item_id.to_string(),
+                                    output,
+                                    state_version: item.state_version,
+                                    executed_locally: false,
+                                    mode: ExecutionMode::RemoteOnline,
+                                    rtt_ms: Some(elapsed_ms),
+                                })
                             }
-                        }
+                            Ok(WireFrame::ScriptRpc(ScriptRpcMessage::CreatorRetiredNotice {
+                                reason,
+                                ..
+                            })) => {
+                                if self.try_activate_escrow_internal(item_id).is_ok() {
+                                    return self.execute_escrow_local(item_id, action, payload);
+                                }
+                                self.transition_to_local_fallback(
+                                    item_id,
+                                    FallbackCause::CreatorRetired { reason },
+                                )?;
+                                self.execute_local_readonly(item_id, Some(elapsed_ms))
+                            }
+                            Ok(_) => {
+                                self.transition_to_local_fallback(
+                                    item_id,
+                                    FallbackCause::RemoteDisconnected {
+                                        reason: "unexpected wire frame on script RPC channel"
+                                            .to_string(),
+                                    },
+                                )?;
+                                self.execute_local_readonly(item_id, Some(elapsed_ms))
+                            }
+                            Err(e) => {
+                                self.transition_to_local_fallback(
+                                    item_id,
+                                    FallbackCause::RemoteDisconnected {
+                                        reason: e.to_string(),
+                                    },
+                                )?;
+                                self.execute_local_readonly(item_id, Some(elapsed_ms))
+                            }
+                        },
                         Ok(Err(transport_err)) => {
                             self.transition_to_local_fallback(
                                 item_id,
@@ -578,7 +885,7 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
                                     reason: transport_err.to_string(),
                                 },
                             )?;
-                            self.execute_local_fallback(item_id, action, payload, None)
+                            self.execute_local_readonly(item_id, None)
                         }
                         Err(_elapsed) => {
                             let threshold_ms = self.config.rpc_timeout.as_millis() as u64;
@@ -589,15 +896,15 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
                                     threshold_ms,
                                 },
                             )?;
-                            self.execute_local_fallback(item_id, action, payload, None)
+                            self.execute_local_readonly(item_id, None)
                         }
                     }
                 } else {
-                    self.execute_local_fallback(item_id, action, payload, None)
+                    self.execute_local_readonly(item_id, None)
                 }
             }
             ExecutionMode::LocalFallback { .. } | ExecutionMode::Reconciling => {
-                self.execute_local_fallback(item_id, action, payload, None)
+                self.execute_local_readonly(item_id, None)
             }
             ExecutionMode::EscrowArchived { .. } => {
                 self.execute_escrow_local(item_id, action, payload)
@@ -605,8 +912,6 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         }
     }
 
-    /// Probes the remote creator endpoint if exponential backoff has elapsed,
-    /// and reconciles local state cleanly if healthy.
     pub async fn probe_if_due(&mut self, item_id: &str) -> Result<RecoveryOutcome, RuntimeError> {
         let now_ms = self.clock.now_ms();
         {
@@ -629,8 +934,6 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         self.probe_and_reconcile(item_id).await
     }
 
-    /// Triggered by the user clicking the "Reconnect" control on a degraded item's
-    /// health badge. Immediately resets backoff and probes the remote endpoint.
     pub async fn manual_reconnect(
         &mut self,
         item_id: &str,
@@ -652,9 +955,6 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         self.probe_and_reconcile(item_id).await
     }
 
-    /// Handles session escalation (e.g., P2P -> SFU when crowd exceeds 30 avatars).
-    /// Persists compact checkpoints for all active items into `LoroDoc` without
-    /// resetting item state.
     pub fn on_session_escalation(
         &mut self,
         new_tier: NetworkTier,
@@ -664,8 +964,6 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         self.export_loro_snapshot()
     }
 
-    /// Handles spatial cell handoffs by persisting compact checkpoints into `LoroDoc`
-    /// tagged with the new cell ID so continuity is preserved across cell boundaries.
     pub fn on_spatial_cell_handoff(
         &mut self,
         new_cell_id: impl Into<String>,
@@ -680,7 +978,7 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
     }
 
     /// Activates a DID-verified archival escrow bundle for permanent local execution
-    /// (e.g., when the creator retires).
+    /// inside [`LocalWasmSandbox`] when the creator permanently retires.
     pub fn activate_escrow_bundle(
         &mut self,
         item_id: &str,
@@ -808,7 +1106,6 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
                         });
                     }
 
-                    // Enter Reconciling and send local state checkpoint to remote node.
                     let (local_state, local_version) = {
                         let item = self.items.get_mut(item_id).unwrap();
                         item.mode = ExecutionMode::Reconciling;
@@ -953,51 +1250,21 @@ impl<T: ScriptRpcTransport> HybridScriptRuntime<T> {
         }
     }
 
-    fn execute_local_fallback(
+    fn execute_local_readonly(
         &mut self,
         item_id: &str,
-        action: &str,
-        payload: &[u8],
         rtt_ms: Option<u64>,
     ) -> Result<ActionResult, RuntimeError> {
-        let mut combined_input = Vec::with_capacity(action.len() + 1 + payload.len());
-        combined_input.extend_from_slice(action.as_bytes());
-        combined_input.push(b':');
-        combined_input.extend_from_slice(payload);
-
         let item = self
             .items
             .get_mut(item_id)
             .ok_or_else(|| RuntimeError::ItemNotFound(item_id.to_string()))?;
 
-        let out = self.sandbox.execute_compiled(
-            &item.compiled_fallback,
-            &combined_input,
-            &item.state_bytes,
-        )?;
-
-        item.state_bytes = out.new_state;
-        item.state_version += 1;
-
-        // Guard checkpoint allocation/hashing for 30 Hz fallback ticks
-        // (policy guarantees 0 LoroDoc writes).
-        if LoroCheckpointStore::should_checkpoint(CheckpointReason::HighFrequencyTick) {
-            let cp = ItemCheckpoint::new(
-                item_id,
-                item.state_version,
-                item.state_bytes.clone(),
-                "local_fallback",
-                item.active_cell_id.clone(),
-                self.clock.now_ms(),
-            );
-            let _ = self
-                .checkpoints
-                .maybe_save_checkpoint(&cp, CheckpointReason::HighFrequencyTick)?;
-        }
-
+        // Read-only local mode: never executes proprietary or fallback WASM
+        // bytecode on temporary outages, and never writes to LoroDoc on high-frequency ticks.
         Ok(ActionResult {
             item_id: item_id.to_string(),
-            output: out.output,
+            output: item.state_bytes.clone(),
             state_version: item.state_version,
             executed_locally: true,
             mode: item.mode.clone(),
