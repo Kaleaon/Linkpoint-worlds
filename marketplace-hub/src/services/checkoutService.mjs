@@ -11,6 +11,7 @@
 
 import crypto from 'node:crypto';
 import { isValidDidKey } from '../crypto/did.mjs';
+import { codedError } from '../errors.mjs';
 import { createSignedLicenseReceipt, verifyLicenseReceipt } from '../schemas/openSchemas.mjs';
 
 export class CheckoutService {
@@ -71,20 +72,14 @@ export class CheckoutService {
 
   addToCart({ buyerDid, listingId, giftToDid = null }) {
     if (!isValidDidKey(buyerDid)) {
-      const err = new Error('Invalid buyerDid');
-      err.code = 'INVALID_DID';
-      throw err;
+      throw codedError('INVALID_DID', 'Invalid buyerDid');
     }
     if (giftToDid && !isValidDidKey(giftToDid)) {
-      const err = new Error('Invalid giftToDid recipient DID');
-      err.code = 'INVALID_GIFT_DID';
-      throw err;
+      throw codedError('INVALID_GIFT_DID', 'Invalid giftToDid recipient DID');
     }
     const listing = this.catalogService.getListing(listingId);
     if (!listing) {
-      const err = new Error(`Listing not found: ${listingId}`);
-      err.code = 'LISTING_NOT_FOUND';
-      throw err;
+      throw codedError('LISTING_NOT_FOUND', `Listing not found: ${listingId}`);
     }
     if (!this.carts.has(buyerDid)) this.carts.set(buyerDid, []);
     this.carts.get(buyerDid).push({
@@ -118,9 +113,7 @@ export class CheckoutService {
   checkoutCart({ buyerDid, paymentMethodToken, rawRequestPayload = null, nowMs = Date.now() }) {
     const cart = this.getCart(buyerDid);
     if (cart.items.length === 0) {
-      const err = new Error('Cannot checkout an empty cart');
-      err.code = 'EMPTY_CART';
-      throw err;
+      throw codedError('EMPTY_CART', 'Cannot checkout an empty cart');
     }
 
     const orderId = `ord_${crypto.randomBytes(6).toString('hex')}`;
@@ -267,25 +260,20 @@ export class CheckoutService {
   requestRedelivery({ licenseId, requesterDid }) {
     const rec = this.licenses.get(licenseId);
     if (!rec) {
-      const err = new Error(`License not found: ${licenseId}`);
-      err.code = 'LICENSE_NOT_FOUND';
-      throw err;
+      throw codedError('LICENSE_NOT_FOUND', `License not found: ${licenseId}`);
     }
     if (rec.buyerDid !== requesterDid && rec.purchaserDid !== requesterDid) {
-      const err = new Error('Requester DID does not own this license');
-      err.code = 'UNAUTHORIZED_REDELIVERY';
-      throw err;
+      throw codedError('UNAUTHORIZED_REDELIVERY', 'Requester DID does not own this license');
     }
     const sigCheck = verifyLicenseReceipt(rec.receipt, this.hubIdentity.did);
     if (!sigCheck.valid) {
-      const err = new Error(`License receipt signature invalid: ${sigCheck.reason}`);
-      err.code = 'INVALID_LICENSE';
-      throw err;
+      throw codedError('INVALID_LICENSE', `License receipt signature invalid: ${sigCheck.reason}`);
     }
     if (this.revocationService.isLicenseRevoked(licenseId)) {
-      const err = new Error(`Redelivery blocked: license ${licenseId} has been revoked`);
-      err.code = 'LICENSE_REVOKED';
-      throw err;
+      throw codedError(
+        'LICENSE_REVOKED',
+        `Redelivery blocked: license ${licenseId} has been revoked`,
+      );
     }
 
     const stream = this.blobStore.streamEncryptedAsset(rec.assetHash);

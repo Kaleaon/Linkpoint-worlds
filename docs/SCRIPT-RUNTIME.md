@@ -25,6 +25,7 @@ channel during normal online play.
 ## 2. Timeout & Interactive RTT Budgets (`worlds-core/src/runtime.rs`)
 
 `ScriptRuntimeConfig` enforces:
+
 - **`rpc_timeout`** (default `150 ms`): maximum wait before switching automatically
   to `ExecutionMode::LocalFallback`.
 - **`rtt_ceiling`** (default `33 ms` for 30 Hz close-range AoI; configurable to
@@ -51,6 +52,7 @@ verifies the buyer's creator-signed `OwnershipReceipt` before entering
 ## 4. Local Fallback Sandbox (`worlds-core/src/sandbox.rs`)
 
 Verified local fallback and archival modules execute inside `wasmi` with:
+
 - **CPU limits**: deterministic fuel metering (`consume_fuel(true)`, per-call `max_fuel`).
 - **Memory limits**: hard `StoreLimits` cap (`max_memory_bytes`, default 2 MiB).
 - **Host API allowlist**: only `env.host_read_input`, `env.host_read_state`,
@@ -60,6 +62,7 @@ Verified local fallback and archival modules execute inside `wasmi` with:
 ## 5. Non-Blocking Health Badges (`worlds-core/src/health.rs`)
 
 Each active item exposes a serializable `ItemHealthBadge` for viewer shells:
+
 - `Healthy` (`visible: false`) when remote execution is within budget.
 - `Degraded` (`visible: true`) with clear `cause_text`, `last_rtt_ms`,
   `next_retry_in_ms`, and an enabled manual `ReconnectAction` (`manual_reconnect`).
