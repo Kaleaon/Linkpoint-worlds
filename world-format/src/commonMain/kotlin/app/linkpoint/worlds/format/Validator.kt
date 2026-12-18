@@ -897,6 +897,20 @@ object WorldValidator {
             }
         }
 
+        val declaredMaxOperators = spec.budgets?.maxOperators
+        if (declaredMaxOperators == null && spec.operators.size > ProceduralLimits.DEFAULT_MAX_OPERATORS) {
+            err(
+                "procedural-budget",
+                "procedural.operators has ${spec.operators.size} nodes, exceeding default maxOperators (${ProceduralLimits.DEFAULT_MAX_OPERATORS})",
+                "The procedural graph has ${spec.operators.size} operators, exceeding the default budget of ${ProceduralLimits.DEFAULT_MAX_OPERATORS}.",
+                "Reduce the operator count to ${ProceduralLimits.DEFAULT_MAX_OPERATORS} or fewer, or set procedural.budgets.maxOperators explicitly (up to ${ProceduralLimits.MAX_OPERATORS}).",
+            )
+        }
+
+        val effectiveMaxTextureResolution = (spec.budgets?.maxTextureResolution
+            ?: ProceduralLimits.DEFAULT_MAX_TEXTURE_RESOLUTION)
+            .coerceIn(1, ProceduralLimits.MAX_TEXTURE_RESOLUTION)
+
         if (spec.operators.size > ProceduralLimits.MAX_OPERATORS) {
             err(
                 "procedural-operators",
@@ -927,12 +941,28 @@ object WorldValidator {
                 operatorsById[op.id] = op
             }
 
+            val supportedForKind = ProceduralOperatorRegistry.opsForKind(op.kind).joinToString(", ") { "'$it'" }
+            val registered = ProceduralOperatorRegistry.findByOp(op.op)
             if (!PROCEDURAL_OP_RE.matches(op.op)) {
                 err(
                     "procedural-op",
                     "procedural operator '$label' has invalid op name '${op.op}' (must match ${PROCEDURAL_OP_RE.pattern})",
                     "Procedural operator '$label' has an invalid operation name '${op.op}'.",
-                    "Set op to a lowercase identifier (e.g. 'fbm_heightfield', 'modular_bastion', 'cellular_stone').",
+                    "Set op to one of the supported '${op.kind.jsonName()}' operators: $supportedForKind.",
+                )
+            } else if (registered == null) {
+                err(
+                    "procedural-op",
+                    "procedural operator '$label' uses unsupported op '${op.op}' for kind '${op.kind.jsonName()}'",
+                    "Procedural operator '$label' uses '${op.op}', which is not implemented in worlds-core.",
+                    "Replace '${op.op}' with a supported '${op.kind.jsonName()}' operator ($supportedForKind).",
+                )
+            } else if (registered.kind != op.kind) {
+                err(
+                    "procedural-op",
+                    "procedural operator '$label' uses op '${op.op}' (kind '${registered.kind.jsonName()}') on node declared as kind '${op.kind.jsonName()}'",
+                    "Procedural operator '$label' pairs '${op.op}' with kind '${op.kind.jsonName()}', but '${op.op}' is a '${registered.kind.jsonName()}' operator.",
+                    "Change '$label' kind to '${registered.kind.jsonName()}' or choose a supported '${op.kind.jsonName()}' operator ($supportedForKind).",
                 )
             }
 
@@ -1009,9 +1039,84 @@ object WorldValidator {
                     is ProceduralParam.Bool -> Unit
                 }
             }
+
+            // Runtime parameter caps matching worlds-core/src/procedural.rs and docs/procedural-operator-registry.json.
+            if (registered != null && registered.kind == op.kind) {
+                when (op.op) {
+                    "fbm_heightfield", "ridged_multifractal" -> {
+                        op.params["resolution"]?.let { rawRes ->
+                            when (rawRes) {
+                                is ProceduralParam.Num -> if (rawRes.value.isFinite()) {
+                                    val res = kotlin.math.round(rawRes.value).toLong()
+                                    if (rawRes.value < 0.0 || res < ProceduralLimits.MIN_TERRAIN_RESOLUTION || res > ProceduralLimits.MAX_TERRAIN_RESOLUTION) {
+                                        err(
+                                            "procedural-param",
+                                            "procedural operator '$label' (${op.op}) param 'resolution' (${rawRes.value}) must be within ${ProceduralLimits.MIN_TERRAIN_RESOLUTION}..${ProceduralLimits.MAX_TERRAIN_RESOLUTION}",
+                                            "Terrain operator '$label' requests resolution ${rawRes.value}, outside the supported ${ProceduralLimits.MIN_TERRAIN_RESOLUTION}..${ProceduralLimits.MAX_TERRAIN_RESOLUTION} range.",
+                                            "Set params.resolution on '$label' to an integer between ${ProceduralLimits.MIN_TERRAIN_RESOLUTION} and ${ProceduralLimits.MAX_TERRAIN_RESOLUTION}.",
+                                        )
+                                    }
+                                }
+                                else -> err(
+                                    "procedural-param",
+                                    "procedural operator '$label' (${op.op}) param 'resolution' must be a number",
+                                    "Terrain operator '$label' has a non-numeric 'resolution' parameter.",
+                                    "Set params.resolution on '$label' to an integer between ${ProceduralLimits.MIN_TERRAIN_RESOLUTION} and ${ProceduralLimits.MAX_TERRAIN_RESOLUTION}.",
+                                )
+                            }
+                        }
+                    }
+                    "hydraulic_erosion" -> {
+                        op.params["iterations"]?.let { rawIter ->
+                            when (rawIter) {
+                                is ProceduralParam.Num -> if (rawIter.value.isFinite()) {
+                                    val iter = kotlin.math.round(rawIter.value).toLong()
+                                    if (rawIter.value < 0.0 || iter > ProceduralLimits.MAX_EROSION_ITERATIONS) {
+                                        err(
+                                            "procedural-param",
+                                            "procedural operator '$label' (hydraulic_erosion) param 'iterations' (${rawIter.value}) must be within 0..${ProceduralLimits.MAX_EROSION_ITERATIONS}",
+                                            "Hydraulic erosion operator '$label' requests ${rawIter.value} iterations, exceeding the ${ProceduralLimits.MAX_EROSION_ITERATIONS} limit.",
+                                            "Set params.iterations on '$label' to a non-negative integer at most ${ProceduralLimits.MAX_EROSION_ITERATIONS}.",
+                                        )
+                                    }
+                                }
+                                else -> err(
+                                    "procedural-param",
+                                    "procedural operator '$label' (hydraulic_erosion) param 'iterations' must be a number",
+                                    "Hydraulic erosion operator '$label' has a non-numeric 'iterations' parameter.",
+                                    "Set params.iterations on '$label' to a non-negative integer at most ${ProceduralLimits.MAX_EROSION_ITERATIONS}.",
+                                )
+                            }
+                        }
+                    }
+                    "cellular_stone", "weathered_timber", "brushed_metal" -> {
+                        op.params["resolution"]?.let { rawRes ->
+                            when (rawRes) {
+                                is ProceduralParam.Num -> if (rawRes.value.isFinite()) {
+                                    val res = kotlin.math.round(rawRes.value).toLong()
+                                    if (rawRes.value < 0.0 || res < 1 || res > effectiveMaxTextureResolution) {
+                                        err(
+                                            "procedural-param",
+                                            "procedural operator '$label' (${op.op}) param 'resolution' (${rawRes.value}) must be within 1..$effectiveMaxTextureResolution",
+                                            "Material operator '$label' requests texture resolution ${rawRes.value}, outside the effective budget 1..$effectiveMaxTextureResolution.",
+                                            "Set params.resolution on '$label' to an integer between 1 and $effectiveMaxTextureResolution, or raise procedural.budgets.maxTextureResolution (up to ${ProceduralLimits.MAX_TEXTURE_RESOLUTION}).",
+                                        )
+                                    }
+                                }
+                                else -> err(
+                                    "procedural-param",
+                                    "procedural operator '$label' (${op.op}) param 'resolution' must be a number",
+                                    "Material operator '$label' has a non-numeric 'resolution' parameter.",
+                                    "Set params.resolution on '$label' to an integer between 1 and $effectiveMaxTextureResolution.",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // Input reference integrity and self-cycle checks.
+        // Input reference integrity, upstream input kinds, and self-cycle checks.
         for ((index, op) in spec.operators.withIndex()) {
             val label = op.id.ifBlank { "operators[$index]" }
             for (inputId in op.inputs) {
@@ -1034,6 +1139,43 @@ object WorldValidator {
                         "Procedural operator '$label' references missing input node '$inputId'.",
                         "Declare operator '$inputId' in procedural.operators or fix the input reference.",
                     )
+                }
+            }
+
+            val registered = ProceduralOperatorRegistry.find(op.kind, op.op)
+            if (registered != null) {
+                if (registered.requiredInputKinds.isNotEmpty()) {
+                    val expectedKind = registered.requiredInputKinds.first()
+                    val firstInputId = op.inputs.firstOrNull()
+                    if (firstInputId == null) {
+                        err(
+                            "procedural-input",
+                            "procedural operator '$label' (${op.op}) requires an upstream '${expectedKind.jsonName()}' input",
+                            "Operator '$label' (${op.op}) cannot run without an upstream '${expectedKind.jsonName()}' input.",
+                            "Add a declared '${expectedKind.jsonName()}' operator id as the first entry in inputs for '$label'.",
+                        )
+                    } else {
+                        val upstream = operatorsById[firstInputId]
+                        if (upstream != null && upstream.kind != expectedKind) {
+                            err(
+                                "procedural-input",
+                                "procedural operator '$label' (${op.op}) input '$firstInputId' has kind '${upstream.kind.jsonName()}' (expected '${expectedKind.jsonName()}')",
+                                "Operator '$label' (${op.op}) expects a '${expectedKind.jsonName()}' input first, but '$firstInputId' has kind '${upstream.kind.jsonName()}'.",
+                                "Point the first input of '$label' to a declared '${expectedKind.jsonName()}' operator id.",
+                            )
+                        }
+                    }
+                } else if (op.op == "ridged_multifractal" && op.inputs.isNotEmpty()) {
+                    val firstInputId = op.inputs.first()
+                    val upstream = operatorsById[firstInputId]
+                    if (upstream != null && upstream.kind != ProceduralOperatorKind.TERRAIN) {
+                        err(
+                            "procedural-input",
+                            "procedural operator '$label' (ridged_multifractal) input '$firstInputId' has kind '${upstream.kind.jsonName()}' (expected 'terrain')",
+                            "Operator '$label' (ridged_multifractal) only accepts an upstream 'terrain' input, not '${upstream.kind.jsonName()}'.",
+                            "Point the first input of '$label' to a 'terrain' operator id or leave inputs empty.",
+                        )
+                    }
                 }
             }
         }

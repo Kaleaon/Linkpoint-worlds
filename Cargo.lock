@@ -4500,9 +4500,11 @@ version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
  "linkpoint-core",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "uniffi",
+ "worlds-core",
 ]
 
 [[package]]

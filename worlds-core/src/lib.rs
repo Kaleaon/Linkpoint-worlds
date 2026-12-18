@@ -152,10 +152,11 @@ pub use permissions::{
     WorldPolicy, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY, PERM_NONE, PERM_TRANSFER,
 };
 pub use procedural::{
-    derive_node_seed, DeterministicRng, EffectiveBudgets, GeneratedWorld, Heightfield,
-    ProceduralBudgets, ProceduralEngine, ProceduralError, ProceduralLimits, ProceduralMaterial,
-    ProceduralMesh, ProceduralOperator, ProceduralOperatorKind, ProceduralOutputs, ProceduralParam,
-    ProceduralSpec,
+    derive_node_seed, lookup_operator, lookup_operator_by_name, DeterministicRng, EffectiveBudgets,
+    GeneratedWorld, Heightfield, ProceduralBudgets, ProceduralEngine, ProceduralError,
+    ProceduralLimits, ProceduralMaterial, ProceduralMesh, ProceduralOperator,
+    ProceduralOperatorKind, ProceduralOperatorSpec, ProceduralOutputs, ProceduralParam,
+    ProceduralSpec, ProceduralValidationIssue, ProceduralValidationReport, OPERATOR_REGISTRY,
 };
 pub use protocol::{
     AvatarFrame as IntentAvatarFrame, AvatarPacket as IntentAvatarPacket, BuildIntent,

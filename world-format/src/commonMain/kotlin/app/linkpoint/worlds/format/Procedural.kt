@@ -7,16 +7,23 @@ package app.linkpoint.worlds.format
 object ProceduralLimits {
     const val CURRENT_VERSION: Int = 1
     const val MAX_OPERATORS: Int = 256
+    const val DEFAULT_MAX_OPERATORS: Int = 128
     const val MAX_INPUTS_PER_OPERATOR: Int = 16
     const val MAX_PARAMS_PER_OPERATOR: Int = 64
     const val MAX_VEC_LENGTH: Int = 16
     const val MAX_STRING_PARAM_LENGTH: Int = 256
     const val MAX_ID_LENGTH: Int = 64
     const val MAX_VERTICES: Int = 2_000_000
+    const val DEFAULT_MAX_VERTICES: Int = 250_000
     const val MAX_TEXTURE_RESOLUTION: Int = ViewerLimits.MAX_TEXTURE_DIMENSION
+    const val DEFAULT_MAX_TEXTURE_RESOLUTION: Int = 256
     const val MAX_INSTANCES: Int = 65_536
+    const val DEFAULT_MAX_INSTANCES: Int = 4_096
     const val MAX_OUTPUT_MESHES: Int = 256
     const val MAX_OUTPUT_MATERIALS: Int = 256
+    const val MIN_TERRAIN_RESOLUTION: Int = 2
+    const val MAX_TERRAIN_RESOLUTION: Int = 512
+    const val MAX_EROSION_ITERATIONS: Int = 100_000
 }
 
 /** Category of a procedural generator operator node. */
@@ -35,6 +42,76 @@ enum class ProceduralOperatorKind {
             else -> null
         }
     }
+}
+
+/** Canonical metadata for one implemented procedural operator (docs/procedural-operator-registry.json). */
+data class ProceduralOperatorSpec(
+    val op: String,
+    val kind: ProceduralOperatorKind,
+    val requiredInputKinds: List<ProceduralOperatorKind> = emptyList(),
+    val optionalInputKinds: List<ProceduralOperatorKind> = emptyList(),
+)
+
+/**
+ * Canonical registry of the 9 procedural operators implemented in `worlds-core/src/procedural.rs`
+ * and mirrored in `docs/procedural-operator-registry.json`.
+ */
+object ProceduralOperatorRegistry {
+    val all: List<ProceduralOperatorSpec> = listOf(
+        ProceduralOperatorSpec(
+            op = "fbm_heightfield",
+            kind = ProceduralOperatorKind.TERRAIN,
+        ),
+        ProceduralOperatorSpec(
+            op = "ridged_multifractal",
+            kind = ProceduralOperatorKind.TERRAIN,
+            optionalInputKinds = listOf(ProceduralOperatorKind.TERRAIN),
+        ),
+        ProceduralOperatorSpec(
+            op = "hydraulic_erosion",
+            kind = ProceduralOperatorKind.TERRAIN,
+            requiredInputKinds = listOf(ProceduralOperatorKind.TERRAIN),
+            optionalInputKinds = listOf(ProceduralOperatorKind.TERRAIN),
+        ),
+        ProceduralOperatorSpec(
+            op = "terrace_clamp",
+            kind = ProceduralOperatorKind.TERRAIN,
+            requiredInputKinds = listOf(ProceduralOperatorKind.TERRAIN),
+            optionalInputKinds = listOf(ProceduralOperatorKind.TERRAIN),
+        ),
+        ProceduralOperatorSpec(
+            op = "cellular_stone",
+            kind = ProceduralOperatorKind.MATERIAL,
+        ),
+        ProceduralOperatorSpec(
+            op = "weathered_timber",
+            kind = ProceduralOperatorKind.MATERIAL,
+        ),
+        ProceduralOperatorSpec(
+            op = "brushed_metal",
+            kind = ProceduralOperatorKind.MATERIAL,
+        ),
+        ProceduralOperatorSpec(
+            op = "modular_bastion",
+            kind = ProceduralOperatorKind.ARCHITECTURE,
+            optionalInputKinds = listOf(ProceduralOperatorKind.TERRAIN, ProceduralOperatorKind.MATERIAL),
+        ),
+        ProceduralOperatorSpec(
+            op = "column_arcade",
+            kind = ProceduralOperatorKind.ARCHITECTURE,
+            optionalInputKinds = listOf(ProceduralOperatorKind.TERRAIN, ProceduralOperatorKind.MATERIAL),
+        ),
+    )
+
+    val byOp: Map<String, ProceduralOperatorSpec> = all.associateBy { it.op }
+
+    fun find(kind: ProceduralOperatorKind, op: String): ProceduralOperatorSpec? =
+        byOp[op]?.takeIf { it.kind == kind }
+
+    fun findByOp(op: String): ProceduralOperatorSpec? = byOp[op]
+
+    fun opsForKind(kind: ProceduralOperatorKind): List<String> =
+        all.filter { it.kind == kind }.map { it.op }
 }
 
 /**

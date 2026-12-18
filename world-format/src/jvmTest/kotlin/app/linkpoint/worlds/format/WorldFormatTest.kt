@@ -3136,9 +3136,154 @@ fun main() {
                 Json.parse("""{"kind":"classic","procedural":{"version":1,"seed":"1","budgets":{"maxVertices":12.5},"operators":[]}}"""),
             )
         }
+
+        runProceduralRegistryValidationTests(classic) { name, cond, detail -> check(name, cond, detail) }
     }
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+private fun runProceduralRegistryValidationTests(
+    classic: WorldManifest,
+    check: (String, Boolean, String) -> Unit,
+) {
+    fun procReport(spec: ProceduralSpec) = WorldValidator.validate(
+        PackageContents(manifest = classic.copy(procedural = spec), hasMapTile = true),
+    )
+
+    for ((kind, unsupportedOp) in listOf(
+        ProceduralOperatorKind.ARCHITECTURE to "stair_flight",
+        ProceduralOperatorKind.ARCHITECTURE to "facade_grammar",
+        ProceduralOperatorKind.MATERIAL to "pbr_compose",
+    )) {
+        val rep = procReport(
+            ProceduralSpec(
+                seed = "1",
+                operators = listOf(ProceduralOperator("bad_op", kind, unsupportedOp)),
+            ),
+        )
+        val opErr = rep.errors.firstOrNull { it.code == "procedural-op" }
+        check(
+            "procedural validator: unsupported '$unsupportedOp' rejected with remediation",
+            opErr != null && opErr.userMessage.isNotBlank() && opErr.actionHint.isNotBlank(),
+            rep.render(),
+        )
+    }
+
+    // Kind-to-op mismatch rejected.
+    val kindMismatchRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(ProceduralOperator("wrong_kind", ProceduralOperatorKind.TERRAIN, "cellular_stone")),
+        ),
+    )
+    check(
+        "procedural validator: kind-mismatched op rejected with remediation",
+        kindMismatchRep.errors.any { it.code == "procedural-op" && it.actionHint.contains("material") },
+        kindMismatchRep.render(),
+    )
+
+    // Missing required terrain input on hydraulic_erosion and terrace_clamp.
+    for (reqOp in listOf("hydraulic_erosion", "terrace_clamp")) {
+        val rep = procReport(
+            ProceduralSpec(
+                seed = "1",
+                operators = listOf(ProceduralOperator("no_in", ProceduralOperatorKind.TERRAIN, reqOp, inputs = emptyList())),
+            ),
+        )
+        check(
+            "procedural validator: $reqOp missing terrain input rejected with remediation",
+            rep.errors.any { it.code == "procedural-input" && it.actionHint.contains("terrain") },
+            rep.render(),
+        )
+    }
+
+    // Wrong-kind upstream input on hydraulic_erosion.
+    val wrongInputKindRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(
+                ProceduralOperator("mat", ProceduralOperatorKind.MATERIAL, "cellular_stone"),
+                ProceduralOperator("erode", ProceduralOperatorKind.TERRAIN, "hydraulic_erosion", inputs = listOf("mat")),
+            ),
+        ),
+    )
+    check(
+        "procedural validator: hydraulic_erosion with material input rejected",
+        wrongInputKindRep.errors.any { it.code == "procedural-input" && it.actionHint.contains("terrain") },
+        wrongInputKindRep.render(),
+    )
+
+    // Parameter caps: terrain resolution > 512, erosion iterations > 100000, material resolution > effectiveMaxTextureResolution.
+    val highResTerrainRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(
+                ProceduralOperator(
+                    "big_terrain",
+                    ProceduralOperatorKind.TERRAIN,
+                    "fbm_heightfield",
+                    params = mapOf("resolution" to ProceduralParam.Num(513.0)),
+                ),
+            ),
+        ),
+    )
+    check(
+        "procedural validator: terrain resolution > 512 rejected with remediation",
+        highResTerrainRep.errors.any { it.code == "procedural-param" && it.actionHint.contains("512") },
+        highResTerrainRep.render(),
+    )
+
+    val highErosionRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(
+                ProceduralOperator("base", ProceduralOperatorKind.TERRAIN, "fbm_heightfield"),
+                ProceduralOperator(
+                    "erode",
+                    ProceduralOperatorKind.TERRAIN,
+                    "hydraulic_erosion",
+                    inputs = listOf("base"),
+                    params = mapOf("iterations" to ProceduralParam.Num(100_001.0)),
+                ),
+            ),
+        ),
+    )
+    check(
+        "procedural validator: erosion iterations > 100000 rejected with remediation",
+        highErosionRep.errors.any { it.code == "procedural-param" && it.actionHint.contains("100000") },
+        highErosionRep.render(),
+    )
+
+    val highMatResRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(
+                ProceduralOperator(
+                    "stone",
+                    ProceduralOperatorKind.MATERIAL,
+                    "cellular_stone",
+                    params = mapOf("resolution" to ProceduralParam.Num(512.0)), // default maxTextureResolution is 256
+                ),
+            ),
+        ),
+    )
+    check(
+        "procedural validator: material resolution > default maxTextureResolution (256) rejected",
+        highMatResRep.errors.any { it.code == "procedural-param" && it.actionHint.contains("256") },
+        highMatResRep.render(),
+    )
+
+    // Default maxOperators (128) enforced when budgets is omitted.
+    val ops129 = List(129) { i ->
+        ProceduralOperator(id = "n$i", kind = ProceduralOperatorKind.TERRAIN, op = "fbm_heightfield")
+    }
+    val defaultCapRep = procReport(ProceduralSpec(seed = "1", budgets = null, operators = ops129))
+    check(
+        "procedural validator: 129 operators with omitted budgets rejected against DEFAULT_MAX_OPERATORS (128)",
+        defaultCapRep.errors.any { it.code == "procedural-budget" && it.actionHint.contains("128") },
+        defaultCapRep.render(),
+    )
 }
 
 private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {

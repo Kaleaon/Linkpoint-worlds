@@ -5,6 +5,12 @@ import app.linkpoint.worlds.format.ClassicSpec
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.OarImporter
 import app.linkpoint.worlds.format.Parcel
+import app.linkpoint.worlds.format.ProceduralBudgets
+import app.linkpoint.worlds.format.ProceduralOperator
+import app.linkpoint.worlds.format.ProceduralOperatorKind
+import app.linkpoint.worlds.format.ProceduralOutputs
+import app.linkpoint.worlds.format.ProceduralParam
+import app.linkpoint.worlds.format.ProceduralSpec
 import app.linkpoint.worlds.format.Spawn
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.format.WorldManifest
@@ -391,6 +397,99 @@ fun main() {
     } finally {
         open.close()
     }
+
+    // Procedural-only .lpworld materialization + BLAKE3-keyed cache reuse.
+    ProceduralMaterializer.clearCache()
+    val proceduralOnlyPkg = LpWorldPackage(
+        manifest = WorldManifest(
+            id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            kind = WorldKind.CLASSIC,
+            title = "Procedural Harbor",
+            description = "Procedural-only .lpworld materialized on load",
+            author = Author("Kaleaon", ""),
+            spawn = Spawn(listOf(128.0, 128.0, 30.0), listOf(129.0, 128.0, 30.0)),
+            classic = ClassicSpec(regionSize = listOf(256, 256), waterHeight = 20.0),
+            procedural = ProceduralSpec(
+                version = 1,
+                seed = "4294967297",
+                budgets = ProceduralBudgets(maxVertices = 250_000, maxTextureResolution = 128, maxInstances = 4096, maxOperators = 64),
+                operators = listOf(
+                    ProceduralOperator(
+                        id = "base_noise",
+                        kind = ProceduralOperatorKind.TERRAIN,
+                        op = "fbm_heightfield",
+                        params = mapOf("resolution" to ProceduralParam.Num(32.0), "amplitude" to ProceduralParam.Num(32.0)),
+                    ),
+                    ProceduralOperator(
+                        id = "eroded_height",
+                        kind = ProceduralOperatorKind.TERRAIN,
+                        op = "hydraulic_erosion",
+                        inputs = listOf("base_noise"),
+                        params = mapOf("iterations" to ProceduralParam.Num(300.0)),
+                    ),
+                    ProceduralOperator(
+                        id = "stone_albedo",
+                        kind = ProceduralOperatorKind.MATERIAL,
+                        op = "cellular_stone",
+                        params = mapOf("resolution" to ProceduralParam.Num(32.0)),
+                    ),
+                    ProceduralOperator(
+                        id = "harbor_keep",
+                        kind = ProceduralOperatorKind.ARCHITECTURE,
+                        op = "modular_bastion",
+                        inputs = listOf("eroded_height", "stone_albedo"),
+                        params = mapOf(
+                            "floors" to ProceduralParam.Num(2.0),
+                            "footprint" to ProceduralParam.Vec(listOf(16.0, 16.0)),
+                            "origin" to ProceduralParam.Vec(listOf(128.0, 128.0, 20.0)),
+                        ),
+                    ),
+                ),
+                outputs = ProceduralOutputs(
+                    terrainHeightmap = "eroded_height",
+                    architectureMeshes = listOf("harbor_keep"),
+                    materials = mapOf("slot_stone" to "stone_albedo"),
+                ),
+            ),
+        ),
+        scene = WorldScene(), // empty static scene!
+        entries = emptyMap(), // no static heightmap or assets!
+    )
+
+    val procHost1 = WorldHost(proceduralOnlyPkg, HostConfig(port = 18805, eventQueueTimeoutMs = 100)).start()
+    try {
+        check("procedural host computes 64-char BLAKE3 hash", procHost1.proceduralContentHash?.length == 64)
+        var minH = Float.POSITIVE_INFINITY
+        var maxH = Float.NEGATIVE_INFINITY
+        for (y in 0 until 256 step 16) for (x in 0 until 256 step 16) {
+            val h = procHost1.terrain.heightAt(x.toFloat(), y.toFloat())
+            if (h < minH) minH = h
+            if (h > maxH) maxH = h
+        }
+        check("procedural host serves non-flat HostTerrain", maxH > minH + 0.1f, "range=$minH..$maxH")
+        check(
+            "procedural host materializes architecture WorldObject",
+            procHost1.sceneObjects.any { it.name == "harbor_keep" && it.sculptType == 5 && it.sculptTexture.isNotBlank() },
+        )
+        val keepObj = procHost1.sceneObjects.first { it.name == "harbor_keep" }
+        val (meshStatus, meshBytes) = http("GET", "http://127.0.0.1:18805/mesh?mesh_id=${keepObj.sculptTexture}")
+        check("procedural host serves synthesized LLMesh via /mesh", meshStatus == 200 && meshBytes.isNotEmpty())
+        val matId = procHost1.materializedProcedural?.materialAssetIds?.get("slot_stone")
+        val (texStatus, texBytes) = http("GET", "http://127.0.0.1:18805/tex?texture_id=$matId")
+        check("procedural host serves synthesized PBR material via /tex", texStatus == 200 && texBytes.size == 32 * 32 * 4)
+    } finally {
+        procHost1.close()
+    }
+
+    val callsAfterFirst = ProceduralMaterializer.generationCallCount()
+    val procHost2 = WorldHost(proceduralOnlyPkg, HostConfig(port = 18805, eventQueueTimeoutMs = 100))
+    check(
+        "repeated procedural loads reuse BLAKE3 cache and produce byte-identical hashes",
+        procHost2.proceduralContentHash == procHost1.proceduralContentHash &&
+            ProceduralMaterializer.generationCallCount() == callsAfterFirst &&
+            ProceduralMaterializer.cachedByHash(procHost2.proceduralContentHash!!) != null,
+        "hash1=${procHost1.proceduralContentHash} hash2=${procHost2.proceduralContentHash} calls=$callsAfterFirst->${ProceduralMaterializer.generationCallCount()}",
+    )
 
     println("world-host: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
