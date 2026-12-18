@@ -79,7 +79,9 @@ body {
 .identity-pill {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+  max-width: 100%;
   background: var(--bg-card);
   border: 1px solid var(--border);
   padding: 8px 14px;
@@ -100,6 +102,11 @@ body {
 
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+#profile-did-full {
+  overflow-wrap: anywhere;
 }
 
 .card {
@@ -108,6 +115,7 @@ body {
   border-radius: var(--radius);
   padding: 24px;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
 .card + .card {
@@ -116,8 +124,12 @@ body {
 
 .grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
   gap: 20px;
+}
+
+.grid-2 > * {
+  min-width: 0;
 }
 
 .grid-2 > .card + .card {
@@ -315,6 +327,10 @@ select:focus {
   gap: 12px;
 }
 
+.world-meta > * {
+  min-width: 0;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;
@@ -337,6 +353,10 @@ select:focus {
   grid-template-columns: 1fr 220px;
   gap: 20px;
   align-items: start;
+}
+
+.invite-layout > * {
+  min-width: 0;
 }
 
 @media (max-width: 720px) {
@@ -401,12 +421,20 @@ details.advanced-box summary {
   margin: 12px 0;
 }
 
+@media (max-width: 420px) {
+  .phrase-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .phrase-word {
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 8px 10px;
   font-size: 0.86rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .phrase-word span {
@@ -415,15 +443,18 @@ details.advanced-box summary {
   font-size: 0.75rem;
 }
 
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
+dialog.modal-dialog {
+  width: min(580px, calc(100vw - 40px));
+  max-width: 580px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  overflow: visible;
+}
+
+dialog.modal-dialog::backdrop {
   background: rgba(2, 6, 23, 0.75);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  z-index: 50;
 }
 
 .modal-card {
@@ -440,6 +471,7 @@ details.advanced-box summary {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin: 14px 0 18px;
   border-bottom: 1px solid var(--border);

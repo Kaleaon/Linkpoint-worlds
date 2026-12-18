@@ -3,6 +3,7 @@ package app.linkpoint.worlds.host
 import app.linkpoint.worlds.format.Json
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.WorldKind
+import app.linkpoint.worlds.format.XmlEscape
 import app.linkpoint.worlds.format.json
 import app.linkpoint.worlds.format.jsonArr
 import app.linkpoint.worlds.format.jsonObj
@@ -32,8 +33,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Deliberate v1 limits, stated rather than hidden: interest list is the
  * whole region (no culling — which also satisfies the blueprint rule to
- * defer culling until the first post-spawn AgentUpdate; the host records
- * that moment per client), no economy (balance is honestly 0), no
+ * defer culling until the first post-spawn AgentUpdate), no economy
+ * (balance is honestly 0), no
  * inventory contents, no scripting, no physics/movement authority (the
  * viewer's own avatar object is echoed at spawn; other agents are shown
  * at their spawn), varregions cropped to 256x256 m for LayerData.
@@ -89,9 +90,6 @@ class WorldHost(
     ) {
         @Volatile var address: SocketAddress? = null
         @Volatile var scenarioSent: Boolean = false
-        /** Blueprint quirk guard: culling (none in v1) must not start before this. */
-        @Volatile var sawPostSpawnAgentUpdate: Boolean = false
-        @Volatile var eqPolls: Int = 0
         val name: String get() = "$firstName $lastName"
     }
 
@@ -160,7 +158,7 @@ class WorldHost(
         }
         http.createContext("/") { ex ->
             if (ex.requestURI.path == "/" || ex.requestURI.path == "/welcome") {
-                reply(ex, 200, "text/html", welcomeHtml().toByteArray())
+                reply(ex, 200, "text/html; charset=utf-8", welcomeHtml().toByteArray(Charsets.UTF_8))
             } else {
                 reply(ex, 404, "text/plain", "not found".toByteArray())
             }
@@ -338,13 +336,23 @@ class WorldHost(
             </gridinfo>"""
     }
 
-    private fun welcomeHtml(): String =
-        "<!doctype html><title>${LlsdXml.escape(regionName)}</title>" +
+    private fun welcomeHtml(): String {
+        val description = pkg.manifest.description.takeIf { it.isNotBlank() }
+            ?.let { "<p>${LlsdXml.escape(it)}</p>" }
+            .orEmpty()
+        return "<!doctype html><html lang=\"en\"><head>" +
+            "<meta charset=\"utf-8\">" +
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+            "<title>${LlsdXml.escape(regionName)}</title>" +
+            "<style>code { overflow-wrap: break-word; overflow-wrap: anywhere; }</style>" +
+            "</head><body><main>" +
             "<h1>${LlsdXml.escape(regionName)}</h1>" +
-            "<p>${LlsdXml.escape(pkg.manifest.description)}</p>" +
+            description +
             "<p>A Linkpoint World served by world-host. Login URI: <code>${LlsdXml.escape(loginUrl)}</code></p>" +
             "<p>Access: ${LlsdXml.escape(config.authModeLabel)}. " +
-            "This host never asks for or forwards Second Life credentials.</p>"
+            "This host never asks for or forwards Second Life credentials.</p>" +
+            "</main></body></html>"
+    }
 
     private fun handleEventQueue(ex: HttpExchange) {
         ex.requestBody.readBytes()
@@ -533,14 +541,7 @@ class WorldHost(
             }
             Msg.RegionHandshakeReply -> Unit
             Msg.AgentThrottle -> Unit
-            Msg.AgentUpdate -> {
-                val r = WireReader(packet.body)
-                if (!matchesAgentData(r, client)) return
-                // Record the first post-spawn AgentUpdate. Interest culling
-                // is whole-region in v1, so nothing is culled before or
-                // after it — the blueprint's empty-world trap cannot occur.
-                if (client.scenarioSent) client.sawPostSpawnAgentUpdate = true
-            }
+            Msg.AgentUpdate -> Unit
             Msg.ChatFromViewer -> {
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
@@ -718,10 +719,9 @@ class WorldHost(
                 "<name>${Regex.escape(name)}</name>\\s*<value>\\s*(?:<string>)?(.*?)(?:</string>)?\\s*</value>",
                 RegexOption.DOT_MATCHES_ALL,
             ).find(xml) ?: return null
-            return m.groupValues[1]
-                .replace(Regex("<[^>]+>"), "")
-                .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
-                .trim()
+            return XmlEscape.unescape(
+                m.groupValues[1].replace(Regex("<[^>]+>"), ""),
+            ).trim()
         }
     }
 }
