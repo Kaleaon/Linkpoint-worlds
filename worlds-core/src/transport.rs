@@ -2,13 +2,13 @@
 //! dialing, `iroh-gossip` topic admission control, world lock enforcement, and
 //! `LoroDoc`-compatible world state synchronization.
 
-use crate::crypto::{hex_decode, hex_encode, Keypair, PublicKey};
-use crate::json::{self, obj, JsonValue};
 use crate::signed_invite::{
     parse_join_input, EndpointTicket, InviteError, InvitePayload, JoinInput,
     INVITE_PROTOCOL_VERSION,
 };
 use crate::world::{ManifoldKind, TopicId, WorldConfig, WorldDoc};
+use ed25519_dalek::SigningKey;
+use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
@@ -76,17 +76,45 @@ struct HostSharedState {
     approved_invite_sigs: HashSet<String>,
 }
 
-/// Live serverless world host bound to a local socket (modeling an `iroh` endpoint).
+/// Live serverless world host bound to a local socket (modeling an `iroh` endpoint)
+/// or backed by an external `iroh` `HostSession` ticket.
 pub struct WorldHost {
-    keypair: Keypair,
+    signing_key: SigningKey,
     listen_addr: SocketAddr,
+    external_ticket: Option<String>,
     shared: Arc<Mutex<HostSharedState>>,
     shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl WorldHost {
-    pub fn start(keypair: Keypair, config: WorldConfig, bind_addr: &str) -> std::io::Result<Self> {
+    /// Creates a `WorldHost` state handle backed by an external `iroh` ticket
+    /// (e.g. from `worlds_core::net::HostSession`) without binding a loopback TCP socket.
+    pub fn from_iroh_ticket(
+        signing_key: SigningKey,
+        config: WorldConfig,
+        iroh_ticket: String,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(HostSharedState {
+            doc: WorldDoc::new(config),
+            connected_guests: Vec::new(),
+            approved_invite_sigs: HashSet::new(),
+        }));
+        Self {
+            signing_key,
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            external_ticket: Some(iroh_ticket),
+            shared,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
+    pub fn start(
+        signing_key: SigningKey,
+        config: WorldConfig,
+        bind_addr: &str,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
         let listen_addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -99,7 +127,7 @@ impl WorldHost {
         let shared_clone = Arc::clone(&shared);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
-        let host_pubkey = keypair.public;
+        let host_pubkey = signing_key.verifying_key().to_bytes();
 
         let handle = thread::spawn(move || {
             while !shutdown_clone.load(Ordering::Relaxed) {
@@ -116,8 +144,9 @@ impl WorldHost {
         });
 
         Ok(Self {
-            keypair,
+            signing_key,
             listen_addr,
+            external_ticket: None,
             shared,
             shutdown,
             handle: Some(handle),
@@ -130,7 +159,7 @@ impl WorldHost {
 
     pub fn ticket(&self) -> EndpointTicket {
         EndpointTicket {
-            node_id: self.keypair.public,
+            node_id: self.signing_key.verifying_key().to_bytes(),
             addrs: vec![self.listen_addr.to_string()],
             relay_url: None,
         }
@@ -150,8 +179,12 @@ impl WorldHost {
 
     pub fn create_invite(&self, ttl_secs: Option<u64>) -> InvitePayload {
         let cfg = self.current_config();
-        let ticket = self.ticket();
-        InvitePayload::create_signed(&cfg, &ticket, &self.keypair, ttl_secs)
+        if let Some(ref ext) = self.external_ticket {
+            InvitePayload::create_signed_with_ticket(&cfg, ext, &self.signing_key, ttl_secs)
+        } else {
+            let ticket = self.ticket();
+            InvitePayload::create_signed(&cfg, &ticket, &self.signing_key, ttl_secs)
+        }
     }
 
     /// Creates a scoped signed invite and registers its signature as explicitly
@@ -159,7 +192,7 @@ impl WorldHost {
     /// Cleared automatically whenever `rotate_topic()` is called.
     pub fn create_approved_invite(&self, ttl_secs: Option<u64>) -> InvitePayload {
         let invite = self.create_invite(ttl_secs);
-        let sig_hex = hex_encode(&invite.signature);
+        let sig_hex = hex::encode(invite.signature);
         self.shared
             .lock()
             .unwrap()
@@ -193,7 +226,7 @@ impl Drop for WorldHost {
 fn serve_guest_stream(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
-    host_pubkey: PublicKey,
+    host_pubkey: [u8; 32],
     shared: &Arc<Mutex<HostSharedState>>,
 ) {
     // On macOS/BSD and Windows, accept() inherits non-blocking mode from the listener.
@@ -206,7 +239,7 @@ fn serve_guest_stream(
 fn handle_guest_handshake(
     stream: &mut TcpStream,
     peer_addr: SocketAddr,
-    host_pubkey: PublicKey,
+    host_pubkey: [u8; 32],
     shared: &Arc<Mutex<HostSharedState>>,
 ) {
     let cloned = match stream.try_clone() {
@@ -219,37 +252,37 @@ fn handle_guest_handshake(
         return;
     }
 
-    let req = match json::parse(line.trim()) {
+    let req: Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
         Err(_) => {
             let _ = send_json_line(
                 stream,
-                &obj(vec![
-                    ("status", JsonValue::String("error".into())),
-                    ("code", JsonValue::String("malformed".into())),
-                ]),
+                &json!({
+                    "status": "error",
+                    "code": "malformed",
+                }),
             );
             return;
         }
     };
 
-    let version = req.get("version").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
+    let version = req.get("version").and_then(Value::as_u64).unwrap_or(0) as u32;
     if version != INVITE_PROTOCOL_VERSION {
         let _ = send_json_line(
             stream,
-            &obj(vec![
-                ("status", JsonValue::String("error".into())),
-                ("code", JsonValue::String("version_mismatch".into())),
-            ]),
+            &json!({
+                "status": "error",
+                "code": "version_mismatch",
+            }),
         );
         return;
     }
 
-    let req_topic = req.get("topic_id").and_then(JsonValue::as_str);
-    let req_invite_sig = req.get("invite_sig").and_then(JsonValue::as_str);
+    let req_topic = req.get("topic_id").and_then(Value::as_str);
+    let req_invite_sig = req.get("invite_sig").and_then(Value::as_str);
     let guest_name = req
         .get("guest_name")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .unwrap_or("Explorer")
         .to_string();
 
@@ -259,10 +292,10 @@ fn handle_guest_handshake(
         if topic_hex != guard.doc.config.topic_hex() {
             let _ = send_json_line(
                 stream,
-                &obj(vec![
-                    ("status", JsonValue::String("error".into())),
-                    ("code", JsonValue::String("topic_rotated".into())),
-                ]),
+                &json!({
+                    "status": "error",
+                    "code": "topic_rotated",
+                }),
             );
             return;
         }
@@ -275,10 +308,10 @@ fn handle_guest_handshake(
         if !approved {
             let _ = send_json_line(
                 stream,
-                &obj(vec![
-                    ("status", JsonValue::String("error".into())),
-                    ("code", JsonValue::String("world_locked".into())),
-                ]),
+                &json!({
+                    "status": "error",
+                    "code": "world_locked",
+                }),
             );
             return;
         }
@@ -289,16 +322,16 @@ fn handle_guest_handshake(
         guard.connected_guests.push(guest_label);
     }
 
-    let resp = obj(vec![
-        ("status", JsonValue::String("ok".into())),
-        ("host_pubkey", JsonValue::String(hex_encode(&host_pubkey))),
-        ("doc", guard.doc.to_json()),
-    ]);
+    let resp = json!({
+        "status": "ok",
+        "host_pubkey": hex::encode(host_pubkey),
+        "doc": guard.doc.to_json(),
+    });
     let _ = send_json_line(stream, &resp);
 }
 
-fn send_json_line(stream: &mut TcpStream, val: &JsonValue) -> std::io::Result<()> {
-    writeln!(stream, "{}", val.to_json_string())?;
+fn send_json_line(stream: &mut TcpStream, val: &Value) -> std::io::Result<()> {
+    writeln!(stream, "{val}")?;
     stream.flush()
 }
 
@@ -308,8 +341,12 @@ pub fn join_world_from_input(raw_input: &str, guest_name: &str) -> Result<WorldD
     match parsed {
         JoinInput::Invite(invite) => {
             let ticket = invite.decoded_ticket()?;
-            let sig_hex = hex_encode(&invite.signature);
+            let sig_hex = hex::encode(invite.signature);
             dial_host_with_invite_sig(&ticket, Some(&invite.topic_id), Some(&sig_hex), guest_name)
+        }
+        JoinInput::LegacyInvite(legacy) => {
+            let ticket = EndpointTicket::decode(&legacy.ticket)?;
+            dial_host(&ticket, None, guest_name)
         }
         JoinInput::RawTicket(ticket) => dial_host(&ticket, None, guest_name),
     }
@@ -348,17 +385,16 @@ fn dial_host_with_invite_sig(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    let mut req_fields = vec![
-        ("version", JsonValue::Number(INVITE_PROTOCOL_VERSION as f64)),
-        ("guest_name", JsonValue::String(guest_name.to_string())),
-    ];
+    let mut req_map = Map::new();
+    req_map.insert("version".into(), json!(INVITE_PROTOCOL_VERSION));
+    req_map.insert("guest_name".into(), json!(guest_name));
     if let Some(topic) = expected_topic {
-        req_fields.push(("topic_id", JsonValue::String(hex_encode(topic))));
+        req_map.insert("topic_id".into(), json!(hex::encode(topic)));
     }
     if let Some(sig) = invite_sig {
-        req_fields.push(("invite_sig", JsonValue::String(sig.to_string())));
+        req_map.insert("invite_sig".into(), json!(sig));
     }
-    send_json_line(&mut stream, &obj(req_fields))
+    send_json_line(&mut stream, &Value::Object(req_map))
         .map_err(|e| JoinError::ConnectionFailed(e.to_string()))?;
 
     let mut reader = BufReader::new(stream);
@@ -366,23 +402,23 @@ fn dial_host_with_invite_sig(
     reader
         .read_line(&mut line)
         .map_err(|e| JoinError::ConnectionFailed(e.to_string()))?;
-    let resp = json::parse(line.trim())
+    let resp: Value = serde_json::from_str(line.trim())
         .map_err(|e| JoinError::ProtocolMismatch(format!("invalid response JSON: {e}")))?;
 
-    match resp.get("status").and_then(JsonValue::as_str) {
+    match resp.get("status").and_then(Value::as_str) {
         Some("ok") => {
             let host_pk_hex = resp
                 .get("host_pubkey")
-                .and_then(JsonValue::as_str)
+                .and_then(Value::as_str)
                 .ok_or_else(|| JoinError::ProtocolMismatch("missing host_pubkey".into()))?;
-            let host_pk_bytes = hex_decode(host_pk_hex)
+            let host_pk_bytes = hex::decode(host_pk_hex)
                 .map_err(|_| JoinError::ProtocolMismatch("invalid host_pubkey hex".into()))?;
             if host_pk_bytes.as_slice() != ticket.node_id.as_slice() {
                 return Err(JoinError::HostKeyMismatch);
             }
             parse_synced_world_doc(resp.get("doc"))
         }
-        Some("error") => match resp.get("code").and_then(JsonValue::as_str) {
+        Some("error") => match resp.get("code").and_then(Value::as_str) {
             Some("world_locked") => Err(JoinError::WorldLocked),
             Some("topic_rotated") => Err(JoinError::TopicRotated),
             Some("version_mismatch") => Err(JoinError::ProtocolMismatch(
@@ -399,7 +435,7 @@ fn dial_host_with_invite_sig(
     }
 }
 
-fn parse_synced_world_doc(doc_val: Option<&JsonValue>) -> Result<WorldDoc, JoinError> {
+fn parse_synced_world_doc(doc_val: Option<&Value>) -> Result<WorldDoc, JoinError> {
     let doc = doc_val.ok_or_else(|| JoinError::ProtocolMismatch("missing world doc".into()))?;
     let w = doc
         .get("world")
@@ -407,47 +443,41 @@ fn parse_synced_world_doc(doc_val: Option<&JsonValue>) -> Result<WorldDoc, JoinE
 
     let world_name = w
         .get("world_name")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| JoinError::ProtocolMismatch("missing world_name".into()))?
         .to_string();
     let manifold = w
         .get("manifold")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .and_then(ManifoldKind::from_str_loose)
         .ok_or_else(|| JoinError::ProtocolMismatch("invalid manifold".into()))?;
     let radius = w
         .get("radius")
-        .and_then(JsonValue::as_f64)
+        .and_then(Value::as_f64)
         .ok_or_else(|| JoinError::ProtocolMismatch("missing radius".into()))?;
     let world_seed = w
         .get("world_seed")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| JoinError::ProtocolMismatch("missing world_seed".into()))?;
-    let gen_version = w
-        .get("gen_version")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(1) as u32;
+    let gen_version = w.get("gen_version").and_then(Value::as_u64).unwrap_or(1) as u32;
     let topic_id: TopicId = w
         .get("topic_id")
-        .and_then(JsonValue::as_str)
-        .and_then(|h| hex_decode(h).ok())
+        .and_then(Value::as_str)
+        .and_then(|h| hex::decode(h).ok())
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| JoinError::ProtocolMismatch("invalid topic_id".into()))?;
-    let owner_pubkey: PublicKey = w
+    let owner_pubkey: [u8; 32] = w
         .get("owner_pubkey")
-        .and_then(JsonValue::as_str)
-        .and_then(|h| hex_decode(h).ok())
+        .and_then(Value::as_str)
+        .and_then(|h| hex::decode(h).ok())
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| JoinError::ProtocolMismatch("invalid owner_pubkey".into()))?;
-    let locked = w
-        .get("locked")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
-    let revision = doc.get("revision").and_then(JsonValue::as_u64).unwrap_or(1);
+    let locked = w.get("locked").and_then(Value::as_bool).unwrap_or(false);
+    let revision = doc.get("revision").and_then(Value::as_u64).unwrap_or(1);
 
     let mut scene_objects = std::collections::BTreeMap::new();
-    if let Some(scene) = doc.get("scene").and_then(JsonValue::as_obj) {
+    if let Some(scene) = doc.get("scene").and_then(Value::as_object) {
         for (k, v) in scene {
             if let Some(s) = v.as_str() {
                 scene_objects.insert(k.clone(), s.to_string());
@@ -474,12 +504,14 @@ fn parse_synced_world_doc(doc_val: Option<&JsonValue>) -> Result<WorldDoc, JoinE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::OsRng;
 
     #[test]
     fn host_and_guest_join_sync_and_access_controls() {
-        let kp = Keypair::generate();
+        let kp = SigningKey::generate(&mut OsRng);
+        let pubkey = kp.verifying_key().to_bytes();
         let cfg =
-            WorldConfig::new_random("Emerald Ring", ManifoldKind::Ring, 120.0, kp.public).unwrap();
+            WorldConfig::new_random("Emerald Ring", ManifoldKind::Ring, 120.0, pubkey).unwrap();
         let host = WorldHost::start(kp, cfg.clone(), "127.0.0.1:0").unwrap();
 
         let invite = host.create_invite(Some(3600));
@@ -521,10 +553,11 @@ mod tests {
 
     #[test]
     fn accepted_nonblocking_guest_stream_waits_for_delayed_handshake() {
-        let kp = Keypair::generate();
+        let kp = SigningKey::generate(&mut OsRng);
+        let host_pubkey = kp.verifying_key().to_bytes();
         let cfg =
-            WorldConfig::new_random("Delay Test", ManifoldKind::Sphere, 64.0, kp.public).unwrap();
-        let topic_hex = hex_encode(&cfg.topic_id);
+            WorldConfig::new_random("Delay Test", ManifoldKind::Sphere, 64.0, host_pubkey).unwrap();
+        let topic_hex = hex::encode(cfg.topic_id);
         let shared = Arc::new(Mutex::new(HostSharedState {
             doc: WorldDoc::new(cfg),
             connected_guests: Vec::new(),
@@ -533,7 +566,6 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let host_pubkey = kp.public;
 
         let client = thread::spawn(move || {
             let mut stream = TcpStream::connect(addr).unwrap();
@@ -541,11 +573,11 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             thread::sleep(Duration::from_millis(40));
-            let req = obj(vec![
-                ("version", JsonValue::Number(INVITE_PROTOCOL_VERSION as f64)),
-                ("guest_name", JsonValue::String("DelayedGuest".into())),
-                ("topic_id", JsonValue::String(topic_hex)),
-            ]);
+            let req = json!({
+                "version": INVITE_PROTOCOL_VERSION,
+                "guest_name": "DelayedGuest",
+                "topic_id": topic_hex,
+            });
             send_json_line(&mut stream, &req).unwrap();
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
@@ -559,7 +591,8 @@ mod tests {
         serve_guest_stream(server_stream, peer_addr, host_pubkey, &shared);
 
         let resp_line = client.join().unwrap();
-        let resp = json::parse(resp_line.trim()).expect("host should return valid JSON response");
-        assert_eq!(resp.get("status").and_then(JsonValue::as_str), Some("ok"));
+        let resp: Value =
+            serde_json::from_str(resp_line.trim()).expect("host should return valid JSON response");
+        assert_eq!(resp.get("status").and_then(Value::as_str), Some("ok"));
     }
 }

@@ -30,52 +30,7 @@ pub const MSG_SYNC_REQ: u8 = 0x03;
 /// Gossip message tag carrying a targeted version-vector delta sync response.
 pub const MSG_SYNC_RESP: u8 = 0x04;
 
-/// Fixed-size 32-byte ephemeral avatar transform packet sent over QUIC datagrams.
-///
-/// Layout (little-endian):
-/// - bytes `0..12`:  `pos: [f32; 3]`
-/// - bytes `12..28`: `rot: [f32; 4]` (quaternion `[x, y, z, w]`)
-/// - bytes `28..32`: `tick: u32`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AvatarPacket {
-    pub pos: [f32; 3],
-    pub rot: [f32; 4],
-    pub tick: u32,
-}
-
-impl AvatarPacket {
-    /// Exact encoded wire size in bytes.
-    pub const SIZE: usize = 32;
-
-    /// Encodes the packet into a 32-byte little-endian array.
-    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-        let mut buf = [0u8; Self::SIZE];
-        for (i, v) in self.pos.iter().enumerate() {
-            buf[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (i, v) in self.rot.iter().enumerate() {
-            buf[12 + i * 4..12 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        buf[28..32].copy_from_slice(&self.tick.to_le_bytes());
-        buf
-    }
-
-    /// Decodes a 32-byte little-endian slice into an `AvatarPacket`.
-    /// Returns `None` if `buf.len() != 32` or any float component is non-finite.
-    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
-        if buf.len() != Self::SIZE {
-            return None;
-        }
-        let read_f32 = |offset: usize| -> Option<f32> {
-            let val = f32::from_le_bytes(buf[offset..offset + 4].try_into().ok()?);
-            val.is_finite().then_some(val)
-        };
-        let pos = [read_f32(0)?, read_f32(4)?, read_f32(8)?];
-        let rot = [read_f32(12)?, read_f32(16)?, read_f32(20)?, read_f32(24)?];
-        let tick = u32::from_le_bytes(buf[28..32].try_into().ok()?);
-        Some(Self { pos, rot, tick })
-    }
-}
+pub use crate::avatar::AvatarPacket;
 
 /// Monotonic tick filter for a single remote peer's incoming `AvatarPacket` stream.
 ///

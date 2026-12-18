@@ -733,11 +733,11 @@ impl Identity {
         encode_did_key(self.secret.public().as_bytes())
     }
 
-    /// Convert into a `worlds_core::crypto::Keypair` backed by the exact same
+    /// Convert into an `ed25519_dalek::SigningKey` backed by the exact same
     /// 32-byte Ed25519 secret seed so `WorldHost` invites and `iroh` social
     /// connections share one persistent keypair.
-    pub fn to_crypto_keypair(&self) -> crate::crypto::Keypair {
-        crate::crypto::Keypair::from_secret(self.secret.to_bytes())
+    pub fn to_signing_key(&self) -> SigningKey {
+        SigningKey::from_bytes(&self.secret.to_bytes())
     }
 
     /// Load the identity from `state_dir`, creating (and persisting) a
