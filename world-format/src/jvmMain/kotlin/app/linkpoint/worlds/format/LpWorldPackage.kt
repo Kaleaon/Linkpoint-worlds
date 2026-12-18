@@ -219,6 +219,7 @@ class LpWorldArchive private constructor(
 
     companion object {
         internal const val MAX_TEXTURE_HEADER_BYTES: Int = 64 * 1024
+        private const val DEFAULT_CHUNK_BYTES: Int = 8192
 
         @JvmOverloads
         fun open(path: Path, limits: ArchiveLimits = ArchiveLimits.DEFAULT): LpWorldArchive =

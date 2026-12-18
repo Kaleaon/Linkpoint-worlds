@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 1,
+  "limits": {
+    "CURRENT_VERSION": 1,
+    "MAX_OPERATORS": 256,
+    "DEFAULT_MAX_OPERATORS": 128,
+    "MAX_INPUTS_PER_OPERATOR": 16,
+    "MAX_PARAMS_PER_OPERATOR": 64,
+    "MAX_VEC_LENGTH": 16,
+    "MAX_STRING_PARAM_LENGTH": 256,
+    "MAX_ID_LENGTH": 64,
+    "MAX_VERTICES": 2000000,
+    "DEFAULT_MAX_VERTICES": 250000,
+    "MAX_TEXTURE_RESOLUTION": 2048,
+    "DEFAULT_MAX_TEXTURE_RESOLUTION": 256,
+    "MAX_INSTANCES": 65536,
+    "DEFAULT_MAX_INSTANCES": 4096,
+    "MAX_OUTPUT_MESHES": 256,
+    "MAX_OUTPUT_MATERIALS": 256,
+    "MIN_TERRAIN_RESOLUTION": 2,
+    "MAX_TERRAIN_RESOLUTION": 512,
+    "MAX_EROSION_ITERATIONS": 100000
+  },
+  "operators": [
+    {
+      "op": "fbm_heightfield",
+      "kind": "terrain",
+      "requiredInputKinds": [],
+      "optionalInputKinds": [],
+      "paramCaps": [
+        {
+          "param": "resolution",
+          "min": 2,
+          "max": 512,
+          "maxLimitRef": "MAX_TERRAIN_RESOLUTION"
+        }
+      ]
+    },
+    {
+      "op": "ridged_multifractal",
+      "kind": "terrain",
+      "requiredInputKinds": [],
+      "optionalInputKinds": ["terrain"],
+      "paramCaps": [
+        {
+          "param": "resolution",
+          "min": 2,
+          "max": 512,
+          "maxLimitRef": "MAX_TERRAIN_RESOLUTION"
+        }
+      ]
+    },
+    {
+      "op": "hydraulic_erosion",
+      "kind": "terrain",
+      "requiredInputKinds": ["terrain"],
+      "optionalInputKinds": ["terrain"],
+      "paramCaps": [
+        {
+          "param": "iterations",
+          "min": 0,
+          "max": 100000,
+          "maxLimitRef": "MAX_EROSION_ITERATIONS"
+        }
+      ]
+    },
+    {
+      "op": "terrace_clamp",
+      "kind": "terrain",
+      "requiredInputKinds": ["terrain"],
+      "optionalInputKinds": ["terrain"],
+      "paramCaps": []
+    },
+    {
+      "op": "cellular_stone",
+      "kind": "material",
+      "requiredInputKinds": [],
+      "optionalInputKinds": [],
+      "paramCaps": [
+        {
+          "param": "resolution",
+          "min": 1,
+          "maxLimitRef": "effectiveMaxTextureResolution"
+        }
+      ]
+    },
+    {
+      "op": "weathered_timber",
+      "kind": "material",
+      "requiredInputKinds": [],
+      "optionalInputKinds": [],
+      "paramCaps": [
+        {
+          "param": "resolution",
+          "min": 1,
+          "maxLimitRef": "effectiveMaxTextureResolution"
+        }
+      ]
+    },
+    {
+      "op": "brushed_metal",
+      "kind": "material",
+      "requiredInputKinds": [],
+      "optionalInputKinds": [],
+      "paramCaps": [
+        {
+          "param": "resolution",
+          "min": 1,
+          "maxLimitRef": "effectiveMaxTextureResolution"
+        }
+      ]
+    },
+    {
+      "op": "modular_bastion",
+      "kind": "architecture",
+      "requiredInputKinds": [],
+      "optionalInputKinds": ["terrain", "material"],
+      "paramCaps": []
+    },
+    {
+      "op": "column_arcade",
+      "kind": "architecture",
+      "requiredInputKinds": [],
+      "optionalInputKinds": ["terrain", "material"],
+      "paramCaps": []
+    }
+  ],
+  "plannedOperators": [
+    "stair_flight",
+    "facade_grammar",
+    "pbr_compose"
+  ]
+}

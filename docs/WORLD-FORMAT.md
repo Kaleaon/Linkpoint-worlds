@@ -479,13 +479,15 @@ The `procedural` object lives at the top level of `world.json` and uses a langua
 
 ### 11.2 Operator Categories
 
-Every node in `procedural.operators` declares one of three `kind` categories:
+Every node in `procedural.operators` declares one of three `kind` categories. The canonical list of implemented operators, their required upstream input kinds, and their runtime parameter caps is defined in [`docs/procedural-operator-registry.json`](procedural-operator-registry.json) and enforced identically by `WorldValidator` (`world-format`) and `worlds-core`:
 
-| `kind` | Purpose | Example `op` Names | Output Slot |
+| `kind` | Purpose | Implemented `op` Names | Output Slot |
 |---|---|---|---|
-| `"terrain"` | Deterministic heightfields, domain warping, masks, hydraulic/thermal erosion, biome splat weights. | `fbm_heightfield`, `ridged_multifractal`, `hydraulic_erosion`, `terrace_clamp` | `outputs.terrainHeightmap` |
-| `"architecture"` | Modular structural geometry, CSG/extruded kits, facade grammars, bridges, plazas, and instanced architectural assemblies (may reference upstream `terrain` and `material` nodes). | `modular_bastion`, `column_arcade`, `stair_flight`, `facade_grammar` | `outputs.architectureMeshes[]` |
-| `"material"` | Procedural PBR surface synthesis (base color, normal, metallic-roughness, ambient occlusion maps matching Filament 1.81.0 `ResolvedPbr` slots). | `cellular_stone`, `weathered_timber`, `brushed_metal`, `pbr_compose` | `outputs.materials[<slot>]` |
+| `"terrain"` | Deterministic heightfields, ridged relief, hydraulic/thermal erosion, and terracing. | `fbm_heightfield`, `ridged_multifractal`, `hydraulic_erosion`, `terrace_clamp` | `outputs.terrainHeightmap` |
+| `"architecture"` | Modular structural geometry and instanced architectural assemblies (may reference upstream `terrain` and `material` nodes). | `modular_bastion`, `column_arcade` | `outputs.architectureMeshes[]` |
+| `"material"` | Procedural PBR surface synthesis (base color, normal, and roughness maps matching Filament 1.81.0 `ResolvedPbr` slots). | `cellular_stone`, `weathered_timber`, `brushed_metal` | `outputs.materials[<slot>]` |
+
+> **Planned operators (not yet implemented):** `stair_flight`, `facade_grammar`, and `pbr_compose` are reserved for future schema revisions and are **not** implemented in `worlds-core`. Both `WorldValidator` and `worlds-core` reject them today with remediation guidance pointing to the 9 implemented operators above.
 
 ### 11.3 Determinism Contract
 
@@ -505,22 +507,22 @@ To guarantee identical worlds across Kotlin/JVM, Rust `worlds-core`, Android, an
 
 ### 11.5 Resource & Safety Budgets (`WorldValidator` Guardrails)
 
-Untrusted `.lpworld` archives must not be able to exhaust client CPU, GPU memory, or stack depth through adversarial procedural graphs. `WorldValidator` enforces the following hard guardrails on every manifest with a `procedural` block:
+Untrusted `.lpworld` archives must not be able to exhaust client CPU, GPU memory, or stack depth through adversarial procedural graphs. `WorldValidator` and `worlds-core` enforce the following hard guardrails on every manifest with a `procedural` block:
 
 | Guardrail | Limit / Rule (`ProceduralLimits`) | Validator Error Code |
 |---|---|---|
 | Schema version | Must equal `1` (`CURRENT_VERSION`) | `procedural-version` |
 | Seed format | Valid unsigned 64-bit decimal integer (`0`..`18446744073709551615`) | `procedural-seed` |
-| Vertex budget | `budgets.maxVertices` in `1..2_000_000` (when declared) | `procedural-budget` |
-| Texture resolution budget | `budgets.maxTextureResolution` in `1..2048` (`ViewerLimits.MAX_TEXTURE_DIMENSION`, when declared) | `procedural-budget` |
-| Instance budget | `budgets.maxInstances` in `1..65_536` (when declared) | `procedural-budget` |
-| Operator budget | `budgets.maxOperators` in `1..256` and `operators.size <= budgets.maxOperators` | `procedural-budget` |
+| Vertex budget | `budgets.maxVertices` in `1..2_000_000` (defaults to `250_000` when omitted) | `procedural-budget` |
+| Texture resolution budget | `budgets.maxTextureResolution` in `1..2048` (`ViewerLimits.MAX_TEXTURE_DIMENSION`, defaults to `256` when omitted) | `procedural-budget` |
+| Instance budget | `budgets.maxInstances` in `1..65_536` (defaults to `4_096` when omitted) | `procedural-budget` |
+| Operator budget | `budgets.maxOperators` in `1..256` (defaults to `128`, `DEFAULT_MAX_OPERATORS`, when omitted) and `operators.size <= effectiveMaxOperators` | `procedural-budget` |
 | Hard operator cap | `operators.size <= 256` (`MAX_OPERATORS`) | `procedural-operators` |
 | Node IDs | Unique, non-blank ASCII identifiers (`[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`) | `procedural-id` |
-| Operation names | Lowercase ASCII identifiers (`[a-z][a-z0-9_.-]{0,63}`) | `procedural-op` |
-| Input references | At most `16` inputs/node; every input must reference a declared operator ID | `procedural-input` |
+| Operation names | Must match one of the 9 canonical operators in [`docs/procedural-operator-registry.json`](procedural-operator-registry.json) for its declared `kind` | `procedural-op` |
+| Input references & kinds | At most `16` inputs/node; every input must reference a declared operator ID; `hydraulic_erosion` and `terrace_clamp` require an upstream `terrain` input (`inputs[0]`), and `ridged_multifractal` requires `inputs[0]` to be `terrain` when provided | `procedural-input` |
 | Acyclic DAG | No self-references and no directed cycles (verified via 3-color DFS) | `procedural-cycle` |
-| Parameter hygiene | At most `64` params/node; valid keys; finite `Num`/`Vec` only; `Vec` length `1..16`; `Str` length `<= 256` with no ISO control characters | `procedural-param` |
+| Parameter hygiene & caps | At most `64` params/node; valid keys; finite `Num`/`Vec` only; `Vec` length `1..16`; `Str` length `<= 256` with no ISO control characters; terrain `resolution` in `2..512` (`MAX_TERRAIN_RESOLUTION`), erosion `iterations` in `0..100000` (`MAX_EROSION_ITERATIONS`), material `resolution` in `1..effectiveMaxTextureResolution` | `procedural-param` |
 | Output bindings | Every output references a declared operator ID of matching `kind` (`terrain`, `architecture`, or `material`); no duplicate `architectureMeshes`; valid material slot keys; max `256` meshes / `256` materials | `procedural-output` |
 
 ---

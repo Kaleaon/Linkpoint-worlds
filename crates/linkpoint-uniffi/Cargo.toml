@@ -14,6 +14,10 @@ name = "uniffi-bindgen"
 path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen-cli"]
 
+[[bin]]
+name = "linkpoint-procedural"
+path = "src/bin/linkpoint-procedural.rs"
+
 [features]
 default = []
 bindgen-cli = ["uniffi/cli"]
@@ -21,9 +25,11 @@ bindgen-cli = ["uniffi/cli"]
 [dependencies]
 glam.workspace = true
 linkpoint-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uniffi.workspace = true
+worlds-core.workspace = true
 
 [dev-dependencies]
 iroh.workspace = true

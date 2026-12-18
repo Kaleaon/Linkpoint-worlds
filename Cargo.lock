@@ -4502,9 +4502,11 @@ dependencies = [
  "glam 0.34.3",
  "iroh",
  "linkpoint-core",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "uniffi",
+ "worlds-core",
 ]
 
 [[package]]

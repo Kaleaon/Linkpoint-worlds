@@ -13,6 +13,8 @@ use linkpoint_core::{
     CompatError, IdentityMapping, InventoryReceipt, LicensePermissions, LinkpointIdentityClaim,
     ManifoldKind, SphericalController, WorldCrdt, WorldInviteLink, SCHEMA_VERSION,
 };
+use serde::{Deserialize, Serialize};
+use worlds_core::procedural::ProceduralEngine;
 
 uniffi::setup_scaffolding!();
 
@@ -26,6 +28,8 @@ pub enum LinkpointFfiError {
     InvalidPacket,
     #[error("json serialization error: {reason}")]
     Json { reason: String },
+    #[error("procedural generation error: {reason}")]
+    Procedural { reason: String },
     #[error("chat error: {reason}")]
     Chat { reason: String },
 }
@@ -149,6 +153,169 @@ pub struct FfiStepResult {
     pub avatar_rot: FfiQuat,
     pub camera_pos: FfiVec3,
     pub camera_rot: FfiQuat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct FfiProceduralValidationIssue {
+    pub code: String,
+    pub node_id: Option<String>,
+    pub message: String,
+    pub remediation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct FfiProceduralValidationReport {
+    pub is_ok: bool,
+    pub issues: Vec<FfiProceduralValidationIssue>,
+    pub rendered: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct FfiHeightfield {
+    pub width: u32,
+    pub height: u32,
+    pub cell_size: f32,
+    pub heights: Vec<f32>,
+    /// Little-endian IEEE-754 float32 row-major bytes matching `terrain/heightmap.r32`.
+    pub heightmap_r32: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct FfiProceduralMaterial {
+    pub slot: String,
+    pub width: u32,
+    pub height: u32,
+    pub albedo_rgba8: Vec<u8>,
+    pub roughness_r8: Vec<u8>,
+    pub normal_rgb8: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct FfiProceduralMesh {
+    pub id: String,
+    /// Flat xyz vertex positions (length = vertex_count * 3).
+    pub positions: Vec<f32>,
+    /// Flat xyz vertex normals (length = vertex_count * 3).
+    pub normals: Vec<f32>,
+    /// Flat uv vertex coordinates (length = vertex_count * 2).
+    pub uvs: Vec<f32>,
+    pub indices: Vec<u32>,
+    pub material_slot: Option<String>,
+    pub instance_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
+pub struct FfiGeneratedWorld {
+    pub content_hash_hex: String,
+    pub terrain_heightmap: Option<FfiHeightfield>,
+    pub architecture_meshes: Vec<FfiProceduralMesh>,
+    pub materials: Vec<FfiProceduralMaterial>,
+    pub total_vertices: u64,
+    pub total_instances: u64,
+}
+
+/// Validates a JSON-encoded `ProceduralSpec` and returns all collected issues
+/// with plain-language remediation steps.
+#[uniffi::export]
+pub fn validate_procedural_spec_json(json: String) -> FfiProceduralValidationReport {
+    let report = ProceduralEngine::validate_json(&json);
+    let rendered = report.render();
+    let is_ok = report.is_ok();
+    let issues = report
+        .issues
+        .into_iter()
+        .map(|i| FfiProceduralValidationIssue {
+            code: i.code,
+            node_id: i.node_id,
+            message: i.message,
+            remediation: i.remediation,
+        })
+        .collect();
+    FfiProceduralValidationReport {
+        is_ok,
+        issues,
+        rendered,
+    }
+}
+
+/// Evaluates a JSON-encoded `ProceduralSpec` via `worlds_core::ProceduralEngine::generate`
+/// and returns deterministic synthesized terrain, architecture meshes, PBR materials,
+/// and the BLAKE3 `content_hash_hex`.
+#[uniffi::export]
+pub fn generate_procedural_world_json(
+    json: String,
+) -> Result<FfiGeneratedWorld, LinkpointFfiError> {
+    let report = ProceduralEngine::validate_json(&json);
+    if !report.is_ok() {
+        return Err(LinkpointFfiError::Procedural {
+            reason: report.render(),
+        });
+    }
+    let world =
+        ProceduralEngine::generate_from_json(&json).map_err(|e| LinkpointFfiError::Procedural {
+            reason: e.to_string(),
+        })?;
+    let content_hash_hex = world.content_hash_hex();
+    let terrain_heightmap = world.terrain_heightmap.map(|hf| {
+        let mut heightmap_r32 = Vec::with_capacity(hf.heights.len() * 4);
+        for &h in &hf.heights {
+            heightmap_r32.extend_from_slice(&h.to_le_bytes());
+        }
+        FfiHeightfield {
+            width: hf.width,
+            height: hf.height,
+            cell_size: hf.cell_size,
+            heights: hf.heights,
+            heightmap_r32,
+        }
+    });
+    let architecture_meshes = world
+        .architecture_meshes
+        .into_iter()
+        .map(|(id, mesh)| {
+            let mut positions = Vec::with_capacity(mesh.positions.len() * 3);
+            for p in &mesh.positions {
+                positions.extend_from_slice(p);
+            }
+            let mut normals = Vec::with_capacity(mesh.normals.len() * 3);
+            for n in &mesh.normals {
+                normals.extend_from_slice(n);
+            }
+            let mut uvs = Vec::with_capacity(mesh.uvs.len() * 2);
+            for uv in &mesh.uvs {
+                uvs.extend_from_slice(uv);
+            }
+            FfiProceduralMesh {
+                id,
+                positions,
+                normals,
+                uvs,
+                indices: mesh.indices,
+                material_slot: mesh.material_slot,
+                instance_count: mesh.instance_count as u64,
+            }
+        })
+        .collect();
+    let materials = world
+        .materials
+        .into_iter()
+        .map(|(slot, mat)| FfiProceduralMaterial {
+            slot,
+            width: mat.width,
+            height: mat.height,
+            albedo_rgba8: mat.albedo_rgba8,
+            roughness_r8: mat.roughness_r8,
+            normal_rgb8: mat.normal_rgb8,
+        })
+        .collect();
+    Ok(FfiGeneratedWorld {
+        content_hash_hex,
+        terrain_heightmap,
+        architecture_meshes,
+        materials,
+        total_vertices: world.total_vertices as u64,
+        total_instances: world.total_instances as u64,
+    })
 }
 
 /// Returns the current Linkpoint Compatibility Contract schema version (`1`).
@@ -662,5 +829,55 @@ mod tests {
         let b = FfiWorldCrdt::empty();
         b.import_bytes(snap).unwrap();
         assert_eq!(b.world_seed(), Some(99));
+    }
+
+    #[test]
+    fn ffi_procedural_generate_and_validate_roundtrip() {
+        let recipe = r#"{
+            "version": 1,
+            "seed": "4294967297",
+            "operators": [
+                { "id": "base", "kind": "terrain", "op": "fbm_heightfield", "inputs": [], "params": { "resolution": 32 } },
+                { "id": "eroded", "kind": "terrain", "op": "hydraulic_erosion", "inputs": ["base"], "params": { "iterations": 200 } },
+                { "id": "stone", "kind": "material", "op": "cellular_stone", "inputs": [], "params": { "resolution": 32 } },
+                { "id": "keep", "kind": "architecture", "op": "modular_bastion", "inputs": ["eroded", "stone"], "params": { "floors": 2 } }
+            ],
+            "outputs": {
+                "terrainHeightmap": "eroded",
+                "architectureMeshes": ["keep"],
+                "materials": { "slot_stone": "stone" }
+            }
+        }"#;
+
+        let report = validate_procedural_spec_json(recipe.to_string());
+        assert!(
+            report.is_ok,
+            "expected valid recipe, got {}",
+            report.rendered
+        );
+
+        let w1 = generate_procedural_world_json(recipe.to_string()).expect("generate w1");
+        let w2 = generate_procedural_world_json(recipe.to_string()).expect("generate w2");
+        assert_eq!(w1.content_hash_hex, w2.content_hash_hex);
+        assert_eq!(w1.content_hash_hex.len(), 64);
+
+        let hf = w1.terrain_heightmap.expect("terrain heightmap");
+        assert_eq!(hf.width, 32);
+        assert_eq!(hf.heightmap_r32.len(), 32 * 32 * 4);
+        assert_eq!(w1.architecture_meshes.len(), 1);
+        assert_eq!(w1.materials.len(), 1);
+
+        let bad_recipe = r#"{
+            "version": 1,
+            "seed": "1",
+            "operators": [
+                { "id": "s", "kind": "architecture", "op": "stair_flight", "inputs": [] },
+                { "id": "e", "kind": "terrain", "op": "hydraulic_erosion", "inputs": [], "params": { "iterations": 200000 } }
+            ]
+        }"#;
+        let bad_report = validate_procedural_spec_json(bad_recipe.to_string());
+        assert!(!bad_report.is_ok);
+        assert!(bad_report.issues.len() >= 3);
+        assert!(generate_procedural_world_json(bad_recipe.to_string()).is_err());
     }
 }

@@ -15,6 +15,8 @@ import app.linkpoint.worlds.format.PlatformTierBadge
 import app.linkpoint.worlds.format.ValidationReport
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.host.HostConfig
+import app.linkpoint.worlds.host.MaterializedProceduralWorld
+import app.linkpoint.worlds.host.ProceduralMaterializer
 import app.linkpoint.worlds.host.WorldHost
 import java.io.File
 import java.io.PrintStream
@@ -292,6 +294,20 @@ class ExplorerHome(val root: File) {
     }
 
     /**
+     * Loads a cataloged `.lpworld` package and materializes any `procedural.outputs`
+     * via `crates/linkpoint-uniffi` (cached by BLAKE3 `content_hash_hex`).
+     */
+    fun loadMaterialized(entryIdOrTitle: String): Pair<LpWorldPackage, MaterializedProceduralWorld?> {
+        val entry = load().find(entryIdOrTitle)
+            ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
+        val pkg = LpWorldPackage.fromBytes(packageFile(entry).readBytes())
+        val materialized = pkg.manifest.procedural
+            ?.takeIf { it.outputs.hasAny() }
+            ?.let { ProceduralMaterializer.materialize(it) }
+        return pkg to materialized
+    }
+
+    /**
      * Host a catalog classic world on the LAN (or loopback). Returns the
      * running host and the invite link to hand guests. Caller closes.
      */
@@ -531,7 +547,10 @@ fun runCli(
                     bindAddress = opt("--bind") ?: "127.0.0.1",
                     advertisedHost = opt("--host") ?: "127.0.0.1",
                 )
-                out.println("hosting '${host.regionName}'")
+                out.println("hosting '${host.regionName}' (${host.sceneObjects.size} objects)")
+                host.proceduralContentHash?.let { hash ->
+                    out.println("  procedural: $hash")
+                }
                 out.println("  login URI : ${host.loginUrl}")
                 out.println("  access    : ${host.config.authModeLabel}")
                 out.println("  invite    : ${link.render()}")

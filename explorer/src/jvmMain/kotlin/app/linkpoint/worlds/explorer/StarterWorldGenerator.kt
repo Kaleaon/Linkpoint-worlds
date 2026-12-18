@@ -241,19 +241,9 @@ object StarterWorldGenerator {
                         kind = ProceduralOperatorKind.TERRAIN,
                         op = "fbm_heightfield",
                         params = mapOf(
-                            "baseHeight" to ProceduralParam.Num(22.0),
+                            "resolution" to ProceduralParam.Num(32.0),
                             "amplitude" to ProceduralParam.Num(2.5),
                             "octaves" to ProceduralParam.Num(4.0),
-                        ),
-                    ),
-                    ProceduralOperator(
-                        id = "plaza_pad",
-                        kind = ProceduralOperatorKind.ARCHITECTURE,
-                        op = "starter_plaza",
-                        inputs = listOf("terrain_base"),
-                        params = mapOf(
-                            "width" to ProceduralParam.Num(24.0),
-                            "depth" to ProceduralParam.Num(24.0),
                         ),
                     ),
                     ProceduralOperator(
@@ -261,8 +251,17 @@ object StarterWorldGenerator {
                         kind = ProceduralOperatorKind.MATERIAL,
                         op = "cellular_stone",
                         params = mapOf(
-                            "roughness" to ProceduralParam.Num(0.65),
+                            "resolution" to ProceduralParam.Num(32.0),
                             "scale" to ProceduralParam.Num(2.0),
+                        ),
+                    ),
+                    ProceduralOperator(
+                        id = "plaza_pad",
+                        kind = ProceduralOperatorKind.ARCHITECTURE,
+                        op = "column_arcade",
+                        inputs = listOf("terrain_base", "stone_mat"),
+                        params = mapOf(
+                            "columns" to ProceduralParam.Num(4.0),
                         ),
                     ),
                 ),
@@ -347,21 +346,28 @@ object StarterWorldGenerator {
                     ProceduralOperator(
                         id = "flat_terrain",
                         kind = ProceduralOperatorKind.TERRAIN,
-                        op = "flat_plane",
-                        params = mapOf("height" to ProceduralParam.Num(22.0)),
-                    ),
-                    ProceduralOperator(
-                        id = "sandbox_deck",
-                        kind = ProceduralOperatorKind.ARCHITECTURE,
-                        op = "build_deck",
-                        inputs = listOf("flat_terrain"),
-                        params = mapOf("size" to ProceduralParam.Num(48.0)),
+                        op = "fbm_heightfield",
+                        params = mapOf(
+                            "resolution" to ProceduralParam.Num(32.0),
+                            "amplitude" to ProceduralParam.Num(0.0),
+                            "octaves" to ProceduralParam.Num(1.0),
+                        ),
                     ),
                     ProceduralOperator(
                         id = "grid_mat",
                         kind = ProceduralOperatorKind.MATERIAL,
-                        op = "grid_surface",
-                        params = mapOf("gridMeters" to ProceduralParam.Num(4.0)),
+                        op = "brushed_metal",
+                        params = mapOf("resolution" to ProceduralParam.Num(32.0)),
+                    ),
+                    ProceduralOperator(
+                        id = "sandbox_deck",
+                        kind = ProceduralOperatorKind.ARCHITECTURE,
+                        op = "modular_bastion",
+                        inputs = listOf("flat_terrain", "grid_mat"),
+                        params = mapOf(
+                            "floors" to ProceduralParam.Num(1.0),
+                            "footprint" to ProceduralParam.Vec(listOf(24.0, 24.0)),
+                        ),
                     ),
                 ),
                 outputs = ProceduralOutputs(
@@ -435,25 +441,28 @@ object StarterWorldGenerator {
                     ProceduralOperator(
                         id = "planet_terrain",
                         kind = ProceduralOperatorKind.TERRAIN,
-                        op = "sphere_fbm",
+                        op = "ridged_multifractal",
                         params = mapOf(
-                            "radius" to ProceduralParam.Num(radius),
+                            "resolution" to ProceduralParam.Num(32.0),
                             "octaves" to ProceduralParam.Num(5.0),
                             "amplitude" to ProceduralParam.Num(3.5),
                         ),
                     ),
                     ProceduralOperator(
-                        id = "landing_pad",
-                        kind = ProceduralOperatorKind.ARCHITECTURE,
-                        op = "outpost_pad",
-                        inputs = listOf("planet_terrain"),
-                        params = mapOf("radius" to ProceduralParam.Num(6.0)),
-                    ),
-                    ProceduralOperator(
                         id = "surface_mat",
                         kind = ProceduralOperatorKind.MATERIAL,
-                        op = "biome_strata",
-                        params = mapOf("roughness" to ProceduralParam.Num(0.75)),
+                        op = "cellular_stone",
+                        params = mapOf("resolution" to ProceduralParam.Num(32.0)),
+                    ),
+                    ProceduralOperator(
+                        id = "landing_pad",
+                        kind = ProceduralOperatorKind.ARCHITECTURE,
+                        op = "modular_bastion",
+                        inputs = listOf("planet_terrain", "surface_mat"),
+                        params = mapOf(
+                            "floors" to ProceduralParam.Num(1.0),
+                            "footprint" to ProceduralParam.Vec(listOf(12.0, 12.0)),
+                        ),
                     ),
                 ),
                 outputs = ProceduralOutputs(

@@ -13,6 +13,11 @@ import app.linkpoint.worlds.format.ManifoldSpec
 import app.linkpoint.worlds.format.MaturityRating
 import app.linkpoint.worlds.format.OarImporter
 import app.linkpoint.worlds.format.PlatformTierBadge
+import app.linkpoint.worlds.format.ProceduralOperator
+import app.linkpoint.worlds.format.ProceduralOperatorKind
+import app.linkpoint.worlds.format.ProceduralOutputs
+import app.linkpoint.worlds.format.ProceduralParam
+import app.linkpoint.worlds.format.ProceduralSpec
 import app.linkpoint.worlds.format.Spawn
 import app.linkpoint.worlds.format.TextureHeaderReader
 import app.linkpoint.worlds.format.WorldKind
@@ -385,6 +390,77 @@ fun main() {
         freshHome.remove(symlinkEntry.entryId)
         check("remove drops catalog entry for escaping symlink", freshHome.load().find(symlinkEntry.entryId) == null)
         check("canary file survives escaping symlink removal", canaryFile.exists())
+
+        // -- procedural-only .lpworld materialization in Explorer ----------------
+        val procPkg = LpWorldPackage(
+            manifest = WorldManifest(
+                id = "explorer-proc-world",
+                kind = WorldKind.CLASSIC,
+                title = "Procedural Island",
+                description = "Procedural-only .lpworld tested in Explorer",
+                author = Author(name = "Tester"),
+                spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
+                classic = ClassicSpec(),
+                procedural = ProceduralSpec(
+                    version = 1,
+                    seed = "777",
+                    operators = listOf(
+                        ProceduralOperator(
+                            id = "terrain_base",
+                            kind = ProceduralOperatorKind.TERRAIN,
+                            op = "fbm_heightfield",
+                            params = mapOf("resolution" to ProceduralParam.Num(32.0)),
+                        ),
+                        ProceduralOperator(
+                            id = "stone_mat",
+                            kind = ProceduralOperatorKind.MATERIAL,
+                            op = "cellular_stone",
+                            params = mapOf("resolution" to ProceduralParam.Num(32.0)),
+                        ),
+                        ProceduralOperator(
+                            id = "arcade",
+                            kind = ProceduralOperatorKind.ARCHITECTURE,
+                            op = "column_arcade",
+                            inputs = listOf("terrain_base", "stone_mat"),
+                            params = mapOf("columns" to ProceduralParam.Num(4.0)),
+                        ),
+                    ),
+                    outputs = ProceduralOutputs(
+                        terrainHeightmap = "terrain_base",
+                        architectureMeshes = listOf("arcade"),
+                        materials = mapOf("slot_stone" to "stone_mat"),
+                    ),
+                ),
+            ),
+            scene = WorldScene(),
+            entries = mapOf("map.png" to byteArrayOf(1)),
+        )
+        val procFile = File(tmp, "proc.lpworld").apply { writeBytes(procPkg.toBytes()) }
+        val (procEntry, procNote) = homeA.add(procFile)
+        check(
+            "explorer adds procedural-only .lpworld cleanly",
+            procEntry.verification.validationStatus == "ok" || procEntry.verification.validationStatus == "warnings",
+            "status=${procEntry.verification.validationStatus} note=$procNote",
+        )
+        val (_, materialized) = homeA.loadMaterialized(procEntry.entryId)
+        check(
+            "explorer loadMaterialized synthesizes terrain, architecture, and material",
+            materialized != null &&
+                materialized.contentHashHex.length == 64 &&
+                materialized.terrainR32 != null &&
+                materialized.sceneObjects.any { it.name == "arcade" } &&
+                materialized.materialAssetIds.containsKey("slot_stone"),
+        )
+        val (procHost, _) = homeA.host(procEntry.entryId, inviteCode = null)
+        try {
+            check(
+                "explorer hosts procedural-only world with synthesized objects and matching BLAKE3 hash",
+                procHost.proceduralContentHash == materialized?.contentHashHex &&
+                    procHost.sceneObjects.any { it.name == "arcade" },
+            )
+        } finally {
+            procHost.close()
+        }
 
         // -- starter world generator (deterministic Classic + Manifold) --------
         val genA = StarterWorldGenerator.generate(StarterTemplate.CLASSIC_HOME, "Linkpoint Home", "starter-classic-home")

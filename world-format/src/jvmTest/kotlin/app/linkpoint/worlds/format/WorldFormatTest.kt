@@ -2962,8 +2962,15 @@ fun main() {
         check("oar 255-part linkset round-trip validates", lsRoundTripReport.ok, lsRoundTripReport.render())
     }
 
-    // 12. Optional .kkrieger-inspired procedural generator block: round-trip, backward compat, and validator guardrails.
-    run {
+    verifyProceduralManifestAndValidator(classic)
+    verifyXmlEscapeAndLlsdXml()
+
+    println("world-format tests: $passed passed, $failed failed")
+    if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+// 12. Optional .kkrieger-inspired procedural generator block: round-trip, backward compat, and validator guardrails.
+private fun verifyProceduralManifestAndValidator(classic: WorldManifest) {
         val sampleProcedural = ProceduralSpec(
             version = 1,
             seed = "18446744073709551615",
@@ -3292,51 +3299,191 @@ fun main() {
                 Json.parse("""{"kind":"classic","procedural":{"version":1,"seed":"1","budgets":{"maxVertices":12.5},"operators":[]}}"""),
             )
         }
+
+        runProceduralRegistryValidationTests(classic) { name, cond, detail -> check(name, cond, detail) }
+}
+
+private fun verifyXmlEscapeAndLlsdXml() {
+    val raw = """A & B <tag attr="val"> "quoted""""
+    val escaped = XmlEscape.escape(raw)
+    check(
+        "XmlEscape.escape encodes &, <, >, and \"",
+        escaped == "A &amp; B &lt;tag attr=&quot;val&quot;&gt; &quot;quoted&quot;",
+        escaped,
+    )
+    check("XmlEscape round-trip restores &, <, >, and \"", XmlEscape.unescape(escaped) == raw, XmlEscape.unescape(escaped))
+
+    val preEscaped = "&lt;div&gt; &quot;a &amp; b&quot; &amp;lt;"
+    val doubleEscaped = XmlEscape.escape(preEscaped)
+    check(
+        "XmlEscape.escape escapes pre-escaped entities without mangling",
+        doubleEscaped == "&amp;lt;div&amp;gt; &amp;quot;a &amp;amp; b&amp;quot; &amp;amp;lt;",
+        doubleEscaped,
+    )
+    check(
+        "XmlEscape.unescape preserves pre-escaped entities on round-trip",
+        XmlEscape.unescape(doubleEscaped) == preEscaped,
+        XmlEscape.unescape(doubleEscaped),
+    )
+    check("XmlEscape.unescape decodes &amp;lt; to &lt;", XmlEscape.unescape("&amp;lt;") == "&lt;", XmlEscape.unescape("&amp;lt;"))
+    check("XmlEscape.unescape decodes &amp;quot; to &quot;", XmlEscape.unescape("&amp;quot;") == "&quot;", XmlEscape.unescape("&amp;quot;"))
+    check("XmlEscape empty and plain strings unchanged", XmlEscape.escape("") == "" && XmlEscape.unescape("plain") == "plain")
+
+    val gltfJson = """{"name":"A & B <mesh> \"1\""}"""
+    val llsdXml = LlsdXml.encodeGltfMaterial(gltfJson).decodeToString()
+    check(
+        "LlsdXml.encodeGltfMaterial escapes quotes and XML entities",
+        llsdXml.contains("&quot;name&quot;:&quot;A &amp; B &lt;mesh&gt; \\&quot;1\\&quot;&quot;"),
+        llsdXml,
+    )
+    val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        .parse(ByteArrayInputStream(llsdXml.encodeToByteArray()))
+    val strings = doc.getElementsByTagName("string")
+    val decodedData = strings.item(strings.length - 1).textContent
+    check("LlsdXml.encodeGltfMaterial XML parses back to original JSON", decodedData == gltfJson, decodedData)
+}
+
+private fun runProceduralRegistryValidationTests(
+    classic: WorldManifest,
+    check: (String, Boolean, String) -> Unit,
+) {
+    fun procReport(spec: ProceduralSpec) = WorldValidator.validate(
+        PackageContents(manifest = classic.copy(procedural = spec), hasMapTile = true),
+    )
+
+    for ((kind, unsupportedOp) in listOf(
+        ProceduralOperatorKind.ARCHITECTURE to "stair_flight",
+        ProceduralOperatorKind.ARCHITECTURE to "facade_grammar",
+        ProceduralOperatorKind.MATERIAL to "pbr_compose",
+    )) {
+        val rep = procReport(
+            ProceduralSpec(
+                seed = "1",
+                operators = listOf(ProceduralOperator("bad_op", kind, unsupportedOp)),
+            ),
+        )
+        val opErr = rep.errors.firstOrNull { it.code == "procedural-op" }
+        check(
+            "procedural validator: unsupported '$unsupportedOp' rejected with remediation",
+            opErr != null && opErr.userMessage.isNotBlank() && opErr.actionHint.isNotBlank(),
+            rep.render(),
+        )
     }
 
-    // XmlEscape round-trip and LlsdXml.encodeGltfMaterial entity escaping.
-    run {
-        val raw = """A & B <tag attr="val"> "quoted""""
-        val escaped = XmlEscape.escape(raw)
-        check(
-            "XmlEscape.escape encodes &, <, >, and \"",
-            escaped == "A &amp; B &lt;tag attr=&quot;val&quot;&gt; &quot;quoted&quot;",
-            escaped,
-        )
-        check("XmlEscape round-trip restores &, <, >, and \"", XmlEscape.unescape(escaped) == raw, XmlEscape.unescape(escaped))
+    // Kind-to-op mismatch rejected.
+    val kindMismatchRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(ProceduralOperator("wrong_kind", ProceduralOperatorKind.TERRAIN, "cellular_stone")),
+        ),
+    )
+    check(
+        "procedural validator: kind-mismatched op rejected with remediation",
+        kindMismatchRep.errors.any { it.code == "procedural-op" && it.actionHint.contains("material") },
+        kindMismatchRep.render(),
+    )
 
-        val preEscaped = "&lt;div&gt; &quot;a &amp; b&quot; &amp;lt;"
-        val doubleEscaped = XmlEscape.escape(preEscaped)
-        check(
-            "XmlEscape.escape escapes pre-escaped entities without mangling",
-            doubleEscaped == "&amp;lt;div&amp;gt; &amp;quot;a &amp;amp; b&amp;quot; &amp;amp;lt;",
-            doubleEscaped,
+    // Missing required terrain input on hydraulic_erosion and terrace_clamp.
+    for (reqOp in listOf("hydraulic_erosion", "terrace_clamp")) {
+        val rep = procReport(
+            ProceduralSpec(
+                seed = "1",
+                operators = listOf(ProceduralOperator("no_in", ProceduralOperatorKind.TERRAIN, reqOp, inputs = emptyList())),
+            ),
         )
         check(
-            "XmlEscape.unescape preserves pre-escaped entities on round-trip",
-            XmlEscape.unescape(doubleEscaped) == preEscaped,
-            XmlEscape.unescape(doubleEscaped),
+            "procedural validator: $reqOp missing terrain input rejected with remediation",
+            rep.errors.any { it.code == "procedural-input" && it.actionHint.contains("terrain") },
+            rep.render(),
         )
-        check("XmlEscape.unescape decodes &amp;lt; to &lt;", XmlEscape.unescape("&amp;lt;") == "&lt;", XmlEscape.unescape("&amp;lt;"))
-        check("XmlEscape.unescape decodes &amp;quot; to &quot;", XmlEscape.unescape("&amp;quot;") == "&quot;", XmlEscape.unescape("&amp;quot;"))
-        check("XmlEscape empty and plain strings unchanged", XmlEscape.escape("") == "" && XmlEscape.unescape("plain") == "plain")
-
-        val gltfJson = """{"name":"A & B <mesh> \"1\""}"""
-        val llsdXml = LlsdXml.encodeGltfMaterial(gltfJson).decodeToString()
-        check(
-            "LlsdXml.encodeGltfMaterial escapes quotes and XML entities",
-            llsdXml.contains("&quot;name&quot;:&quot;A &amp; B &lt;mesh&gt; \\&quot;1\\&quot;&quot;"),
-            llsdXml,
-        )
-        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder()
-            .parse(ByteArrayInputStream(llsdXml.encodeToByteArray()))
-        val strings = doc.getElementsByTagName("string")
-        val decodedData = strings.item(strings.length - 1).textContent
-        check("LlsdXml.encodeGltfMaterial XML parses back to original JSON", decodedData == gltfJson, decodedData)
     }
 
-    println("world-format tests: $passed passed, $failed failed")
-    if (failed > 0) kotlin.system.exitProcess(1)
+    // Wrong-kind upstream input on hydraulic_erosion.
+    val wrongInputKindRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(
+                ProceduralOperator("mat", ProceduralOperatorKind.MATERIAL, "cellular_stone"),
+                ProceduralOperator("erode", ProceduralOperatorKind.TERRAIN, "hydraulic_erosion", inputs = listOf("mat")),
+            ),
+        ),
+    )
+    check(
+        "procedural validator: hydraulic_erosion with material input rejected",
+        wrongInputKindRep.errors.any { it.code == "procedural-input" && it.actionHint.contains("terrain") },
+        wrongInputKindRep.render(),
+    )
+
+    // Parameter caps: terrain resolution > 512, erosion iterations > 100000, material resolution > effectiveMaxTextureResolution.
+    val highResTerrainRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(
+                ProceduralOperator(
+                    "big_terrain",
+                    ProceduralOperatorKind.TERRAIN,
+                    "fbm_heightfield",
+                    params = mapOf("resolution" to ProceduralParam.Num(513.0)),
+                ),
+            ),
+        ),
+    )
+    check(
+        "procedural validator: terrain resolution > 512 rejected with remediation",
+        highResTerrainRep.errors.any { it.code == "procedural-param" && it.actionHint.contains("512") },
+        highResTerrainRep.render(),
+    )
+
+    val highErosionRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(
+                ProceduralOperator("base", ProceduralOperatorKind.TERRAIN, "fbm_heightfield"),
+                ProceduralOperator(
+                    "erode",
+                    ProceduralOperatorKind.TERRAIN,
+                    "hydraulic_erosion",
+                    inputs = listOf("base"),
+                    params = mapOf("iterations" to ProceduralParam.Num(100_001.0)),
+                ),
+            ),
+        ),
+    )
+    check(
+        "procedural validator: erosion iterations > 100000 rejected with remediation",
+        highErosionRep.errors.any { it.code == "procedural-param" && it.actionHint.contains("100000") },
+        highErosionRep.render(),
+    )
+
+    val highMatResRep = procReport(
+        ProceduralSpec(
+            seed = "1",
+            operators = listOf(
+                ProceduralOperator(
+                    "stone",
+                    ProceduralOperatorKind.MATERIAL,
+                    "cellular_stone",
+                    params = mapOf("resolution" to ProceduralParam.Num(512.0)), // default maxTextureResolution is 256
+                ),
+            ),
+        ),
+    )
+    check(
+        "procedural validator: material resolution > default maxTextureResolution (256) rejected",
+        highMatResRep.errors.any { it.code == "procedural-param" && it.actionHint.contains("256") },
+        highMatResRep.render(),
+    )
+
+    // Default maxOperators (128) enforced when budgets is omitted.
+    val ops129 = List(129) { i ->
+        ProceduralOperator(id = "n$i", kind = ProceduralOperatorKind.TERRAIN, op = "fbm_heightfield")
+    }
+    val defaultCapRep = procReport(ProceduralSpec(seed = "1", budgets = null, operators = ops129))
+    check(
+        "procedural validator: 129 operators with omitted budgets rejected against DEFAULT_MAX_OPERATORS (128)",
+        defaultCapRep.errors.any { it.code == "procedural-budget" && it.actionHint.contains("128") },
+        defaultCapRep.render(),
+    )
 }
 
 private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {

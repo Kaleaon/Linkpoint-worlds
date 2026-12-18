@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class WorldHost(
     val pkg: LpWorldPackage,
     val config: HostConfig = HostConfig(),
+    proceduralBridge: ProceduralWorldBridge = UniFfiProceduralBridge,
 ) : AutoCloseable {
 
     init {
@@ -62,21 +63,54 @@ class WorldHost(
     val regionName: String = pkg.manifest.title.ifBlank { "Linkpoint World" }
     private val classic = pkg.manifest.classic
     val waterHeight: Float = (classic?.waterHeight ?: 20.0).toFloat()
-    val terrain: HostTerrain = HostTerrain.fromR32(pkg.entries["terrain/heightmap.r32"], waterHeight)
-        ?: HostTerrain.flat(waterHeight + 2f, waterHeight)
+
+    /**
+     * When the package declares `procedural.outputs`, materialize terrain, architecture
+     * meshes, and PBR materials once via `crates/linkpoint-uniffi` and reuse the
+     * BLAKE3-keyed cache across repeated loads.
+     */
+    val materializedProcedural: MaterializedProceduralWorld? =
+        pkg.manifest.procedural
+            ?.takeIf { it.outputs.hasAny() }
+            ?.let { ProceduralMaterializer.materialize(it, proceduralBridge) }
+
+    /** Hex BLAKE3 content hash of materialized procedural outputs, or null for static worlds. */
+    val proceduralContentHash: String? = materializedProcedural?.contentHashHex
+
+    val terrain: HostTerrain = HostTerrain.fromR32(
+        pkg.entries["terrain/heightmap.r32"] ?: materializedProcedural?.terrainR32,
+        waterHeight,
+    ) ?: HostTerrain.flat(waterHeight + 2f, waterHeight)
+
     val spawn: FloatArray = floatArrayOf(
         pkg.manifest.spawn.position.getOrElse(0) { 128.0 }.toFloat(),
         pkg.manifest.spawn.position.getOrElse(1) { 128.0 }.toFloat(),
         pkg.manifest.spawn.position.getOrElse(2) { 25.0 }.toFloat(),
     )
 
+    /** Effective scene objects: static `scene.json` objects plus synthesized procedural meshes. */
+    val sceneObjects: List<WorldObject> = if (materializedProcedural == null) {
+        pkg.scene.objects
+    } else {
+        pkg.scene.objects + materializedProcedural.sceneObjects
+    }
+
+    private val assetEntries: Map<String, ByteArray> = if (materializedProcedural == null) {
+        pkg.entries
+    } else {
+        LinkedHashMap(pkg.entries).apply { putAll(materializedProcedural.assetBlobs) }
+    }
+
+    /** Returns raw bytes for a static or procedurally synthesized asset by UUID. */
+    fun getAssetBytes(id: String): ByteArray? = assetEntries["assets/$id"]
+
     // Scene local ids: objects 1..n in scene order, avatars from 1_000_000.
     private val localIdByObjectId: Map<String, Long> =
-        pkg.scene.objects.mapIndexed { i, o -> o.id to (i + 1L) }.toMap()
+        sceneObjects.mapIndexed { i, o -> o.id to (i + 1L) }.toMap()
     private val objectById: Map<String, WorldObject> =
-        pkg.scene.objects.associateBy { it.id }
+        sceneObjects.associateBy { it.id }
     private val objectByFullId: Map<UUID, WorldObject> =
-        pkg.scene.objects.associateBy { o ->
+        sceneObjects.associateBy { o ->
             runCatching { UUID.fromString(o.id) }.getOrElse { UUID.nameUUIDFromBytes(o.id.toByteArray()) }
         }
     val simulation: AvatarSimulation = AvatarSimulation(terrain)
@@ -450,7 +484,7 @@ class WorldHost(
                                 "Area" to 65536,
                                 "OwnerID" to UUID(0, 0),
                                 "MaxPrims" to 15000,
-                                "TotalPrims" to pkg.scene.objects.size,
+                                "TotalPrims" to sceneObjects.size,
                             ),
                         ),
                     ),
@@ -506,7 +540,7 @@ class WorldHost(
     )
 
     private fun serveAsset(ex: HttpExchange, id: String?, contentType: String) {
-        val data = id?.let { pkg.entries["assets/$it"] }
+        val data = id?.let { assetEntries["assets/$it"] }
         if (data == null) reply(ex, 404, "text/plain", ByteArray(0))
         else reply(ex, 200, contentType, data)
     }
@@ -743,7 +777,7 @@ class WorldHost(
                 if (!matchesAgentData(r, client)) return
                 val flags = r.u32()
                 val objectId = r.uuid()
-                val obj = pkg.scene.objects.firstOrNull { it.id == objectId.toString() }
+                val obj = sceneObjects.firstOrNull { it.id == objectId.toString() }
                 val w = WireWriter().u32(flags).uuid(objectId).uuid(UUID(0, 0)).uuid(UUID(0, 0))
                 repeat(5) { w.u32(0x7FFFFFFFL) }
                 w.s32(0).u8(0).s32(0).u32(0).uuid(UUID(0, 0))
@@ -929,7 +963,7 @@ class WorldHost(
             sleep(2)
         }
 
-        for (obj in pkg.scene.objects) {
+        for (obj in sceneObjects) {
             if (!running) return
             val localId = localIdByObjectId[obj.id] ?: continue
             val parentLocalId = if (obj.parentId.isEmpty()) 0L else (localIdByObjectId[obj.parentId] ?: 0L)
@@ -955,7 +989,7 @@ class WorldHost(
             client, Msg.ChatFromSimulator,
             WireWriter().str1(regionName).uuid(UUID(0, 0)).uuid(UUID(0, 0)).u8(1).u8(1).u8(1)
                 .vec3(spawnPos.x, spawnPos.y, spawnPos.z)
-                .str2("Welcome to $regionName (${pkg.scene.objects.size} objects).").toByteArray(),
+                .str2("Welcome to $regionName (${sceneObjects.size} objects).").toByteArray(),
         )
     }
 
@@ -1013,7 +1047,7 @@ class WorldHost(
 
     private fun sendObjectProperties(client: Client, localIds: List<Long>) {
         if (localIds.isEmpty()) return
-        val byLocal = pkg.scene.objects.associateBy { localIdByObjectId[it.id] }
+        val byLocal = sceneObjects.associateBy { localIdByObjectId[it.id] }
         val w = WireWriter().u8(localIds.size.coerceAtMost(255))
         for (localId in localIds.take(255)) {
             val obj = byLocal[localId]
@@ -1096,7 +1130,10 @@ fun main(args: Array<String>) {
         inviteCode = opt("--invite"),
     )
     val host = WorldHost(pkg, config).start()
-    println("Serving '${host.regionName}' (${pkg.scene.objects.size} objects)")
+    println("Serving '${host.regionName}' (${host.sceneObjects.size} objects)")
+    host.proceduralContentHash?.let { hash ->
+        println("  procedural: $hash")
+    }
     println("  login URI : ${host.loginUrl}")
     println("  access    : ${config.authModeLabel}")
     println("Add the login URI as a custom grid in Linkpoint and log in with any name.")
