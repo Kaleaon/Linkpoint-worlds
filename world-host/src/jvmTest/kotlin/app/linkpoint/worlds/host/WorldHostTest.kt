@@ -140,7 +140,12 @@ fun main() {
     val pkg = imported.pkg
     check("imported package validates", pkg.validate().ok, pkg.validate().render())
 
-    val config = HostConfig(port = 18805, inviteCode = "open-sesame", eventQueueTimeoutMs = 300)
+    val config = HostConfig(
+        port = 18805,
+        inviteCode = "open-sesame",
+        eventQueueTimeoutMs = 300,
+        captureDiagnostics = true,
+    )
     val host = WorldHost(pkg, config).start()
     try {
         check("host binds fixed port 18805 (http+udp)", host.httpPort == 18805 && host.udpPort == 18805,
@@ -382,14 +387,79 @@ fun main() {
     }
 
     // Open local mode: any name, password ignored, clearly labeled.
+    // Also verify default HostConfig() leaves captureDiagnostics off (zero entries recorded).
+    check("default HostConfig disables diagnostic capture", !HostConfig().captureDiagnostics)
     val open = WorldHost(pkg, HostConfig(port = 18805, eventQueueTimeoutMs = 100)).start()
     try {
         val (_, body) = http("POST", "http://127.0.0.1:18805/login", loginXml("Anyone", "Resident", "whatever"))
+        val loginStr = body.decodeToString()
         check("open local mode login succeeds + labeled",
-            body.decodeToString().contains("<string>true</string>") &&
-                body.decodeToString().contains("open local mode"))
+            loginStr.contains("<string>true</string>") &&
+                loginStr.contains("open local mode"))
+
+        val openAgent = UUID.fromString(WorldHost.xmlMember(loginStr, "agent_id")!!)
+        val openSession = UUID.fromString(WorldHost.xmlMember(loginStr, "session_id")!!)
+        val openCircuit = WorldHost.xmlMember(loginStr, "circuit_code")!!.toInt()
+        val openFrom = InetSocketAddress(InetAddress.getByName("127.0.0.6"), 18805)
+        var openSeq = 0
+        fun openSend(messageId: Int, payload: ByteArray, reliable: Boolean = true) {
+            val bytes = PacketCodec.encode(++openSeq, if (reliable) PacketFlags.RELIABLE else 0, messageId, payload)
+            open.handlePacketBytes(bytes, openFrom)
+        }
+        openSend(
+            Msg.UseCircuitCode,
+            WireWriter().u32(openCircuit.toLong()).uuid(openSession).uuid(openAgent).toByteArray(),
+        )
+        openSend(Msg.StartPingCheck, WireWriter().u8(9).toByteArray(), reliable = false)
+        openSend(
+            Msg.ChatFromViewer,
+            WireWriter().uuid(openAgent).uuid(openSession).str2("should not be captured").u8(1).u32(0).toByteArray(),
+        )
+        check(
+            "default HostConfig records zero diagnostic entries",
+            open.packetsReceived.isEmpty() && open.sentPackets.isEmpty() && open.chatReceived.isEmpty(),
+            "recv=${open.packetsReceived.size} sent=${open.sentPackets.size} chat=${open.chatReceived.size}",
+        )
     } finally {
         open.close()
+    }
+
+    // Bounded diagnostic capture: when captureDiagnostics = true, all three buffers enforce MAX_DIAGNOSTIC_CAPTURE.
+    val bounded = WorldHost(
+        pkg,
+        HostConfig(port = 18805, eventQueueTimeoutMs = 100, captureDiagnostics = true),
+    ).start()
+    try {
+        val (_, body) = http("POST", "http://127.0.0.1:18805/login", loginXml("Cap", "Tester", "whatever"))
+        val loginStr = body.decodeToString()
+        val capAgent = UUID.fromString(WorldHost.xmlMember(loginStr, "agent_id")!!)
+        val capSession = UUID.fromString(WorldHost.xmlMember(loginStr, "session_id")!!)
+        val capCircuit = WorldHost.xmlMember(loginStr, "circuit_code")!!.toInt()
+        val capFrom = InetSocketAddress(InetAddress.getByName("127.0.0.7"), 18805)
+        val useCircuitBytes = PacketCodec.encode(
+            1, 0, Msg.UseCircuitCode,
+            WireWriter().u32(capCircuit.toLong()).uuid(capSession).uuid(capAgent).toByteArray(),
+        )
+        bounded.handlePacketBytes(useCircuitBytes, capFrom)
+
+        val cap = WorldHost.MAX_DIAGNOSTIC_CAPTURE
+        val chatBytes = PacketCodec.encode(
+            2, 0, Msg.ChatFromViewer,
+            WireWriter().uuid(capAgent).uuid(capSession).str2("ping").u8(1).u32(0).toByteArray(),
+        )
+        // Each ChatFromViewer triggers 1 packetsReceived, 1 chatReceived, and 1 sentPackets (ChatFromSimulator).
+        repeat(cap + 500) {
+            bounded.handlePacketBytes(chatBytes, capFrom)
+        }
+        check(
+            "enabled capture bounds packetsReceived, sentPackets, and chatReceived to $cap",
+            bounded.packetsReceived.size == cap &&
+                bounded.sentPackets.size == cap &&
+                bounded.chatReceived.size == cap,
+            "recv=${bounded.packetsReceived.size} sent=${bounded.sentPackets.size} chat=${bounded.chatReceived.size}",
+        )
+    } finally {
+        bounded.close()
     }
 
     println("world-host: $passed passed, $failed failed")

@@ -25,6 +25,11 @@ data class HostConfig(
     val inviteCode: String? = null,
     /** Event-queue long-poll timeout; tests shorten it. */
     val eventQueueTimeoutMs: Long = 25_000,
+    /**
+     * When true, capture inbound/outbound UDP packets and chat messages into
+     * bounded in-memory diagnostic buffers. Disabled by default in production.
+     */
+    val captureDiagnostics: Boolean = false,
 ) {
     val authModeLabel: String
         get() = if (inviteCode == null) "open local mode (any name; password ignored)"
