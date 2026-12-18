@@ -10,6 +10,9 @@ import java.nio.file.Files
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
@@ -275,10 +278,42 @@ fun main() {
     check("lpworld round-trip scene", reread.scene == scene, "${reread.scene}")
     check("lpworld round-trip assets", reread.entries["assets/$texId"]?.contentEquals(byteArrayOf(1, 2, 3)) == true)
     val goodReport = reread.validate()
+    val goodSummary = goodReport.toSummary()
+    val goodRendered = goodReport.renderUserFacing()
     check(
-        "valid package validates clean (no errors, only unverified coverage warnings)",
-        goodReport.ok && goodReport.warnings.all { it.code == "unverified" } && goodReport.unverifiedChecks.isNotEmpty(),
+        "valid package validates clean (no errors, no warnings, unverified checks separate)",
+        goodReport.ok &&
+            goodReport.warnings.isEmpty() &&
+            goodReport.unverifiedChecks.isNotEmpty() &&
+            "texture-bounds" !in goodReport.unverifiedChecks.map { it.code } &&
+            goodReport.unverifiedChecks.all { it.userMessage.isNotBlank() && it.actionHint.isNotBlank() },
         goodReport.render(),
+    )
+    check(
+        "valid package summary headline is Valid - Flip-phone ready with zero warnings",
+        goodSummary.ok &&
+            goodSummary.errorCount == 0 &&
+            goodSummary.warningCount == 0 &&
+            goodSummary.headline == "Valid - Flip-phone ready" &&
+            goodSummary.issues.isEmpty(),
+        "$goodSummary",
+    )
+    check(
+        "valid package renderUserFacing shows no issues and separate coverage note",
+        "No validation issues found." in goodRendered && "Not verified (" in goodRendered,
+        goodRendered,
+    )
+    val cleanClassicDest = Destination.ClassicPackage.fromManifest(
+        key = "classic:clean",
+        packageUri = "/worlds/clean.lpworld",
+        manifest = classic,
+        report = goodReport,
+    )
+    check(
+        "clean ClassicPackage pairs FLIP_PHONE_READY badge with Valid summary",
+        cleanClassicDest.tierBadge == PlatformTierBadge.FLIP_PHONE_READY &&
+            cleanClassicDest.validationSummary == goodSummary,
+        "$cleanClassicDest",
     )
 
     // 2b. Reject unsafe ZIP entry paths in fromBytes and toBytes.
@@ -755,9 +790,12 @@ fun main() {
     )
     val unverifiedCodes = coverageReport.unverifiedChecks.map { it.code }.toSet()
     check(
-        "validator: warns when non-primitive geometry counts are null",
+        "validator: records unverified checks without warnings when non-primitive geometry counts are null",
         setOf("faces", "materials", "vertices").all { it in unverifiedCodes } &&
-            coverageReport.warnings.any { it.code == "unverified" && "face count" in it.message },
+            coverageReport.warnings.isEmpty() &&
+            coverageReport.unverifiedChecks.any {
+                it.code == "faces" && "face count" in it.reason && it.userMessage.isNotBlank() && it.actionHint.isNotBlank()
+            },
         coverageReport.render(),
     )
     check(
@@ -959,6 +997,118 @@ fun main() {
         xxeImport.pkg.scene.objects.isEmpty() && xxeImport.loss.entries.any { it.contains("failed to parse XML") },
         xxeImport.loss.render(),
     )
+
+    // 9a. StAX object parser XXE DOCTYPE-only and internal-entity payloads rejected cleanly.
+    val doctypeOnlyXml = """<?xml version="1.0"?><!DOCTYPE SceneObjectGroup><SceneObjectGroup><RootPart><SceneObjectPart><Name>DoctypeOnly</Name></SceneObjectPart></RootPart></SceneObjectGroup>"""
+    val doctypeOnlyTar = OarImporter.TarWriter().apply { add("objects/doctype_only.xml", doctypeOnlyXml.toByteArray()) }
+    val doctypeOnlyGz = ByteArrayOutputStream().also { GZIPOutputStream(it).use { gz -> gz.write(doctypeOnlyTar.finish()) } }.toByteArray()
+    val doctypeOnlyImport = OarImporter.importOar(doctypeOnlyGz, title = "DOCTYPE Only", id = "xxe-doctype-1")
+    check(
+        "xml security: StAX rejects DOCTYPE-only object payload without entity reference",
+        doctypeOnlyImport.pkg.scene.objects.isEmpty() && doctypeOnlyImport.loss.entries.any { it.contains("failed to parse XML") },
+        doctypeOnlyImport.loss.render(),
+    )
+    val internalEntityXml = """<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "expanded">]><SceneObjectGroup><RootPart><SceneObjectPart><Name>&lol;</Name></SceneObjectPart></RootPart></SceneObjectGroup>"""
+    val internalEntityTar = OarImporter.TarWriter().apply { add("objects/internal_entity.xml", internalEntityXml.toByteArray()) }
+    val internalEntityGz = ByteArrayOutputStream().also { GZIPOutputStream(it).use { gz -> gz.write(internalEntityTar.finish()) } }.toByteArray()
+    val internalEntityImport = OarImporter.importOar(internalEntityGz, title = "Internal Entity", id = "xxe-entity-1")
+    check(
+        "xml security: StAX rejects internal entity DTD object payload",
+        internalEntityImport.pkg.scene.objects.isEmpty() && internalEntityImport.loss.entries.any { it.contains("failed to parse XML") },
+        internalEntityImport.loss.render(),
+    )
+
+    // 9b. StAX LightEntry ordering: LightEntry appearing AFTER LightColorA / LightIntensity, and Name appearing AFTER Shape.
+    val lightOrderOffXml = """<?xml version="1.0" encoding="utf-8"?>
+<SceneObjectGroup><RootPart><SceneObjectPart>
+  <UUID><Guid>${UUID.randomUUID()}</Guid></UUID>
+  <Shape>
+    <ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>
+    <LightColorA>1</LightColorA>
+    <LightIntensity>1.0</LightIntensity>
+    <LightEntry>false</LightEntry>
+  </Shape>
+  <Name>LightAfterOff</Name>
+</SceneObjectPart></RootPart></SceneObjectGroup>"""
+    val lightOrderOffTar = OarImporter.TarWriter().apply {
+        add("objects/light_off.xml", lightOrderOffXml.toByteArray())
+        add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
+    }
+    val lightOrderOffGz = ByteArrayOutputStream().also { GZIPOutputStream(it).use { gz -> gz.write(lightOrderOffTar.finish()) } }.toByteArray()
+    val lightOrderOffImport = OarImporter.importOar(lightOrderOffGz, title = "Light Off", id = "light-off-1")
+    check(
+        "xml edge cases: LightEntry=false after LightColorA/LightIntensity suppresses default light loss",
+        lightOrderOffImport.pkg.scene.objects.singleOrNull()?.name == "LightAfterOff" &&
+            lightOrderOffImport.loss.entries.none { it.contains("Shape.LightColorA") } &&
+            lightOrderOffImport.loss.entries.none { it.contains("Shape.LightIntensity") } &&
+            lightOrderOffImport.loss.entries.none { it.contains("Shape.LightEntry") },
+        lightOrderOffImport.loss.render(),
+    )
+    val lightOrderOnXml = """<?xml version="1.0" encoding="utf-8"?>
+<SceneObjectGroup><RootPart><SceneObjectPart>
+  <UUID><Guid>${UUID.randomUUID()}</Guid></UUID>
+  <Shape>
+    <ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>
+    <LightColorA>1</LightColorA>
+    <LightIntensity>1.0</LightIntensity>
+    <LightEntry>true</LightEntry>
+  </Shape>
+  <Name>LightAfterOn</Name>
+</SceneObjectPart></RootPart></SceneObjectGroup>"""
+    val lightOrderOnTar = OarImporter.TarWriter().apply {
+        add("objects/light_on.xml", lightOrderOnXml.toByteArray())
+        add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
+    }
+    val lightOrderOnGz = ByteArrayOutputStream().also { GZIPOutputStream(it).use { gz -> gz.write(lightOrderOnTar.finish()) } }.toByteArray()
+    val lightOrderOnImport = OarImporter.importOar(lightOrderOnGz, title = "Light On", id = "light-on-1")
+    check(
+        "xml edge cases: LightEntry=true after LightColorA/LightIntensity logs all three with resolved Name",
+        lightOrderOnImport.loss.entries.any { it.contains("LightAfterOn") && it.contains("Shape.LightColorA") } &&
+            lightOrderOnImport.loss.entries.any { it.contains("LightAfterOn") && it.contains("Shape.LightIntensity") } &&
+            lightOrderOnImport.loss.entries.any { it.contains("LightAfterOn") && it.contains("Shape.LightEntry") },
+        lightOrderOnImport.loss.render(),
+    )
+
+    // 9c. Concurrent importOar & exportOar thread safety (shared cached XML factories/builders).
+    val threadCount = 8
+    val iterationsPerThread = 6
+    val barrier = CyclicBarrier(threadCount)
+    val pool = Executors.newFixedThreadPool(threadCount)
+    try {
+        val futures = (0 until threadCount).map { workerIdx ->
+            pool.submit(
+                Callable {
+                    barrier.await()
+                    repeat(iterationsPerThread) { iter ->
+                        // Exercise StAX + DOM parseXml + error recovery + XMLOutputFactory concurrently.
+                        val impEdge = OarImporter.importOar(edgeOar, title = "Edge-$workerIdx-$iter", id = "conc-e-$workerIdx-$iter")
+                        fun WorldScene.withoutRandomTaskItemIds() = copy(
+                            objects = objects.map { obj ->
+                                obj.copy(taskInventory = obj.taskInventory.map { it.copy(itemId = "") })
+                            },
+                        )
+                        require(impEdge.pkg.scene.withoutRandomTaskItemIds() == edgeImport.pkg.scene.withoutRandomTaskItemIds()) {
+                            "concurrent edge scene mismatch"
+                        }
+                        require(impEdge.loss == edgeImport.loss) { "concurrent edge loss mismatch" }
+
+                        val impXxe = OarImporter.importOar(xxeGzip, title = "XXE-$workerIdx-$iter", id = "conc-x-$workerIdx-$iter")
+                        require(impXxe.pkg.scene.objects.isEmpty()) { "concurrent XXE should fail" }
+
+                        val (expBytes, expLoss) = OarImporter.exportOar(linkPkg)
+                        require(expLoss.entries.isEmpty()) { "concurrent export loss: ${expLoss.render()}" }
+                        val reimp = OarImporter.importOar(expBytes, title = "Link-$workerIdx-$iter", id = "conc-l-$workerIdx-$iter")
+                        require(reimp.pkg.scene == linkReimported.pkg.scene) { "concurrent linkset round-trip mismatch" }
+                    }
+                    true
+                },
+            )
+        }
+        val allConcurrentOk = futures.all { it.get() }
+        check("xml concurrency: parallel importOar & exportOar across $threadCount threads are thread-safe", allConcurrentOk)
+    } finally {
+        pool.shutdownNow()
+    }
 
     // 10. Tar long paths (> 100 bytes USTAR prefix, > 100 bytes single segment PAX, > 512 bytes multi-block PAX,
     //     UTF-8 long path, plus reading GNU LongLink 'L' and POSIX PAX 'x'/'g').
@@ -2422,8 +2572,11 @@ fun main() {
             check("archive open: contents match in-memory package", archive.contents() == pkg.contents())
             val archiveReport = archive.validate()
             check(
-                "archive open: validates clean",
-                archiveReport.ok && archiveReport.warnings.all { it.code == "unverified" },
+                "archive open: validates clean with zero warnings and Valid headline",
+                archiveReport.ok &&
+                    archiveReport.warnings.isEmpty() &&
+                    archiveReport.toSummary().headline == "Valid - Flip-phone ready" &&
+                    "texture-bounds" !in archiveReport.unverifiedChecks.map { it.code },
                 archiveReport.render(),
             )
             val assetBytes = archive.openEntry("assets/$texId")?.use { it.readBytes() }
@@ -2481,6 +2634,9 @@ fun main() {
             }
             check("archive rejects unsafe path '$badPath'", rejected)
         }
+
+        // 23b & 23c. LpWorldArchive.open ArchiveLimits, duplicate paths, and lazy texture header inspection.
+        verifyLpWorldArchiveLimitsAndTextures(tmpDir, classic, scene, validTexturesPkg, oversizedCases)
 
         // 24. Streaming importOar -> LpWorldArchive -> streaming exportOar -> re-import parity.
         val streamedLpWorld = File(tmpDir, "streamed.lpworld")
@@ -4210,3 +4366,123 @@ private fun ktx2Header(width: Int, height: Int): ByteArray =
         .putInt(width)
         .putInt(height)
         .array()
+
+private fun verifyLpWorldArchiveLimitsAndTextures(
+    tmpDir: File,
+    classic: WorldManifest,
+    scene: WorldScene,
+    validTexturesPkg: LpWorldPackage,
+    oversizedCases: List<Pair<String, ByteArray>>,
+) {
+    val archiveManifestBytes = classic.toJson().render().toByteArray(Charsets.UTF_8)
+    val archiveSceneBytes = scene.toJson().render().toByteArray(Charsets.UTF_8)
+
+    val dupArchiveFile = File(tmpDir, "dup.lpworld").apply {
+        writeBytes(
+            rawZip(
+                "world.json" to archiveManifestBytes,
+                "assets/dup" to byteArrayOf(1),
+                "assets\\dup" to byteArrayOf(2),
+            ),
+        )
+    }
+    checkThrows("archive open: rejects duplicate normalized entry paths", "duplicate") {
+        LpWorldArchive.open(dupArchiveFile).use { }
+    }
+
+    val cappedArchiveFile = File(tmpDir, "capped.lpworld").apply {
+        writeBytes(
+            rawZip(
+                "world.json" to archiveManifestBytes,
+                "scene.json" to archiveSceneBytes,
+                "assets/big" to ByteArray(2048) { (it * 31).toByte() },
+            ),
+        )
+    }
+    checkThrows("archive open: rejects entry count exceeding maxEntries") {
+        LpWorldArchive.open(cappedArchiveFile, ArchiveLimits(maxEntries = 2)).use { }
+    }
+    checkThrows("archive open: rejects oversized asset entry exceeding maxEntryBytes") {
+        LpWorldArchive.open(cappedArchiveFile, ArchiveLimits(maxEntryBytes = 1024)).use { }
+    }
+    checkThrows("archive open: rejects archive exceeding maxTotalBytes") {
+        LpWorldArchive.open(cappedArchiveFile, ArchiveLimits(maxTotalBytes = 1500)).use { }
+    }
+
+    val bigManifestFile = File(tmpDir, "big-manifest.lpworld").apply {
+        val paddedManifest = classic.copy(description = "x".repeat(4096)).toJson().render().toByteArray(Charsets.UTF_8)
+        writeBytes(rawZip("world.json" to paddedManifest))
+    }
+    checkThrows("archive open: rejects oversized world.json exceeding maxEntryBytes") {
+        LpWorldArchive.open(bigManifestFile, ArchiveLimits(maxEntryBytes = 1024)).use { }
+    }
+
+    val bigSceneFile = File(tmpDir, "big-scene.lpworld").apply {
+        val bigScene = WorldScene(
+            objects = (1..30).map { i -> WorldObject("obj-$i", "Object $i", listOf(10.0, 10.0, 25.0)) },
+        ).toJson().render().toByteArray(Charsets.UTF_8)
+        writeBytes(rawZip("world.json" to archiveManifestBytes, "scene.json" to bigScene))
+    }
+    checkThrows("archive open: rejects oversized scene.json exceeding maxEntryBytes") {
+        LpWorldArchive.open(
+            bigSceneFile,
+            ArchiveLimits(maxEntryBytes = maxOf(archiveManifestBytes.size.toLong() + 32L, 1024L)),
+        ).use { }
+    }
+
+    val bombArchiveFile = File(tmpDir, "bomb.lpworld").apply {
+        writeBytes(
+            rawZip(
+                "world.json" to archiveManifestBytes,
+                "assets/bomb" to ByteArray(2 * 1024 * 1024), // 2 MiB zeros -> >100x compression ratio
+            ),
+        )
+    }
+    checkThrows("archive open: rejects compression-ratio decompression bomb") {
+        LpWorldArchive.open(bombArchiveFile).use { }
+    }
+    java.util.zip.ZipFile(bombArchiveFile).use { zf ->
+        val bombEntry = zf.getEntry("assets/bomb")
+        val unknownSizeBudget = ArchiveBudget(ArchiveLimits.DEFAULT) { maxOf(1L, bombArchiveFile.length()) }
+        checkThrows("archive open: bounded unknown-size measurement rejects decompression bomb") {
+            LpWorldArchive.measureEntrySizeBounded(zf, bombEntry, "assets/bomb", unknownSizeBudget, ByteArray(8192))
+        }
+    }
+
+    val validTexArchiveFile = File(tmpDir, "valid-textures.lpworld").apply {
+        outputStream().use { validTexturesPkg.writeTo(it) }
+    }
+    LpWorldArchive.open(validTexArchiveFile).use { archive ->
+        val contents1 = archive.contents()
+        val contents2 = archive.contents()
+        val rep = archive.validate()
+        check(
+            "archive texture validation: valid 2048px PNG/JP2/J2C/KTX2 match in-memory package and pass with zero warnings",
+            contents1 == validTexturesPkg.contents() &&
+                contents1.textureDimensions == contents2.textureDimensions &&
+                rep.ok &&
+                rep.warnings.isEmpty() &&
+                rep.toSummary().headline == "Valid - Flip-phone ready" &&
+                "texture-bounds" !in rep.unverifiedChecks.map { it.code },
+            rep.render(),
+        )
+    }
+    for ((label, headerBytes) in oversizedCases) {
+        val badTexArchiveFile = File(tmpDir, "bad-tex-$label.lpworld").apply {
+            val badTexPkg = LpWorldPackage(
+                classic,
+                WorldScene(listOf(WorldObject("o-$label", "Obj", listOf(128.0, 128.0, 25.0), assetRefs = listOf(label)))),
+                mapOf("assets/$label" to headerBytes, "map.png" to byteArrayOf(1)),
+            )
+            outputStream().use { badTexPkg.writeTo(it) }
+        }
+        LpWorldArchive.open(badTexArchiveFile).use { archive ->
+            val rep = archive.validate()
+            check(
+                "archive texture validation: rejects oversized/invalid texture ($label)",
+                rep.errors.any { it.code == "texture-size" },
+                rep.render(),
+            )
+        }
+    }
+}
