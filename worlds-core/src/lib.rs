@@ -107,6 +107,9 @@ pub mod remote_wasm;
 
 pub use acl::{AclState, CapabilityToken, Role};
 pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
+pub use asset_loader::{
+    AssetFailureReason, AssetRenderState, EncryptedAssetLoader, LoadedAsset, PlaceholderKind,
+};
 pub use authority::{
     DiffVerifier, HostAuthority, ObjectReturnOutcome, VerifyError, SFU_ESCALATION_THRESHOLD,
 };
@@ -135,7 +138,7 @@ pub use identity::{
     decode_did_key, did_to_verifying_key, encode_did_key, verify_did_signature, verify_domain,
     verifying_key_to_did, BuyerReceipt, IdentityError, IdentityKeypair, ViewerSessionKeypair,
 };
-pub use loader::{ClientAssetLoader, LoadedAsset};
+pub use loader::ClientAssetLoader;
 pub use mesh::{
     AvatarMeshNode, LocalAvatarState, MeshConfig, MeshStats, MeshStatsSnapshot, RemoteAvatarState,
     DEFAULT_PLANET_TOPIC,
@@ -145,7 +148,8 @@ pub use mesh_packet::{
     AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
 };
 pub use p2p_blobs::{
-    EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
+    BlobSource, EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm,
+    SwarmMetrics as BlobSwarmMetrics, DEFAULT_MAX_CACHE_BYTES,
 };
 pub use permissions::{
     ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
