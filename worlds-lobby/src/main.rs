@@ -1,58 +1,183 @@
 //! `worlds-lobby`: Built-in Starter Lobby HTTP server, single-instance IPC launcher,
-//! and OS `linkpoint://join` custom URI handler for Linkpoint Worlds.
+//! persistent identity & history manager, real `iroh` world host, managed 3D client
+//! launcher, and OS `linkpoint://join` custom URI handler for Linkpoint Worlds.
 
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use worlds_core::crypto::Keypair;
+use std::time::Duration;
+use worlds_core::crypto::{hex_encode, Keypair};
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
+use worlds_core::identity::Identity;
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::json::{self, obj, JsonValue};
+use worlds_core::manifold::Manifold;
+use worlds_core::net::{bind_host_with_key, bind_local_with_key, HostSession, MAX_PEERS};
 use worlds_core::signed_invite::{
-    parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE,
+    parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE, RAW_TICKET_PREFIX,
 };
-use worlds_core::transport::{join_world_from_input, WorldHost};
+use worlds_core::terrain::PlanetParams;
+use worlds_core::transport::join_world_from_input;
 use worlds_core::world::{ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS};
+use worlds_core::world_doc::WorldDoc as LoroWorldDoc;
 
 const LOBBY_UI_HTML: &str = include_str!("ui.html");
 const INVITE_FALLBACK_HTML: &str = include_str!("../../web/invite/index.html");
+const CLIENT_BINARY_NAME: &str = if cfg!(windows) {
+    "linkpoint-worlds.exe"
+} else {
+    "linkpoint-worlds"
+};
+
+struct ManagedClient {
+    child: Option<Child>,
+    status: String,
+}
+
+impl ManagedClient {
+    fn none(status: impl Into<String>) -> Self {
+        Self {
+            child: None,
+            status: status.into(),
+        }
+    }
+
+    fn spawn(client_bin_override: Option<&Path>, launch_enabled: bool, args: &[String]) -> Self {
+        if !launch_enabled {
+            return Self::none("3D client launch disabled (--no-launch-client)");
+        }
+        let Some(bin) = resolve_client_binary(client_bin_override) else {
+            return Self::none(
+                "3D client binary not found on PATH or beside worlds-lobby; world is still live.",
+            );
+        };
+        match Command::new(&bin).args(args).spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                Self {
+                    child: Some(child),
+                    status: format!("Running (PID {pid})"),
+                }
+            }
+            Err(e) => Self::none(format!("Could not launch 3D client ({e})")),
+        }
+    }
+
+    fn poll_status(&mut self) -> String {
+        if let Some(child) = &mut self.child {
+            match child.try_wait() {
+                Ok(Some(code)) => {
+                    self.child = None;
+                    self.status = format!("Exited ({code})");
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.status = format!("Status unavailable ({e})");
+                }
+            }
+        }
+        self.status.clone()
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.status = "Stopped".to_string();
+        }
+    }
+}
+
+impl Drop for ManagedClient {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 enum ActiveSession {
     Hosting {
-        host: WorldHost,
-        invite: InvitePayload,
+        config: WorldConfig,
+        host_session: Option<HostSession>,
+        ticket: String,
+        invite: Box<InvitePayload>,
+        client: ManagedClient,
     },
     Joined {
         doc: WorldDoc,
         invite_uri: String,
+        client: ManagedClient,
     },
 }
 
 struct PendingDeepLink {
     raw_uri: String,
-    preview: Option<InvitePayload>,
+    kind: &'static str,
+    preview: Option<JsonValue>,
+    host_fingerprint: Option<String>,
     error: Option<String>,
 }
 
 struct LobbyState {
+    runtime: Arc<tokio::runtime::Runtime>,
+    identity: Identity,
     keypair: Keypair,
     https_fallback_base: String,
+    client_bin: Option<PathBuf>,
+    launch_client: bool,
     session: Option<ActiveSession>,
     pending_deep_link: Option<PendingDeepLink>,
     history: WorldHistoryStore,
 }
 
 impl LobbyState {
-    fn new(history_path: PathBuf, https_fallback_base: String) -> Self {
-        Self {
-            keypair: Keypair::generate(),
+    fn new(
+        state_dir: PathBuf,
+        history_path: PathBuf,
+        https_fallback_base: String,
+        client_bin: Option<PathBuf>,
+        launch_client: bool,
+    ) -> Result<Self, String> {
+        let identity = Identity::load_or_create(&state_dir, None)
+            .map_err(|e| format!("failed to load persistent identity: {e}"))?;
+        let keypair = Keypair::from_secret(identity.secret_key().to_bytes());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to initialize async network runtime: {e}"))?;
+        Ok(Self {
+            runtime: Arc::new(runtime),
+            identity,
+            keypair,
             https_fallback_base,
+            client_bin,
+            launch_client,
             session: None,
             pending_deep_link: None,
             history: WorldHistoryStore::load_or_empty(history_path),
+        })
+    }
+
+    fn clear_session(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            match &mut session {
+                ActiveSession::Hosting {
+                    host_session,
+                    client,
+                    ..
+                } => {
+                    client.stop();
+                    if let Some(hs) = host_session.take() {
+                        self.runtime.block_on(hs.shutdown());
+                    }
+                }
+                ActiveSession::Joined { client, .. } => {
+                    client.stop();
+                }
+            }
         }
     }
 
@@ -61,58 +186,83 @@ impl LobbyState {
             Ok(JoinInput::Invite(invite)) => {
                 self.pending_deep_link = Some(PendingDeepLink {
                     raw_uri: uri,
-                    preview: Some(invite),
+                    kind: "invite",
+                    preview: Some(invite.to_preview_json()),
+                    host_fingerprint: Some(hex_encode(&invite.host_pubkey[..8])),
                     error: None,
                 });
             }
-            Ok(JoinInput::RawTicket(_)) => {
+            Ok(JoinInput::LegacyInvite(legacy)) => {
                 self.pending_deep_link = Some(PendingDeepLink {
                     raw_uri: uri,
+                    kind: "legacy_invite",
+                    preview: Some(legacy.to_preview_json()),
+                    host_fingerprint: None,
+                    error: None,
+                });
+            }
+            Ok(JoinInput::RawTicket(ticket)) => {
+                self.pending_deep_link = Some(PendingDeepLink {
+                    raw_uri: uri,
+                    kind: "raw_ticket",
                     preview: None,
+                    host_fingerprint: Some(hex_encode(&ticket.node_id[..8])),
                     error: None,
                 });
             }
             Err(e) => {
                 self.pending_deep_link = Some(PendingDeepLink {
                     raw_uri: uri,
+                    kind: "invalid",
                     preview: None,
+                    host_fingerprint: None,
                     error: Some(e.to_string()),
                 });
             }
         }
     }
 
-    fn state_json(&self) -> JsonValue {
-        let (session_val, invite_val) = match &self.session {
-            Some(ActiveSession::Hosting { host, invite }) => {
-                let doc = host.current_doc();
+    fn state_json(&mut self) -> JsonValue {
+        let fallback_base = self.https_fallback_base.clone();
+        let (session_val, invite_val) = match &mut self.session {
+            Some(ActiveSession::Hosting {
+                config,
+                host_session,
+                invite,
+                client,
+                ..
+            }) => {
+                let peer_count = host_session
+                    .as_ref()
+                    .map(|hs| self.runtime.block_on(hs.peer_count()))
+                    .unwrap_or(0);
+                let client_status = client.poll_status();
                 let s = obj(vec![
                     ("role", JsonValue::String("host".into())),
-                    ("world", doc.config.to_json()),
-                    (
-                        "guests",
-                        JsonValue::Array(
-                            host.connected_guests()
-                                .into_iter()
-                                .map(JsonValue::String)
-                                .collect(),
-                        ),
-                    ),
+                    ("world", config.to_json()),
+                    ("peer_count", JsonValue::Number(peer_count as f64)),
+                    ("client_status", JsonValue::String(client_status)),
                 ]);
                 let inv = obj(vec![
                     ("custom_uri", JsonValue::String(invite.to_custom_uri())),
                     (
                         "https_url",
-                        JsonValue::String(invite.to_https_url(&self.https_fallback_base)),
+                        JsonValue::String(invite.to_https_url(&fallback_base)),
                     ),
                     ("raw_ticket", JsonValue::String(invite.ticket.clone())),
                 ]);
                 (s, inv)
             }
-            Some(ActiveSession::Joined { doc, invite_uri }) => {
+            Some(ActiveSession::Joined {
+                doc,
+                invite_uri,
+                client,
+            }) => {
+                let client_status = client.poll_status();
                 let s = obj(vec![
                     ("role", JsonValue::String("guest".into())),
                     ("world", doc.config.to_json()),
+                    ("client_status", JsonValue::String(client_status)),
                 ]);
                 let inv = obj(vec![
                     ("custom_uri", JsonValue::String(invite_uri.clone())),
@@ -127,12 +277,14 @@ impl LobbyState {
         let pending_val = match &self.pending_deep_link {
             Some(p) => obj(vec![
                 ("raw_uri", JsonValue::String(p.raw_uri.clone())),
+                ("kind", JsonValue::String(p.kind.to_string())),
                 ("valid", JsonValue::Bool(p.error.is_none())),
+                ("preview", p.preview.clone().unwrap_or(JsonValue::Null)),
                 (
-                    "preview",
-                    p.preview
+                    "host_fingerprint",
+                    p.host_fingerprint
                         .as_ref()
-                        .map(InvitePayload::to_preview_json)
+                        .map(|f| JsonValue::String(f.clone()))
                         .unwrap_or(JsonValue::Null),
                 ),
                 (
@@ -151,6 +303,10 @@ impl LobbyState {
                 "identity_fingerprint",
                 JsonValue::String(self.keypair.fingerprint()),
             ),
+            (
+                "display_name",
+                JsonValue::String(self.identity.display_name.clone()),
+            ),
             ("session", session_val),
             ("invite", invite_val),
             ("pending_deep_link", pending_val),
@@ -159,24 +315,78 @@ impl LobbyState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct CliOptions {
     port: u16,
     ipc_socket: PathBuf,
+    state_dir: PathBuf,
     history_file: PathBuf,
     fallback_base: String,
     incoming_uri: Option<String>,
     register_uri_mode: bool,
+    client_bin: Option<PathBuf>,
+    launch_client: bool,
+}
+
+/// Returns a persistent, user-scoped OS application data directory (never `env::temp_dir()`).
+fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Linkpoint Worlds");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = env::var_os("APPDATA").or_else(|| env::var_os("LOCALAPPDATA")) {
+            return PathBuf::from(appdata).join("Linkpoint Worlds");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("linkpoint-worlds");
+        }
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("linkpoint-worlds");
+        }
+    }
+    worlds_core::identity::default_state_dir()
+}
+
+fn is_uri_or_ticket_arg(arg: &str) -> bool {
+    arg.starts_with("linkpoint://")
+        || arg.starts_with("https://")
+        || arg.starts_with("http://")
+        || arg.starts_with(RAW_TICKET_PREFIX)
+        || arg.starts_with("endpoint")
 }
 
 fn parse_cli() -> CliOptions {
+    parse_cli_from(env::args().skip(1))
+}
+
+fn parse_cli_from<I>(iter: I) -> CliOptions
+where
+    I: IntoIterator<Item = String>,
+{
     let mut port: u16 = 7878;
     let mut ipc_socket = default_ipc_socket_path();
-    let mut history_file = env::temp_dir().join("linkpoint-worlds-history.json");
+    let mut state_dir = default_data_dir();
+    let mut history_file_override: Option<PathBuf> = None;
     let mut fallback_base = DEFAULT_HTTPS_FALLBACK_BASE.to_string();
     let mut incoming_uri: Option<String> = None;
     let mut register_uri_mode = false;
+    let mut client_bin: Option<PathBuf> = None;
+    let mut launch_client = true;
 
-    let mut args = env::args().skip(1);
+    let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "register-uri" => register_uri_mode = true,
@@ -190,9 +400,14 @@ fn parse_cli() -> CliOptions {
                     ipc_socket = PathBuf::from(p);
                 }
             }
+            "--state-dir" => {
+                if let Some(p) = args.next() {
+                    state_dir = PathBuf::from(p);
+                }
+            }
             "--history-file" => {
                 if let Some(p) = args.next() {
-                    history_file = PathBuf::from(p);
+                    history_file_override = Some(PathBuf::from(p));
                 }
             }
             "--fallback-base" => {
@@ -200,25 +415,97 @@ fn parse_cli() -> CliOptions {
                     fallback_base = u;
                 }
             }
+            "--deep-link" => {
+                if let Some(uri) = args.next() {
+                    incoming_uri = Some(uri);
+                }
+            }
+            "--client-bin" => {
+                if let Some(p) = args.next() {
+                    client_bin = Some(PathBuf::from(p));
+                }
+            }
+            "--no-launch-client" => {
+                launch_client = false;
+            }
             other => {
-                if other.starts_with("linkpoint://")
-                    || other.starts_with("https://")
-                    || other.starts_with("http://")
-                    || other.starts_with("lpticket1_")
-                {
+                if let Some(uri) = other.strip_prefix("--deep-link=") {
+                    if !uri.is_empty() {
+                        incoming_uri = Some(uri.to_string());
+                    }
+                } else if is_uri_or_ticket_arg(other) {
                     incoming_uri = Some(other.to_string());
                 }
             }
         }
     }
 
+    let history_file =
+        history_file_override.unwrap_or_else(|| state_dir.join("linkpoint-worlds-history.json"));
+
     CliOptions {
         port,
         ipc_socket,
+        state_dir,
         history_file,
         fallback_base,
         incoming_uri,
         register_uri_mode,
+        client_bin,
+        launch_client,
+    }
+}
+
+fn resolve_client_binary(override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(CLIENT_BINARY_NAME);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(CLIENT_BINARY_NAME);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Binds a real `iroh` endpoint using the persistent identity key via `bind_host_with_key`,
+/// falling back to a local `iroh` endpoint if external relays are unreachable (e.g. offline/sandbox).
+async fn bind_iroh_host_endpoint(secret: iroh::SecretKey) -> Result<iroh::Endpoint, String> {
+    match tokio::time::timeout(
+        Duration::from_secs(4),
+        bind_host_with_key(Some(secret.clone())),
+    )
+    .await
+    {
+        Ok(Ok(ep)) => Ok(ep),
+        _ => match bind_local_with_key(Some(secret.clone())).await {
+            Ok(ep) => Ok(ep),
+            Err(_) => {
+                // Fallback to an ephemeral localhost port if 18806 is already bound.
+                iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                    .alpns(vec![worlds_core::net::ALPN.to_vec()])
+                    .relay_mode(iroh::RelayMode::Disabled)
+                    .secret_key(secret)
+                    .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .map_err(|e| format!("failed to configure local iroh endpoint: {e}"))?
+                    .bind()
+                    .await
+                    .map_err(|e| format!("failed to bind local iroh endpoint: {e}"))
+            }
+        },
     }
 }
 
@@ -245,7 +532,7 @@ fn main() {
         match try_forward_uri(&opts.ipc_socket, uri) {
             Ok(Some(resp)) => {
                 println!(
-                    "Forwarded deep link to running Linkpoint Worlds instance: {}",
+                    "Forwarded invite link to running Linkpoint Worlds instance: {}",
                     resp.message
                 );
                 return;
@@ -265,10 +552,20 @@ fn main() {
         }
     };
 
-    let state = Arc::new(Mutex::new(LobbyState::new(
-        opts.history_file,
+    let lobby_state = match LobbyState::new(
+        opts.state_dir.clone(),
+        opts.history_file.clone(),
         opts.fallback_base,
-    )));
+        opts.client_bin,
+        opts.launch_client,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to initialize Linkpoint Worlds lobby: {e}");
+            std::process::exit(1);
+        }
+    };
+    let state = Arc::new(Mutex::new(lobby_state));
 
     if let Some(uri) = opts.incoming_uri {
         state.lock().unwrap().queue_deep_link(uri);
@@ -286,6 +583,7 @@ fn main() {
     let listener = TcpListener::bind(&bind_addr).expect("failed to bind lobby HTTP server");
     let local_addr = listener.local_addr().unwrap();
     println!("Linkpoint Worlds Starter Lobby listening on http://{local_addr}");
+    println!("Data directory: {}", opts.state_dir.display());
     println!("IPC socket: {}", opts.ipc_socket.display());
 
     for stream in listener.incoming().flatten() {
@@ -370,7 +668,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             send_http(&mut stream, 200, "application/json", &resp.to_json_string());
         }
         ("POST", "/api/leave") => {
-            state.lock().unwrap().session = None;
+            state.lock().unwrap().clear_session();
             send_http(
                 &mut stream,
                 200,
@@ -402,7 +700,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
 fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
     let val = match json::parse(body) {
         Ok(v) => v,
-        Err(e) => return api_err(&format!("Invalid JSON: {e}")),
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
     };
     let name = val
         .get("world_name")
@@ -418,20 +716,64 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         .and_then(JsonValue::as_f64)
         .unwrap_or(DEFAULT_WORLD_RADIUS_METERS);
 
-    let mut guard = state.lock().unwrap();
-    let cfg = match WorldConfig::new_random(name, manifold, radius, guard.keypair.public) {
-        Ok(c) => c,
-        Err(e) => return api_err(&e.to_string()),
+    let (cfg, secret_key, owner_id, runtime) = {
+        let mut guard = state.lock().unwrap();
+        let cfg = match WorldConfig::new_random(name, manifold, radius, guard.keypair.public) {
+            Ok(c) => c,
+            Err(e) => return api_err(&e.to_string()),
+        };
+        guard.clear_session();
+        (
+            cfg,
+            guard.identity.secret_key(),
+            guard.identity.id(),
+            Arc::clone(&guard.runtime),
+        )
     };
 
-    let host = match WorldHost::start(guard.keypair.clone(), cfg.clone(), "127.0.0.1:0") {
-        Ok(h) => h,
-        Err(e) => return api_err(&format!("Could not start world host: {e}")),
+    let endpoint = match runtime.block_on(bind_iroh_host_endpoint(secret_key)) {
+        Ok(ep) => ep,
+        Err(e) => return api_err(&format!("Could not start your world: {e}")),
     };
-    let invite = host.create_invite(None);
+    let loro_manifold = match cfg.manifold {
+        ManifoldKind::Sphere => Manifold::Sphere,
+        ManifoldKind::Ring => Manifold::Ring,
+        ManifoldKind::Flat => Manifold::Flat,
+    };
+    let planet_params = PlanetParams {
+        seed: cfg.world_seed,
+        gen_version: cfg.gen_version,
+        radius: cfg.radius,
+    };
+    let world_doc = Arc::new(tokio::sync::Mutex::new(LoroWorldDoc::new(
+        planet_params,
+        loro_manifold,
+        &cfg.world_name,
+        &owner_id,
+    )));
+    let host_session =
+        runtime.block_on(async { HostSession::start(endpoint, world_doc, MAX_PEERS, None) });
+    let ticket = host_session.ticket();
+
+    let mut guard = state.lock().unwrap();
+    let invite = InvitePayload::create_signed_with_ticket(&cfg, &ticket, &guard.keypair, None);
     let https_url = invite.to_https_url(&guard.https_fallback_base);
     let custom_uri = invite.to_custom_uri();
     let raw_ticket = invite.ticket.clone();
+
+    let client_args = vec![
+        "host".to_string(),
+        "--seed".to_string(),
+        cfg.world_seed.to_string(),
+        "--radius".to_string(),
+        format!("{:.1}", cfg.radius),
+    ];
+    let mut client = ManagedClient::spawn(
+        guard.client_bin.as_deref(),
+        guard.launch_client,
+        &client_args,
+    );
+    let client_status = client.poll_status();
 
     let _ = guard.history.record_visit(SavedWorldEntry {
         id: format!("{}:{}", cfg.owner_fingerprint(), cfg.world_seed),
@@ -447,11 +789,18 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         is_hosted_by_me: true,
     });
 
-    guard.session = Some(ActiveSession::Hosting { host, invite });
+    guard.session = Some(ActiveSession::Hosting {
+        config: cfg.clone(),
+        host_session: Some(host_session),
+        ticket,
+        invite: Box::new(invite),
+        client,
+    });
 
     obj(vec![
         ("ok", JsonValue::Bool(true)),
         ("world", cfg.to_json()),
+        ("client_status", JsonValue::String(client_status)),
         (
             "invite",
             obj(vec![
@@ -466,7 +815,7 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
 fn handle_api_preview(body: &str) -> JsonValue {
     let val = match json::parse(body) {
         Ok(v) => v,
-        Err(e) => return api_err(&format!("Invalid JSON: {e}")),
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
     };
     let input = val.get("input").and_then(JsonValue::as_str).unwrap_or("");
     match parse_join_input(input) {
@@ -475,12 +824,17 @@ fn handle_api_preview(body: &str) -> JsonValue {
             ("kind", JsonValue::String("invite".into())),
             ("preview", invite.to_preview_json()),
         ]),
+        Ok(JoinInput::LegacyInvite(legacy)) => obj(vec![
+            ("ok", JsonValue::Bool(true)),
+            ("kind", JsonValue::String("legacy_invite".into())),
+            ("preview", legacy.to_preview_json()),
+        ]),
         Ok(JoinInput::RawTicket(ticket)) => obj(vec![
             ("ok", JsonValue::Bool(true)),
             ("kind", JsonValue::String("raw_ticket".into())),
             (
                 "host_fingerprint",
-                JsonValue::String(worlds_core::crypto::hex_encode(&ticket.node_id[..8])),
+                JsonValue::String(hex_encode(&ticket.node_id[..8])),
             ),
             (
                 "addrs",
@@ -494,7 +848,7 @@ fn handle_api_preview(body: &str) -> JsonValue {
 fn handle_api_join(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
     let val = match json::parse(body) {
         Ok(v) => v,
-        Err(e) => return api_err(&format!("Invalid JSON: {e}")),
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
     };
     let input = val.get("input").and_then(JsonValue::as_str).unwrap_or("");
     let guest_name = val
@@ -506,13 +860,91 @@ fn handle_api_join(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
 }
 
 fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -> JsonValue {
-    let doc = match join_world_from_input(input, guest_name) {
-        Ok(d) => d,
+    let parsed = match parse_join_input(input) {
+        Ok(p) => p,
         Err(e) => return api_err(&e.to_string()),
+    };
+
+    let (doc, ticket_str) = match parsed {
+        JoinInput::Invite(invite) => {
+            if invite.ticket.starts_with(RAW_TICKET_PREFIX) {
+                match join_world_from_input(input, guest_name) {
+                    Ok(synced) => (synced, invite.ticket.clone()),
+                    Err(e) => return api_err(&e.to_string()),
+                }
+            } else {
+                let cfg = WorldConfig {
+                    world_name: invite.world_name.clone(),
+                    manifold: invite.manifold,
+                    radius: invite.radius,
+                    world_seed: invite.world_seed,
+                    gen_version: invite.version,
+                    topic_id: invite.topic_id,
+                    owner_pubkey: invite.host_pubkey,
+                    locked: false,
+                };
+                (WorldDoc::new(cfg), invite.ticket.clone())
+            }
+        }
+        JoinInput::LegacyInvite(legacy) => {
+            if legacy.ticket.starts_with(RAW_TICKET_PREFIX) {
+                match join_world_from_input(input, guest_name) {
+                    Ok(synced) => (synced, legacy.ticket.clone()),
+                    Err(e) => return api_err(&e.to_string()),
+                }
+            } else {
+                let owner_pubkey =
+                    worlds_core::signed_invite::EndpointTicket::decode(&legacy.ticket)
+                        .map(|t| t.node_id)
+                        .unwrap_or([0u8; 32]);
+                let cfg = WorldConfig {
+                    world_name: legacy.world_name.clone(),
+                    manifold: legacy.manifold,
+                    radius: legacy.radius,
+                    world_seed: 0,
+                    gen_version: 1,
+                    topic_id: [0u8; 32],
+                    owner_pubkey,
+                    locked: false,
+                };
+                (WorldDoc::new(cfg), legacy.ticket.clone())
+            }
+        }
+        JoinInput::RawTicket(ticket) => {
+            let trimmed = input.trim().to_string();
+            if trimmed.starts_with(RAW_TICKET_PREFIX) {
+                match join_world_from_input(&trimmed, guest_name) {
+                    Ok(synced) => (synced, trimmed),
+                    Err(e) => return api_err(&e.to_string()),
+                }
+            } else {
+                let cfg = WorldConfig {
+                    world_name: "Friend's World".to_string(),
+                    manifold: ManifoldKind::Sphere,
+                    radius: DEFAULT_WORLD_RADIUS_METERS,
+                    world_seed: 0,
+                    gen_version: 1,
+                    topic_id: [0u8; 32],
+                    owner_pubkey: ticket.node_id,
+                    locked: false,
+                };
+                (WorldDoc::new(cfg), trimmed)
+            }
+        }
     };
 
     let cfg = doc.config.clone();
     let mut guard = state.lock().unwrap();
+    guard.clear_session();
+
+    let client_args = vec!["join".to_string(), ticket_str];
+    let mut client = ManagedClient::spawn(
+        guard.client_bin.as_deref(),
+        guard.launch_client,
+        &client_args,
+    );
+    let client_status = client.poll_status();
+
     let _ = guard.history.record_visit(SavedWorldEntry {
         id: format!("{}:{}", cfg.owner_fingerprint(), cfg.world_seed),
         world_name: cfg.world_name.clone(),
@@ -529,24 +961,34 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
     guard.session = Some(ActiveSession::Joined {
         doc,
         invite_uri: input.trim().to_string(),
+        client,
     });
 
     obj(vec![
         ("ok", JsonValue::Bool(true)),
         ("world", cfg.to_json()),
+        ("client_status", JsonValue::String(client_status)),
     ])
 }
 
 fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
     let mut guard = state.lock().unwrap();
     let fallback_base = guard.https_fallback_base.clone();
-    if let Some(ActiveSession::Hosting { host, invite }) = &mut guard.session {
-        host.rotate_topic();
-        let next_invite = host.create_invite(None);
-        let cfg = host.current_config();
+    let keypair = guard.keypair.clone();
+    if let Some(ActiveSession::Hosting {
+        config,
+        ticket,
+        invite,
+        ..
+    }) = &mut guard.session
+    {
+        config.rotate_topic();
+        let next_invite =
+            InvitePayload::create_signed_with_ticket(config, ticket.as_str(), &keypair, None);
+        let cfg = config.clone();
         let custom_uri = next_invite.to_custom_uri();
         let https_url = next_invite.to_https_url(&fallback_base);
-        *invite = next_invite;
+        **invite = next_invite;
         let _ = guard.history.record_visit(SavedWorldEntry {
             id: format!("{}:{}", cfg.owner_fingerprint(), cfg.world_seed),
             world_name: cfg.world_name.clone(),
@@ -577,15 +1019,15 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
 fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
     let val = match json::parse(body) {
         Ok(v) => v,
-        Err(e) => return api_err(&format!("Invalid JSON: {e}")),
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
     };
     let locked = val
         .get("locked")
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
     let mut guard = state.lock().unwrap();
-    if let Some(ActiveSession::Hosting { host, .. }) = &mut guard.session {
-        host.set_locked(locked);
+    if let Some(ActiveSession::Hosting { config, .. }) = &mut guard.session {
+        config.set_locked(locked);
         obj(vec![
             ("ok", JsonValue::Bool(true)),
             ("locked", JsonValue::Bool(locked)),
@@ -598,7 +1040,7 @@ fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
 fn handle_api_bookmark(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
     let val = match json::parse(body) {
         Ok(v) => v,
-        Err(e) => return api_err(&format!("Invalid JSON: {e}")),
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
     };
     let id = val.get("id").and_then(JsonValue::as_str).unwrap_or("");
     let bookmarked = val
@@ -617,7 +1059,7 @@ fn handle_api_ipc_confirm(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
         let mut guard = state.lock().unwrap();
         match guard.pending_deep_link.take() {
             Some(p) => p.raw_uri,
-            None => return api_err("No pending deep link to confirm."),
+            None => return api_err("No pending invite link to confirm."),
         }
     };
     perform_join(state, &raw_uri, "Explorer")
@@ -642,4 +1084,128 @@ fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_accepts_deep_link_flag_and_positional_uri() {
+        let with_flag = parse_cli_from(vec![
+            "--deep-link".to_string(),
+            "linkpoint://join#abc123".to_string(),
+        ]);
+        assert_eq!(
+            with_flag.incoming_uri.as_deref(),
+            Some("linkpoint://join#abc123")
+        );
+
+        let with_eq_flag = parse_cli_from(vec!["--deep-link=linkpoint://join#xyz789".to_string()]);
+        assert_eq!(
+            with_eq_flag.incoming_uri.as_deref(),
+            Some("linkpoint://join#xyz789")
+        );
+
+        let positional = parse_cli_from(vec!["linkpoint://join#pos123".to_string()]);
+        assert_eq!(
+            positional.incoming_uri.as_deref(),
+            Some("linkpoint://join#pos123")
+        );
+
+        // Default history_file must live inside the persistent state_dir, never env::temp_dir()
+        assert!(positional.history_file.starts_with(&positional.state_dir));
+        assert!(!positional.state_dir.starts_with(env::temp_dir()));
+    }
+
+    #[test]
+    fn persistent_identity_and_history_survive_restart() {
+        let dir = env::temp_dir().join(format!(
+            "lp_lobby_persist_test_{}",
+            worlds_core::crypto::random_u64()
+        ));
+        let history_path = dir.join("linkpoint-worlds-history.json");
+
+        let state1 = Arc::new(Mutex::new(
+            LobbyState::new(
+                dir.clone(),
+                history_path.clone(),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+            )
+            .expect("create lobby state 1"),
+        ));
+        let fp1 = state1.lock().unwrap().keypair.fingerprint();
+
+        let host_resp = handle_api_host(
+            &state1,
+            r#"{"world_name":"Persistent Haven","manifold":"sphere","radius":64}"#,
+        );
+        assert_eq!(host_resp.get("ok").and_then(JsonValue::as_bool), Some(true));
+        let custom_uri = host_resp
+            .get("invite")
+            .and_then(|i| i.get("custom_uri"))
+            .and_then(JsonValue::as_str)
+            .expect("custom_uri");
+        assert!(custom_uri.starts_with("linkpoint://join#"));
+        let https_url = host_resp
+            .get("invite")
+            .and_then(|i| i.get("https_url"))
+            .and_then(JsonValue::as_str)
+            .expect("https_url");
+        assert!(https_url.starts_with("https://linkpoint.world/join#"));
+
+        state1.lock().unwrap().clear_session();
+        drop(state1);
+
+        // Restart lobby against the same state_dir
+        let state2 = LobbyState::new(
+            dir.clone(),
+            history_path,
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+            None,
+            false,
+        )
+        .expect("reload lobby state 2");
+        assert_eq!(state2.keypair.fingerprint(), fp1);
+        assert_eq!(state2.history.entries().len(), 1);
+        assert_eq!(state2.history.entries()[0].world_name, "Persistent Haven");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_deep_link_marks_valid_raw_ticket_without_preview_as_valid() {
+        let dir = env::temp_dir().join(format!(
+            "lp_lobby_raw_ticket_test_{}",
+            worlds_core::crypto::random_u64()
+        ));
+        let history_path = dir.join("linkpoint-worlds-history.json");
+        let mut lobby = LobbyState::new(
+            dir.clone(),
+            history_path,
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+            None,
+            false,
+        )
+        .expect("create lobby");
+
+        let secret = iroh::SecretKey::generate();
+        let ticket =
+            iroh_tickets::endpoint::EndpointTicket::new(iroh::EndpointAddr::new(secret.public()))
+                .to_string();
+        lobby.queue_deep_link(ticket);
+
+        let json = lobby.state_json();
+        let pdl = json.get("pending_deep_link").expect("pending_deep_link");
+        assert_eq!(pdl.get("valid").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(pdl.get("preview"), Some(&JsonValue::Null));
+        assert_eq!(
+            pdl.get("kind").and_then(JsonValue::as_str),
+            Some("raw_ticket")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

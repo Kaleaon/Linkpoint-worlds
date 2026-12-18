@@ -15,9 +15,9 @@ use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 
 pub const INVITE_SCHEMA_VERSION: u8 = 1;
-pub const DEEP_LINK_SCHEME: &str = "linkpoint";
+pub const DEEP_LINK_SCHEME: &str = crate::signed_invite::CUSTOM_URI_SCHEME;
 pub const DEEP_LINK_HOST: &str = "join";
-pub const DEFAULT_HTTPS_REDIRECT_BASE: &str = "https://join.linkpoint.worlds/";
+pub const DEFAULT_HTTPS_REDIRECT_BASE: &str = crate::signed_invite::DEFAULT_HTTPS_FALLBACK_BASE;
 
 /// Underlying P2P session mode packaged inside an invite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,14 +213,14 @@ impl InvitePayload {
         Ok(payload)
     }
 
-    /// Formats the invite as an OS deep link (`linkpoint://join?t=<compact>`).
+    /// Formats the invite as a canonical OS deep link (`linkpoint://join#<compact>`).
     pub fn to_deep_link(&self) -> Result<String, InviteError> {
         let token = self.encode_compact()?;
-        Ok(format!("{DEEP_LINK_SCHEME}://{DEEP_LINK_HOST}?t={token}"))
+        Ok(format!("{DEEP_LINK_SCHEME}://{DEEP_LINK_HOST}#{token}"))
     }
 
     /// Formats the invite as a privacy-preserving HTTPS URL with the encoded
-    /// payload placed strictly in the URL fragment (`#t=<compact>`).
+    /// payload placed strictly in the URL fragment (`#<compact>`).
     ///
     /// Any query string or existing fragment on `redirect_base` is stripped so
     /// the encoded ticket can never leak to server access logs.
@@ -237,7 +237,7 @@ impl InvitePayload {
         if !clean_base.starts_with("https://") {
             return Err(InviteError::InvalidLink);
         }
-        Ok(format!("{clean_base}#t={token}"))
+        Ok(format!("{clean_base}#{token}"))
     }
 
     /// Packages the full `InviteBundle` (deep link, HTTPS fragment URL, QR SVG).
@@ -257,24 +257,72 @@ impl InvitePayload {
 }
 
 /// Parses any user-supplied invite input:
-/// - `linkpoint://join?t=<token>`
-/// - `https://.../#t=<token>` or `https://.../#<token>`
+/// - canonical signed `linkpoint://join#<payload>` or `https://linkpoint.world/join#<payload>`
+/// - legacy `linkpoint://join?t=<token>` or `https://.../#t=<token>`
+/// - legacy `linkpoint://world/join?v=1&ticket=...`
 /// - raw compact invite code `<token>`
 ///
-/// Checks expiration against `now_unix` (Unix timestamp in seconds).
+/// Delegates to `signed_invite::parse_join_input_at` for signed and legacy Android
+/// formats, and checks expiration against `now_unix` (Unix timestamp in seconds).
 pub fn parse_invite_input(input: &str, now_unix: u64) -> Result<InvitePayload, InviteError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(InviteError::InvalidLink);
     }
 
+    // First, try the canonical signed/unified parser so signed invites and
+    // legacy `linkpoint://world/join?...` links work seamlessly here too.
+    match crate::signed_invite::parse_join_input_at(trimmed, now_unix) {
+        Ok(crate::signed_invite::JoinInput::Invite(signed)) => {
+            return Ok(InvitePayload {
+                v: INVITE_SCHEMA_VERSION,
+                mode: SessionMode::GossipSwarm,
+                ticket: signed.ticket,
+                topic_id: Some(crate::crypto::hex_encode(&signed.topic_id)),
+                world_name: signed.world_name,
+                host_name: crate::crypto::hex_encode(&signed.host_pubkey[..8]),
+                expires_at: signed.expires_at,
+            });
+        }
+        Ok(crate::signed_invite::JoinInput::LegacyInvite(legacy))
+            if legacy.legacy_format == "linkpoint://world/join?" =>
+        {
+            return Ok(InvitePayload {
+                v: INVITE_SCHEMA_VERSION,
+                mode: SessionMode::Direct,
+                ticket: legacy.ticket,
+                topic_id: legacy.topic_id,
+                world_name: legacy.world_name,
+                host_name: legacy.host_name.unwrap_or_else(|| "Host".into()),
+                expires_at: legacy.expires_at,
+            });
+        }
+        Err(crate::signed_invite::InviteError::Expired { .. }) => {
+            return Err(InviteError::ExpiredHost);
+        }
+        _ => {}
+    }
+
     let token = if let Some(rest) = trimmed.strip_prefix("linkpoint://") {
-        let (host_and_path, query) = rest.split_once('?').ok_or(InviteError::InvalidLink)?;
-        let host = host_and_path.trim_end_matches('/');
-        if host != DEEP_LINK_HOST {
+        if let Some((host_and_path, fragment)) = rest.split_once('#') {
+            let host = host_and_path.trim_end_matches('/');
+            if host != DEEP_LINK_HOST {
+                return Err(InviteError::InvalidLink);
+            }
+            if let Some(t) = extract_param(fragment, "t") {
+                t
+            } else {
+                fragment.trim()
+            }
+        } else if let Some((host_and_path, query)) = rest.split_once('?') {
+            let host = host_and_path.trim_end_matches('/');
+            if host != DEEP_LINK_HOST {
+                return Err(InviteError::InvalidLink);
+            }
+            extract_param(query, "t").ok_or(InviteError::InvalidLink)?
+        } else {
             return Err(InviteError::InvalidLink);
         }
-        extract_param(query, "t").ok_or(InviteError::InvalidLink)?
     } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
         // Strictly read from the URL fragment (#...) — never accept tickets in query strings.
         let (_, fragment) = trimmed.split_once('#').ok_or(InviteError::InvalidLink)?;
@@ -335,16 +383,30 @@ mod tests {
 
         // Fragment-only guarantee: no query string before '#'
         let (before_hash, after_hash) = bundle.https_fragment_url.split_once('#').unwrap();
+        assert_eq!(before_hash, "https://linkpoint.world/join");
         assert!(!before_hash.contains('?'));
         assert!(!before_hash.contains(&bundle.invite_code));
-        assert!(after_hash.starts_with("t="));
-        assert!(bundle.deep_link.starts_with("linkpoint://join?t="));
+        assert_eq!(after_hash, bundle.invite_code);
+        assert!(bundle.deep_link.starts_with("linkpoint://join#"));
         assert!(bundle.qr_svg.contains("<svg"));
 
         let parsed_deep = parse_invite_input(&bundle.deep_link, 1_900_000_000).unwrap();
         let parsed_https = parse_invite_input(&bundle.https_fragment_url, 1_900_000_000).unwrap();
         assert_eq!(parsed_deep, direct);
         assert_eq!(parsed_https, direct);
+
+        // Legacy linkpoint://join?t= and linkpoint://world/join? also parse
+        let legacy_query = format!("linkpoint://join?t={}", bundle.invite_code);
+        assert_eq!(
+            parse_invite_input(&legacy_query, 1_900_000_000).unwrap(),
+            direct
+        );
+
+        let legacy_android =
+            "linkpoint://world/join?v=1&ticket=node_ticket_direct_abc123&world_id=w1&manifold=sphere&name=Nova%27s%20Planet";
+        let parsed_android = parse_invite_input(legacy_android, 1_900_000_000).unwrap();
+        assert_eq!(parsed_android.world_name, "Nova's Planet");
+        assert_eq!(parsed_android.ticket, "node_ticket_direct_abc123");
 
         let swarm = InvitePayload::new_gossip_swarm(
             "Starlight Commons",

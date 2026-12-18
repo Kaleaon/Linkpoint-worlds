@@ -113,6 +113,26 @@
       color: var(--text);
       border-color: var(--border);
     }
+    .copy-fallback {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+      font-size: 12px;
+    }
+    .copy-fallback input {
+      width: 100%;
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0b1122;
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
     .fallback-panel {
       margin-top: 20px;
       padding-top: 18px;
@@ -129,7 +149,7 @@
     }
     .downloads {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(2, 1fr);
       gap: 8px;
       margin-bottom: 12px;
     }
@@ -170,7 +190,7 @@
       <div class="logo">LW</div>
       <div>
         <h1>Linkpoint Worlds Invite</h1>
-        <p class="sub">Serverless peer-to-peer world deep link</p>
+        <p class="sub">Private peer-to-peer world invitation</p>
       </div>
     </div>
 
@@ -182,29 +202,35 @@
 
       <div class="actions">
         <a id="open-client-btn" class="btn btn-primary" href="#">Open in Linkpoint Worlds</a>
-        <button id="copy-link-btn" class="btn btn-secondary" type="button">Copy Invite Link for Paste-to-Join</button>
+        <button id="copy-link-btn" class="btn btn-secondary" type="button">Copy Invite Link</button>
+      </div>
+
+      <div id="copy-fallback" class="copy-fallback hidden">
+        <div>Automatic copy was blocked by your browser. Select and copy this invite link manually:</div>
+        <input id="copy-fallback-input" type="text" readonly />
       </div>
 
       <div class="fallback-panel" id="fallback-panel">
         <h2>Don't have Linkpoint Worlds installed yet?</h2>
         <p id="fallback-status">
-          We tried launching <code>linkpoint://join</code>. If the client did not open automatically,
-          download it below and paste your copied invite link into the Starter Lobby.
+          We tried opening the Linkpoint Worlds app. If it did not open automatically,
+          download it below and paste your invite link into the Starter Lobby.
         </p>
         <div class="downloads">
           <a class="dl-link" href="https://github.com/Kaleaon/Linkpoint-worlds/releases" target="_blank" rel="noopener">Windows</a>
           <a class="dl-link" href="https://github.com/Kaleaon/Linkpoint-worlds/releases" target="_blank" rel="noopener">macOS</a>
           <a class="dl-link" href="https://github.com/Kaleaon/Linkpoint-worlds/releases" target="_blank" rel="noopener">Linux</a>
+          <a class="dl-link" href="https://github.com/Kaleaon/Linkpoint-worlds/releases" target="_blank" rel="noopener">Android / iOS</a>
         </div>
         <ol style="margin:0;padding-left:18px;font-size:12px;color:var(--muted);line-height:1.6;">
-          <li>Click <strong>Copy Invite Link for Paste-to-Join</strong> above (preserves the full signed payload).</li>
-          <li>Install Linkpoint Worlds for your platform (registers the <code>linkpoint://</code> handler).</li>
-          <li>Open the Starter Lobby and paste into <strong>Join by Link</strong> — or click this link again.</li>
+          <li>Click <strong>Copy Invite Link</strong> above.</li>
+          <li>Install Linkpoint Worlds for your device.</li>
+          <li>Open the Starter Lobby and paste into <strong>Join a Friend's World</strong> — or click this link again.</li>
         </ol>
       </div>
 
       <p class="status-note">
-        Privacy: Invite payload is read strictly from the URL fragment (<code>#</code>) in your browser and is never sent to any web server.
+        Privacy: Your invite stays inside your browser's address bar and is never sent to any web server.
       </p>
     </div>
 
@@ -232,16 +258,16 @@
         return new TextDecoder().decode(bytes);
       }
 
-      // Strictly read from URL fragment (#) so sensitive EndpointTicket never hits server logs.
+      // Strictly read from URL fragment (#) so invite data never hits server logs.
       const rawHash = (window.location.hash || '').replace(/^#/, '').trim();
-      const payloadToken = rawHash.replace(/^(invite|p)=/, '').trim();
+      const payloadToken = rawHash.replace(/^(invite|p|t)=/, '').trim();
 
       if (!payloadToken) {
-        showError('Missing invite payload fragment (#...). Ask the world host to copy the full invite link from the Starter Lobby.');
+        showError('This invite link is incomplete. Ask your friend to copy a fresh invite link from Linkpoint Worlds.');
         return;
       }
       if (payloadToken.length > MAX_PAYLOAD_BYTES) {
-        showError('This invite link exceeds the maximum allowed payload size (4096 bytes).');
+        showError('This invite link is too large to open. Ask your friend for a fresh invite link.');
         return;
       }
 
@@ -249,25 +275,41 @@
       try {
         data = JSON.parse(decodeBase64Url(payloadToken));
       } catch (e) {
-        showError('This invite link is malformed or corrupted. Ask the host for a fresh link.');
+        showError('This invite link looks corrupted. Ask your friend for a fresh link.');
         return;
       }
 
-      if (!data || data.v !== 1 || !data.n || !data.m || !data.t || !data.tp || !data.sig) {
-        showError('Unsupported or incomplete invite link payload (expected protocol v1).');
+      const isSigned = !!(data && data.v === 1 && data.n && data.m && data.t && data.tp && data.sig);
+      const isLegacy = !!(data && data.v === 1 && data.world_name && data.ticket);
+
+      if (!isSigned && !isLegacy) {
+        showError('This invite link is not supported by this version of Linkpoint Worlds.');
         return;
       }
 
       const customUri = 'linkpoint://join#' + payloadToken;
-      document.getElementById('world-name').textContent = String(data.n);
+      const worldName = isSigned ? String(data.n) : String(data.world_name);
+      document.getElementById('world-name').textContent = worldName;
 
       const pillsEl = document.getElementById('world-pills');
-      const pills = [
-        { text: String(data.m) === 'ring' ? 'Ring World' : String(data.m) === 'sphere' ? 'Sphere Planetoid' : String(data.m), cls: 'pill' },
-        { text: 'Radius ' + Number(data.r || 64) + ' m', cls: 'pill' },
-        { text: 'Protocol v' + data.v, cls: 'pill' },
-        { text: 'Fragment-Only Privacy', cls: 'pill privacy' }
-      ];
+      const pills = [];
+      if (isSigned) {
+        const shapeLabel = String(data.m) === 'ring'
+          ? 'Ring World'
+          : String(data.m) === 'sphere'
+            ? 'Sphere Planetoid'
+            : String(data.m);
+        pills.push({ text: 'Verified Invite', cls: 'pill privacy' });
+        pills.push({ text: shapeLabel, cls: 'pill' });
+        pills.push({ text: Number(data.r || 64) + ' m radius', cls: 'pill' });
+      } else {
+        pills.push({ text: data.mode === 'gossip_swarm' ? 'Group World' : 'Personal World', cls: 'pill' });
+        if (data.host_name) {
+          pills.push({ text: 'Hosted by ' + String(data.host_name), cls: 'pill' });
+        }
+      }
+      pills.push({ text: 'Private Link', cls: 'pill privacy' });
+
       pills.forEach(p => {
         const span = document.createElement('span');
         span.className = p.cls;
@@ -279,17 +321,32 @@
       openBtn.href = customUri;
 
       const copyBtn = document.getElementById('copy-link-btn');
+      const copyFallback = document.getElementById('copy-fallback');
+      const copyFallbackInput = document.getElementById('copy-fallback-input');
       copyBtn.addEventListener('click', async () => {
         const fullUrl = window.location.href;
+        let copied = false;
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(fullUrl);
+            copied = true;
           }
-        } catch (_) {}
-        copyBtn.textContent = 'Copied! Ready to paste into Linkpoint Worlds';
-        setTimeout(() => {
-          copyBtn.textContent = 'Copy Invite Link for Paste-to-Join';
-        }, 2600);
+        } catch (_) {
+          copied = false;
+        }
+        if (copied) {
+          copyFallback.classList.add('hidden');
+          copyBtn.textContent = 'Copied! Paste into Linkpoint Worlds to join';
+          setTimeout(() => {
+            copyBtn.textContent = 'Copy Invite Link';
+          }, 2600);
+        } else {
+          copyFallbackInput.value = fullUrl;
+          copyFallback.classList.remove('hidden');
+          copyFallbackInput.focus();
+          copyFallbackInput.select();
+          copyBtn.textContent = 'Could not copy automatically — use box below';
+        }
       });
 
       validContent.classList.remove('hidden');
@@ -316,7 +373,7 @@
       setTimeout(() => {
         if (!clientOpened) {
           document.getElementById('fallback-status').innerHTML =
-            'Linkpoint Worlds was not detected on this device. Download the client below and click <strong>Copy Invite Link for Paste-to-Join</strong> to enter this world after install.';
+            'Linkpoint Worlds was not detected on this device. Download the app below and click <strong>Copy Invite Link</strong> to enter this world after install.';
         }
       }, 1400);
     })();

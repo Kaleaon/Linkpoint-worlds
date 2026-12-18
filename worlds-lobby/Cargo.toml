@@ -6,4 +6,7 @@ license = "MIT"
 description = "Built-in Starter Lobby, single-instance IPC launcher, and linkpoint:// URI handler for Linkpoint Worlds."
 
 [dependencies]
+iroh.workspace = true
+iroh-tickets.workspace = true
+tokio = { workspace = true }
 worlds-core = { path = "../worlds-core" }

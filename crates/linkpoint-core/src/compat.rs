@@ -12,8 +12,16 @@ use crate::manifold::ManifoldKind;
 /// `Linkpoint-Android` clients can safely detect and handle future protocol changes.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Deep-link URI prefix for joining a Linkpoint World from `Linkpoint-Android`.
-pub const DEEP_LINK_PREFIX: &str = "linkpoint://world/join?";
+/// Canonical custom URI prefix for joining a Linkpoint World across all clients.
+pub const CANONICAL_DEEP_LINK_PREFIX: &str = "linkpoint://join#";
+
+/// Legacy deep-link URI prefix retained for backward compatibility with older
+/// `Linkpoint-Android` and Godot 4 clients.
+pub const LEGACY_DEEP_LINK_PREFIX: &str = "linkpoint://world/join?";
+
+/// Deep-link URI prefix for joining a Linkpoint World from `Linkpoint-Android`
+/// (now standardized on `linkpoint://join#`).
+pub const DEEP_LINK_PREFIX: &str = CANONICAL_DEEP_LINK_PREFIX;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CompatError {
@@ -232,10 +240,29 @@ impl WorldInviteLink {
         Ok(())
     }
 
+    /// Emits the canonical `linkpoint://join#<base64url>` invite URI.
     pub fn to_deep_link_uri(&self) -> Result<String, CompatError> {
         self.validate()?;
+        let payload = serde_json::json!({
+            "v": self.schema_version,
+            "t": self.ticket,
+            "world_id": self.world_id,
+            "n": self.world_name,
+            "m": self.manifold.as_str(),
+        });
+        let raw = serde_json::to_vec(&payload)
+            .map_err(|e| CompatError::InvalidDeepLink(e.to_string()))?;
         Ok(format!(
-            "{DEEP_LINK_PREFIX}v={}&ticket={}&world_id={}&manifold={}&name={}",
+            "{CANONICAL_DEEP_LINK_PREFIX}{}",
+            base64url_encode(&raw)
+        ))
+    }
+
+    /// Emits the legacy `linkpoint://world/join?v=1&...` query URI for older clients.
+    pub fn to_legacy_deep_link_uri(&self) -> Result<String, CompatError> {
+        self.validate()?;
+        Ok(format!(
+            "{LEGACY_DEEP_LINK_PREFIX}v={}&ticket={}&world_id={}&manifold={}&name={}",
             self.schema_version,
             percent_encode(&self.ticket),
             percent_encode(&self.world_id),
@@ -244,11 +271,127 @@ impl WorldInviteLink {
         ))
     }
 
+    /// Parses canonical `linkpoint://join#<payload>`, HTTPS fragment URLs
+    /// (`https://linkpoint.world/join#<payload>`), legacy `linkpoint://join?t=<payload>`,
+    /// and legacy `linkpoint://world/join?v=1&...` deep links.
     pub fn from_deep_link_uri(uri: &str) -> Result<Self, CompatError> {
-        let query = uri
-            .strip_prefix(DEEP_LINK_PREFIX)
-            .ok_or_else(|| CompatError::InvalidDeepLink(uri.to_string()))?;
+        let trimmed = uri.trim();
 
+        // 1. Legacy Android/Godot query URI: linkpoint://world/join?v=1&...
+        if let Some(query) = trimmed.strip_prefix(LEGACY_DEEP_LINK_PREFIX) {
+            return Self::from_legacy_query(trimmed, query);
+        }
+
+        // 2. Canonical linkpoint://join#<payload> or HTTPS fragment URL
+        if let Some(rest) = trimmed.strip_prefix("linkpoint://") {
+            if let Some((host, frag)) = rest.split_once('#') {
+                if host.trim_end_matches('/') == "join" {
+                    let token = frag
+                        .strip_prefix("invite=")
+                        .or_else(|| frag.strip_prefix("p="))
+                        .or_else(|| frag.strip_prefix("t="))
+                        .unwrap_or(frag)
+                        .trim();
+                    return Self::from_compact_token(trimmed, token);
+                }
+            }
+            // 3. Legacy linkpoint://join?t=<payload>
+            if let Some((host, query)) = rest.split_once('?') {
+                if host.trim_end_matches('/') == "join" {
+                    for pair in query.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k == "t" && !v.trim().is_empty() {
+                                return Self::from_compact_token(trimmed, v.trim());
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(CompatError::InvalidDeepLink(uri.to_string()));
+        }
+
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            let (_, frag) = trimmed
+                .split_once('#')
+                .ok_or_else(|| CompatError::InvalidDeepLink(uri.to_string()))?;
+            let token = frag
+                .strip_prefix("invite=")
+                .or_else(|| frag.strip_prefix("p="))
+                .or_else(|| frag.strip_prefix("t="))
+                .unwrap_or(frag)
+                .trim();
+            return Self::from_compact_token(trimmed, token);
+        }
+
+        Err(CompatError::InvalidDeepLink(uri.to_string()))
+    }
+
+    fn from_compact_token(uri: &str, token: &str) -> Result<Self, CompatError> {
+        if token.is_empty() {
+            return Err(CompatError::InvalidDeepLink(uri.to_string()));
+        }
+        let bytes =
+            base64url_decode(token).ok_or_else(|| CompatError::InvalidDeepLink(uri.to_string()))?;
+        let val: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| CompatError::InvalidDeepLink(uri.to_string()))?;
+
+        let schema_version = val
+            .get("v")
+            .and_then(|v| v.as_u64())
+            .ok_or(CompatError::MissingField("v"))? as u32;
+        validate_schema_version(schema_version)?;
+
+        let ticket = val
+            .get("t")
+            .or_else(|| val.get("ticket"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .ok_or(CompatError::MissingField("ticket"))?;
+
+        let world_name = val
+            .get("n")
+            .or_else(|| val.get("world_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let world_id = val
+            .get("world_id")
+            .or_else(|| val.get("tp"))
+            .or_else(|| val.get("topic_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                if !world_name.trim().is_empty() {
+                    world_name.clone()
+                } else {
+                    "world".to_string()
+                }
+            });
+
+        let manifold = match val
+            .get("m")
+            .or_else(|| val.get("manifold"))
+            .and_then(|v| v.as_str())
+        {
+            Some(m) => ManifoldKind::parse(m)
+                .ok_or_else(|| CompatError::InvalidDeepLink(uri.to_string()))?,
+            None => ManifoldKind::Sphere,
+        };
+
+        let link = Self {
+            schema_version,
+            world_id,
+            world_name,
+            manifold,
+            ticket,
+        };
+        link.validate()?;
+        Ok(link)
+    }
+
+    fn from_legacy_query(uri: &str, query: &str) -> Result<Self, CompatError> {
         let mut version: Option<u32> = None;
         let mut ticket: Option<String> = None;
         let mut world_id: Option<String> = None;
@@ -337,6 +480,74 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(B64URL[((n >> 18) & 63) as usize] as char);
+        out.push(B64URL[((n >> 12) & 63) as usize] as char);
+        out.push(B64URL[((n >> 6) & 63) as usize] as char);
+        out.push(B64URL[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(B64URL[((n >> 18) & 63) as usize] as char);
+        out.push(B64URL[((n >> 12) & 63) as usize] as char);
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(B64URL[((n >> 18) & 63) as usize] as char);
+        out.push(B64URL[((n >> 12) & 63) as usize] as char);
+        out.push(B64URL[((n >> 6) & 63) as usize] as char);
+    }
+    out
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.trim_end_matches('=').as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let b64_val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let n = (b64_val(bytes[i])? << 18)
+            | (b64_val(bytes[i + 1])? << 12)
+            | (b64_val(bytes[i + 2])? << 6)
+            | b64_val(bytes[i + 3])?;
+        out.push((n >> 16) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    let rem = bytes.len() - i;
+    if rem == 2 {
+        let n = (b64_val(bytes[i])? << 18) | (b64_val(bytes[i + 1])? << 12);
+        out.push((n >> 16) as u8);
+    } else if rem == 3 {
+        let n = (b64_val(bytes[i])? << 18)
+            | (b64_val(bytes[i + 1])? << 12)
+            | (b64_val(bytes[i + 2])? << 6);
+        out.push((n >> 16) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +611,45 @@ mod tests {
             creator_signature_hex: "cafebabe".into(),
         };
         assert!(receipt.validate().is_ok());
+    }
+
+    #[test]
+    fn world_invite_link_emits_canonical_and_parses_all_three_uri_forms() {
+        let secret = iroh::SecretKey::generate();
+        let ticket = EndpointTicket::new(iroh::EndpointAddr::new(secret.public()));
+        let invite = WorldInviteLink::new("world-99", "Aurora Ring", ManifoldKind::Ring, &ticket);
+
+        // 1. Canonical linkpoint://join#<payload>
+        let canonical = invite.to_deep_link_uri().expect("canonical URI");
+        assert!(canonical.starts_with("linkpoint://join#"));
+        let parsed_canonical =
+            WorldInviteLink::from_deep_link_uri(&canonical).expect("parse canonical");
+        assert_eq!(parsed_canonical, invite);
+
+        // 2. Legacy linkpoint://world/join?v=1&...
+        let legacy_android = invite
+            .to_legacy_deep_link_uri()
+            .expect("legacy android URI");
+        assert!(legacy_android.starts_with("linkpoint://world/join?"));
+        let parsed_android =
+            WorldInviteLink::from_deep_link_uri(&legacy_android).expect("parse legacy android");
+        assert_eq!(parsed_android, invite);
+
+        // 3. Legacy linkpoint://join?t=<compact>
+        let legacy_unsigned_json = serde_json::json!({
+            "v": 1,
+            "mode": "direct",
+            "ticket": ticket.to_string(),
+            "world_name": "Legacy Sphere",
+            "host_name": "Nova"
+        });
+        let legacy_t_uri = format!(
+            "linkpoint://join?t={}",
+            base64url_encode(legacy_unsigned_json.to_string().as_bytes())
+        );
+        let parsed_legacy_t =
+            WorldInviteLink::from_deep_link_uri(&legacy_t_uri).expect("parse legacy ?t=");
+        assert_eq!(parsed_legacy_t.world_name, "Legacy Sphere");
+        assert_eq!(parsed_legacy_t.ticket, ticket.to_string());
     }
 }

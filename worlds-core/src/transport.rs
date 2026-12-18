@@ -285,6 +285,10 @@ pub fn join_world_from_input(raw_input: &str, guest_name: &str) -> Result<WorldD
             let ticket = invite.decoded_ticket()?;
             dial_host(&ticket, Some(&invite.topic_id), guest_name)
         }
+        JoinInput::LegacyInvite(legacy) => {
+            let ticket = EndpointTicket::decode(&legacy.ticket)?;
+            dial_host(&ticket, None, guest_name)
+        }
         JoinInput::RawTicket(ticket) => dial_host(&ticket, None, guest_name),
     }
 }

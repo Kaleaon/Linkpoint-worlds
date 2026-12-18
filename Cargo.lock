@@ -9518,6 +9518,9 @@ version = "0.1.0"
 name = "worlds-lobby"
 version = "0.1.0"
 dependencies = [
+ "iroh",
+ "iroh-tickets",
+ "tokio",
  "worlds-core",
 ]
 
