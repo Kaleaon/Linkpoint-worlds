@@ -12,10 +12,12 @@ import app.linkpoint.worlds.directory.Verification
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.OarImporter
 import app.linkpoint.worlds.format.PlatformTierBadge
+import app.linkpoint.worlds.format.ValidationReport
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.host.HostConfig
 import app.linkpoint.worlds.host.WorldHost
 import java.io.File
+import java.io.PrintStream
 
 /**
  * Standalone explorer v1 (Track A4): the local world library + LAN
@@ -33,6 +35,12 @@ import java.io.File
  * Second Life credentials. Invite codes are passed through to the
  * world-host that issued them and are not persisted.
  */
+/** Result of seeding starter worlds and preset grid bookmarks into an [ExplorerHome]. */
+data class SeedResult(
+    val addedEntries: List<DirectoryEntry>,
+    val skippedEntryIds: List<String>,
+)
+
 class ExplorerHome(val root: File) {
     val store = DirectoryStore(File(root, "directory.json"))
     val worldsDir: File get() = File(root, "worlds")
@@ -40,6 +48,118 @@ class ExplorerHome(val root: File) {
     fun load(): DirectoryDocument = store.load()
 
     fun save(doc: DirectoryDocument) = store.save(doc)
+
+    private fun validationStatus(report: ValidationReport): String {
+        val actionableWarnings = report.warnings.count { it.code != "unverified" }
+        return when {
+            !report.ok -> "errors"
+            actionableWarnings == 0 -> "ok"
+            else -> "warnings"
+        }
+    }
+
+    /**
+     * Seed a fresh explorer home automatically when `directory.json` does not
+     * exist yet. Leaves an already-initialized catalog untouched.
+     */
+    fun ensureSeeded(): SeedResult {
+        if (store.file.isFile) return SeedResult(emptyList(), emptyList())
+        return init()
+    }
+
+    /**
+     * Idempotently seed or restore the default Classic starter world and the
+     * four preset live-grid bookmarks (Agni, Aditi, OSgrid, Kitely) without
+     * overwriting or duplicating existing catalog entries.
+     */
+    fun init(): SeedResult {
+        var doc = load()
+        val added = mutableListOf<DirectoryEntry>()
+        val skipped = mutableListOf<String>()
+
+        if (doc.entries.none { it.entryId == StarterWorldGenerator.DEFAULT_STARTER_ENTRY_ID }) {
+            val pkg = StarterWorldGenerator.generateDefaultStarter()
+            val report = pkg.validate()
+            require(report.ok) { "starter world failed validation:\n${report.render()}" }
+            worldsDir.mkdirs()
+            val dest = File(worldsDir, "${StarterWorldGenerator.DEFAULT_STARTER_WORLD_ID}.lpworld")
+            dest.writeBytes(pkg.toBytes())
+            val baseEntry = DirectoryEntry.forPackage(
+                manifest = pkg.manifest,
+                path = "worlds/${dest.name}",
+                hasMapTile = pkg.entries.containsKey("map.png"),
+                report = report,
+            )
+            val entry = baseEntry.copy(
+                verification = baseEntry.verification.copy(
+                    validationStatus = validationStatus(report),
+                ),
+            )
+            doc = doc.upsert(entry)
+            added += entry
+        } else {
+            skipped += StarterWorldGenerator.DEFAULT_STARTER_ENTRY_ID
+        }
+
+        for (preset in StarterWorldGenerator.presetGridBookmarks()) {
+            if (doc.entries.none { it.entryId == preset.entryId }) {
+                doc = doc.upsert(preset)
+                added += preset
+            } else {
+                skipped += preset.entryId
+            }
+        }
+
+        if (added.isNotEmpty() || !store.file.isFile) {
+            save(doc)
+        }
+        return SeedResult(added, skipped)
+    }
+
+    /**
+     * Generate a deterministic local `.lpworld` package from a built-in
+     * starter template, validate it, save it under `worlds/`, and catalog it.
+     */
+    fun create(
+        title: String,
+        templateName: String? = null,
+        kind: WorldKind? = null,
+    ): Pair<DirectoryEntry, ValidationReport> {
+        val cleanTitle = title.trim().ifBlank {
+            throw IllegalArgumentException("create needs a title")
+        }
+        val template = StarterTemplate.resolve(templateName, kind)
+        val doc = load()
+        val baseId = StarterWorldGenerator.slugify(cleanTitle).ifBlank { template.id }
+        var candidateId = baseId
+        var suffix = 2
+        while (
+            doc.entries.any { it.entryId == "world:$candidateId" } ||
+            File(worldsDir, "$candidateId.lpworld").exists()
+        ) {
+            candidateId = "$baseId-$suffix"
+            suffix++
+        }
+        val pkg = StarterWorldGenerator.generate(template, cleanTitle, candidateId)
+        val report = pkg.validate()
+        require(report.ok) { "generated world failed validation:\n${report.render()}" }
+        worldsDir.mkdirs()
+        val dest = File(worldsDir, "$candidateId.lpworld")
+        dest.writeBytes(pkg.toBytes())
+        val baseEntry = DirectoryEntry.forPackage(
+            manifest = pkg.manifest,
+            path = "worlds/${dest.name}",
+            hasMapTile = pkg.entries.containsKey("map.png"),
+            report = report,
+        )
+        val entry = baseEntry.copy(
+            verification = baseEntry.verification.copy(
+                validationStatus = validationStatus(report),
+            ),
+        )
+        save(doc.upsert(entry))
+        return entry to report
+    }
 
     /**
      * Import a `.lpworld` (copied in) or `.oar` (converted via
@@ -228,9 +348,12 @@ class ExplorerHome(val root: File) {
 internal fun usage(): String = """
     explorer — Linkpoint Worlds local library + LAN directory
 
-    usage: explorer [--home DIR] <command> [args]
+    usage: explorer [--home DIR] [--no-seed] <command> [args]
 
       list [query]                 list catalog entries (optional search)
+      init                         seed or restore starter world and preset grids
+      create <title> [--template NAME] [--kind classic|manifold]
+                                   generate, validate, and catalog a local world
       add <file.lpworld|.oar> [--allow-errors]
                                    import a world into the library
       add-grid <name> <loginUri> [region]
@@ -241,6 +364,11 @@ internal fun usage(): String = """
                                    host a classic world; prints invite link
       join <invite-link>           join a hosted world; prints viewer destination
       discover <host[:port]>       fetch a host's directory announce
+
+    On first run (when directory.json is absent), explorer automatically seeds a
+    validated Classic starter world ("Linkpoint Home") and four preset grid
+    bookmarks (Agni, Aditi, OSgrid, Kitely). Pass --no-seed to keep a fresh home
+    directory empty. Built-in templates: classic-home, classic-sandbox, my-world.
 
     Entries are addressed by entryId or exact title. Invite codes are
     never stored. Second Life credentials are never asked for.
@@ -256,31 +384,116 @@ internal fun formatCatalogEntry(e: DirectoryEntry): String = buildString {
     append("\n    status    : ${e.verification.summaryHeadline()}")
 }
 
-fun main(args: Array<String>) {
+fun runCli(
+    args: Array<String>,
+    out: PrintStream = System.out,
+    err: PrintStream = System.err,
+): Int {
     val argv = args.toMutableList()
     var home = File(System.getProperty("user.home"), ".linkpoint-worlds")
-    val homeIdx = argv.indexOf("--home")
-    if (homeIdx >= 0 && homeIdx + 1 < argv.size) {
-        home = File(argv[homeIdx + 1])
-        argv.removeAt(homeIdx + 1)
-        argv.removeAt(homeIdx)
-    }
-    fun opt(name: String): String? {
-        val i = argv.indexOf(name)
-        return if (i >= 0 && i + 1 < argv.size) argv[i + 1] else null
-    }
-    val explorer = ExplorerHome(home)
+    var noSeed = false
     try {
-        when (val cmd = argv.firstOrNull()) {
-            null, "help", "--help" -> println(usage())
+        val homeIdx = argv.indexOf("--home")
+        if (homeIdx >= 0) {
+            if (homeIdx + 1 >= argv.size) {
+                throw IllegalArgumentException("--home requires a directory")
+            }
+            home = File(argv[homeIdx + 1])
+            argv.removeAt(homeIdx + 1)
+            argv.removeAt(homeIdx)
+        }
+        while (argv.remove("--no-seed")) {
+            noSeed = true
+        }
+
+        fun opt(name: String): String? {
+            val i = argv.indexOf(name)
+            return if (i >= 0 && i + 1 < argv.size) argv[i + 1] else null
+        }
+
+        val explorer = ExplorerHome(home)
+        val cmd = argv.firstOrNull()
+        val autoSeedCommands = setOf("list", "add", "add-grid", "create", "rename", "remove", "host", "join")
+        if (!noSeed && cmd in autoSeedCommands) {
+            explorer.ensureSeeded()
+        }
+
+        when (cmd) {
+            null, "help", "--help" -> out.println(usage())
             "list" -> {
-                val entries = explorer.load().search(argv.getOrElse(1) { "" })
-                if (entries.isEmpty()) {
-                    println("catalog is empty — add a .lpworld/.oar or add-grid a bookmark")
+                val doc = explorer.load()
+                val query = argv.getOrElse(1) { "" }
+                val entries = doc.search(query)
+                if (doc.entries.isEmpty()) {
+                    out.println(
+                        "catalog is empty — run 'explorer init' to seed starters, " +
+                            "'explorer create <title>' to generate a world, " +
+                            "'explorer add <file>' to import a .lpworld/.oar, " +
+                            "or 'explorer add-grid' to bookmark a grid",
+                    )
+                } else if (entries.isEmpty()) {
+                    out.println("no catalog entries matching '$query'")
                 }
                 for (e in entries) {
-                    println(formatCatalogEntry(e))
+                    out.println(formatCatalogEntry(e))
                 }
+            }
+            "init" -> {
+                val result = explorer.init()
+                if (result.addedEntries.isEmpty()) {
+                    out.println("starter catalog already initialized (${result.skippedEntryIds.size} entries present)")
+                } else {
+                    out.println("seeded ${result.addedEntries.size} starter catalog entries:")
+                    for (e in result.addedEntries) {
+                        out.println("  + ${e.entryId}  [${e.entryKind.wire}]  ${e.title}")
+                    }
+                    if (result.skippedEntryIds.isNotEmpty()) {
+                        out.println("preserved ${result.skippedEntryIds.size} existing starter entries")
+                    }
+                }
+            }
+            "create" -> {
+                var templateName: String? = null
+                var kind: WorldKind? = null
+                val titleParts = mutableListOf<String>()
+                var i = 1
+                while (i < argv.size) {
+                    when (val token = argv[i]) {
+                        "--template" -> {
+                            if (i + 1 >= argv.size) {
+                                throw IllegalArgumentException("--template requires a template name")
+                            }
+                            templateName = argv[i + 1]
+                            i += 2
+                        }
+                        "--kind" -> {
+                            if (i + 1 >= argv.size) {
+                                throw IllegalArgumentException("--kind requires 'classic' or 'manifold'")
+                            }
+                            kind = when (val raw = argv[i + 1].trim().lowercase()) {
+                                "classic" -> WorldKind.CLASSIC
+                                "manifold" -> WorldKind.MANIFOLD
+                                else -> throw IllegalArgumentException(
+                                    "kind must be classic or manifold, was '$raw'",
+                                )
+                            }
+                            i += 2
+                        }
+                        else -> {
+                            if (token.startsWith("--")) {
+                                throw IllegalArgumentException("unknown create option: $token")
+                            }
+                            titleParts += token
+                            i += 1
+                        }
+                    }
+                }
+                val title = titleParts.joinToString(" ").trim()
+                if (title.isEmpty()) throw IllegalArgumentException("create needs a title")
+                val (entry, _) = explorer.create(title, templateName = templateName, kind = kind)
+                out.println("created ${entry.entryId}  [${entry.entryKind.wire}]  ${entry.title}")
+                out.println("  ${entry.destinationLine()}")
+                out.println("  validation: ${entry.verification.validationStatus}")
             }
             "add" -> {
                 val addArgs = argv.drop(1)
@@ -288,14 +501,14 @@ fun main(args: Array<String>) {
                 val file = addArgs.firstOrNull { it != "--allow-errors" }
                     ?: throw IllegalArgumentException("add needs a file")
                 val (entry, note) = explorer.add(File(file), allowErrors = allowErrors)
-                println("added ${entry.entryId}  ${entry.title}")
-                println(note)
+                out.println("added ${entry.entryId}  ${entry.title}")
+                out.println(note)
             }
             "add-grid" -> {
                 val name = argv.getOrNull(1) ?: throw IllegalArgumentException("add-grid needs a name")
                 val uri = argv.getOrNull(2) ?: throw IllegalArgumentException("add-grid needs a login URI")
                 val entry = explorer.addGrid(name, uri, argv.getOrElse(3) { "" })
-                println("bookmarked ${entry.entryId}  ${entry.destinationLine()}")
+                out.println("bookmarked ${entry.entryId}  ${entry.destinationLine()}")
             }
             "rename" -> {
                 val entry = argv.getOrNull(1) ?: throw IllegalArgumentException("rename needs an entry")
@@ -303,12 +516,12 @@ fun main(args: Array<String>) {
                     throw IllegalArgumentException("rename needs a new title")
                 }
                 val renamed = explorer.rename(entry, title)
-                println("renamed ${renamed.entryId} -> ${renamed.title}")
+                out.println("renamed ${renamed.entryId} -> ${renamed.title}")
             }
             "remove" -> {
                 val entry = argv.getOrNull(1) ?: throw IllegalArgumentException("remove needs an entry")
                 val removed = explorer.remove(entry)
-                println("removed ${removed.entryId}  ${removed.title}")
+                out.println("removed ${removed.entryId}  ${removed.title}")
             }
             "host" -> {
                 val entry = argv.getOrNull(1) ?: throw IllegalArgumentException("host needs an entry")
@@ -318,11 +531,11 @@ fun main(args: Array<String>) {
                     bindAddress = opt("--bind") ?: "127.0.0.1",
                     advertisedHost = opt("--host") ?: "127.0.0.1",
                 )
-                println("hosting '${host.regionName}'")
-                println("  login URI : ${host.loginUrl}")
-                println("  access    : ${host.config.authModeLabel}")
-                println("  invite    : ${link.render()}")
-                println("Guests: explorer join <invite link>, or add the login URI as a custom grid in Linkpoint.")
+                out.println("hosting '${host.regionName}'")
+                out.println("  login URI : ${host.loginUrl}")
+                out.println("  access    : ${host.config.authModeLabel}")
+                out.println("  invite    : ${link.render()}")
+                out.println("Guests: explorer join <invite link>, or add the login URI as a custom grid in Linkpoint.")
                 val seconds = opt("--seconds")?.toLongOrNull()
                 if (seconds != null) {
                     Thread.sleep(seconds * 1000)
@@ -336,15 +549,17 @@ fun main(args: Array<String>) {
                 val text = argv.getOrNull(1) ?: throw IllegalArgumentException("join needs an invite link")
                 when (val result = explorer.join(InviteLink.parse(text))) {
                     is JoinResult.Accepted -> {
-                        println("joined '${result.entry.title}'")
-                        println("  grid destination: ${result.gridName}")
-                        println("  login URI       : ${result.loginUri}")
-                        println("Add that login URI as a custom grid in Linkpoint and log in with any name" +
-                            if (result.entry.inviteRequired) " (invite code as the password)." else ".")
+                        out.println("joined '${result.entry.title}'")
+                        out.println("  grid destination: ${result.gridName}")
+                        out.println("  login URI       : ${result.loginUri}")
+                        out.println(
+                            "Add that login URI as a custom grid in Linkpoint and log in with any name" +
+                                if (result.entry.inviteRequired) " (invite code as the password)." else ".",
+                        )
                     }
                     is JoinResult.Refused -> {
-                        System.err.println("join refused: ${result.reason}")
-                        kotlin.system.exitProcess(2)
+                        err.println("join refused: ${result.reason}")
+                        return 2
                     }
                 }
             }
@@ -354,18 +569,24 @@ fun main(args: Array<String>) {
                 val port = authority.substringAfter(':', "18805")
                 val doc = DirectoryClient.fetchDirectory("http://$host:$port")
                 for (e in doc.entries) {
-                    println(formatCatalogEntry(e))
+                    out.println(formatCatalogEntry(e))
                 }
-                if (doc.entries.isEmpty()) println("host announced no worlds")
+                if (doc.entries.isEmpty()) out.println("host announced no worlds")
             }
             else -> {
-                System.err.println("unknown command: $cmd\n")
-                System.err.println(usage())
-                kotlin.system.exitProcess(2)
+                err.println("unknown command: $cmd\n")
+                err.println(usage())
+                return 2
             }
         }
+        return 0
     } catch (e: IllegalArgumentException) {
-        System.err.println("error: ${e.message}")
-        kotlin.system.exitProcess(2)
+        err.println("error: ${e.message}")
+        return 2
     }
+}
+
+fun main(args: Array<String>) {
+    val code = runCli(args)
+    if (code != 0) kotlin.system.exitProcess(code)
 }
