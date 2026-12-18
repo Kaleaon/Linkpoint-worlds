@@ -54,6 +54,20 @@
         <select id="filterStorefront">
           <option value="">All Storefronts</option>
         </select>
+        <select id="filterSort" aria-label="Sort listings">
+          <option value="relevance">Sort: Relevance</option>
+          <option value="price_asc">Price: Low to High</option>
+          <option value="price_desc">Price: High to Low</option>
+          <option value="newest">Newest First</option>
+          <option value="rating">Highest Rated</option>
+          <option value="best_selling">Best Selling</option>
+        </select>
+        <div class="price-range-group">
+          <input type="number" id="filterMinPrice" class="price-input" min="0" step="0.01" placeholder="Min $" aria-label="Minimum price (USD)" />
+          <span class="muted">–</span>
+          <input type="number" id="filterMaxPrice" class="price-input" min="0" step="0.01" placeholder="Max $" aria-label="Maximum price (USD)" />
+        </div>
+        <label class="chk"><input type="checkbox" id="filterFreeOnly" /> Free Only</label>
         <label class="chk"><input type="checkbox" id="filterCopy" /> Copy</label>
         <label class="chk"><input type="checkbox" id="filterModify" /> Modify</label>
         <label class="chk"><input type="checkbox" id="filterTransfer" /> Transfer</label>
@@ -76,7 +90,7 @@
           <div class="security-banner">
             <strong>PCI &amp; KYC Delegation:</strong> Card custody, KYC, and tax forms are handled exclusively by the compliant third-party processor. Zero raw card data is accepted or stored by this hub.
           </div>
-          <label class="field">
+          <label class="field" id="paymentTokenField">
             <span>Processor-Issued Payment Token</span>
             <select id="paymentTokenSelect">
               <option value="pm_tok_visa_4242">pm_tok_visa_4242 — Visa ending 4242 (Settles)</option>
@@ -144,7 +158,7 @@
               </label>
               <label class="field">
                 <span>Price (USD)</span>
-                <input type="number" id="pubPrice" step="0.01" min="0.50" value="19.99" required />
+                <input type="number" id="pubPrice" step="0.01" min="0" value="19.99" required />
               </label>
             </div>
             <div class="perm-row">

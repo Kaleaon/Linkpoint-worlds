@@ -36,6 +36,18 @@ export class PayoutService {
   }
 
   calculateFeeSplit(grossAmountCents) {
+    if (grossAmountCents === 0) {
+      return {
+        grossAmountCents: 0,
+        platformFeeCents: 0,
+        processorFeeCents: 0,
+        creatorNetCents: 0,
+        platformRatePct: this.schedule.platformCommissionBps / 100,
+        processorRatePct: this.schedule.processorFeeBps / 100,
+        processorFixedFeeCents: 0,
+        currency: this.schedule.currency,
+      };
+    }
     const platformFeeCents = Math.round(
       (grossAmountCents * this.schedule.platformCommissionBps) / 10000,
     );

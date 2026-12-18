@@ -189,7 +189,7 @@ async function init() {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  ['searchQuery', 'filterCategory', 'filterMaturity', 'filterStorefront', 'filterCopy', 'filterModify', 'filterTransfer', 'filterDemo'].forEach((id) => {
+  ['searchQuery', 'filterCategory', 'filterMaturity', 'filterStorefront', 'filterSort', 'filterMinPrice', 'filterMaxPrice', 'filterFreeOnly', 'filterCopy', 'filterModify', 'filterTransfer', 'filterDemo'].forEach((id) => {
     document.getElementById(id).addEventListener('input', loadCatalog);
     document.getElementById(id).addEventListener('change', loadCatalog);
   });
@@ -221,6 +221,17 @@ async function loadCatalog() {
   params.set('maturityRating', document.getElementById('filterMaturity').value);
   const sf = document.getElementById('filterStorefront').value;
   if (sf) params.set('storefront', sf);
+  const sort = document.getElementById('filterSort').value;
+  if (sort) params.set('sort', sort);
+  const minPriceVal = document.getElementById('filterMinPrice').value.trim();
+  if (minPriceVal !== '' && Number.isFinite(Number(minPriceVal)) && Number(minPriceVal) >= 0) {
+    params.set('minPriceCents', String(Math.round(Number(minPriceVal) * 100)));
+  }
+  const maxPriceVal = document.getElementById('filterMaxPrice').value.trim();
+  if (maxPriceVal !== '' && Number.isFinite(Number(maxPriceVal)) && Number(maxPriceVal) >= 0) {
+    params.set('maxPriceCents', String(Math.round(Number(maxPriceVal) * 100)));
+  }
+  if (document.getElementById('filterFreeOnly').checked) params.set('freeOnly', 'true');
   if (document.getElementById('filterCopy').checked) params.set('copy', 'true');
   if (document.getElementById('filterModify').checked) params.set('modify', 'true');
   if (document.getElementById('filterTransfer').checked) params.set('transfer', 'true');
@@ -242,16 +253,18 @@ async function loadCatalog() {
         l.permissions.transfer ? 'Transfer' : 'No-Trans',
       ];
       const ratingText = l.averageRating ? `★ ${l.averageRating} (${l.reviewCount})` : 'No reviews yet';
+      const isFree = l.priceCents === 0;
       return `
         <article class="listing-card">
           <div>
             <div class="listing-header">
               <h3 class="listing-title">${l.title}</h3>
-              <span class="price">${fmtUsd(l.priceCents)}</span>
+              <span class="price ${isFree ? 'free' : ''}">${isFree ? 'FREE' : fmtUsd(l.priceCents)}</span>
             </div>
             <p class="muted">By <strong>${l.storefrontName}</strong> • ${l.category} • ${ratingText}</p>
             <p class="muted">${l.description}</p>
             <div class="tags" style="margin-top:8px;">
+              ${isFree ? '<span class="badge green">Free</span>' : ''}
               <span class="badge">${l.maturityRating}</span>
               ${perms.map((p) => `<span class="badge purple">${p}</span>`).join('')}
               ${l.wasmScriptId ? `<span class="badge amber">Remote WASM</span>` : ''}
@@ -384,11 +397,22 @@ function renderCart() {
   document.getElementById('cartCountBadge').textContent = String(state.cart.itemCount || 0);
   const listEl = document.getElementById('cartItemsList');
   const totalsEl = document.getElementById('checkoutTotals');
+  const tokenField = document.getElementById('paymentTokenField');
+  const checkoutBtn = document.getElementById('checkoutBtn');
+
   if (!state.cart.items.length) {
     listEl.innerHTML = `<p class="muted">Your cart is empty. Browse the Marketplace Catalog to try a RAM demo or add items.</p>`;
     totalsEl.innerHTML = `<strong>Total: $0.00</strong>`;
+    tokenField.classList.remove('hidden');
+    checkoutBtn.textContent = 'Settle Payment & Mint DID Licenses';
     return;
   }
+
+  const isFreeCart = state.cart.totalCents === 0;
+  tokenField.classList.toggle('hidden', isFreeCart);
+  checkoutBtn.textContent = isFreeCart
+    ? 'Claim Free DID Licenses'
+    : 'Settle Payment & Mint DID Licenses';
 
   listEl.innerHTML = state.cart.items
     .map(
@@ -397,10 +421,10 @@ function renderCart() {
         <div class="row-between">
           <div>
             <strong>${i.title}</strong>
-            <div class="muted">${i.storefrontName} • Recipient: <code>${shortDid(i.recipientDid)}</code> ${i.giftToDid ? '<span class="badge purple">Gift-to-DID</span>' : ''}</div>
+            <div class="muted">${i.storefrontName} • Recipient: <code>${shortDid(i.recipientDid)}</code> ${i.giftToDid ? '<span class="badge purple">Gift-to-DID</span>' : ''} ${i.priceCents === 0 ? '<span class="badge green">Free</span>' : ''}</div>
           </div>
           <div style="display:flex;align-items:center;gap:10px;">
-            <span class="price">${fmtUsd(i.priceCents)}</span>
+            <span class="price ${i.priceCents === 0 ? 'free' : ''}">${i.priceCents === 0 ? 'FREE' : fmtUsd(i.priceCents)}</span>
             <button class="btn danger" data-remove-cart="${i.cartItemId}">Remove</button>
           </div>
         </div>
@@ -433,23 +457,28 @@ function renderCart() {
 }
 
 async function handleCheckout() {
+  const isFreeCart = state.cart.items.length > 0 && state.cart.totalCents === 0;
   const token = document.getElementById('paymentTokenSelect').value;
   const resultBox = document.getElementById('checkoutResult');
   try {
+    const payload = isFreeCart ? {} : { paymentMethodToken: token };
     const data = await api('/api/checkout', {
       method: 'POST',
-      body: JSON.stringify({
-        paymentMethodToken: token,
-      }),
+      body: JSON.stringify(payload),
     });
+    const isFreeOrder = data.order.totalCents === 0;
     resultBox.classList.remove('hidden');
     resultBox.innerHTML = `
-      <div class="badge green">Payment Settled (${data.settlement.settlementRef})</div>
+      <div class="badge green">${isFreeOrder ? 'Free DID Licenses Claimed' : 'Payment Settled'} (${data.settlement.settlementRef})</div>
       <p class="muted" style="margin-top:8px;">Atomically minted <strong>${data.licenses.length}</strong> Ed25519-signed DID License Receipt(s):</p>
       <pre class="code-block">${JSON.stringify(data.licenses[0].receipt, null, 2)}</pre>
     `;
-    showToast(`Order ${data.order.orderId} settled and DID licenses minted!`);
-    await Promise.all([loadCart(), loadOrders(), loadVerifierView()]);
+    showToast(
+      isFreeOrder
+        ? `Free order ${data.order.orderId} claimed and DID licenses minted!`
+        : `Order ${data.order.orderId} settled and DID licenses minted!`,
+    );
+    await Promise.all([loadCart(), loadOrders(), loadVerifierView(), loadCatalog()]);
   } catch (err) {
     resultBox.classList.remove('hidden');
     resultBox.innerHTML = `<div class="badge red">Checkout Declined — Atomic Rollback</div><p class="muted">${err.message}. Zero DID licenses were minted.</p>`;
@@ -506,6 +535,7 @@ async function loadOrders() {
           <div>
             <h3 style="margin:0;">${lic.listingTitle}
               <span class="badge ${lic.revoked ? 'red' : 'green'}">${lic.revoked ? 'REVOKED (REFUNDED)' : 'ACTIVE DID LICENSE'}</span>
+              ${lic.priceCents === 0 ? '<span class="badge green">FREEBIE</span>' : ''}
               ${lic.isGift ? '<span class="badge purple">GIFT</span>' : ''}
             </h3>
             <p class="muted">
@@ -516,7 +546,7 @@ async function loadOrders() {
           </div>
           <div class="card-actions">
             <button class="btn primary" data-redeliver="${lic.licenseId}">Self-Service Redelivery</button>
-            ${!lic.revoked ? `<button class="btn danger" data-refund="${lic.licenseId}">Request Refund (Escrow)</button>` : ''}
+            ${!lic.revoked && lic.priceCents > 0 ? `<button class="btn danger" data-refund="${lic.licenseId}">Request Refund (Escrow)</button>` : ''}
           </div>
         </div>
         <details style="margin-top:10px;">
@@ -575,11 +605,27 @@ async function handleRefund(licenseId) {
 }
 
 function updateLiveFeePreview() {
-  const cents = Math.round(Number(document.getElementById('pubPrice').value || 0) * 100);
+  const rawVal = Number(document.getElementById('pubPrice').value || 0);
+  const cents = Math.round(rawVal * 100);
+  const previewEl = document.getElementById('liveFeeSplit');
+  if (cents === 0) {
+    previewEl.innerHTML = `
+      <strong>Published Fee Split Preview (Freebie):</strong>
+      Gross $0.00 → Hub Fee: $0.00 • Processor: $0.00 •
+      <strong>Creator Net: $0.00</strong>
+    `;
+    return;
+  }
+  if (cents > 0 && cents < 50) {
+    previewEl.innerHTML = `
+      <strong>Invalid Price:</strong> Paid listings must be at least <strong>$0.50</strong> (or set <strong>$0.00</strong> to publish a freebie).
+    `;
+    return;
+  }
   const platformFee = Math.round(cents * 0.1);
   const procFee = Math.round(cents * 0.029) + 30;
   const net = Math.max(0, cents - platformFee - procFee);
-  document.getElementById('liveFeeSplit').innerHTML = `
+  previewEl.innerHTML = `
     <strong>Published Fee Split Preview:</strong>
     Gross ${fmtUsd(cents)} → Hub Fee (10%): ${fmtUsd(platformFee)} • Processor (2.9%+$0.30): ${fmtUsd(procFee)} •
     <strong>Creator Net: ${fmtUsd(net)}</strong>

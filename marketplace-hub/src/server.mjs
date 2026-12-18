@@ -111,6 +111,8 @@ function errorStatus(err) {
     LICENSE_REVOKED: 403,
     ESCROW_WINDOW_EXPIRED: 409,
     ALREADY_REVOKED: 409,
+    FREEBIE_ALREADY_CLAIMED: 409,
+    FREE_LICENSE_NON_REFUNDABLE: 400,
     PAYMENT_DECLINED: 402,
     LISTING_NOT_FOUND: 404,
     BLOB_NOT_FOUND: 404,
@@ -238,6 +240,8 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       // Catalog search & listings (public read-only)
       if (pathname === '/api/listings' && method === 'GET') {
+        const minPriceParam = url.searchParams.get('minPriceCents');
+        const maxPriceParam = url.searchParams.get('maxPriceCents');
         const filters = {
           q: url.searchParams.get('q') || undefined,
           category: url.searchParams.get('category') || undefined,
@@ -247,6 +251,10 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           transfer: url.searchParams.get('transfer') || undefined,
           demoOnly: url.searchParams.get('demoOnly') || undefined,
           storefront: url.searchParams.get('storefront') || undefined,
+          sort: url.searchParams.get('sort') || undefined,
+          minPriceCents: minPriceParam !== null && minPriceParam !== '' ? Number(minPriceParam) : undefined,
+          maxPriceCents: maxPriceParam !== null && maxPriceParam !== '' ? Number(maxPriceParam) : undefined,
+          freeOnly: url.searchParams.get('freeOnly') || undefined,
         };
         return sendJson(res, 200, {
           listings: hub.catalogService.searchListings(filters),
@@ -406,7 +414,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         assertNoRawCardData(body);
         const result = hub.checkoutService.checkoutCart({
           buyerDid,
-          paymentMethodToken: body.paymentMethodToken || 'pm_tok_visa_4242',
+          paymentMethodToken: body.paymentMethodToken ?? null,
           rawRequestPayload: body,
         });
         return sendJson(res, 201, result);

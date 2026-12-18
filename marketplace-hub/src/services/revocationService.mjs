@@ -83,6 +83,12 @@ export class RevocationService {
       throw err;
     }
 
+    if (lic.priceCents === 0 || (typeof lic.settlementRef === 'string' && lic.settlementRef.startsWith('free_'))) {
+      const err = new Error('Zero-cost freebie licenses do not have a fiat charge and cannot be refunded');
+      err.code = 'FREE_LICENSE_NON_REFUNDABLE';
+      throw err;
+    }
+
     // Escrow window check applies to buyer refunds (chargebacks can occur post-escrow)
     if (reason === 'refund' && nowMs > Date.parse(lic.escrowReleasesAt)) {
       const err = new Error('Escrow refund window has expired for this license');
@@ -97,6 +103,7 @@ export class RevocationService {
     });
 
     this.payoutService.reverseEscrowForRefund(licenseId);
+    this.checkoutService.catalogService?.recordSaleReversal?.(lic.listingId);
     lic.status = 'revoked';
 
     const revokedAt = new Date(nowMs).toISOString();
