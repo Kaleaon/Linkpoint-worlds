@@ -2,14 +2,15 @@
 //!
 //! Architecture:
 //! - `iroh-gossip` (`iroh_gossip::ALPN`): carries only `MSG_CRDT_DIFF` (`LoroDoc`
-//!   deltas/snapshots), `MSG_SYNC_REQ`, and 1–2 Hz `MSG_PRESENCE` heartbeats.
+//!   deltas), single-responder delta sync (`MSG_SYNC_REQ` / `MSG_SYNC_RESP`), and
+//!   1–2 Hz `MSG_PRESENCE` heartbeats.
 //! - Direct `iroh` QUIC connections (`AVATAR_DATAGRAM_ALPN`): opened on demand
 //!   for peers within 50 m (capped at `K`, default 6, with deterministic hysteresis),
 //!   sending 32-byte `AvatarPacket` unreliable datagrams at 20–30 Hz (`Close`) or
 //!   10 Hz (`Mid`), and closed after a grace period when peers leave 50 m or disconnect.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,16 +23,32 @@ use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use iroh_tickets::endpoint::EndpointTicket;
 use loro::{ExportMode, LoroDoc};
 use n0_future::StreamExt;
-use tokio::sync::{mpsc, watch, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
 use crate::mesh_packet::{
-    AvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter, AVATAR_DATAGRAM_ALPN,
+    AvatarPacket, GossipMessage, PresenceHeartbeat, SyncRequest, SyncResponse, TickFilter,
+    AVATAR_DATAGRAM_ALPN,
 };
+use crate::swarm::elect_sync_responder;
 
 /// Default gossip topic ID for a planetoid swarm.
 pub const DEFAULT_PLANET_TOPIC: TopicId = TopicId::from_bytes([7u8; 32]);
+
+const SYNC_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(300);
+const SYNC_RETRY_MAX_DELAY: Duration = Duration::from_secs(4);
+const MAX_SYNC_ATTEMPTS: u32 = 6;
+
+static SYNC_REPLY_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn sync_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(16);
+    let mult = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+    SYNC_RETRY_INITIAL_DELAY
+        .saturating_mul(mult)
+        .min(SYNC_RETRY_MAX_DELAY)
+}
 
 /// Configuration for an `AvatarMeshNode`.
 #[derive(Debug, Clone)]
@@ -150,6 +167,10 @@ struct MeshInner {
     direct_peers: Mutex<HashMap<EndpointId, DirectPeerHandle>>,
     known_addrs: RwLock<HashMap<EndpointId, EndpointAddr>>,
     remote_avatars: RwLock<HashMap<EndpointId, RemoteAvatarState>>,
+    active_neighbors: RwLock<BTreeSet<EndpointId>>,
+    suppress_sync_replies: AtomicBool,
+    last_sync_bytes_received: AtomicU64,
+    last_sync_attempt: AtomicU32,
     stats: Arc<MeshStats>,
     gossip_joined_tx: watch::Sender<bool>,
 }
@@ -386,6 +407,10 @@ impl AvatarMeshNode {
             direct_peers: Mutex::new(HashMap::new()),
             known_addrs: RwLock::new(known_addrs_map),
             remote_avatars: RwLock::new(HashMap::new()),
+            active_neighbors: RwLock::new(BTreeSet::new()),
+            suppress_sync_replies: AtomicBool::new(false),
+            last_sync_bytes_received: AtomicU64::new(0),
+            last_sync_attempt: AtomicU32::new(0),
             stats: Arc::clone(&stats),
             gossip_joined_tx,
         });
@@ -425,19 +450,31 @@ impl AvatarMeshNode {
             true
         }));
 
+        let (sync_trigger_tx, sync_trigger_rx) = mpsc::unbounded_channel::<()>();
+        let sync_received = Arc::new(Notify::new());
+
         let tasks = vec![
             // 1. Outbound CRDT diff broadcaster (gossip)
             spawn_crdt_sender(gossip_sender.clone(), diff_rx, Arc::clone(&stats)),
             // 2. Outbound 1–2 Hz coarse presence heartbeat broadcaster (gossip)
             spawn_presence_sender(Arc::clone(&inner), gossip_sender.clone()),
-            // 3. Inbound gossip handler (MSG_CRDT_DIFF, MSG_PRESENCE, MSG_SYNC_REQ, NeighborDown)
+            // 3. Bounded sync requester with exponential backoff (join + Event::Lagged)
+            spawn_sync_requester(
+                Arc::clone(&inner),
+                gossip_sender.clone(),
+                sync_trigger_rx,
+                Arc::clone(&sync_received),
+            ),
+            // 4. Inbound gossip handler (MSG_CRDT_DIFF, MSG_PRESENCE, MSG_SYNC_REQ, MSG_SYNC_RESP)
             spawn_gossip_receiver(
                 Arc::clone(&inner),
                 gossip_sender.clone(),
                 gossip_receiver,
                 !bootstrap_addrs.is_empty(),
+                sync_trigger_tx,
+                sync_received,
             ),
-            // 4. Periodic AoI reconciliation loop (direct QUIC connect / tier update / disconnect)
+            // 5. Periodic AoI reconciliation loop (direct QUIC connect / tier update / disconnect)
             spawn_aoi_reconciler(Arc::clone(&inner)),
         ];
 
@@ -528,6 +565,28 @@ impl AvatarMeshNode {
         self.inner.stats.snapshot()
     }
 
+    /// Returns a snapshot of currently tracked active gossip neighbors.
+    pub async fn active_neighbors(&self) -> BTreeSet<EndpointId> {
+        self.inner.active_neighbors.read().await.clone()
+    }
+
+    /// Configures whether this node suppresses `MSG_SYNC_REQ` replies (useful for failover testing).
+    pub fn set_suppress_sync_replies(&self, suppress: bool) {
+        self.inner
+            .suppress_sync_replies
+            .store(suppress, Ordering::Relaxed);
+    }
+
+    /// Returns the delta byte size of the most recent `MSG_SYNC_RESP` addressed to this node.
+    pub fn last_sync_bytes_received(&self) -> u64 {
+        self.inner.last_sync_bytes_received.load(Ordering::Relaxed)
+    }
+
+    /// Returns the `attempt` index of the most recent `MSG_SYNC_REQ` sent by this node.
+    pub fn last_sync_attempt(&self) -> u32 {
+        self.inner.last_sync_attempt.load(Ordering::Relaxed)
+    }
+
     /// Gracefully shuts down all background tasks, direct datagram links, and the `iroh` router.
     pub async fn shutdown(self) -> Result<()> {
         for task in self.tasks {
@@ -580,17 +639,64 @@ fn spawn_presence_sender(inner: Arc<MeshInner>, sender: GossipSender) -> JoinHan
     })
 }
 
+fn spawn_sync_requester(
+    inner: Arc<MeshInner>,
+    sender: GossipSender,
+    mut sync_trigger_rx: mpsc::UnboundedReceiver<()>,
+    sync_received: Arc<Notify>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while sync_trigger_rx.recv().await.is_some() {
+            // Drain any coalesced triggers before starting a sync round.
+            while sync_trigger_rx.try_recv().is_ok() {}
+
+            for attempt in 0..MAX_SYNC_ATTEMPTS {
+                // Arm notification before broadcasting so fast replies cannot race past it.
+                let notified = sync_received.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                inner.last_sync_attempt.store(attempt, Ordering::Relaxed);
+                let req = SyncRequest {
+                    requester: inner.my_id,
+                    attempt,
+                    version_vector: inner.doc.oplog_vv(),
+                };
+                let _ = sender.broadcast(GossipMessage::SyncReq(req).encode()).await;
+
+                let wait = sync_retry_delay(attempt);
+                tokio::select! {
+                    _ = &mut notified => {
+                        break;
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        }
+    })
+}
+
 fn spawn_gossip_receiver(
     inner: Arc<MeshInner>,
     sender: GossipSender,
     mut receiver: GossipReceiver,
     request_sync_on_join: bool,
+    sync_trigger_tx: mpsc::UnboundedSender<()>,
+    sync_received: Arc<Notify>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if receiver.joined().await.is_ok() {
+            {
+                let mut neighbors = inner.active_neighbors.write().await;
+                for peer in receiver.neighbors() {
+                    if peer != inner.my_id {
+                        neighbors.insert(peer);
+                    }
+                }
+            }
             let _ = inner.gossip_joined_tx.send(true);
             if request_sync_on_join {
-                let _ = sender.broadcast(GossipMessage::SyncReq.encode()).await;
+                let _ = sync_trigger_tx.send(());
             }
         }
 
@@ -600,6 +706,10 @@ fn spawn_gossip_receiver(
             };
             match event {
                 Event::Received(msg) => {
+                    if msg.delivered_from != inner.my_id {
+                        let mut neighbors = inner.active_neighbors.write().await;
+                        neighbors.insert(msg.delivered_from);
+                    }
                     let Some(parsed) = GossipMessage::decode(&msg.content) else {
                         continue;
                     };
@@ -647,23 +757,72 @@ fn spawn_gossip_receiver(
                                     });
                             }
                         }
-                        GossipMessage::SyncReq => {
-                            if let Ok(snap) = inner.doc.export(ExportMode::Snapshot) {
-                                let msg = GossipMessage::CrdtDiff(snap).encode();
-                                let _ = sender.broadcast(msg).await;
+                        GossipMessage::SyncReq(req) => {
+                            if inner.suppress_sync_replies.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            if req.requester == inner.my_id {
+                                continue;
+                            }
+                            let elected = {
+                                let neighbors = inner.active_neighbors.read().await;
+                                elect_sync_responder(
+                                    inner.my_id,
+                                    &neighbors,
+                                    req.requester,
+                                    req.attempt,
+                                )
+                            };
+                            if elected == Some(inner.my_id) {
+                                if let Ok(delta) =
+                                    inner.doc.export(ExportMode::updates(&req.version_vector))
+                                {
+                                    let resp = SyncResponse {
+                                        requester: req.requester,
+                                        attempt: req.attempt,
+                                        nonce: SYNC_REPLY_NONCE.fetch_add(1, Ordering::Relaxed),
+                                        delta,
+                                    };
+                                    let msg = GossipMessage::SyncResp(resp).encode();
+                                    if sender.broadcast(msg).await.is_ok() {
+                                        inner.stats.crdt_diffs_sent.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                        GossipMessage::SyncResp(resp) => {
+                            let byte_len = resp.delta.len() as u64;
+                            if inner.doc.import(&resp.delta).is_ok() {
+                                inner
+                                    .stats
+                                    .crdt_diffs_received
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if resp.requester == inner.my_id {
+                                    inner
+                                        .last_sync_bytes_received
+                                        .store(byte_len, Ordering::Relaxed);
+                                    sync_received.notify_waiters();
+                                }
                             }
                         }
                     }
                 }
-                Event::NeighborUp(_) => {
-                    if let Ok(snap) = inner.doc.export(ExportMode::Snapshot) {
-                        let msg = GossipMessage::CrdtDiff(snap).encode();
-                        let _ = sender.broadcast(msg).await;
+                Event::NeighborUp(peer_id) => {
+                    if peer_id != inner.my_id {
+                        let mut neighbors = inner.active_neighbors.write().await;
+                        neighbors.insert(peer_id);
                     }
                 }
                 Event::NeighborDown(peer_id) => {
+                    {
+                        let mut neighbors = inner.active_neighbors.write().await;
+                        neighbors.remove(&peer_id);
+                    }
                     let mut aoi = inner.aoi.lock().await;
                     aoi.mark_gossip_disconnected(&peer_id, Instant::now(), false);
+                }
+                Event::Lagged => {
+                    let _ = sync_trigger_tx.send(());
                 }
                 _ => {}
             }
