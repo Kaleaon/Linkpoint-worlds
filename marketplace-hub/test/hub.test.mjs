@@ -198,6 +198,11 @@ test('Acceptance 4 & 5: Offline-creator pinned redelivery, refund CRL revocation
 
   // Acceptance 4: Take creator node OFFLINE and verify self-service redelivery still streams from pinned mirror
   hub.blobStore.setCreatorNodeStatus(actors.creatorKestrel.did, false);
+  const pinnedStream = hub.blobStore.streamEncryptedAsset(skiff.assetHash);
+  assert.equal(typeof pinnedStream.ciphertextBase64, 'string');
+  assert.ok(pinnedStream.ciphertextBase64.length > 0);
+  assert.equal('blobBytes' in pinnedStream, false);
+
   const redelivery = hub.checkoutService.requestRedelivery({
     licenseId: license.licenseId,
     requesterDid: actors.buyerMaya.did,

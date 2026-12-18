@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSeededHub } from './hub.mjs';
+import { codedError } from './errors.mjs';
 import { assertNoRawCardData } from './services/paymentGateway.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -85,10 +86,11 @@ function assertDidMatchesAuth(suppliedDid, auth, { allowOperator = false } = {})
     if (allowOperator && auth.role === 'operator') {
       return suppliedDid;
     }
-    const err = new Error('Authenticated DID does not match requested identity');
-    err.code = 'FORBIDDEN_DID_MISMATCH';
-    err.statusCode = 403;
-    throw err;
+    throw codedError(
+      'FORBIDDEN_DID_MISMATCH',
+      'Authenticated DID does not match requested identity',
+      403,
+    );
   }
   return suppliedDid || auth.did;
 }

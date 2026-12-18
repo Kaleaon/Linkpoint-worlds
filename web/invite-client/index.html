@@ -27,44 +27,45 @@
       </div>
     </header>
 
-    <!-- Non-blocking post-first-session "Protect Your Identity" prompt -->
-    <section id="protect-banner" class="banner banner-protect hidden" aria-live="polite">
-      <div>
-        <strong>Protect Your Identity</strong>
-        <p class="muted" style="margin: 4px 0 0;">
-          Back up your identity with a passkey or local recovery kit so you never lose your avatar, items, or purchase receipts if you switch devices.
-        </p>
-      </div>
-      <div class="btn-row">
-        <button id="btn-protect-now" class="btn btn-primary" type="button">Protect Identity</button>
-        <button id="btn-protect-later" class="btn btn-ghost" type="button">Later</button>
-      </div>
-    </section>
+    <main id="main-content">
+      <!-- Non-blocking post-first-session "Protect Your Identity" prompt -->
+      <section id="protect-banner" class="banner banner-protect hidden" aria-live="polite">
+        <div>
+          <strong>Protect Your Identity</strong>
+          <p class="muted" style="margin: 4px 0 0;">
+            Back up your identity with a passkey or local recovery kit so you never lose your avatar, items, or purchase receipts if you switch devices.
+          </p>
+        </div>
+        <div class="btn-row">
+          <button id="btn-protect-now" class="btn btn-primary" type="button">Protect Identity</button>
+          <button id="btn-protect-later" class="btn btn-ghost" type="button">Later</button>
+        </div>
+      </section>
 
-    <!-- Plain-language Invite Error Banner -->
-    <section id="invite-error-banner" class="banner banner-error hidden" role="alert">
-      <div>
-        <strong id="invite-error-title">Couldn't join world</strong>
-        <p id="invite-error-message" class="muted" style="margin: 4px 0 0; color: #fecaca;"></p>
-      </div>
-      <div class="btn-row">
-        <button id="btn-error-retry" class="btn btn-primary hidden" type="button">Try Again</button>
-        <button id="btn-error-paste" class="btn btn-secondary" type="button">Paste Invite Code</button>
-        <button id="btn-error-dismiss" class="btn btn-ghost" type="button">Dismiss</button>
-      </div>
-    </section>
+      <!-- Plain-language Invite Error Banner -->
+      <section id="invite-error-banner" class="banner banner-error hidden" role="alert">
+        <div>
+          <strong id="invite-error-title">Couldn't join world</strong>
+          <p id="invite-error-message" class="muted" style="margin: 4px 0 0; color: #fecaca;"></p>
+        </div>
+        <div class="btn-row">
+          <button id="btn-error-retry" class="btn btn-primary hidden" type="button">Try Again</button>
+          <button id="btn-error-paste" class="btn btn-secondary" type="button">Paste Invite Code</button>
+          <button id="btn-error-dismiss" class="btn btn-ghost" type="button">Dismiss</button>
+        </div>
+      </section>
 
-    <!-- Verified Identity Restore Success Banner -->
-    <section id="restore-success-banner" class="banner banner-success hidden" aria-live="polite">
-      <div>
-        <strong>Identity Verified &amp; Restored</strong>
-        <p id="restore-success-detail" class="muted" style="margin: 4px 0 0; color: #d1fae5;"></p>
-      </div>
-      <button id="btn-dismiss-restore-banner" class="btn btn-ghost" type="button">Dismiss</button>
-    </section>
+      <!-- Verified Identity Restore Success Banner -->
+      <section id="restore-success-banner" class="banner banner-success hidden" aria-live="polite">
+        <div>
+          <strong>Identity Verified &amp; Restored</strong>
+          <p id="restore-success-detail" class="muted" style="margin: 4px 0 0; color: #d1fae5;"></p>
+        </div>
+        <button id="btn-dismiss-restore-banner" class="btn btn-ghost" type="button">Dismiss</button>
+      </section>
 
-    <!-- START SCREEN -->
-    <main id="start-screen">
+      <!-- START SCREEN -->
+      <section id="start-screen">
       <div class="grid-2">
         <!-- Host a Personal or Group World -->
         <section class="card">
@@ -83,13 +84,13 @@
             <input id="input-world-name" type="text" value="Nova's Planet" maxlength="60" />
           </div>
 
-          <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-muted);">Session Type</label>
-          <div class="mode-pills" role="radiogroup" aria-label="Session type">
-            <button id="mode-direct-btn" class="mode-pill active" type="button" data-mode="direct">
+          <span id="session-type-label" style="display: block; font-size: 0.85rem; font-weight: 600; color: var(--text-muted);">Session Type</span>
+          <div id="session-mode-group" class="mode-pills" role="radiogroup" aria-labelledby="session-type-label">
+            <button id="mode-direct-btn" class="mode-pill active" type="button" role="radio" aria-checked="true" tabindex="0" data-mode="direct">
               Personal (1-on-1)
               <small>Direct private visit with a friend</small>
             </button>
-            <button id="mode-swarm-btn" class="mode-pill" type="button" data-mode="gossip_swarm">
+            <button id="mode-swarm-btn" class="mode-pill" type="button" role="radio" aria-checked="false" tabindex="-1" data-mode="gossip_swarm">
               Group World (8+)
               <small>Shared swarm with 8 or more friends</small>
             </button>
@@ -158,76 +159,77 @@
           </div>
         </div>
       </section>
-    </main>
+      </section>
 
-    <!-- IN-WORLD SCREEN -->
-    <section id="world-screen" class="hidden">
-      <div class="world-stage">
-        <div class="world-meta">
-          <div>
-            <span class="badge" id="active-mode-badge">Personal World (1-on-1)</span>
-            <h2 id="active-world-title" style="margin-top: 10px; font-size: 1.6rem;">Nova's Planet</h2>
-            <p id="active-world-subtitle" class="muted" style="margin: 4px 0 0;"></p>
-          </div>
-          <div class="btn-row">
-            <button id="btn-toggle-invite" class="btn btn-primary" type="button">Invite Friends</button>
-            <button id="btn-leave-world" class="btn btn-secondary" type="button">Leave World</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- "Invite Friends" Panel -->
-      <section id="invite-friends-panel" class="card hidden">
-        <div class="world-meta" style="margin-bottom: 14px;">
-          <div>
-            <h2>Invite Friends</h2>
-            <p class="muted" style="margin: 2px 0 0;">
-              Share a clickable link or let friends scan this QR code to join automatically.
-            </p>
-          </div>
-          <div class="btn-row">
-            <button id="invite-switch-direct" class="btn btn-secondary" type="button">1-on-1</button>
-            <button id="invite-switch-swarm" class="btn btn-secondary" type="button">Group (8+)</button>
-          </div>
-        </div>
-
-        <div class="invite-layout">
-          <div>
-            <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-muted);">
-              Private Shareable Link (stays in URL fragment)
-            </label>
-            <div id="invite-https-preview" class="link-preview mono"></div>
-
+      <!-- IN-WORLD SCREEN -->
+      <section id="world-screen" class="hidden">
+        <div class="world-stage">
+          <div class="world-meta">
+            <div>
+              <span class="badge" id="active-mode-badge">Personal World (1-on-1)</span>
+              <h2 id="active-world-title" style="margin-top: 10px; font-size: 1.6rem;">Nova's Planet</h2>
+              <p id="active-world-subtitle" class="muted" style="margin: 4px 0 0;"></p>
+            </div>
             <div class="btn-row">
-              <button id="btn-copy-invite-link" class="btn btn-primary" type="button">
-                Copy Invite Link
-              </button>
-              <a id="btn-open-redirect-preview" class="btn btn-secondary" href="join.html" target="_blank" rel="noopener">
-                Preview Web Landing Page
-              </a>
+              <button id="btn-toggle-invite" class="btn btn-primary" type="button" aria-expanded="false" aria-controls="invite-friends-panel">Invite Friends</button>
+              <button id="btn-leave-world" class="btn btn-secondary" type="button">Leave World</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- "Invite Friends" Panel -->
+        <section id="invite-friends-panel" class="card hidden">
+          <div class="world-meta" style="margin-bottom: 14px;">
+            <div>
+              <h2>Invite Friends</h2>
+              <p class="muted" style="margin: 2px 0 0;">
+                Share a clickable link or let friends scan this QR code to join automatically.
+              </p>
+            </div>
+            <div class="btn-row">
+              <button id="invite-switch-direct" class="btn btn-secondary" type="button" aria-pressed="true">1-on-1</button>
+              <button id="invite-switch-swarm" class="btn btn-secondary" type="button" aria-pressed="false">Group (8+)</button>
+            </div>
+          </div>
+
+          <div class="invite-layout">
+            <div>
+              <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-muted);">
+                Private Shareable Link (stays in URL fragment)
+              </label>
+              <div id="invite-https-preview" class="link-preview mono"></div>
+
+              <div class="btn-row">
+                <button id="btn-copy-invite-link" class="btn btn-primary" type="button">
+                  Copy Invite Link
+                </button>
+                <a id="btn-open-redirect-preview" class="btn btn-secondary" href="join.html" target="_blank" rel="noopener">
+                  Preview Web Landing Page
+                </a>
+              </div>
+
+              <details class="advanced-box" id="advanced-ticket-toggle">
+                <summary>Advanced: Inspect raw connection details</summary>
+                <p class="muted" style="font-size: 0.8rem; margin: 8px 0 6px;">
+                  For troubleshooting only. Normal invites never require sharing raw tickets.
+                </p>
+                <div class="link-preview mono" id="advanced-raw-ticket" style="margin: 0;"></div>
+                <div class="link-preview mono" id="advanced-deep-link" style="margin: 8px 0 0;"></div>
+              </details>
             </div>
 
-            <details class="advanced-box" id="advanced-ticket-toggle">
-              <summary>Advanced: Inspect raw connection details</summary>
-              <p class="muted" style="font-size: 0.8rem; margin: 8px 0 6px;">
-                For troubleshooting only. Normal invites never require sharing raw tickets.
-              </p>
-              <div class="link-preview mono" id="advanced-raw-ticket" style="margin: 0;"></div>
-              <div class="link-preview mono" id="advanced-deep-link" style="margin: 8px 0 0;"></div>
-            </details>
+            <div class="qr-box">
+              <div id="invite-qr-container"></div>
+              <span class="qr-caption">Scan to join on mobile</span>
+            </div>
           </div>
-
-          <div class="qr-box">
-            <div id="invite-qr-container"></div>
-            <span class="qr-caption">Scan to join on mobile</span>
-          </div>
-        </div>
+        </section>
       </section>
-    </section>
+    </main>
   </div>
 
   <!-- PROTECT YOUR IDENTITY / BACKUP MODAL -->
-  <div id="backup-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="backup-modal-title">
+  <dialog id="backup-modal" class="modal-dialog" aria-labelledby="backup-modal-title">
     <div class="modal-card">
       <div class="world-meta">
         <h2 id="backup-modal-title">Protect Your Identity</h2>
@@ -237,14 +239,14 @@
         Your identity key is encrypted on your device before saving — no central server ever sees your private key.
       </p>
 
-      <div class="tabs">
-        <button id="tab-backup-passkey" class="tab-btn active" type="button">OS Passkey Backup</button>
-        <button id="tab-backup-phrase" class="tab-btn" type="button">12-Word Phrase</button>
-        <button id="tab-backup-file" class="tab-btn" type="button">Encrypted File</button>
+      <div id="backup-tablist" class="tabs" role="tablist" aria-label="Backup methods">
+        <button id="tab-backup-passkey" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-backup-passkey" tabindex="0">OS Passkey Backup</button>
+        <button id="tab-backup-phrase" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-backup-phrase" tabindex="-1">12-Word Phrase</button>
+        <button id="tab-backup-file" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-backup-file" tabindex="-1">Encrypted File</button>
       </div>
 
       <!-- Tab 1: Passkey PRF Backup -->
-      <div id="panel-backup-passkey">
+      <div id="panel-backup-passkey" role="tabpanel" aria-labelledby="tab-backup-passkey">
         <p class="muted">
           Encrypt your identity using your device's passkey (iCloud Keychain, Google Password Manager, or Windows Hello) so you can restore it on another device in one tap.
         </p>
@@ -253,11 +255,11 @@
             Enable Passkey Backup
           </button>
         </div>
-        <p id="passkey-backup-status" class="muted" style="margin-top: 12px;"></p>
+        <p id="passkey-backup-status" class="muted" role="status" aria-live="polite" style="margin-top: 12px;"></p>
       </div>
 
       <!-- Tab 2: 12-Word Recovery Phrase -->
-      <div id="panel-backup-phrase" class="hidden">
+      <div id="panel-backup-phrase" class="hidden" role="tabpanel" aria-labelledby="tab-backup-phrase">
         <p class="muted">
           Write down these 12 words in order and keep them offline. Anyone with these words can restore your identity.
         </p>
@@ -269,7 +271,7 @@
       </div>
 
       <!-- Tab 3: Passphrase-Encrypted Recovery File -->
-      <div id="panel-backup-file" class="hidden">
+      <div id="panel-backup-file" class="hidden" role="tabpanel" aria-labelledby="tab-backup-file">
         <p class="muted">
           Export a passphrase-protected recovery file (<span class="mono">.lpkey.json</span>) to store on a USB drive or offline backup.
         </p>
@@ -280,13 +282,13 @@
         <button id="btn-download-kit" class="btn btn-primary" type="button">
           Export Recovery Kit File
         </button>
-        <p id="kit-export-status" class="muted" style="margin-top: 10px;"></p>
+        <p id="kit-export-status" class="muted" role="status" aria-live="polite" style="margin-top: 10px;"></p>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- RESTORE IDENTITY MODAL -->
-  <div id="restore-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="restore-modal-title">
+  <dialog id="restore-modal" class="modal-dialog" aria-labelledby="restore-modal-title">
     <div class="modal-card">
       <div class="world-meta">
         <h2 id="restore-modal-title">Restore Identity</h2>
@@ -296,14 +298,14 @@
         Verify your backed-up identity to restore your avatar, inventory, and purchase receipts on this device.
       </p>
 
-      <div class="tabs">
-        <button id="tab-restore-passkey" class="tab-btn active" type="button">OS Passkey</button>
-        <button id="tab-restore-phrase" class="tab-btn" type="button">12-Word Phrase</button>
-        <button id="tab-restore-file" class="tab-btn" type="button">Recovery File</button>
+      <div id="restore-tablist" class="tabs" role="tablist" aria-label="Restore methods">
+        <button id="tab-restore-passkey" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-restore-passkey" tabindex="0">OS Passkey</button>
+        <button id="tab-restore-phrase" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-restore-phrase" tabindex="-1">12-Word Phrase</button>
+        <button id="tab-restore-file" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-restore-file" tabindex="-1">Recovery File</button>
       </div>
 
       <!-- Restore via Passkey -->
-      <div id="panel-restore-passkey">
+      <div id="panel-restore-passkey" role="tabpanel" aria-labelledby="tab-restore-passkey">
         <p class="muted">
           Unlock your saved passkey backup to verify and restore your identity.
         </p>
@@ -313,7 +315,7 @@
       </div>
 
       <!-- Restore via 12-Word Phrase -->
-      <div id="panel-restore-phrase" class="hidden">
+      <div id="panel-restore-phrase" class="hidden" role="tabpanel" aria-labelledby="tab-restore-phrase">
         <div class="field">
           <label for="input-restore-phrase">Enter your 12 recovery words</label>
           <textarea id="input-restore-phrase" rows="3" placeholder="word1 word2 word3 ... word12"></textarea>
@@ -324,7 +326,7 @@
       </div>
 
       <!-- Restore via Recovery Kit File -->
-      <div id="panel-restore-file" class="hidden">
+      <div id="panel-restore-file" class="hidden" role="tabpanel" aria-labelledby="tab-restore-file">
         <div class="field">
           <label for="input-restore-file">Select your .lpkey.json file (or paste JSON)</label>
           <input id="input-restore-file" type="file" accept=".json,.lpkey.json" />
@@ -342,14 +344,15 @@
         </button>
       </div>
 
-      <p id="restore-error-msg" style="color: #fecaca; margin-top: 12px; font-size: 0.88rem;"></p>
+      <p id="restore-error-msg" role="alert" style="color: #fecaca; margin-top: 12px; font-size: 0.88rem;"></p>
     </div>
-  </div>
+  </dialog>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="qr.js"></script>
   <script src="crypto.js"></script>
+  <script src="a11y.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
