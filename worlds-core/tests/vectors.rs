@@ -315,3 +315,222 @@ fn version_vector_delta_and_reparent() {
     assert!(host.export_updates_since(&fresh.version_vector()).is_none());
     assert!(host.export_updates_since(&[0xff, 0x00]).is_none());
 }
+
+#[test]
+fn admission_fast_path_incremental_and_snapshot_diffs() {
+    let owner = "owner-key";
+    let editor = "editor-key";
+    let mut host = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "FastPath", owner);
+    host.grant_editor(editor);
+
+    let initial_node = host
+        .spawn_object(
+            None,
+            "blake3:init",
+            [0.0, 64.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            owner,
+        )
+        .unwrap();
+
+    // Sync peer from host snapshot.
+    let peer_doc = loro::LoroDoc::new();
+    peer_doc.import(&host.export_snapshot()).unwrap();
+    let peer = WorldDoc::from_doc(peer_doc);
+
+    // Incremental update diff (set_position) should be admitted cleanly.
+    let vv_before = peer.version_vector();
+    let moved_pos = [3.5, 65.25, -1.75];
+    peer.set_position(initial_node, moved_pos).unwrap();
+    let inc_diff = peer
+        .export_updates_since(&vv_before)
+        .expect("incremental diff");
+    host.import_diff(editor, &inc_diff)
+        .expect("incremental update admitted on fast path");
+    assert_eq!(host.scene_entity_count(), 1);
+    assert_eq!(host.get_position(initial_node), Some(moved_pos));
+
+    // Full snapshot diff with one new prop should also be admitted cleanly.
+    peer.spawn_object(
+        None,
+        "blake3:second",
+        [2.0, 64.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0; 3],
+        editor,
+    )
+    .unwrap();
+    let snap_diff = peer.export_snapshot();
+    host.import_diff(editor, &snap_diff)
+        .expect("snapshot diff admitted on fast path");
+    assert_eq!(host.scene_entity_count(), 2);
+}
+
+#[test]
+fn admission_rejects_over_entity_cap_without_mutation_and_allows_non_spawning_edits_at_cap() {
+    use worlds_core::world_doc::MAX_SCENE_ENTITIES;
+
+    let owner = "owner-key";
+    let editor = "editor-key";
+    let mut host = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "CapWorld", owner);
+    host.grant_editor(editor);
+
+    // Spawn one tracked object with metadata, then fill the rest of the tree
+    // to exact MAX_SCENE_ENTITIES in a single commit.
+    let tracked = host
+        .spawn_object(
+            None,
+            "blake3:tracked",
+            [1.0, 2.0, 3.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            owner,
+        )
+        .unwrap();
+    {
+        let tree = host.doc().get_tree("scene");
+        for _ in 1..MAX_SCENE_ENTITIES {
+            tree.create(None).unwrap();
+        }
+        host.doc().commit();
+    }
+    assert_eq!(host.scene_entity_count(), MAX_SCENE_ENTITIES);
+
+    // Clone host state into an editor peer.
+    let peer_doc = loro::LoroDoc::new();
+    peer_doc.import(&host.export_snapshot()).unwrap();
+    let peer = WorldDoc::from_doc(peer_doc);
+
+    // 1. Non-spawning edit at exact cap triggers fork fallback (since
+    //    MAX_SCENE_ENTITIES + max_new_ops > MAX_SCENE_ENTITIES) and succeeds
+    //    because the resulting entity count stays at MAX_SCENE_ENTITIES.
+    let vv_before_move = peer.version_vector();
+    let updated_pos = [10.0, 20.0, 30.0];
+    peer.set_position(tracked, updated_pos).unwrap();
+    let move_diff = peer
+        .export_updates_since(&vv_before_move)
+        .expect("move diff");
+    host.import_diff(editor, &move_diff)
+        .expect("non-spawning edit at exact cap must succeed");
+    assert_eq!(host.scene_entity_count(), MAX_SCENE_ENTITIES);
+    assert_eq!(host.get_position(tracked), Some(updated_pos));
+
+    // 2. Spawning one more entity pushes count to MAX_SCENE_ENTITIES + 1:
+    //    must fail with TooManyEntities and leave host completely unmutated.
+    let vv_before_spawn = peer.version_vector();
+    let vv_host_before = host.version_vector();
+    peer.spawn_object(
+        None,
+        "blake3:overflow",
+        [9.0, 9.0, 9.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0; 3],
+        editor,
+    )
+    .unwrap();
+    let overflow_diff = peer
+        .export_updates_since(&vv_before_spawn)
+        .expect("overflow diff");
+    let err = host
+        .import_diff(editor, &overflow_diff)
+        .expect_err("diff exceeding MAX_SCENE_ENTITIES must be rejected");
+    assert_eq!(
+        err,
+        AdmissionError::TooManyEntities {
+            count: MAX_SCENE_ENTITIES + 1
+        }
+    );
+    assert_eq!(host.scene_entity_count(), MAX_SCENE_ENTITIES);
+    assert_eq!(
+        host.version_vector(),
+        vv_host_before,
+        "rejected diff must not mutate host oplog"
+    );
+}
+
+#[test]
+fn admission_rejects_corrupted_bytes_without_mutation() {
+    let owner = "owner-key";
+    let host = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "Corrupt", owner);
+    host.spawn_object(
+        None,
+        "blake3:ok",
+        [0.0, 64.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [1.0; 3],
+        owner,
+    )
+    .unwrap();
+    let vv_before = host.version_vector();
+
+    // Completely invalid bytes.
+    let err = host.import_diff(owner, b"not-a-loro-blob").unwrap_err();
+    assert!(matches!(err, AdmissionError::ImportFailed(_)), "{err}");
+
+    // Valid snapshot with a corrupted payload byte (bad checksum).
+    let mut bad_checksum = host.export_snapshot();
+    let last = bad_checksum.len() - 1;
+    bad_checksum[last] ^= 0xff;
+    let err = host.import_diff(owner, &bad_checksum).unwrap_err();
+    assert!(matches!(err, AdmissionError::ImportFailed(_)), "{err}");
+
+    assert_eq!(host.scene_entity_count(), 1);
+    assert_eq!(host.version_vector(), vv_before);
+}
+
+#[test]
+fn admission_pending_updates_use_fork_fallback() {
+    use loro::ExportMode;
+    use worlds_core::world_doc::MAX_SCENE_ENTITIES;
+
+    let owner = "owner-key";
+    let editor = "editor-key";
+
+    // Out-of-order pending updates: host receives op #2 (spawning MAX_SCENE_ENTITIES + 1
+    // nodes) before op #1, so op #2 is buffered as pending. When tiny op #1 arrives,
+    // export_pending_updates() is Some, forcing the fork fallback to catch the cap breach.
+    let mut host = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "Pending", owner);
+    host.grant_editor(editor);
+    let peer_doc = loro::LoroDoc::new();
+    peer_doc.import(&host.export_snapshot()).unwrap();
+
+    let vv0 = peer_doc.oplog_vv();
+    peer_doc.get_map("terrain").insert("step", 1i64).unwrap();
+    peer_doc.commit();
+    let vv1 = peer_doc.oplog_vv();
+    let update1 = peer_doc.export(ExportMode::updates(&vv0)).unwrap();
+
+    {
+        let tree = peer_doc.get_tree("scene");
+        for _ in 0..=MAX_SCENE_ENTITIES {
+            tree.create(None).unwrap();
+        }
+        peer_doc.commit();
+    }
+    let update2 = peer_doc.export(ExportMode::updates(&vv1)).unwrap();
+
+    // Deliver update2 out-of-order first; it buffers as pending because it depends on update1.
+    host.import_diff(editor, &update2)
+        .expect("out-of-order update2 buffers without exceeding visible entity count");
+    assert!(
+        host.doc()
+            .export_pending_updates()
+            .expect("export_pending_updates")
+            .is_some(),
+        "update2 should be buffered as pending"
+    );
+
+    // Now deliver tiny update1; unblocking update2 pushes scene to MAX_SCENE_ENTITIES + 1,
+    // which must be caught by the fork fallback without mutating host.
+    let err = host
+        .import_diff(editor, &update1)
+        .expect_err("unblocking pending overflow must be rejected");
+    assert_eq!(
+        err,
+        AdmissionError::TooManyEntities {
+            count: MAX_SCENE_ENTITIES + 1
+        }
+    );
+    assert_eq!(host.scene_entity_count(), 0);
+}

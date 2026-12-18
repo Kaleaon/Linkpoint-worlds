@@ -14,8 +14,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::blake3::{self, Hash};
 use crate::session_keys::SessionKey;
+use blake3::Hash;
 
 /// Magic header for binary glTF (`.glb`): `b"glTF"`.
 const GLB_MAGIC: &[u8] = b"glTF";
@@ -99,7 +99,7 @@ pub fn encrypt_asset_for_streaming(
     key_material.extend_from_slice(&nonce);
 
     let mut keystream = vec![0u8; plaintext_mesh.len()];
-    blake3::derive_keystream(
+    derive_keystream(
         "linkpoint.worlds.encrypted_streaming.v1.cipher",
         &key_material,
         &mut keystream,
@@ -132,7 +132,7 @@ pub fn decrypt_asset_in_ram(
     session_key: &SessionKey,
 ) -> Result<RamMeshBuffer, CacheError> {
     let actual_hash = blake3::hash(envelope);
-    if !actual_hash.ct_eq(&expected_ciphertext_hash) {
+    if actual_hash != expected_ciphertext_hash {
         return Err(CacheError::HashMismatch {
             expected: expected_ciphertext_hash,
             actual: actual_hash,
@@ -145,7 +145,7 @@ pub fn decrypt_asset_in_ram(
     let nonce = &envelope[8..24];
     let mut tag_bytes = [0u8; 32];
     tag_bytes.copy_from_slice(&envelope[24..56]);
-    let expected_mac = Hash(tag_bytes);
+    let expected_mac = Hash::from_bytes(tag_bytes);
     let ciphertext = &envelope[56..];
 
     let mut mac_input = Vec::with_capacity(8 + 16 + ciphertext.len());
@@ -153,7 +153,7 @@ pub fn decrypt_asset_in_ram(
     mac_input.extend_from_slice(nonce);
     mac_input.extend_from_slice(ciphertext);
     let computed_mac = blake3::keyed_hash(&session_key.secret, &mac_input);
-    if !computed_mac.ct_eq(&expected_mac) {
+    if computed_mac != expected_mac {
         return Err(CacheError::AuthenticationFailed);
     }
 
@@ -161,7 +161,7 @@ pub fn decrypt_asset_in_ram(
     key_material.extend_from_slice(&session_key.secret);
     key_material.extend_from_slice(nonce);
     let mut keystream = vec![0u8; ciphertext.len()];
-    blake3::derive_keystream(
+    derive_keystream(
         "linkpoint.worlds.encrypted_streaming.v1.cipher",
         &key_material,
         &mut keystream,
@@ -216,7 +216,7 @@ impl EncryptedBlobCache {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("enc") {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    if let Some(hash) = Hash::from_hex(stem) {
+                    if let Ok(hash) = Hash::from_hex(stem) {
                         let size = entry.metadata()?.len() as usize;
                         cache.access_clock += 1;
                         cache.current_bytes += size;
@@ -276,7 +276,7 @@ impl EncryptedBlobCache {
             return Err(CacheError::InvalidEnvelope);
         }
         let actual_hash = blake3::hash(ciphertext);
-        if !actual_hash.ct_eq(&expected_hash) {
+        if actual_hash != expected_hash {
             return Err(CacheError::HashMismatch {
                 expected: expected_hash,
                 actual: actual_hash,
@@ -331,7 +331,7 @@ impl EncryptedBlobCache {
         };
 
         let actual = blake3::hash(&bytes);
-        if !actual.ct_eq(hash) {
+        if actual != *hash {
             return Err(CacheError::HashMismatch {
                 expected: *hash,
                 actual,
@@ -373,6 +373,12 @@ impl EncryptedBlobCache {
         }
         Ok(evicted)
     }
+}
+
+fn derive_keystream(context: &str, key_material: &[u8], out: &mut [u8]) {
+    let mut hasher = blake3::Hasher::new_derive_key(context);
+    hasher.update(key_material);
+    hasher.finalize_xof().fill(out);
 }
 
 fn looks_like_raw_mesh(bytes: &[u8]) -> bool {

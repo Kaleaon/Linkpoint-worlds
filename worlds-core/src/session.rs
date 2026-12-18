@@ -31,8 +31,8 @@ use crate::backup::{
     restore_from_recovery_phrase, BackupError, PasskeyBackupEnvelope, PlayerAssetState,
     RecoveryKitFile, VerifiedRestore,
 };
+use crate::chat::{ChatChannel, ChatMessage, CHAT_INBOX_CAPACITY};
 use crate::crdt_worker::{CrdtHandle, CrdtWorker};
-use crate::crypto::{hex_encode, random_bytes_32, PublicKey};
 use crate::datagram::{ItemTransformDatagram, WorldHostReconciler};
 use crate::health::{BlockedActionNotice, ItemStatusBadge};
 use crate::identity::{ensure_first_launch_identity, DidIdentity, IdentityError, KeychainStore};
@@ -100,7 +100,7 @@ pub trait TransportConnector: Send + Sync {
     /// Starts hosting a 1-to-1 or `iroh-gossip` session and returns `(endpoint_ticket, topic_id)`.
     fn start_host(
         &self,
-        host_pubkey: PublicKey,
+        host_pubkey: [u8; 32],
         mode: SessionMode,
     ) -> Result<(SignedEndpointTicket, TopicId), InviteError>;
 
@@ -122,7 +122,7 @@ impl Default for LocalSimulatedTransport {
 impl TransportConnector for LocalSimulatedTransport {
     fn start_host(
         &self,
-        host_pubkey: PublicKey,
+        host_pubkey: [u8; 32],
         _mode: SessionMode,
     ) -> Result<(SignedEndpointTicket, TopicId), InviteError> {
         let ticket = SignedEndpointTicket {
@@ -130,7 +130,8 @@ impl TransportConnector for LocalSimulatedTransport {
             addrs: vec!["127.0.0.1:4433".to_string()],
             relay_url: Some("https://relay.linkpoint.world".to_string()),
         };
-        let topic_id = random_bytes_32();
+        let mut topic_id = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut topic_id);
         Ok((ticket, topic_id))
     }
 
@@ -219,14 +220,15 @@ impl WorldClient {
         transport: &dyn TransportConnector,
     ) -> Result<InvitePanelView, InviteError> {
         let world_name = world_name.into();
-        let host_keypair = self.identity.to_signing_keypair();
-        let (ticket, topic_id) = transport.start_host(host_keypair.public, mode)?;
+        let host_signing_key = self.identity.signing_key();
+        let host_pubkey = host_signing_key.verifying_key().to_bytes();
+        let (ticket, topic_id) = transport.start_host(host_pubkey, mode)?;
 
         let mut world = WorldConfig::new_random(
             &world_name,
             ManifoldKind::Sphere,
             DEFAULT_WORLD_RADIUS_METERS,
-            host_keypair.public,
+            host_pubkey,
         )
         .map_err(|e| InviteError::InvalidMetadata(e.to_string()))?;
         world.topic_id = topic_id;
@@ -234,7 +236,7 @@ impl WorldClient {
         let payload = InvitePayload::create_signed_with_expiry(
             &world,
             &ticket,
-            &host_keypair,
+            host_signing_key,
             now_unix_secs(),
             expires_at,
         );
@@ -275,12 +277,12 @@ impl WorldClient {
         let (world_name, host_name, mode) = match join_input {
             JoinInput::Invite(payload) => (
                 payload.world_name,
-                hex_encode(&payload.host_pubkey[..8]),
+                hex::encode(&payload.host_pubkey[..8]),
                 SessionMode::GossipSwarm,
             ),
             JoinInput::RawTicket(ticket) => (
                 "Direct World".to_string(),
-                hex_encode(&ticket.node_id[..8]),
+                hex::encode(&ticket.node_id[..8]),
                 SessionMode::Direct,
             ),
         };
@@ -473,7 +475,7 @@ pub struct WorldSession {
     pub safety: Arc<PeerSafetyStore>,
     pub world: Arc<WorldDoc>,
     avatars: RwLock<HashMap<EndpointId, PeerAvatarRecord>>,
-    chat_inbox: RwLock<Vec<ChatFrame>>,
+    chat_inbox: RwLock<VecDeque<ChatMessage>>,
     voice_inbox: RwLock<Vec<VoiceFrame>>,
     report_endpoint: Option<(SocketAddr, String)>,
     interactive_items: RwLock<HashMap<u64, InteractiveItemRuntime>>,
@@ -497,7 +499,7 @@ impl WorldSession {
             safety,
             world,
             avatars: RwLock::new(HashMap::new()),
-            chat_inbox: RwLock::new(Vec::new()),
+            chat_inbox: RwLock::new(VecDeque::with_capacity(CHAT_INBOX_CAPACITY)),
             voice_inbox: RwLock::new(Vec::new()),
             report_endpoint: None,
             interactive_items: RwLock::new(HashMap::new()),
@@ -674,11 +676,31 @@ impl WorldSession {
     }
 
     /// Ingress boundary for chat messages. Returns `false` if suppressed due to mute or block.
+    ///
+    /// Bounded to [`CHAT_INBOX_CAPACITY`] (256) entries with drop-oldest backpressure.
     pub fn ingest_chat(&self, msg: ChatFrame) -> bool {
+        self.ingest_chat_message(ChatMessage {
+            channel: ChatChannel::Say,
+            sender: msg.sender,
+            recipient: None,
+            timestamp_ms: msg.timestamp_ms,
+            text: msg.text,
+        })
+    }
+
+    /// Ingress boundary for full channel-scoped `TAG_CHAT` messages.
+    /// Returns `false` if suppressed due to mute or block.
+    ///
+    /// Bounded to [`CHAT_INBOX_CAPACITY`] (256) entries with drop-oldest backpressure.
+    pub fn ingest_chat_message(&self, msg: ChatMessage) -> bool {
         if self.safety.is_chat_or_voice_suppressed(msg.sender) {
             return false;
         }
-        self.chat_inbox.write().unwrap().push(msg);
+        let mut inbox = self.chat_inbox.write().unwrap();
+        if inbox.len() >= CHAT_INBOX_CAPACITY {
+            inbox.pop_front();
+        }
+        inbox.push_back(msg);
         true
     }
 
@@ -719,7 +741,21 @@ impl WorldSession {
     }
 
     pub fn drain_chat(&self) -> Vec<ChatFrame> {
-        std::mem::take(&mut *self.chat_inbox.write().unwrap())
+        self.chat_inbox
+            .write()
+            .unwrap()
+            .drain(..)
+            .map(|msg| ChatFrame {
+                sender: msg.sender,
+                timestamp_ms: msg.timestamp_ms,
+                text: msg.text,
+            })
+            .collect()
+    }
+
+    /// Drains all buffered `TAG_CHAT` messages (with channel and optional recipient) without blocking.
+    pub fn drain_chat_messages(&self) -> Vec<ChatMessage> {
+        self.chat_inbox.write().unwrap().drain(..).collect()
     }
 
     pub fn drain_voice(&self) -> Vec<VoiceFrame> {

@@ -51,13 +51,12 @@ pub mod asset_loader;
 pub mod authority;
 pub mod avatar;
 pub mod backup;
-pub mod blake3;
 pub mod blob;
+pub mod chat;
 pub mod checkpoint;
 pub mod controller;
 pub mod crdt;
 pub mod crdt_worker;
-pub mod crypto;
 pub mod datagram;
 pub mod direct;
 pub mod encrypted_cache;
@@ -69,7 +68,6 @@ pub mod history;
 pub mod identity;
 pub mod inverse_compiler;
 pub mod ipc;
-pub mod json;
 pub mod loader;
 pub mod manifold;
 pub mod mesh;
@@ -119,6 +117,13 @@ pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
 };
+pub use chat::{
+    decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
+    sanitize_chat_body, within_chat_range, ChatChannel, ChatError, ChatMessage, ChatRateLimiter,
+    ChatRequest, CHAT_INBOX_CAPACITY, CHAT_PAYLOAD_VERSION, MAX_CHAT_BODY_BYTES, SAY_RANGE_METERS,
+    SHOUT_RANGE_METERS, STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED,
+    STATUS_CHAT_RECIPIENT_NOT_FOUND, TAG_CHAT, WHISPER_RANGE_METERS,
+};
 pub use crdt::{
     peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, CrdtError,
     IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError, REMOTE_ORIGIN_PREFIX,
@@ -127,7 +132,7 @@ pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
-pub use datagram::{AvatarDatagram, AvatarFlags, AVATAR_DATAGRAM_BYTES};
+pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
     WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
@@ -211,4 +216,4 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
-pub use world_doc::SceneProp;
+pub use world_doc::{PeerProfile, SceneProp};

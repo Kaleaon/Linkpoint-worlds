@@ -9,9 +9,9 @@
 //! plain-language [`ItemStatusBadge`] values, and runs exponential-backoff
 //! reconnect + manual retry.
 
+use blake3::Hash;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
-use crate::blake3::Hash;
 pub use crate::health::{BadgeSeverity, ItemStatusBadge};
 use crate::identity::IdentityKeypair;
 use crate::manifold::{ManifoldSurface, Vec3d};
@@ -543,7 +543,6 @@ impl WasmResilienceSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blake3;
 
     fn signed_shell() -> (IdentityKeypair, LocalShellDescriptor) {
         let creator = IdentityKeypair::from_seed([7u8; 32]);
