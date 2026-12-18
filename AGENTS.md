@@ -150,6 +150,7 @@ jar tf /tmp/world-format.jar | grep '^app/linkpoint/worlds/format/.*\.class$'
 
 # 3. linkpoint-worlds Rust crate
 cargo test --locked -p linkpoint-worlds
+cargo package --locked -p linkpoint-worlds --list
 cargo package --locked -p linkpoint-worlds
 ```
 
