@@ -32,8 +32,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Deliberate v1 limits, stated rather than hidden: interest list is the
  * whole region (no culling — which also satisfies the blueprint rule to
- * defer culling until the first post-spawn AgentUpdate; the host records
- * that moment per client), no economy (balance is honestly 0), no
+ * defer culling until the first post-spawn AgentUpdate), no economy
+ * (balance is honestly 0), no
  * inventory contents, no scripting, no physics/movement authority (the
  * viewer's own avatar object is echoed at spawn; other agents are shown
  * at their spawn), varregions cropped to 256x256 m for LayerData.
@@ -78,9 +78,6 @@ class WorldHost(
     ) {
         @Volatile var address: SocketAddress? = null
         @Volatile var scenarioSent: Boolean = false
-        /** Blueprint quirk guard: culling (none in v1) must not start before this. */
-        @Volatile var sawPostSpawnAgentUpdate: Boolean = false
-        @Volatile var eqPolls: Int = 0
         val name: String get() = "$firstName $lastName"
     }
 
@@ -522,14 +519,7 @@ class WorldHost(
             }
             Msg.RegionHandshakeReply -> Unit
             Msg.AgentThrottle -> Unit
-            Msg.AgentUpdate -> {
-                val r = WireReader(packet.body)
-                if (!matchesAgentData(r, client)) return
-                // Record the first post-spawn AgentUpdate. Interest culling
-                // is whole-region in v1, so nothing is culled before or
-                // after it — the blueprint's empty-world trap cannot occur.
-                if (client.scenarioSent) client.sawPostSpawnAgentUpdate = true
-            }
+            Msg.AgentUpdate -> Unit
             Msg.ChatFromViewer -> {
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
