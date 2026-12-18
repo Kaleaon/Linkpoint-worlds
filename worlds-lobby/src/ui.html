@@ -10,6 +10,7 @@
       --panel: #131a2e;
       --panel-alt: #18213a;
       --border: #263354;
+      --border-control: #7186b4;
       --text: #e8eefc;
       --muted: #93a4c7;
       --accent: #4f8cff;
@@ -187,7 +188,7 @@
       margin-bottom: 16px;
     }
     .manifold-option {
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-control);
       background: var(--panel-alt);
       border-radius: 12px;
       padding: 12px;
@@ -225,13 +226,12 @@
     input[type="text"], textarea {
       width: 100%;
       background: #0c1224;
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-control);
       border-radius: 10px;
       padding: 10px 12px;
       color: var(--text);
       font-size: 14px;
       font-family: inherit;
-      outline: none;
     }
     input[type="text"]:focus, textarea:focus {
       border-color: var(--accent);
@@ -250,6 +250,7 @@
     }
     input[type="range"] {
       flex: 1;
+      min-height: 24px;
       accent-color: var(--accent);
     }
     .radius-badge {
@@ -281,7 +282,7 @@
     .btn-secondary {
       background: var(--panel-alt);
       color: var(--text);
-      border-color: var(--border);
+      border-color: var(--border-control);
     }
     .btn-secondary:hover { border-color: var(--accent); }
     .btn-warn {
@@ -417,6 +418,26 @@
       z-index: 60;
     }
     .toast.visible { opacity: 1; transform: translateY(0); }
+    a:focus-visible,
+    button:focus-visible,
+    input:focus-visible,
+    textarea:focus-visible,
+    select:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    @media (forced-colors: active) {
+      a:focus-visible,
+      button:focus-visible,
+      input:focus-visible,
+      textarea:focus-visible,
+      select:focus-visible,
+      summary:focus-visible {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+      }
+    }
   </style>
 </head>
 <body>

@@ -4,6 +4,7 @@
   --bg-card: #18223d;
   --bg-subtle: #1f2c4d;
   --border: #2a3a63;
+  --border-control: #7186b4;
   --text: #f1f5f9;
   --text-muted: #94a3b8;
   --accent: #38bdf8;
@@ -219,7 +220,7 @@ button:active,
 .btn-secondary {
   background: var(--bg-subtle);
   color: var(--text);
-  border-color: var(--border);
+  border-color: var(--border-control);
 }
 
 .btn-secondary:hover {
@@ -229,7 +230,7 @@ button:active,
 .btn-ghost {
   background: transparent;
   color: var(--text-muted);
-  border-color: var(--border);
+  border-color: var(--border-control);
 }
 
 .btn-ghost:hover {
@@ -261,7 +262,7 @@ textarea,
 select {
   width: 100%;
   background: var(--bg-elevated);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   padding: 10px 12px;
   color: var(--text);
@@ -272,8 +273,29 @@ select {
 input:focus,
 textarea:focus,
 select:focus {
-  outline: none;
   border-color: var(--accent);
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible,
+  summary:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }
 
 .mode-pills {
@@ -288,7 +310,7 @@ select:focus {
   align-items: flex-start;
   gap: 3px;
   background: var(--bg-elevated);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   color: var(--text-muted);
   padding: 10px 12px;
   border-radius: var(--radius-sm);
@@ -412,6 +434,8 @@ details.advanced-box summary {
   font-size: 0.84rem;
   color: var(--text-muted);
   font-weight: 600;
+  min-height: 24px;
+  padding: 4px 0;
 }
 
 .phrase-grid {
