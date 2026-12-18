@@ -328,3 +328,66 @@ fn ac4_proactive_key_renewal_and_unreachable_server_recovery() {
     assert_eq!(mgr.active_key(5_120).unwrap().key_id, "short-k2");
     assert!(mgr.recovery_notice(5_120).is_none());
 }
+
+#[test]
+fn ac3_stream_completion_error_transitions_to_failed_and_retry_recovers() {
+    use worlds_core::AssetFailureReason;
+
+    let cache_dir =
+        std::env::temp_dir().join(format!("linkpoint_worlds_ac3_retry_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&cache_dir);
+
+    let key = SessionKey {
+        key_id: "key-ac3-retry".to_string(),
+        secret: [77u8; 32],
+        issued_at_ms: 0,
+        expires_at_ms: 60_000,
+    };
+    let key_mgr = SessionKeyManager::new(key.clone(), KeyRetryPolicy::default());
+    let mut cache = EncryptedBlobCache::open(&cache_dir, 1024 * 1024).unwrap();
+
+    let mut raw_glb = b"glTF\x02\x00\x00\x00".to_vec();
+    raw_glb.extend_from_slice(&[0xCD; 512]);
+    let ciphertext = encrypt_asset_for_streaming(&raw_glb, &key, [9u8; 16]);
+    let asset_hash = blake3::hash(&ciphertext);
+
+    let placeholder = PlaceholderKind::BoundingBox {
+        half_extents: Vec3d::new(1.0, 1.0, 1.0),
+    };
+    let mut loader = EncryptedAssetLoader::spawn(asset_hash, placeholder, ciphertext.len());
+
+    // Stream corrupted bytes -> on_stream_complete exits decrypting: true into Failed.
+    let mut corrupted = ciphertext.clone();
+    corrupted[60] ^= 0xFF;
+    loader.on_stream_chunk(&corrupted);
+    assert!(loader.on_stream_complete(&mut cache, &key_mgr, 50).is_err());
+    assert_eq!(
+        loader.render_state(),
+        AssetRenderState::Failed {
+            kind: placeholder,
+            reason: AssetFailureReason::CorruptedDownload,
+            retryable: true,
+        }
+    );
+
+    // Retry resets to Placeholder(progress: 0.0, decrypting: false) and succeeds on valid bytes.
+    loader.retry();
+    assert_eq!(
+        loader.render_state(),
+        AssetRenderState::Placeholder {
+            kind: placeholder,
+            progress: 0.0,
+            decrypting: false,
+        }
+    );
+    loader.on_stream_chunk(&ciphertext);
+    loader.on_stream_complete(&mut cache, &key_mgr, 60).unwrap();
+    assert!(matches!(
+        loader.render_state(),
+        AssetRenderState::BlendingIn { .. }
+    ));
+    loader.tick_transition(200);
+    assert_eq!(loader.render_state(), AssetRenderState::Ready);
+
+    let _ = fs::remove_dir_all(&cache_dir);
+}
