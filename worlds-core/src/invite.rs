@@ -278,9 +278,9 @@ pub fn parse_invite_input(input: &str, now_unix: u64) -> Result<InvitePayload, I
                 v: INVITE_SCHEMA_VERSION,
                 mode: SessionMode::GossipSwarm,
                 ticket: signed.ticket,
-                topic_id: Some(crate::crypto::hex_encode(&signed.topic_id)),
+                topic_id: Some(hex::encode(signed.topic_id)),
                 world_name: signed.world_name,
-                host_name: crate::crypto::hex_encode(&signed.host_pubkey[..8]),
+                host_name: hex::encode(&signed.host_pubkey[..8]),
                 expires_at: signed.expires_at,
             });
         }

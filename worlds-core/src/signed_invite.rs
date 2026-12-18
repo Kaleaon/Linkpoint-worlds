@@ -2,15 +2,14 @@
 //! `linkpoint://join` custom URI parser, fragment-only HTTPS fallback URL builder,
 //! and backward-compatible raw `EndpointTicket` support.
 
-use crate::crypto::{
-    base64url_decode, base64url_encode, hex_decode, hex_encode, verify_signature, Keypair,
-    PublicKey, Signature,
-};
-use crate::json::{self, obj, JsonValue};
 use crate::world::{
     ManifoldKind, TopicId, WorldConfig, DEFAULT_WORLD_RADIUS_METERS, MAX_WORLD_NAME_LEN,
     MAX_WORLD_RADIUS_METERS, MIN_WORLD_RADIUS_METERS,
 };
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde_json::{json, Map, Value};
 use std::fmt;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,7 +25,7 @@ pub const RAW_TICKET_PREFIX: &str = "lpticket1_";
 /// Encoded host endpoint ticket (iroh-compatible peer identity + direct addresses).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointTicket {
-    pub node_id: PublicKey,
+    pub node_id: [u8; 32],
     pub addrs: Vec<String>,
     pub relay_url: Option<String>,
 }
@@ -35,7 +34,7 @@ impl EndpointTicket {
     /// Converts a real `iroh` `EndpointTicket` into its decoded peer identity and addresses.
     pub fn from_iroh_ticket(ticket: &iroh_tickets::endpoint::EndpointTicket) -> Self {
         let addr = ticket.endpoint_addr();
-        let node_id: PublicKey = *addr.id.as_bytes();
+        let node_id: [u8; 32] = *addr.id.as_bytes();
         let addrs: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
         let relay_url = addr.relay_urls().next().map(ToString::to_string);
         Self {
@@ -46,23 +45,17 @@ impl EndpointTicket {
     }
 
     pub fn encode(&self) -> String {
-        let mut fields = vec![
-            ("n", JsonValue::String(hex_encode(&self.node_id))),
-            (
-                "a",
-                JsonValue::Array(
-                    self.addrs
-                        .iter()
-                        .map(|a| JsonValue::String(a.clone()))
-                        .collect(),
-                ),
-            ),
-        ];
+        let mut map = Map::new();
+        map.insert("n".into(), json!(hex::encode(self.node_id)));
+        map.insert("a".into(), json!(self.addrs));
         if let Some(relay) = &self.relay_url {
-            fields.push(("r", JsonValue::String(relay.clone())));
+            map.insert("r".into(), json!(relay));
         }
-        let raw = obj(fields).to_json_string();
-        format!("{RAW_TICKET_PREFIX}{}", base64url_encode(raw.as_bytes()))
+        let raw = Value::Object(map).to_string();
+        format!(
+            "{RAW_TICKET_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(raw.as_bytes())
+        )
     }
 
     pub fn decode(ticket: &str) -> Result<Self, InviteError> {
@@ -73,24 +66,25 @@ impl EndpointTicket {
             });
         }
         if let Some(b64) = trimmed.strip_prefix(RAW_TICKET_PREFIX) {
-            let bytes = base64url_decode(b64)
+            let bytes = URL_SAFE_NO_PAD
+                .decode(b64.trim_end_matches('='))
                 .map_err(|e| InviteError::MalformedTicket(format!("invalid base64url: {e}")))?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| InviteError::MalformedTicket("ticket is not valid UTF-8".into()))?;
-            let val = json::parse(&text)
+            let val: Value = serde_json::from_str(&text)
                 .map_err(|e| InviteError::MalformedTicket(format!("invalid ticket JSON: {e}")))?;
             let node_hex = val
                 .get("n")
-                .and_then(JsonValue::as_str)
+                .and_then(Value::as_str)
                 .ok_or_else(|| InviteError::MalformedTicket("missing node_id".into()))?;
-            let node_bytes = hex_decode(node_hex)
+            let node_bytes = hex::decode(node_hex)
                 .map_err(|_| InviteError::MalformedTicket("invalid node_id hex".into()))?;
-            let node_id: PublicKey = node_bytes
+            let node_id: [u8; 32] = node_bytes
                 .try_into()
                 .map_err(|_| InviteError::MalformedTicket("node_id must be 32 bytes".into()))?;
             let addrs: Vec<String> = val
                 .get("a")
-                .and_then(JsonValue::as_arr)
+                .and_then(Value::as_array)
                 .ok_or_else(|| InviteError::MalformedTicket("missing endpoint addresses".into()))?
                 .iter()
                 .filter_map(|v| v.as_str().map(String::from))
@@ -100,7 +94,7 @@ impl EndpointTicket {
                     "endpoint ticket contains no reachable addresses".into(),
                 ));
             }
-            let relay_url = val.get("r").and_then(JsonValue::as_str).map(String::from);
+            let relay_url = val.get("r").and_then(Value::as_str).map(String::from);
             return Ok(Self {
                 node_id,
                 addrs,
@@ -126,10 +120,10 @@ pub struct InvitePayload {
     pub manifold: ManifoldKind,
     pub radius: f64,
     pub world_seed: u64,
-    pub host_pubkey: PublicKey,
+    pub host_pubkey: [u8; 32],
     pub issued_at: u64,
     pub expires_at: Option<u64>,
-    pub signature: Signature,
+    pub signature: [u8; 64],
 }
 
 /// Normalized preview for legacy unsigned invite links (`linkpoint://join?t=...`
@@ -148,31 +142,17 @@ pub struct LegacyInvite {
 }
 
 impl LegacyInvite {
-    pub fn to_preview_json(&self) -> JsonValue {
-        obj(vec![
-            ("version", JsonValue::Number(INVITE_PROTOCOL_VERSION as f64)),
-            ("world_name", JsonValue::String(self.world_name.clone())),
-            ("manifold", JsonValue::String(self.manifold.as_str().into())),
-            ("radius", JsonValue::Number(self.radius)),
-            ("verified", JsonValue::Bool(false)),
-            (
-                "legacy_format",
-                JsonValue::String(self.legacy_format.to_string()),
-            ),
-            (
-                "host_name",
-                self.host_name
-                    .as_ref()
-                    .map(|h| JsonValue::String(h.clone()))
-                    .unwrap_or(JsonValue::Null),
-            ),
-            (
-                "expires_at",
-                self.expires_at
-                    .map(|e| JsonValue::Number(e as f64))
-                    .unwrap_or(JsonValue::Null),
-            ),
-        ])
+    pub fn to_preview_json(&self) -> Value {
+        json!({
+            "version": INVITE_PROTOCOL_VERSION,
+            "world_name": self.world_name,
+            "manifold": self.manifold.as_str(),
+            "radius": json_radius(self.radius),
+            "verified": false,
+            "legacy_format": self.legacy_format,
+            "host_name": self.host_name,
+            "expires_at": self.expires_at,
+        })
     }
 }
 
@@ -256,10 +236,10 @@ impl InvitePayload {
     pub fn create_signed(
         world: &WorldConfig,
         ticket: &EndpointTicket,
-        host_keypair: &Keypair,
+        host_signing_key: &SigningKey,
         ttl_secs: Option<u64>,
     ) -> Self {
-        Self::create_signed_with_ticket(world, ticket.encode(), host_keypair, ttl_secs)
+        Self::create_signed_with_ticket(world, ticket.encode(), host_signing_key, ttl_secs)
     }
 
     /// Builds and Ed25519-signs a compact invite payload wrapping a raw ticket string
@@ -267,9 +247,10 @@ impl InvitePayload {
     pub fn create_signed_with_ticket(
         world: &WorldConfig,
         ticket_str: impl Into<String>,
-        host_keypair: &Keypair,
+        host_signing_key: &SigningKey,
         ttl_secs: Option<u64>,
     ) -> Self {
+        let host_pubkey = host_signing_key.verifying_key().to_bytes();
         let issued_at = now_unix_secs();
         let expires_at = ttl_secs.map(|ttl| issued_at.saturating_add(ttl));
         let ticket_str = ticket_str.into();
@@ -281,11 +262,11 @@ impl InvitePayload {
             world.manifold,
             world.radius,
             world.world_seed,
-            &host_keypair.public,
+            &host_pubkey,
             issued_at,
             expires_at,
         );
-        let signature = host_keypair.sign(&signing_bytes);
+        let signature = host_signing_key.sign(&signing_bytes).to_bytes();
         Self {
             version: INVITE_PROTOCOL_VERSION,
             ticket: ticket_str,
@@ -294,7 +275,7 @@ impl InvitePayload {
             manifold: world.manifold,
             radius: world.radius,
             world_seed: world.world_seed,
-            host_pubkey: host_keypair.public,
+            host_pubkey,
             issued_at,
             expires_at,
             signature,
@@ -303,23 +284,22 @@ impl InvitePayload {
 
     /// Encodes the signed invite payload into a compact URL-safe base64url string.
     pub fn encode_compact(&self) -> String {
-        let mut fields = vec![
-            ("v", JsonValue::Number(self.version as f64)),
-            ("t", JsonValue::String(self.ticket.clone())),
-            ("tp", JsonValue::String(base64url_encode(&self.topic_id))),
-            ("n", JsonValue::String(self.world_name.clone())),
-            ("m", JsonValue::String(self.manifold.as_str().into())),
-            ("r", JsonValue::Number(self.radius)),
-            ("sd", JsonValue::String(self.world_seed.to_string())),
-            ("pk", JsonValue::String(base64url_encode(&self.host_pubkey))),
-            ("iat", JsonValue::Number(self.issued_at as f64)),
-            ("sig", JsonValue::String(base64url_encode(&self.signature))),
-        ];
+        let mut map = Map::new();
+        map.insert("v".into(), json!(self.version));
+        map.insert("t".into(), json!(self.ticket));
+        map.insert("tp".into(), json!(URL_SAFE_NO_PAD.encode(self.topic_id)));
+        map.insert("n".into(), json!(self.world_name));
+        map.insert("m".into(), json!(self.manifold.as_str()));
+        map.insert("r".into(), json_radius(self.radius));
+        map.insert("sd".into(), json!(self.world_seed.to_string()));
+        map.insert("pk".into(), json!(URL_SAFE_NO_PAD.encode(self.host_pubkey)));
+        map.insert("iat".into(), json!(self.issued_at));
+        map.insert("sig".into(), json!(URL_SAFE_NO_PAD.encode(self.signature)));
         if let Some(exp) = self.expires_at {
-            fields.push(("exp", JsonValue::Number(exp as f64)));
+            map.insert("exp".into(), json!(exp));
         }
-        let json_str = obj(fields).to_json_string();
-        base64url_encode(json_str.as_bytes())
+        let json_str = Value::Object(map).to_string();
+        URL_SAFE_NO_PAD.encode(json_str.as_bytes())
     }
 
     /// Formats the native custom URI: `linkpoint://join#<compact-payload>`.
@@ -345,35 +325,33 @@ impl InvitePayload {
         EndpointTicket::decode(&self.ticket)
     }
 
-    pub fn to_preview_json(&self) -> JsonValue {
-        obj(vec![
-            ("version", JsonValue::Number(self.version as f64)),
-            ("world_name", JsonValue::String(self.world_name.clone())),
-            ("manifold", JsonValue::String(self.manifold.as_str().into())),
-            ("radius", JsonValue::Number(self.radius)),
-            ("world_seed", JsonValue::String(self.world_seed.to_string())),
-            ("topic_id", JsonValue::String(hex_encode(&self.topic_id))),
-            (
-                "topic_fingerprint",
-                JsonValue::String(hex_encode(&self.topic_id[..6])),
-            ),
-            (
-                "host_fingerprint",
-                JsonValue::String(hex_encode(&self.host_pubkey[..8])),
-            ),
-            ("issued_at", JsonValue::Number(self.issued_at as f64)),
-            (
-                "expires_at",
-                self.expires_at
-                    .map(|e| JsonValue::Number(e as f64))
-                    .unwrap_or(JsonValue::Null),
-            ),
-            ("custom_uri", JsonValue::String(self.to_custom_uri())),
-            (
-                "https_url",
-                JsonValue::String(self.to_https_url(DEFAULT_HTTPS_FALLBACK_BASE)),
-            ),
-        ])
+    pub fn to_preview_json(&self) -> Value {
+        json!({
+            "version": self.version,
+            "world_name": self.world_name,
+            "manifold": self.manifold.as_str(),
+            "radius": json_radius(self.radius),
+            "world_seed": self.world_seed.to_string(),
+            "topic_id": hex::encode(self.topic_id),
+            "topic_fingerprint": hex::encode(&self.topic_id[..6]),
+            "host_fingerprint": hex::encode(&self.host_pubkey[..8]),
+            "issued_at": self.issued_at,
+            "expires_at": self.expires_at,
+            "custom_uri": self.to_custom_uri(),
+            "https_url": self.to_https_url(DEFAULT_HTTPS_FALLBACK_BASE),
+        })
+    }
+}
+
+fn json_radius(radius: f64) -> Value {
+    if radius.is_finite() {
+        if radius.fract() == 0.0 && radius.abs() < 9_007_199_254_740_992.0 {
+            json!(radius as i64)
+        } else {
+            json!(radius)
+        }
+    } else {
+        Value::Null
     }
 }
 
@@ -386,26 +364,25 @@ fn canonical_signing_bytes(
     manifold: ManifoldKind,
     radius: f64,
     world_seed: u64,
-    host_pubkey: &PublicKey,
+    host_pubkey: &[u8; 32],
     issued_at: u64,
     expires_at: Option<u64>,
 ) -> Vec<u8> {
-    let mut fields = vec![
-        ("iat", JsonValue::Number(issued_at as f64)),
-        ("m", JsonValue::String(manifold.as_str().into())),
-        ("n", JsonValue::String(world_name.to_string())),
-        ("pk", JsonValue::String(base64url_encode(host_pubkey))),
-        ("r", JsonValue::Number(radius)),
-        ("sd", JsonValue::String(world_seed.to_string())),
-        ("t", JsonValue::String(ticket.to_string())),
-        ("tp", JsonValue::String(base64url_encode(topic_id))),
-        ("v", JsonValue::Number(version as f64)),
-    ];
+    let mut map = Map::new();
+    map.insert("iat".into(), json!(issued_at));
+    map.insert("m".into(), json!(manifold.as_str()));
+    map.insert("n".into(), json!(world_name));
+    map.insert("pk".into(), json!(URL_SAFE_NO_PAD.encode(host_pubkey)));
+    map.insert("r".into(), json_radius(radius));
+    map.insert("sd".into(), json!(world_seed.to_string()));
+    map.insert("t".into(), json!(ticket));
+    map.insert("tp".into(), json!(URL_SAFE_NO_PAD.encode(topic_id)));
+    map.insert("v".into(), json!(version));
     if let Some(exp) = expires_at {
-        fields.push(("exp", JsonValue::Number(exp as f64)));
+        map.insert("exp".into(), json!(exp));
     }
     let mut bytes = b"linkpoint-world-invite-v1:".to_vec();
-    bytes.extend_from_slice(obj(fields).to_json_string().as_bytes());
+    bytes.extend_from_slice(Value::Object(map).to_string().as_bytes());
     bytes
 }
 
@@ -666,7 +643,8 @@ pub fn decode_and_verify_payload(
         });
     }
 
-    let raw_bytes = base64url_decode(compact_b64)
+    let raw_bytes = URL_SAFE_NO_PAD
+        .decode(compact_b64.trim_end_matches('='))
         .map_err(|e| InviteError::MalformedPayload(format!("invalid base64url encoding ({e})")))?;
     if raw_bytes.len() > MAX_INVITE_PAYLOAD_BYTES {
         return Err(InviteError::PayloadTooLarge {
@@ -675,12 +653,12 @@ pub fn decode_and_verify_payload(
     }
     let json_text = String::from_utf8(raw_bytes)
         .map_err(|_| InviteError::MalformedPayload("payload is not valid UTF-8".into()))?;
-    let val = json::parse(&json_text)
+    let val: Value = serde_json::from_str(&json_text)
         .map_err(|e| InviteError::MalformedPayload(format!("invalid JSON ({e})")))?;
 
     let version = val
         .get("v")
-        .and_then(JsonValue::as_u64)
+        .and_then(Value::as_u64)
         .ok_or_else(|| InviteError::MalformedPayload("missing protocol version 'v'".into()))?
         as u32;
     if version != INVITE_PROTOCOL_VERSION {
@@ -692,7 +670,7 @@ pub fn decode_and_verify_payload(
 
     let ticket = val
         .get("t")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| InviteError::MalformedPayload("missing endpoint ticket 't'".into()))?
         .to_string();
     // Validate the embedded ticket structure before dialing anything
@@ -700,16 +678,17 @@ pub fn decode_and_verify_payload(
 
     let topic_b64 = val
         .get("tp")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| InviteError::MalformedPayload("missing topic_id 'tp'".into()))?;
-    let topic_id: TopicId = base64url_decode(topic_b64)
+    let topic_id: TopicId = URL_SAFE_NO_PAD
+        .decode(topic_b64.trim_end_matches('='))
         .map_err(|_| InviteError::MalformedPayload("invalid topic_id encoding".into()))?
         .try_into()
         .map_err(|_| InviteError::MalformedPayload("topic_id must be 32 bytes".into()))?;
 
     let world_name = val
         .get("n")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| InviteError::InvalidMetadata("missing world_name 'n'".into()))?
         .trim()
         .to_string();
@@ -721,7 +700,7 @@ pub fn decode_and_verify_payload(
 
     let manifold_str = val
         .get("m")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| InviteError::InvalidMetadata("missing manifold 'm'".into()))?;
     let manifold = ManifoldKind::from_str_loose(manifold_str).ok_or_else(|| {
         InviteError::InvalidMetadata(format!("unknown manifold '{manifold_str}'"))
@@ -729,7 +708,7 @@ pub fn decode_and_verify_payload(
 
     let radius = val
         .get("r")
-        .and_then(JsonValue::as_f64)
+        .and_then(Value::as_f64)
         .ok_or_else(|| InviteError::InvalidMetadata("missing radius 'r'".into()))?;
     if !radius.is_finite() || radius < MIN_WORLD_RADIUS_METERS || radius > MAX_WORLD_RADIUS_METERS {
         return Err(InviteError::InvalidMetadata(format!(
@@ -739,7 +718,7 @@ pub fn decode_and_verify_payload(
 
     let seed_str = val
         .get("sd")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| InviteError::InvalidMetadata("missing world_seed 'sd'".into()))?;
     let world_seed = seed_str
         .parse::<u64>()
@@ -747,9 +726,10 @@ pub fn decode_and_verify_payload(
 
     let pk_b64 = val
         .get("pk")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| InviteError::MalformedPayload("missing host_pubkey 'pk'".into()))?;
-    let host_pubkey: PublicKey = base64url_decode(pk_b64)
+    let host_pubkey: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(pk_b64.trim_end_matches('='))
         .map_err(|_| InviteError::MalformedPayload("invalid host_pubkey encoding".into()))?
         .try_into()
         .map_err(|_| InviteError::MalformedPayload("host_pubkey must be 32 bytes".into()))?;
@@ -760,11 +740,11 @@ pub fn decode_and_verify_payload(
 
     let issued_at = val
         .get("iat")
-        .and_then(JsonValue::as_u64)
+        .and_then(Value::as_u64)
         .ok_or_else(|| InviteError::MalformedPayload("missing issued_at 'iat'".into()))?;
 
     let expires_at = match val.get("exp") {
-        None | Some(JsonValue::Null) => None,
+        None | Some(Value::Null) => None,
         Some(v) => Some(
             v.as_u64()
                 .ok_or_else(|| InviteError::MalformedPayload("invalid expires_at 'exp'".into()))?,
@@ -773,9 +753,10 @@ pub fn decode_and_verify_payload(
 
     let sig_b64 = val
         .get("sig")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .ok_or_else(|| InviteError::MalformedPayload("missing signature 'sig'".into()))?;
-    let signature: Signature = base64url_decode(sig_b64)
+    let signature: [u8; 64] = URL_SAFE_NO_PAD
+        .decode(sig_b64.trim_end_matches('='))
         .map_err(|_| InviteError::MalformedPayload("invalid signature encoding".into()))?
         .try_into()
         .map_err(|_| InviteError::MalformedPayload("signature must be 64 bytes".into()))?;
@@ -793,7 +774,10 @@ pub fn decode_and_verify_payload(
         issued_at,
         expires_at,
     );
-    if !verify_signature(&host_pubkey, &signing_bytes, &signature) {
+    let verifying_key =
+        VerifyingKey::from_bytes(&host_pubkey).map_err(|_| InviteError::InvalidSignature)?;
+    let sig = Ed25519Signature::from_bytes(&signature);
+    if verifying_key.verify(&signing_bytes, &sig).is_err() {
         return Err(InviteError::InvalidSignature);
     }
 
@@ -821,15 +805,17 @@ pub fn decode_and_verify_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::rngs::OsRng;
 
     fn sample_world_and_invite(
         ttl: Option<u64>,
-    ) -> (Keypair, WorldConfig, EndpointTicket, InvitePayload) {
-        let kp = Keypair::generate();
-        let world = WorldConfig::new_random("Aether Sphere", ManifoldKind::Sphere, 72.0, kp.public)
-            .unwrap();
+    ) -> (SigningKey, WorldConfig, EndpointTicket, InvitePayload) {
+        let kp = SigningKey::generate(&mut OsRng);
+        let pubkey = kp.verifying_key().to_bytes();
+        let world =
+            WorldConfig::new_random("Aether Sphere", ManifoldKind::Sphere, 72.0, pubkey).unwrap();
         let ticket = EndpointTicket {
-            node_id: kp.public,
+            node_id: pubkey,
             addrs: vec!["127.0.0.1:4433".into()],
             relay_url: Some("https://relay.linkpoint.world".into()),
         };
@@ -902,7 +888,7 @@ mod tests {
             Err(InviteError::PayloadTooLarge { .. })
         ));
 
-        let v99 = base64url_encode(br#"{"v":99}"#);
+        let v99 = URL_SAFE_NO_PAD.encode(br#"{"v":99}"#);
         let uri = format!("linkpoint://join#{v99}");
         assert_eq!(
             parse_join_input(&uri).unwrap_err(),
@@ -917,11 +903,11 @@ mod tests {
     fn parses_all_three_uri_forms_and_iroh_ticket() {
         // 1. Canonical signed linkpoint://join#<payload> wrapping a real iroh EndpointTicket
         let secret = iroh::SecretKey::generate();
-        let kp = Keypair::from_secret(secret.to_bytes());
-        assert_eq!(kp.public, *secret.public().as_bytes());
+        let kp = SigningKey::from_bytes(&secret.to_bytes());
+        let pubkey = kp.verifying_key().to_bytes();
+        assert_eq!(pubkey, *secret.public().as_bytes());
         let world =
-            WorldConfig::new_random("Solstice Sphere", ManifoldKind::Sphere, 64.0, kp.public)
-                .unwrap();
+            WorldConfig::new_random("Solstice Sphere", ManifoldKind::Sphere, 64.0, pubkey).unwrap();
         let iroh_addr = iroh::EndpointAddr::new(secret.public());
         let iroh_ticket = iroh_tickets::endpoint::EndpointTicket::new(iroh_addr);
         let iroh_ticket_str = iroh_ticket.to_string();
@@ -939,7 +925,7 @@ mod tests {
 
         // Raw iroh ticket also parses directly
         match parse_join_input(&iroh_ticket_str).unwrap() {
-            JoinInput::RawTicket(t) => assert_eq!(t.node_id, kp.public),
+            JoinInput::RawTicket(t) => assert_eq!(t.node_id, pubkey),
             other => panic!("expected RawTicket, got {other:?}"),
         }
 
@@ -976,5 +962,67 @@ mod tests {
             }
             other => panic!("expected LegacyInvite, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn canonical_signing_bytes_preserve_sorted_keys_and_integer_radius() {
+        // RFC 8032 Section 7.1 Test Vector 1 secret key
+        let secret: [u8; 32] =
+            hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let signing_key = SigningKey::from_bytes(&secret);
+        let pubkey = signing_key.verifying_key().to_bytes();
+        assert_eq!(
+            hex::encode(pubkey),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+
+        let topic_id = [0x42u8; 32];
+        let ticket = EndpointTicket {
+            node_id: pubkey,
+            addrs: vec!["127.0.0.1:4433".into()],
+            relay_url: None,
+        };
+        let ticket_str = ticket.encode();
+        let signing_bytes = canonical_signing_bytes(
+            INVITE_PROTOCOL_VERSION,
+            &ticket_str,
+            &topic_id,
+            "Solstice",
+            ManifoldKind::Sphere,
+            72.0,
+            12345,
+            &pubkey,
+            1_700_000_000,
+            Some(1_700_003_600),
+        );
+
+        let expected_canonical = format!(
+            "linkpoint-world-invite-v1:{{\"exp\":1700003600,\"iat\":1700000000,\"m\":\"sphere\",\"n\":\"Solstice\",\"pk\":\"{}\",\"r\":72,\"sd\":\"12345\",\"t\":\"{}\",\"tp\":\"{}\",\"v\":1}}",
+            URL_SAFE_NO_PAD.encode(pubkey),
+            ticket_str,
+            URL_SAFE_NO_PAD.encode(topic_id),
+        );
+        assert_eq!(signing_bytes, expected_canonical.as_bytes());
+
+        // Sign the pre-migration canonical bytes and verify decode_and_verify_payload accepts it.
+        let sig = signing_key.sign(expected_canonical.as_bytes()).to_bytes();
+        let invite = InvitePayload {
+            version: INVITE_PROTOCOL_VERSION,
+            ticket: ticket_str,
+            topic_id,
+            world_name: "Solstice".into(),
+            manifold: ManifoldKind::Sphere,
+            radius: 72.0,
+            world_seed: 12345,
+            host_pubkey: pubkey,
+            issued_at: 1_700_000_000,
+            expires_at: Some(1_700_003_600),
+            signature: sig,
+        };
+        let parsed = decode_and_verify_payload(&invite.encode_compact(), 1_700_000_100).unwrap();
+        assert_eq!(parsed, invite);
     }
 }

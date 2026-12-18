@@ -6,8 +6,11 @@ license = "MIT"
 description = "Built-in Starter Lobby, single-instance IPC launcher, and linkpoint:// URI handler for Linkpoint Worlds."
 
 [dependencies]
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+hex = "0.4"
 iroh.workspace = true
 iroh-tickets.workspace = true
+rand = "0.8"
 serde_json.workspace = true
 tokio = { workspace = true }
 worlds-core = { path = "../worlds-core" }
