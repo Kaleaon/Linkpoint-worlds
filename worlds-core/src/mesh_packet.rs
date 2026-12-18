@@ -2,7 +2,8 @@
 //!
 //! Dual-channel rule:
 //! - High-frequency avatar transforms (20–30 Hz close, 10 Hz mid) travel strictly
-//!   as 32-byte `AvatarPacket` frames over direct `iroh` QUIC unreliable datagrams.
+//!   as canonical 48-byte `AvatarPacket` frames over direct `iroh` QUIC unreliable datagrams
+//!   negotiated on [`crate::net::ALPN`].
 //! - `iroh-gossip` carries only persistent `LoroDoc` diffs (`MSG_CRDT_DIFF`),
 //!   snapshot sync requests (`MSG_SYNC_REQ`), and 1–2 Hz coarse presence
 //!   heartbeats (`MSG_PRESENCE`).
@@ -10,8 +11,7 @@
 use bytes::Bytes;
 use iroh::EndpointId;
 
-/// Dedicated ALPN for direct P2P unreliable avatar datagram links.
-pub const AVATAR_DATAGRAM_ALPN: &[u8] = b"linkpoint-worlds/avatar-dgram/1";
+pub use crate::packet::{is_newer_tick, AvatarPacket, AVATAR_PACKET_LEN};
 
 /// Minimum QUIC datagram MTU (RFC 9000); avatar packets must stay well below this.
 pub const QUIC_MIN_MTU: usize = 1200;
@@ -25,58 +25,10 @@ pub const MSG_PRESENCE: u8 = 0x02;
 /// Gossip message tag requesting a full `LoroDoc` snapshot from existing swarm peers.
 pub const MSG_SYNC_REQ: u8 = 0x03;
 
-/// Fixed-size 32-byte ephemeral avatar transform packet sent over QUIC datagrams.
-///
-/// Layout (little-endian):
-/// - bytes `0..12`:  `pos: [f32; 3]`
-/// - bytes `12..28`: `rot: [f32; 4]` (quaternion `[x, y, z, w]`)
-/// - bytes `28..32`: `tick: u32`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AvatarPacket {
-    pub pos: [f32; 3],
-    pub rot: [f32; 4],
-    pub tick: u32,
-}
-
-impl AvatarPacket {
-    /// Exact encoded wire size in bytes.
-    pub const SIZE: usize = 32;
-
-    /// Encodes the packet into a 32-byte little-endian array.
-    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-        let mut buf = [0u8; Self::SIZE];
-        for (i, v) in self.pos.iter().enumerate() {
-            buf[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (i, v) in self.rot.iter().enumerate() {
-            buf[12 + i * 4..12 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        buf[28..32].copy_from_slice(&self.tick.to_le_bytes());
-        buf
-    }
-
-    /// Decodes a 32-byte little-endian slice into an `AvatarPacket`.
-    /// Returns `None` if `buf.len() != 32` or any float component is non-finite.
-    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
-        if buf.len() != Self::SIZE {
-            return None;
-        }
-        let read_f32 = |offset: usize| -> Option<f32> {
-            let val = f32::from_le_bytes(buf[offset..offset + 4].try_into().ok()?);
-            val.is_finite().then_some(val)
-        };
-        let pos = [read_f32(0)?, read_f32(4)?, read_f32(8)?];
-        let rot = [read_f32(12)?, read_f32(16)?, read_f32(20)?, read_f32(24)?];
-        let tick = u32::from_le_bytes(buf[28..32].try_into().ok()?);
-        Some(Self { pos, rot, tick })
-    }
-}
-
 /// Monotonic tick filter for a single remote peer's incoming `AvatarPacket` stream.
 ///
-/// Accepts strictly newer ticks (`pkt.tick > last_tick`) and drops stale,
-/// duplicate, or out-of-order datagrams (`pkt.tick <= last_tick`) without
-/// stalling newer frames.
+/// Accepts strictly newer ticks using wraparound-safe 32-bit sequence comparison
+/// and drops stale, duplicate, or out-of-order datagrams without stalling newer frames.
 #[derive(Debug, Clone, Default)]
 pub struct TickFilter {
     last_tick: Option<u32>,
@@ -89,19 +41,15 @@ impl TickFilter {
         Self::default()
     }
 
-    /// Evaluates an incoming packet. Returns `true` if accepted (`pkt.tick > last_tick`
-    /// or first packet), `false` if dropped as stale/out-of-order.
+    /// Evaluates an incoming packet. Returns `true` if accepted, `false` if dropped as stale/out-of-order.
     pub fn accept(&mut self, pkt: &AvatarPacket) -> bool {
-        match self.last_tick {
-            Some(prev) if pkt.tick <= prev => {
-                self.dropped += 1;
-                false
-            }
-            _ => {
-                self.last_tick = Some(pkt.tick);
-                self.accepted += 1;
-                true
-            }
+        if is_newer_tick(self.last_tick, pkt.tick) {
+            self.last_tick = Some(pkt.tick);
+            self.accepted += 1;
+            true
+        } else {
+            self.dropped += 1;
+            false
         }
     }
 
@@ -206,46 +154,39 @@ mod tests {
     #[test]
     fn avatar_packet_round_trip_and_mtu() {
         const {
-            assert!(AvatarPacket::SIZE == 32);
-            assert!(AvatarPacket::SIZE < QUIC_MIN_MTU);
+            assert!(AVATAR_PACKET_LEN == 48);
+            assert!(AVATAR_PACKET_LEN < QUIC_MIN_MTU);
         }
 
-        let pkt = AvatarPacket {
-            pos: [12.5, -3.25, 48.0],
-            rot: [0.0, 0.70710677, 0.0, 0.70710677],
-            tick: 42_001,
-        };
-        let bytes = pkt.to_bytes();
-        assert_eq!(bytes.len(), 32);
-        let decoded = AvatarPacket::from_bytes(&bytes).expect("valid 32B packet");
+        let pkt = AvatarPacket::from_pose(
+            [12.5, -3.25, 48.0],
+            [0.0, 0.70710677, 0.0, 0.70710677],
+            42_001,
+        );
+        let bytes = pkt.encode();
+        assert_eq!(bytes.len(), AVATAR_PACKET_LEN);
+        let decoded = AvatarPacket::decode(&bytes).expect("valid 48B packet");
         assert_eq!(decoded, pkt);
     }
 
     #[test]
     fn avatar_packet_rejects_invalid_length_and_nan() {
-        assert!(AvatarPacket::from_bytes(&[0u8; 31]).is_none());
-        assert!(AvatarPacket::from_bytes(&[0u8; 33]).is_none());
+        assert!(AvatarPacket::decode(&[0u8; 47]).is_none());
+        assert!(AvatarPacket::decode(&[0u8; 49]).is_none());
 
-        let mut bad = AvatarPacket {
-            pos: [f32::NAN, 0.0, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick: 1,
-        }
-        .to_bytes();
-        assert!(AvatarPacket::from_bytes(&bad).is_none());
+        let mut bad =
+            AvatarPacket::from_pose([f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 1).encode();
+        assert!(AvatarPacket::decode(&bad).is_none());
 
         bad[0..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
-        assert!(AvatarPacket::from_bytes(&bad).is_none());
+        assert!(AvatarPacket::decode(&bad).is_none());
     }
 
     #[test]
     fn tick_filter_drops_stale_and_out_of_order_without_blocking_newer() {
         let mut filter = TickFilter::new();
-        let make = |tick| AvatarPacket {
-            pos: [tick as f32, 0.0, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick,
-        };
+        let make =
+            |tick| AvatarPacket::from_pose([tick as f32, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], tick);
 
         assert!(filter.accept(&make(1)));
         assert!(filter.accept(&make(5)));

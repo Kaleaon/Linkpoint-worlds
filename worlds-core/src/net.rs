@@ -24,22 +24,22 @@ pub const AVATAR_CHANNEL_CAPACITY: usize = 256;
 
 pub const ALPN: &[u8] = b"linkpoint-worlds/1";
 
-const TAG_SNAPSHOT: u8 = 0x01;
-const TAG_DIFF: u8 = 0x02;
-const TAG_STATUS: u8 = 0x03;
+pub const TAG_SNAPSHOT: u8 = 0x01;
+pub const TAG_DIFF: u8 = 0x02;
+pub const TAG_STATUS: u8 = 0x03;
 /// Joiner -> host, first frame: encoded Loro version vector. Host answers
 /// TAG_DELTA when it can diff against it, TAG_SNAPSHOT otherwise
 /// (version-vector exchange salvaged from Stitch `sync`, D11).
-const TAG_VV: u8 = 0x04;
-const TAG_DELTA: u8 = 0x05;
+pub const TAG_VV: u8 = 0x04;
+pub const TAG_DELTA: u8 = 0x05;
 /// Host -> joiner, empty first frame: makes the host-opened QUIC stream
 /// visible so the joiner can answer with TAG_VV (a stream with no data
 /// is invisible to the peer; waiting for VV first would deadlock).
-const TAG_HELLO: u8 = 0x06;
+pub const TAG_HELLO: u8 = 0x06;
 /// Joiner -> host: display name (UTF-8). Host records it in the profile
 /// map keyed by the connection's authenticated id and fans out
 /// `origin\nname` to the other peers; a name is never self-keyed.
-const TAG_PROFILE: u8 = 0x07;
+pub const TAG_PROFILE: u8 = 0x07;
 
 /// Default bound on concurrently hosted peers (B2 host loop).
 pub const MAX_PEERS: usize = 16;
@@ -152,7 +152,7 @@ pub fn ticket_for(endpoint: &Endpoint) -> String {
     EndpointTicket::new(endpoint.addr()).to_string()
 }
 
-async fn write_frame(
+pub async fn write_frame(
     send: &mut iroh::endpoint::SendStream,
     tag: u8,
     payload: &[u8],
@@ -163,7 +163,7 @@ async fn write_frame(
     Ok(())
 }
 
-async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, Vec<u8>), BoxError> {
+pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, Vec<u8>), BoxError> {
     let tag = recv.read_u8().await?;
     let len = recv.read_u32().await? as usize;
     if len > crate::world_doc::MAX_DIFF_BYTES * 8 {
@@ -372,11 +372,22 @@ struct PeerHandle {
     send: Arc<Mutex<SendStream>>,
 }
 
+/// Lifecycle events emitted by [`HostSession`] for interactive host shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEvent {
+    PeerJoined(String),
+    PeerLeft(String),
+    DiffAdmitted(String),
+}
+
 struct HostState {
+    host_id: EndpointId,
     world: Arc<Mutex<WorldDoc>>,
     peers: Mutex<HashMap<String, PeerHandle>>,
     max_peers: usize,
     on_change: Option<OnWorldChanged>,
+    avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
+    event_tx: broadcast::Sender<HostEvent>,
 }
 
 impl HostState {
@@ -433,11 +444,16 @@ impl HostSession {
         max_peers: usize,
         on_change: Option<OnWorldChanged>,
     ) -> Self {
+        let (avatar_tx, _) = broadcast::channel::<(String, AvatarPacket)>(AVATAR_CHANNEL_CAPACITY);
+        let (event_tx, _) = broadcast::channel::<HostEvent>(64);
         let state = Arc::new(HostState {
+            host_id: endpoint.id(),
             world,
             peers: Mutex::new(HashMap::new()),
             max_peers,
             on_change,
+            avatar_tx,
+            event_tx,
         });
         let accept_ep = endpoint.clone();
         let accept_state = state.clone();
@@ -464,6 +480,32 @@ impl HostSession {
 
     pub async fn peer_count(&self) -> usize {
         self.state.peers.lock().await.len()
+    }
+
+    /// Subscribe to validated 48-byte avatar datagrams received from connected guests.
+    pub fn subscribe_avatars(&self) -> broadcast::Receiver<(String, AvatarPacket)> {
+        self.state.avatar_tx.subscribe()
+    }
+
+    /// Subscribe to peer join/leave and admitted diff events on this host.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
+        self.state.event_tx.subscribe()
+    }
+
+    /// Broadcast the host's own 48-byte avatar packet to all connected guests,
+    /// stamped with the host's authenticated `EndpointId`.
+    pub async fn broadcast_avatar(&self, pkt: &AvatarPacket) {
+        self.state.relay_datagram(&self.state.host_id, pkt).await;
+    }
+
+    /// Fan out a local host CRDT diff to all connected guests.
+    pub async fn broadcast_diff(&self, diff: &[u8]) {
+        self.state.fan_out("", TAG_DIFF, diff).await;
+    }
+
+    /// Grant editor privileges to `peer` on the host's `WorldDoc` (D5 admission).
+    pub async fn grant_editor(&self, peer: &str) {
+        self.state.world.lock().await.grant_editor(peer);
     }
 
     pub async fn shutdown(self) {
@@ -507,9 +549,10 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
             send: send.clone(),
         },
     );
+    let _ = state.event_tx.send(HostEvent::PeerJoined(peer.clone()));
 
     // Avatar datagrams: validate finite/quaternion norm and monotonic tick,
-    // then relay origin-stamped from the authenticated connection.
+    // then relay origin-stamped from the authenticated connection and notify host subscribers.
     let dgram_state = state.clone();
     let dgram_conn = conn.clone();
     let dgrams = tokio::spawn(async move {
@@ -518,6 +561,7 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
             if let Some(pkt) = AvatarPacket::decode(&bytes) {
                 if is_newer_tick(last_tick, pkt.tick) {
                     last_tick = Some(pkt.tick);
+                    let _ = dgram_state.avatar_tx.send((peer_id.to_string(), pkt));
                     dgram_state.relay_datagram(&peer_id, &pkt).await;
                 }
             }
@@ -546,6 +590,7 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
                     let _ = write_frame(&mut s, TAG_STATUS, status.as_bytes()).await;
                 }
                 if accepted {
+                    let _ = state.event_tx.send(HostEvent::DiffAdmitted(peer.clone()));
                     state.fan_out(&peer, TAG_DIFF, &payload).await;
                 }
             }
@@ -571,6 +616,7 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
         }
     }
     state.peers.lock().await.remove(&peer);
+    let _ = state.event_tx.send(HostEvent::PeerLeft(peer));
     dgrams.abort();
     conn.close(0u32.into(), b"bye");
 }
@@ -589,6 +635,7 @@ pub struct PeerSession {
     conn: Connection,
     send: Arc<Mutex<SendStream>>,
     status_rx: Mutex<mpsc::Receiver<String>>,
+    diff_tx: broadcast::Sender<()>,
     avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
     avatar_rx: Mutex<broadcast::Receiver<(String, AvatarPacket)>>,
 }
@@ -640,7 +687,9 @@ impl PeerSession {
         let send = Arc::new(Mutex::new(send));
 
         let (status_tx, status_rx) = mpsc::channel::<String>(16);
+        let (diff_tx, _) = broadcast::channel::<()>(64);
         let reader_doc = doc.clone();
+        let reader_diff_tx = diff_tx.clone();
         tokio::spawn(async move {
             while let Ok((tag, payload)) = read_frame(&mut recv).await {
                 match tag {
@@ -648,7 +697,9 @@ impl PeerSession {
                     // apply admitted state, they do not re-adjudicate it.
                     TAG_DIFF => {
                         let d = reader_doc.lock().await;
-                        let _ = d.import_snapshot_as_guest(&payload);
+                        if d.import_snapshot_as_guest(&payload).is_ok() {
+                            let _ = reader_diff_tx.send(());
+                        }
                     }
                     TAG_STATUS => {
                         let _ = status_tx
@@ -700,9 +751,15 @@ impl PeerSession {
             conn,
             send,
             status_rx: Mutex::new(status_rx),
+            diff_tx,
             avatar_tx,
             avatar_rx: Mutex::new(avatar_rx),
         })
+    }
+
+    /// Subscribe to notifications whenever the host fans out an admitted CRDT diff.
+    pub fn subscribe_diffs(&self) -> broadcast::Receiver<()> {
+        self.diff_tx.subscribe()
     }
 
     /// Send a CRDT diff for host admission; returns the host's verdict.

@@ -5,9 +5,10 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayMode, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use loro::{ExportMode, LoroDoc};
-use planet_mvp::{run_authorized_session, SessionCommand, SessionEvent, ALPN};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+use worlds_core::acl_session::{run_authorized_session, SessionCommand, SessionEvent};
+use worlds_core::net::ALPN;
 use worlds_core::{AuthorizedWorldCrdt, MSG_CRDT_DIFF};
 
 async fn wait_for_event<F>(
@@ -30,7 +31,7 @@ where
 }
 
 #[tokio::test]
-async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_datagrams() {
+async fn acl_session_enforces_visitor_readonly_promote_revoke_checkpoint_and_datagrams() {
     let host_sk = SecretKey::generate();
     let joiner_sk = SecretKey::generate();
 
@@ -232,7 +233,7 @@ async fn planet_mvp_enforces_visitor_readonly_promote_revoke_checkpoint_and_data
     assert_eq!(host_world.lock().unwrap().acl_epoch(), 2);
     assert_eq!(joiner_world.lock().unwrap().acl_epoch(), 2);
 
-    // 7. Confirm unreliable avatar datagrams flowed without capability verification overhead.
+    // 7. Confirm unreliable 48-byte avatar datagrams flowed without capability verification overhead.
     wait_for_event(&mut host_ev_rx, |e| {
         matches!(e, SessionEvent::AvatarTick { .. })
     })

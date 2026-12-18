@@ -561,8 +561,8 @@ impl WorldSession {
 // `LoroDoc` operations offloaded to `CrdtWorker`.
 // ---------------------------------------------------------------------------
 
-/// ALPN protocol identifier for 1-to-1 planet sessions.
-pub const ALPN: &[u8] = b"planet-mvp/1";
+/// Canonical ALPN protocol identifier for 1-to-1 planet sessions.
+pub use crate::net::ALPN;
 
 /// Statistics collected by `run_session` and `run_planet_swarm` for observability and testing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -684,10 +684,10 @@ where
         loop {
             tokio::select! {
                 Some(pkt) = outbound_avatars.recv() => {
-                    let _ = datagrams.tx.send(Bytes::copy_from_slice(&pkt.to_bytes()));
+                    let _ = datagrams.tx.send(Bytes::copy_from_slice(&pkt.encode()));
                 }
                 Some(bytes) = datagrams.rx.recv() => {
-                    if let Some(pkt) = AvatarPacket::from_bytes(&bytes) {
+                    if let Some(pkt) = AvatarPacket::decode(&bytes) {
                         if pkt.tick > last_tick {
                             last_tick = pkt.tick;
                             avatar_stats.lock().await.avatar_frames_received += 1;
@@ -928,10 +928,10 @@ pub async fn run_planet_swarm(
                         // Dual-channel split: ephemeral avatar frames bypass CRDT & intent signing.
                         // Also bind origin to gossip sender_id (ARCHITECTURE.md D5).
                         if let Some(frame) = AvatarFrame::decode(payload) {
-                            if frame.origin == msg.sender_id {
-                                let entry = last_ticks.entry(frame.origin).or_insert(0);
-                                if frame.tick > *entry {
-                                    *entry = frame.tick;
+                            if frame.origin.as_bytes() == &msg.sender_id {
+                                let entry = last_ticks.entry(*frame.origin.as_bytes()).or_insert(0);
+                                if frame.packet.tick > *entry {
+                                    *entry = frame.packet.tick;
                                     stats.avatar_frames_received += 1;
                                 }
                             }
@@ -1111,7 +1111,7 @@ pub async fn run_datagram_loop(conn: Connection) -> Result<()> {
     let recv_task = tokio::spawn(async move {
         let mut last_tick = 0_u32;
         while let Ok(bytes) = recv_conn.read_datagram().await {
-            if let Some(pkt) = AvatarPacket::from_bytes(&bytes) {
+            if let Some(pkt) = AvatarPacket::decode(&bytes) {
                 if pkt.tick > last_tick {
                     last_tick = pkt.tick;
                     if pkt.tick % 20 == 0 {
@@ -1127,14 +1127,14 @@ pub async fn run_datagram_loop(conn: Connection) -> Result<()> {
     loop {
         interval.tick().await;
         let angle = tick as f32 * 0.05;
-        let pkt = AvatarPacket {
-            pos: [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
+        let pkt = AvatarPacket::from_pose(
+            [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
             tick,
-        };
+        );
 
         if conn
-            .send_datagram(Bytes::copy_from_slice(&pkt.to_bytes()))
+            .send_datagram(Bytes::copy_from_slice(&pkt.encode()))
             .is_err()
         {
             break;
@@ -1152,16 +1152,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn avatar_packet_round_trip_32_bytes() {
-        let pkt = AvatarPacket {
-            pos: [12.5, -3.25, 49.0],
-            rot: [0.0, 0.70710677, 0.0, 0.70710677],
-            tick: 123_456,
-        };
-        let bytes = pkt.to_bytes();
-        assert_eq!(bytes.len(), 32);
-        let decoded = AvatarPacket::from_bytes(&bytes).expect("valid 32B packet");
+    fn avatar_packet_round_trip_48_bytes() {
+        let pkt = AvatarPacket::from_pose(
+            [12.5, -3.25, 49.0],
+            [0.0, 0.70710677, 0.0, 0.70710677],
+            123_456,
+        );
+        let bytes = pkt.encode();
+        assert_eq!(bytes.len(), 48);
+        let decoded = AvatarPacket::decode(&bytes).expect("valid 48B packet");
         assert_eq!(decoded, pkt);
-        assert!(AvatarPacket::from_bytes(&bytes[..31]).is_none());
+        assert!(AvatarPacket::decode(&bytes[..47]).is_none());
     }
 }

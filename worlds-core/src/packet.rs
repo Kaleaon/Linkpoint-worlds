@@ -23,6 +23,32 @@ pub struct AvatarPacket {
 }
 
 impl AvatarPacket {
+    /// Exact encoded wire size in bytes (48 bytes, little-endian).
+    pub const SIZE: usize = AVATAR_PACKET_LEN;
+
+    /// Construct a full 48-byte `AvatarPacket`.
+    pub const fn new(pos: [f32; 3], rot: [f32; 4], vel: [f32; 3], tick: u32, flags: u32) -> Self {
+        Self {
+            pos,
+            rot,
+            vel,
+            tick,
+            flags,
+        }
+    }
+
+    /// Construct a canonical 48-byte `AvatarPacket` from position, orientation, and tick
+    /// with zero velocity and empty flags.
+    pub const fn from_pose(pos: [f32; 3], rot: [f32; 4], tick: u32) -> Self {
+        Self {
+            pos,
+            rot,
+            vel: [0.0; 3],
+            tick,
+            flags: 0,
+        }
+    }
+
     pub fn encode(&self) -> [u8; AVATAR_PACKET_LEN] {
         let mut buf = [0u8; AVATAR_PACKET_LEN];
         let mut off = 0;

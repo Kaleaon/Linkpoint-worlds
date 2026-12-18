@@ -1,7 +1,7 @@
-//! Persistent world state backed by `LoroDoc` (`WorldCrdt`).
+//! Persistent world state backed by `worlds-core`'s `LoroDoc` / `WorldDoc` (`WorldCrdt`).
 //!
 //! Stores:
-//! - `world` (`LoroMap`): deterministic generation params (`seed`, `manifold`, `radius`).
+//! - `world` (`LoroMap`): deterministic generation params (`seed`, `manifold`, `radius`, `owner`).
 //! - `scene` (`LoroTree`): persistent primitive props with atomic binary `pos`, `rot`,
 //!   `scale`, `color`, and `kind` metadata.
 //!
@@ -10,7 +10,11 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use loro::{ExportMode, LoroDoc, LoroValue, TreeID};
+pub use worlds_core::loro::TreeID;
+use worlds_core::loro::{ExportMode, LoroDoc, LoroValue};
+use worlds_core::manifold::Manifold;
+use worlds_core::terrain::PlanetParams;
+use worlds_core::world_doc::WorldDoc;
 
 /// Supported primitive prop shapes in the vertical slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,24 +69,26 @@ pub struct SceneProp {
     pub color: [f32; 4],
 }
 
-/// Thread-safe wrapper around `LoroDoc` for persistent world & prop edits.
+/// Thread-safe wrapper around canonical `worlds_core::world_doc::WorldDoc`'s `LoroDoc`
+/// for persistent world & prop edits.
 #[derive(Clone)]
 pub struct WorldCrdt {
     pub doc: Arc<LoroDoc>,
 }
 
 impl WorldCrdt {
-    /// Creates a new `WorldCrdt` initialized with deterministic sphere parameters.
+    /// Creates a new `WorldCrdt` initialized with deterministic sphere parameters
+    /// using the canonical `worlds-core` `WorldDoc` schema.
     pub fn new(seed: u64, radius: f32) -> Self {
-        let doc = Arc::new(LoroDoc::new());
-        let world = doc.get_map("world");
-        world.insert("seed", seed as i64).expect("insert seed");
-        world.insert("manifold", "sphere").expect("insert manifold");
-        world
-            .insert("radius", radius as f64)
-            .expect("insert radius");
-        doc.commit();
-        Self { doc }
+        let params = PlanetParams {
+            seed,
+            radius: f64::from(radius),
+            ..PlanetParams::default()
+        };
+        let world_doc = WorldDoc::new(params, Manifold::Sphere, "Linkpoint World", "local");
+        Self {
+            doc: Arc::new(world_doc.doc().clone()),
+        }
     }
 
     /// Creates an empty `WorldCrdt` ready to import a host snapshot on join.
@@ -90,6 +96,21 @@ impl WorldCrdt {
         Self {
             doc: Arc::new(LoroDoc::new()),
         }
+    }
+
+    /// Sets the `owner` field in the `world` map and returns a canonical `WorldDoc`
+    /// handle sharing the same underlying `LoroDoc` for `worlds_core::net::HostSession`.
+    pub fn into_host_world_doc(&self, owner: &str) -> WorldDoc {
+        let world = self.doc.get_map("world");
+        let _ = world.insert("owner", owner);
+        self.doc.commit();
+        WorldDoc::from_doc((*self.doc).clone())
+    }
+
+    /// Returns a canonical `WorldDoc` view sharing the same underlying `LoroDoc`
+    /// for `worlds_core::net::PeerSession`.
+    pub fn as_guest_world_doc(&self) -> WorldDoc {
+        WorldDoc::from_doc((*self.doc).clone())
     }
 
     /// Returns `(world_seed, planet_radius)` if present in the `world` container.
@@ -100,6 +121,7 @@ impl WorldCrdt {
             return None;
         };
         let seed = match map.get("seed")? {
+            LoroValue::String(s) => s.parse::<u64>().ok()?,
             LoroValue::I64(v) => *v as u64,
             _ => return None,
         };

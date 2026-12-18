@@ -1,6 +1,6 @@
 //! Section 6: Hardened 1-to-1 P2P networking (`iroh` + `loro` live diffs + datagrams).
 //!
-//! Preserves the existing `ALPN`, 32-byte `AvatarPacket` wire format, and `LoroDoc` CRDT schema
+//! Preserves the canonical `ALPN`, 48-byte `AvatarPacket` wire format, and `LoroDoc` CRDT schema
 //! (`world` and `props` maps) while adding:
 //! - Loop-based `run_host` that accepts reconnecting peers and exits cleanly on `None`.
 //! - Bounded exponential-backoff `run_join` reusing the cached `EndpointTicket` with status events.
@@ -24,46 +24,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-/// Application-layer protocol identifier for 1-to-1 P2P planet sessions.
-pub const ALPN: &[u8] = b"planet-mvp/1";
+pub use crate::net::ALPN;
+pub use crate::packet::{AvatarPacket, AVATAR_PACKET_LEN};
 
 /// Maximum accepted CRDT frame payload size (16 MiB) to guard against corrupt length prefixes.
 const MAX_CRDT_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
-/// Ephemeral 32-byte avatar state packet: `[pos: [f32; 3]][rot: [f32; 4]][tick: u32]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AvatarPacket {
-    pub pos: [f32; 3],
-    pub rot: [f32; 4],
-    pub tick: u32,
-}
-
-impl AvatarPacket {
-    pub fn to_bytes(&self) -> [u8; 32] {
-        let mut buf = [0u8; 32];
-        for (i, v) in self.pos.iter().enumerate() {
-            buf[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (i, v) in self.rot.iter().enumerate() {
-            buf[12 + i * 4..12 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        buf[28..32].copy_from_slice(&self.tick.to_le_bytes());
-        buf
-    }
-
-    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
-        if buf.len() != 32 {
-            return None;
-        }
-        let f = |offset: usize| f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
-        let tick = u32::from_le_bytes(buf[28..32].try_into().unwrap());
-        Some(Self {
-            pos: [f(0), f(4), f(8)],
-            rot: [f(12), f(16), f(20), f(24)],
-            tick,
-        })
-    }
-}
 
 /// Lifecycle and recovery status events emitted to callers/UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -695,7 +660,7 @@ pub async fn run_datagram_loop(
                 _ = recv_cancel.cancelled() => return Ok(()),
                 res = recv_conn.read_datagram() => match res {
                     Ok(bytes) => {
-                        if let Some(pkt) = AvatarPacket::from_bytes(&bytes) {
+                        if let Some(pkt) = AvatarPacket::decode(&bytes) {
                             if pkt.tick > last_tick {
                                 last_tick = pkt.tick;
                                 if pkt.tick % 20 == 0 {
@@ -724,13 +689,13 @@ pub async fn run_datagram_loop(
             }
             _ = interval.tick() => {
                 let angle = tick as f32 * 0.05;
-                let pkt = AvatarPacket {
-                    pos: [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
-                    rot: [0.0, 0.0, 0.0, 1.0],
+                let pkt = AvatarPacket::from_pose(
+                    [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
                     tick,
-                };
+                );
 
-                if let Err(e) = conn.send_datagram(Bytes::copy_from_slice(&pkt.to_bytes())) {
+                if let Err(e) = conn.send_datagram(Bytes::copy_from_slice(&pkt.encode())) {
                     cancel.cancel();
                     break Err(anyhow!("datagram send failed: {e}"));
                 }
@@ -749,22 +714,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn avatar_packet_roundtrip_32_bytes() {
-        let pkt = AvatarPacket {
-            pos: [1.5, -2.25, 50.0],
-            rot: [
+    fn avatar_packet_roundtrip_48_bytes() {
+        let pkt = AvatarPacket::from_pose(
+            [1.5, -2.25, 50.0],
+            [
                 0.0,
                 std::f32::consts::FRAC_1_SQRT_2,
                 0.0,
                 std::f32::consts::FRAC_1_SQRT_2,
             ],
-            tick: 42,
-        };
-        let bytes = pkt.to_bytes();
-        assert_eq!(bytes.len(), 32);
-        let decoded = AvatarPacket::from_bytes(&bytes).expect("valid 32-byte packet");
+            42,
+        );
+        let bytes = pkt.encode();
+        assert_eq!(bytes.len(), AVATAR_PACKET_LEN);
+        let decoded = AvatarPacket::decode(&bytes).expect("valid 48-byte packet");
         assert_eq!(decoded, pkt);
-        assert!(AvatarPacket::from_bytes(&bytes[..31]).is_none());
+        assert!(AvatarPacket::decode(&bytes[..47]).is_none());
     }
 
     #[test]

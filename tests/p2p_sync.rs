@@ -131,17 +131,9 @@ fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
     assert_eq!(p1_moved.pos, moved_pos);
     assert_eq!(p1_moved.rot, moved_rot);
 
-    // Exchange 32-byte AvatarPacket updates over unreliable QUIC datagrams.
-    let host_pkt = AvatarPacket {
-        pos: [1.0, 37.5, 2.0],
-        rot: [0.0, 0.0, 0.0, 1.0],
-        tick: 42,
-    };
-    let peer1_pkt = AvatarPacket {
-        pos: [-3.0, 37.5, 4.0],
-        rot: [0.0, 1.0, 0.0, 0.0],
-        tick: 99,
-    };
+    // Exchange canonical 48-byte AvatarPacket updates over unreliable QUIC datagrams.
+    let host_pkt = AvatarPacket::from_pose([1.0, 37.5, 2.0], [0.0, 0.0, 0.0, 1.0], 42);
+    let peer1_pkt = AvatarPacket::from_pose([-3.0, 37.5, 4.0], [0.0, 1.0, 0.0, 0.0], 99);
     host.publish_local_avatar(host_pkt);
     peer1.publish_local_avatar(peer1_pkt);
 

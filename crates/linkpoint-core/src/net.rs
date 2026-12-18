@@ -1,18 +1,26 @@
+//! P2P networking delegating to canonical [`worlds_core::net`] (`ALPN = b"linkpoint-worlds/1"`,
+//! tagged handshake with version-vector delta negotiation, D5 host-side CRDT admission, and
+//! validated 48-byte `AvatarPacket` QUIC datagrams).
+
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::Endpoint;
-use iroh_tickets::endpoint::EndpointTicket;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use worlds_core::iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use worlds_core::iroh::Endpoint;
+use worlds_core::iroh_tickets::endpoint::EndpointTicket;
+use worlds_core::net::{
+    bind_host, read_frame, write_frame, TAG_DELTA, TAG_DIFF, TAG_HELLO, TAG_SNAPSHOT, TAG_STATUS,
+    TAG_VV,
+};
 
 use crate::crdt::WorldCrdt;
 use crate::packet::AvatarPacket;
 
-/// ALPN protocol identifier for Linkpoint Worlds P2P sessions.
-pub const ALPN: &[u8] = b"linkpoint-worlds/1";
+/// Canonical ALPN protocol identifier re-exported from `worlds-core`.
+pub use worlds_core::net::ALPN;
 
 /// Maximum accepted CRDT frame size (16 MiB) to protect peers from unbounded allocations.
 pub const MAX_CRDT_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -25,6 +33,8 @@ pub enum NetError {
     Ticket(String),
     #[error("crdt error: {0}")]
     Crdt(#[from] crate::crdt::CrdtError),
+    #[error("protocol error: {0}")]
+    Protocol(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("crdt frame exceeds max size ({size} > {MAX_CRDT_FRAME_BYTES})")]
@@ -33,7 +43,7 @@ pub enum NetError {
     EndpointClosed,
 }
 
-/// Wrapper around an `iroh::Endpoint` configured for Linkpoint Worlds.
+/// Wrapper around an `iroh::Endpoint` configured with canonical `worlds-core` ALPN.
 pub struct WorldEndpoint {
     endpoint: Endpoint,
 }
@@ -41,16 +51,13 @@ pub struct WorldEndpoint {
 impl WorldEndpoint {
     /// Binds an endpoint for WAN/internet P2P using `iroh` N0 relays & NAT traversal.
     pub async fn bind_wan() -> Result<Self, NetError> {
-        let endpoint = Endpoint::builder(presets::N0)
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
+        let endpoint = bind_host()
             .await
             .map_err(|e| NetError::Iroh(e.to_string()))?;
-        endpoint.online().await;
         Ok(Self { endpoint })
     }
 
-    /// Binds a direct local endpoint (ideal for LAN and deterministic offline tests).
+    /// Binds a direct local endpoint on an ephemeral port (ideal for LAN and deterministic offline tests).
     pub async fn bind_local() -> Result<Self, NetError> {
         let endpoint = Endpoint::builder(presets::Minimal)
             .alpns(vec![ALPN.to_vec()])
@@ -68,7 +75,8 @@ impl WorldEndpoint {
         EndpointTicket::new(self.endpoint.addr())
     }
 
-    /// Accepts a single incoming peer connection and bidirectional CRDT stream.
+    /// Accepts a single incoming peer connection and runs the canonical `worlds-core`
+    /// tagged handshake (`TAG_HELLO` -> `TAG_VV` -> `TAG_DELTA` | `TAG_SNAPSHOT`).
     pub async fn accept_peer(&self, world: Arc<WorldCrdt>) -> Result<WorldPeerSession, NetError> {
         let incoming = self
             .endpoint
@@ -76,19 +84,43 @@ impl WorldEndpoint {
             .await
             .ok_or(NetError::EndpointClosed)?;
         let conn = incoming.await.map_err(|e| NetError::Iroh(e.to_string()))?;
-        let (send, recv) = conn
-            .accept_bi()
+        let (mut send, mut recv) = conn
+            .open_bi()
             .await
             .map_err(|e| NetError::Iroh(e.to_string()))?;
+
+        write_frame(&mut send, TAG_HELLO, &[])
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+
+        let peer_vv =
+            match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
+                Ok(Ok((TAG_VV, bytes))) => Some(bytes),
+                _ => None,
+            };
+
+        let (tag, payload) = match peer_vv
+            .as_deref()
+            .and_then(|vv| world.export_updates_since(vv))
+        {
+            Some(delta) => (TAG_DELTA, delta),
+            None => (TAG_SNAPSHOT, world.export_snapshot()?),
+        };
+        write_frame(&mut send, tag, &payload)
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+
         Ok(WorldPeerSession {
             conn,
             world,
             send,
             recv,
+            is_host: true,
         })
     }
 
-    /// Connects to a host peer using its `EndpointTicket` string and opens the CRDT stream.
+    /// Connects to a host peer using its `EndpointTicket` string and runs the canonical
+    /// `worlds-core` tagged handshake (`TAG_HELLO` -> `TAG_VV` -> `TAG_DELTA` | `TAG_SNAPSHOT`).
     pub async fn connect_ticket(
         &self,
         ticket_str: &str,
@@ -101,15 +133,40 @@ impl WorldEndpoint {
             .connect(ticket.endpoint_addr().clone(), ALPN)
             .await
             .map_err(|e| NetError::Iroh(e.to_string()))?;
-        let (send, recv) = conn
-            .open_bi()
+        let (mut send, mut recv) = conn
+            .accept_bi()
             .await
             .map_err(|e| NetError::Iroh(e.to_string()))?;
+
+        let (tag, _) = read_frame(&mut recv)
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+        if tag != TAG_HELLO {
+            return Err(NetError::Protocol(format!(
+                "expected TAG_HELLO, got tag {tag}"
+            )));
+        }
+
+        write_frame(&mut send, TAG_VV, &world.version_vector())
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+
+        let (tag, initial) = read_frame(&mut recv)
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+        if tag != TAG_SNAPSHOT && tag != TAG_DELTA {
+            return Err(NetError::Protocol(format!(
+                "expected TAG_SNAPSHOT or TAG_DELTA, got tag {tag}"
+            )));
+        }
+        world.import_bytes(&initial)?;
+
         Ok(WorldPeerSession {
             conn,
             world,
             send,
             recv,
+            is_host: false,
         })
     }
 
@@ -118,13 +175,14 @@ impl WorldEndpoint {
     }
 }
 
-/// Active P2P session splitting persistent `LoroDoc` sync (reliable QUIC stream)
-/// from ephemeral 32-byte `AvatarPacket` movement (unreliable QUIC datagrams).
+/// Active P2P session splitting persistent `LoroDoc` sync (tagged reliable QUIC stream with
+/// D5 host-side admission) from ephemeral 48-byte `AvatarPacket` movement (unreliable QUIC datagrams).
 pub struct WorldPeerSession {
     conn: Connection,
     world: Arc<WorldCrdt>,
     send: SendStream,
     recv: RecvStream,
+    is_host: bool,
 }
 
 impl WorldPeerSession {
@@ -136,55 +194,92 @@ impl WorldPeerSession {
         &self.world
     }
 
-    /// Sends a length-prefixed `LoroDoc` snapshot over the reliable bidirectional stream.
+    /// Sends a `LoroDoc` snapshot as a tagged `TAG_DIFF` frame over the reliable stream.
     pub async fn send_crdt_snapshot(&mut self) -> Result<usize, NetError> {
         let snapshot = self.world.export_snapshot()?;
         self.send_crdt_frame(&snapshot).await?;
         Ok(snapshot.len())
     }
 
-    /// Sends a length-prefixed `LoroDoc` update or snapshot frame over the reliable stream.
+    /// Sends a `LoroDoc` diff or snapshot as a canonical `TAG_DIFF` frame over the reliable stream.
     pub async fn send_crdt_frame(&mut self, bytes: &[u8]) -> Result<(), NetError> {
         if bytes.len() > MAX_CRDT_FRAME_BYTES {
             return Err(NetError::FrameTooLarge { size: bytes.len() });
         }
-        self.send.write_u32(bytes.len() as u32).await?;
-        self.send
-            .write_all(bytes)
+        write_frame(&mut self.send, TAG_DIFF, bytes)
             .await
-            .map_err(|e| NetError::Iroh(e.to_string()))?;
-        Ok(())
+            .map_err(|e| NetError::Protocol(e.to_string()))
     }
 
-    /// Reads one length-prefixed `LoroDoc` frame from the reliable stream and merges it.
+    /// Sends a CRDT diff from a guest to the host and awaits the host's D5 admission verdict
+    /// (`"accepted"` or rejection reason).
+    pub async fn send_diff_and_await_verdict(&mut self, diff: &[u8]) -> Result<String, NetError> {
+        self.send_crdt_frame(diff).await?;
+        let (tag, payload) = read_frame(&mut self.recv)
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+        if tag != TAG_STATUS {
+            return Err(NetError::Protocol(format!(
+                "expected TAG_STATUS, got tag {tag}"
+            )));
+        }
+        Ok(String::from_utf8_lossy(&payload).to_string())
+    }
+
+    /// Reads one tagged `TAG_DIFF` frame from the reliable stream.
+    ///
+    /// - On the host side (`is_host == true`), runs D5 admission control via
+    ///   [`WorldCrdt::import_diff`] keyed to the authenticated remote `EndpointId`, sends a
+    ///   `TAG_STATUS` verdict back, and returns an error if rejected.
+    /// - On the guest side (`is_host == false`), applies the host-admitted diff directly.
     pub async fn recv_and_import_crdt_frame(&mut self) -> Result<usize, NetError> {
-        let len = self.recv.read_u32().await? as usize;
+        let (tag, payload) = read_frame(&mut self.recv)
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+        if tag != TAG_DIFF {
+            return Err(NetError::Protocol(format!(
+                "expected TAG_DIFF, got tag {tag}"
+            )));
+        }
+        let len = payload.len();
         if len > MAX_CRDT_FRAME_BYTES {
             return Err(NetError::FrameTooLarge { size: len });
         }
-        let mut buf = vec![0u8; len];
-        self.recv
-            .read_exact(&mut buf)
-            .await
-            .map_err(|e| NetError::Iroh(e.to_string()))?;
-        self.world.import_bytes(&buf)?;
-        Ok(len)
+        if self.is_host {
+            let sender = self.remote_id();
+            match self.world.import_diff(&sender, &payload) {
+                Ok(()) => {
+                    write_frame(&mut self.send, TAG_STATUS, b"accepted")
+                        .await
+                        .map_err(|e| NetError::Protocol(e.to_string()))?;
+                    Ok(len)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let _ = write_frame(&mut self.send, TAG_STATUS, msg.as_bytes()).await;
+                    Err(NetError::Crdt(e))
+                }
+            }
+        } else {
+            self.world.import_bytes(&payload)?;
+            Ok(len)
+        }
     }
 
-    /// Sends a 32-byte `AvatarPacket` over an unreliable QUIC datagram.
+    /// Sends a canonical 48-byte `AvatarPacket` over an unreliable QUIC datagram.
     pub fn send_avatar_packet(&self, packet: &AvatarPacket) -> Result<(), NetError> {
         self.conn
-            .send_datagram(Bytes::copy_from_slice(&packet.to_bytes()))
+            .send_datagram(Bytes::copy_from_slice(&packet.encode()))
             .map_err(|e| NetError::Iroh(e.to_string()))
     }
 
-    /// Receives the next 32-byte `AvatarPacket` from unreliable QUIC datagrams.
+    /// Receives and validates the next canonical 48-byte `AvatarPacket` from unreliable QUIC datagrams.
     pub async fn recv_avatar_packet(&self) -> Result<Option<AvatarPacket>, NetError> {
         let bytes = self
             .conn
             .read_datagram()
             .await
             .map_err(|e| NetError::Iroh(e.to_string()))?;
-        Ok(AvatarPacket::from_bytes(&bytes))
+        Ok(AvatarPacket::decode(&bytes))
     }
 }

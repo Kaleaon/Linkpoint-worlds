@@ -2,22 +2,20 @@
 //! - Deterministic spherical planetoid (`planet`) + Rapier trimesh collider with zero global gravity
 //! - `SphericalController` parallel-transport movement & clamped gimbal-free orbit camera
 //! - Persistent `WorldCrdt` (`LoroDoc`) primitive prop building (spawn, select, move, delete)
-//! - Serverless `iroh` P2P session (`NetHandle`) with 32-byte `AvatarPacket` datagrams
+//! - Serverless `iroh` P2P session (`NetHandle`) with canonical 48-byte `AvatarPacket` datagrams
 
 use std::collections::HashMap;
 
-use bevy::input::mouse::MouseMotion;
-use bevy::prelude::*;
-use bevy_rapier3d::prelude::*;
-use loro::TreeID;
-
 use crate::controller::{SphericalController, StepInput};
-use crate::crdt::{PropKind, SceneProp};
+use crate::crdt::{PropKind, SceneProp, TreeID};
 use crate::net::{NetEvent, NetHandle, NetMode};
 use crate::planet::{
     build_planet_mesh_and_collider, surface_radius_at, PlanetParams, DEFAULT_SUBDIVISIONS,
 };
 use crate::protocol::{AvatarPacket, MAX_PEERS};
+use bevy::input::mouse::MouseMotion;
+use bevy::prelude::*;
+use bevy_rapier3d::prelude::*;
 
 /// Launches the playable Bevy 3D window for the given networking mode.
 pub fn run_app(mode: NetMode) {
@@ -717,11 +715,11 @@ fn stream_local_avatar_system(
     let Ok(player_tf) = player_q.get_single() else {
         return;
     };
-    let pkt = AvatarPacket {
-        pos: player_tf.translation.to_array(),
-        rot: player_tf.rotation.to_array(),
-        tick: world_state.avatar_tick,
-    };
+    let pkt = AvatarPacket::from_pose(
+        player_tf.translation.to_array(),
+        player_tf.rotation.to_array(),
+        world_state.avatar_tick,
+    );
     world_state.avatar_tick = world_state.avatar_tick.wrapping_add(1);
     net.0.publish_local_avatar(pkt);
 }

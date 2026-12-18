@@ -1176,24 +1176,22 @@ async fn dual_channel_avatar_traffic_bypasses_crdt_and_signing() {
 
     let vv_before = authority.lock().await.crdt.doc.oplog_vv();
 
+    let peer_ep_id = iroh::EndpointId::from_bytes(&peer_kp.public_key_bytes()).unwrap();
+
     // Send 10 legitimate ephemeral AvatarFrames (no intent signing, no CRDT writes).
     for tick in 1..=10u32 {
-        let frame = AvatarFrame {
-            origin: peer_kp.public_key_bytes(),
-            pos: [tick as f32, 64.0, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick,
-        };
+        let frame = AvatarFrame::new(
+            peer_ep_id,
+            AvatarPacket::from_pose([tick as f32, 64.0, 0.0], [0.0, 0.0, 0.0, 1.0], tick),
+        );
         hub.broadcast(peer_kp.public_key_bytes(), frame.encode());
     }
 
     // Send a spoofed AvatarFrame where origin != sender_id (must be ignored per ARCHITECTURE D5).
-    let spoofed = AvatarFrame {
-        origin: peer_kp.public_key_bytes(),
-        pos: [999.0, 0.0, 0.0],
-        rot: [0.0, 0.0, 0.0, 1.0],
-        tick: 999,
-    };
+    let spoofed = AvatarFrame::new(
+        peer_ep_id,
+        AvatarPacket::from_pose([999.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 999),
+    );
     hub.broadcast(spoofer_kp.public_key_bytes(), spoofed.encode());
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1204,18 +1202,18 @@ async fn dual_channel_avatar_traffic_bypasses_crdt_and_signing() {
     // WorldCrdt version vector is completely unchanged by avatar traffic!
     assert_eq!(authority.lock().await.crdt.doc.oplog_vv(), vv_before);
 
-    // Also verify AvatarPacket 32-byte round-trip.
-    let pkt = AvatarPacket {
-        pos: [1.5, 64.25, -3.75],
-        rot: [
+    // Also verify AvatarPacket 48-byte round-trip.
+    let pkt = AvatarPacket::from_pose(
+        [1.5, 64.25, -3.75],
+        [
             0.0,
             std::f32::consts::FRAC_1_SQRT_2,
             0.0,
             std::f32::consts::FRAC_1_SQRT_2,
         ],
-        tick: 42,
-    };
-    assert_eq!(AvatarPacket::from_bytes(&pkt.to_bytes()), Some(pkt));
+        42,
+    );
+    assert_eq!(AvatarPacket::decode(&pkt.encode()), Some(pkt));
 }
 
 #[test]

@@ -108,13 +108,13 @@ impl LinkpointWorldBridge {
         Quaternion::new(q.x as real, q.y as real, q.z as real, q.w as real)
     }
 
-    /// Encodes the current avatar transform into a 32-byte ephemeral datagram packet.
+    /// Encodes the current avatar transform into a canonical 48-byte ephemeral datagram packet.
     #[func]
     pub fn encode_avatar_packet(&self, tick: i64) -> PackedByteArray {
         let p = self.controller.position;
         let q = self.controller.orientation;
-        let pkt = AvatarPacket::new([p.x, p.y, p.z], [q.x, q.y, q.z, q.w], tick as u32);
-        PackedByteArray::from(pkt.to_bytes().as_slice())
+        let pkt = AvatarPacket::from_pose([p.x, p.y, p.z], [q.x, q.y, q.z, q.w], tick as u32);
+        PackedByteArray::from(pkt.encode().as_slice())
     }
 
     /// Exports the full `LoroDoc` world snapshot for P2P transfer or `.lpworld` saving.

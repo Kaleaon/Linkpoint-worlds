@@ -225,11 +225,8 @@ pub fn simulate_lossy_link(params: LossyLinkParams) -> LossyLinkReport {
         let net_jitter = (rng.next_f64() * 2.0 - 1.0) * params.jitter_ms;
         let base_arrival = send_time_ms + one_way_ms + net_jitter;
 
-        let pkt = AvatarPacket {
-            pos: [tick as f32 * 0.25, 64.0, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick,
-        };
+        let pkt =
+            AvatarPacket::from_pose([tick as f32 * 0.25, 64.0, 0.0], [0.0, 0.0, 0.0, 1.0], tick);
 
         // Unreliable QUIC datagram path: lost packets drop cleanly; delivered packets
         // arrive independently without waiting for earlier lost packets.
@@ -266,8 +263,8 @@ pub fn simulate_lossy_link(params: LossyLinkParams) -> LossyLinkReport {
     let mut dgram_hol_stalls = 0_u64;
 
     for (arrival_ms, pkt) in dgram_events {
-        let encoded = pkt.to_bytes();
-        let decoded = AvatarPacket::from_bytes(&encoded).expect("valid packet");
+        let encoded = pkt.encode();
+        let decoded = AvatarPacket::decode(&encoded).expect("valid packet");
         if filter.accept(&decoded) {
             // Verify no packet was delayed by an RTT-scale retransmission stall
             let expected_arrival = (decoded.tick - 1) as f64 * params.tick_interval_ms + one_way_ms;

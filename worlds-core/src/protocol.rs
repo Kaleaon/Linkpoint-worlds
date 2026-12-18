@@ -6,7 +6,6 @@
 //! `MSG_INTENT_RESULT`), bulk object return notices (`MSG_RETURN_NOTICE`),
 //! and sync requests (`MSG_SYNC_REQ`).
 
-use bytes::Bytes;
 use loro::TreeID;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -58,87 +57,8 @@ pub enum ProtocolError {
     Transport(String),
 }
 
-/// Ephemeral 32-byte avatar datagram for 1-to-1 P2P sessions (20–30 Hz).
-/// Kept strictly outside `WorldCrdt` and outside intent signing.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AvatarPacket {
-    pub pos: [f32; 3],
-    pub rot: [f32; 4],
-    pub tick: u32,
-}
-
-impl AvatarPacket {
-    pub const WIRE_LEN: usize = 32;
-
-    pub fn to_bytes(&self) -> [u8; 32] {
-        let mut buf = [0u8; 32];
-        for (i, v) in self.pos.iter().enumerate() {
-            buf[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (i, v) in self.rot.iter().enumerate() {
-            buf[12 + i * 4..12 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        buf[28..32].copy_from_slice(&self.tick.to_le_bytes());
-        buf
-    }
-
-    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
-        if buf.len() != Self::WIRE_LEN {
-            return None;
-        }
-        let f = |offset: usize| f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
-        let tick = u32::from_le_bytes(buf[28..32].try_into().unwrap());
-        Some(Self {
-            pos: [f(0), f(4), f(8)],
-            rot: [f(12), f(16), f(20), f(24)],
-            tick,
-        })
-    }
-}
-
-/// Ephemeral 64-byte avatar frame for gossip swarms:
-/// `[32B origin public key][12B pos][16B rot][4B tick]`.
-/// Kept strictly outside `WorldCrdt` and outside intent signing.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AvatarFrame {
-    pub origin: [u8; 32],
-    pub pos: [f32; 3],
-    pub rot: [f32; 4],
-    pub tick: u32,
-}
-
-impl AvatarFrame {
-    pub const PAYLOAD_LEN: usize = 64;
-
-    pub fn encode(&self) -> Bytes {
-        let mut buf = Vec::with_capacity(1 + Self::PAYLOAD_LEN);
-        buf.push(MSG_AVATAR_POS);
-        buf.extend_from_slice(&self.origin);
-        for v in self.pos {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in self.rot {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.extend_from_slice(&self.tick.to_le_bytes());
-        Bytes::from(buf)
-    }
-
-    pub fn decode(payload: &[u8]) -> Option<Self> {
-        if payload.len() != Self::PAYLOAD_LEN {
-            return None;
-        }
-        let origin: [u8; 32] = payload[0..32].try_into().ok()?;
-        let f = |o: usize| f32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
-        let tick = u32::from_le_bytes(payload[60..64].try_into().unwrap());
-        Some(Self {
-            origin,
-            pos: [f(32), f(36), f(40)],
-            rot: [f(44), f(48), f(52), f(56)],
-            tick,
-        })
-    }
-}
+pub use crate::avatar::AvatarFrame;
+pub use crate::packet::AvatarPacket;
 
 /// Serializable representation of a `loro::TreeID`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
