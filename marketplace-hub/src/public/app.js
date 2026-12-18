@@ -107,8 +107,6 @@ const state = {
   listings: [],
   cart: { items: [], totalCents: 0 },
   inventory: [],
-  orders: [],
-  crl: null,
   demoAnimId: null,
   activeDemoListingId: null,
 };
@@ -509,7 +507,6 @@ async function loadOrders() {
     throw err;
   }
   if (isStale()) return;
-  state.orders = data.orders;
   state.inventory = data.inventory;
 
   // Render creator node online/offline toggles
@@ -763,7 +760,6 @@ async function loadVerifierView() {
     throw err;
   }
   if (isStale()) return;
-  state.crl = revocationList;
   state.inventory = inventory;
 
   document.getElementById('crlVersionBadge').textContent = `CRL v${revocationList.version}`;
