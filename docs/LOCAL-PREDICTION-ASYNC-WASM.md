@@ -294,13 +294,14 @@ When an asynchronous `AsyncWasmResponse` returns `WASM_AUTH_REJECTED` or
 
 ### Offline degradation state machine
 
-```
+```text
 Online ──(consecutive timeouts / unreachable)──► OfflineLocal
   ▲                                                   │
   └────────(background probe / reconnect ok)──────────┘
 ```
 
 In `OfflineLocal` mode:
+
 - Local 30–60 Hz vehicle kinematics, manifold gravity alignment, and HUD
   visual animations continue uninterrupted.
 - Commerce (`spend_currency`), rare item drops (`authorize_drop`), and
