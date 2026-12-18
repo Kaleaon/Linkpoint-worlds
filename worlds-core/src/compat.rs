@@ -5,6 +5,7 @@
 //! for DID-to-Linkpoint identity mappings, portable avatar manifests,
 //! cryptographic inventory receipts, and `linkpoint://world/join?v=1&...` deep links.
 
+use std::collections::HashSet;
 use std::str::FromStr;
 
 use iroh_tickets::endpoint::EndpointTicket;
@@ -156,6 +157,182 @@ impl AvatarManifest {
             return Err(CompatError::MissingField("creator_signature_hex"));
         }
         Ok(())
+    }
+
+    /// Parses and validates a JSON-encoded [`AvatarManifest`].
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let manifest: Self =
+            serde_json::from_str(json).map_err(|e| format!("invalid AvatarManifest JSON: {e}"))?;
+        manifest.validate().map_err(|e| e.to_string())?;
+        Ok(manifest)
+    }
+}
+
+impl AvatarRigProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HumanoidGltf => "humanoid_gltf",
+            Self::Vrm1 => "vrm1",
+            Self::CapsuleFallback => "capsule_fallback",
+        }
+    }
+}
+
+/// Default client LOD0 triangle budget for custom avatars before falling back to `capsule_fallback`.
+pub const DEFAULT_MAX_LOD0_TRIANGLES: u32 = 20_000;
+
+/// Reason why the Avatar Safety Shield selected `capsule_fallback` for a peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AvatarFallbackReason {
+    SafeMode,
+    UntrustedPeer,
+    MissingOrInvalidManifest,
+    ManifestRequestsCapsuleFallback,
+    TriangleBudgetExceeded {
+        lod0_triangles: u32,
+        max_triangles: u32,
+    },
+}
+
+/// Resolved avatar rendering mode after applying `AvatarManifest` validation and
+/// the Avatar Safety Shield.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AvatarResolution {
+    CustomRig {
+        rig_profile: AvatarRigProfile,
+        glb_blake3: String,
+        eye_height_meters: f32,
+        lod0_triangles: u32,
+    },
+    CapsuleFallback {
+        reason: AvatarFallbackReason,
+    },
+}
+
+impl AvatarResolution {
+    pub const fn rig_profile(&self) -> AvatarRigProfile {
+        match self {
+            Self::CustomRig { rig_profile, .. } => *rig_profile,
+            Self::CapsuleFallback { .. } => AvatarRigProfile::CapsuleFallback,
+        }
+    }
+}
+
+/// Local Avatar Safety Shield policy used by Godot 4, Android, and desktop clients
+/// to enforce `lod0_triangles` budgets, Safe Mode, and trusted-peer rules without
+/// restarting the active session.
+#[derive(Debug, Clone)]
+pub struct AvatarSafetyPolicy {
+    pub max_lod0_triangles: u32,
+    pub safe_mode: bool,
+    trusted_peers: HashSet<String>,
+}
+
+impl Default for AvatarSafetyPolicy {
+    fn default() -> Self {
+        Self {
+            max_lod0_triangles: DEFAULT_MAX_LOD0_TRIANGLES,
+            safe_mode: false,
+            trusted_peers: HashSet::new(),
+        }
+    }
+}
+
+impl AvatarSafetyPolicy {
+    pub fn new(max_lod0_triangles: u32) -> Self {
+        Self {
+            max_lod0_triangles,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_trusted(&mut self, peer_key: &str, trusted: bool) {
+        if trusted {
+            self.trusted_peers.insert(peer_key.to_string());
+        } else {
+            self.trusted_peers.remove(peer_key);
+        }
+    }
+
+    pub fn is_trusted(&self, peer_key: &str) -> bool {
+        self.trusted_peers.contains(peer_key)
+    }
+
+    /// Evaluates whether a peer's `AvatarManifest` can render its custom rig or must
+    /// fall back to `capsule_fallback`.
+    pub fn resolve_manifest(
+        &self,
+        peer_key: &str,
+        manifest: Option<&AvatarManifest>,
+        is_local: bool,
+    ) -> AvatarResolution {
+        let trusted = is_local || self.is_trusted(peer_key);
+        if self.safe_mode && (!trusted || is_local) {
+            return AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::SafeMode,
+            };
+        }
+        if !trusted {
+            return AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::UntrustedPeer,
+            };
+        }
+        let Some(manifest) = manifest else {
+            return AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::MissingOrInvalidManifest,
+            };
+        };
+        if manifest.validate().is_err() {
+            return AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::MissingOrInvalidManifest,
+            };
+        }
+        if manifest.rig_profile == AvatarRigProfile::CapsuleFallback {
+            return AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::ManifestRequestsCapsuleFallback,
+            };
+        }
+        if manifest.lod0_triangles > self.max_lod0_triangles {
+            return AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::TriangleBudgetExceeded {
+                    lod0_triangles: manifest.lod0_triangles,
+                    max_triangles: self.max_lod0_triangles,
+                },
+            };
+        }
+        AvatarResolution::CustomRig {
+            rig_profile: manifest.rig_profile,
+            glb_blake3: manifest.glb_blake3.clone(),
+            eye_height_meters: manifest.eye_height_meters,
+            lod0_triangles: manifest.lod0_triangles,
+        }
+    }
+
+    /// Parses JSON and resolves the effective rig profile under the current safety policy.
+    pub fn resolve_manifest_json(
+        &self,
+        peer_key: &str,
+        manifest_json: &str,
+        is_local: bool,
+    ) -> AvatarResolution {
+        match AvatarManifest::from_json(manifest_json) {
+            Ok(manifest) => self.resolve_manifest(peer_key, Some(&manifest), is_local),
+            Err(_) => {
+                if self.safe_mode {
+                    AvatarResolution::CapsuleFallback {
+                        reason: AvatarFallbackReason::SafeMode,
+                    }
+                } else if !is_local && !self.is_trusted(peer_key) {
+                    AvatarResolution::CapsuleFallback {
+                        reason: AvatarFallbackReason::UntrustedPeer,
+                    }
+                } else {
+                    AvatarResolution::CapsuleFallback {
+                        reason: AvatarFallbackReason::MissingOrInvalidManifest,
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -407,5 +584,81 @@ mod tests {
             creator_signature_hex: "cafebabe".into(),
         };
         assert!(receipt.validate().is_ok());
+    }
+
+    #[test]
+    fn avatar_safety_policy_enforces_trust_safe_mode_and_triangle_budget() {
+        let light = AvatarManifest {
+            schema_version: SCHEMA_VERSION,
+            owner_did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
+            creator_did: "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH".into(),
+            glb_blake3: sample_hash(),
+            rig_profile: AvatarRigProfile::HumanoidGltf,
+            eye_height_meters: 1.65,
+            lod0_triangles: 14_500,
+            creator_signature_hex: "cafebabe".into(),
+        };
+        let heavy = AvatarManifest {
+            lod0_triangles: 85_000,
+            rig_profile: AvatarRigProfile::Vrm1,
+            ..light.clone()
+        };
+
+        let mut policy = AvatarSafetyPolicy::new(20_000);
+        let peer = "did:key:z6MkPeer1234567890";
+
+        // Untrusted remote peer defaults to capsule_fallback.
+        assert_eq!(
+            policy.resolve_manifest(peer, Some(&light), false),
+            AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::UntrustedPeer,
+            }
+        );
+
+        // Trusting the peer allows the validated, within-budget manifest.
+        policy.set_trusted(peer, true);
+        assert_eq!(
+            policy
+                .resolve_manifest(peer, Some(&light), false)
+                .rig_profile(),
+            AvatarRigProfile::HumanoidGltf
+        );
+
+        // Over-budget manifest falls back to capsule_fallback.
+        assert_eq!(
+            policy.resolve_manifest(peer, Some(&heavy), false),
+            AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::TriangleBudgetExceeded {
+                    lod0_triangles: 85_000,
+                    max_triangles: 20_000,
+                },
+            }
+        );
+
+        // Enabling Safe Mode immediately reverts local and untrusted avatars to capsule_fallback.
+        policy.safe_mode = true;
+        assert_eq!(
+            policy.resolve_manifest(peer, Some(&light), true),
+            AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::SafeMode,
+            }
+        );
+        policy.set_trusted(peer, false);
+        assert_eq!(
+            policy.resolve_manifest(peer, Some(&light), false),
+            AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::SafeMode,
+            }
+        );
+
+        // Invalid JSON falls back safely.
+        policy.safe_mode = false;
+        policy.set_trusted(peer, true);
+        assert_eq!(
+            policy.resolve_manifest_json(peer, "{not-valid-json", false),
+            AvatarResolution::CapsuleFallback {
+                reason: AvatarFallbackReason::MissingOrInvalidManifest,
+            }
+        );
     }
 }

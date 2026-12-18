@@ -6,7 +6,6 @@ use std::fs;
 use std::time::Instant;
 
 use worlds_core::asset_loader::{AssetRenderState, EncryptedAssetLoader, PlaceholderKind};
-use worlds_core::blake3;
 use worlds_core::encrypted_cache::{encrypt_asset_for_streaming, EncryptedBlobCache};
 use worlds_core::identity::IdentityKeypair;
 use worlds_core::manifold::{

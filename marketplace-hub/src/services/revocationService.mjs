@@ -169,6 +169,13 @@ export class RevocationService {
       throw codedError('ALREADY_REVOKED', `License ${licenseId} is already revoked`);
     }
 
+    if (lic.priceCents === 0 || (typeof lic.settlementRef === 'string' && lic.settlementRef.startsWith('free_'))) {
+      throw codedError(
+        'FREE_LICENSE_NON_REFUNDABLE',
+        'Zero-cost freebie licenses do not have a fiat charge and cannot be refunded',
+      );
+    }
+
     // Escrow window check applies to buyer refunds (chargebacks can occur post-escrow)
     if (reason === 'refund' && nowMs > Date.parse(lic.escrowReleasesAt)) {
       throw codedError(
@@ -184,6 +191,7 @@ export class RevocationService {
     });
 
     this.payoutService.reverseEscrowForRefund(licenseId);
+    this.checkoutService.catalogService?.recordSaleReversal?.(lic.listingId);
     lic.status = 'revoked';
 
     const revokedAt = new Date(nowMs).toISOString();

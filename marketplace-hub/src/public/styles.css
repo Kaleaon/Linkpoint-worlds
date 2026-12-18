@@ -177,6 +177,7 @@ code {
   display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 20px;
 }
 .filter-bar input[type="text"] { width: 100%; min-width: 0; }
+.price-input { width: 92px; }
 
 input, select, textarea {
   background: var(--surface-2);
@@ -211,6 +212,7 @@ textarea::placeholder {
 .listing-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
 .listing-title { margin: 0; font-size: 1.05rem; }
 .price { font-size: 1.15rem; font-weight: 700; color: var(--primary); white-space: nowrap; }
+.price.free { color: #4ade80; }
 .muted { color: var(--muted); font-size: 0.88rem; margin: 4px 0; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
@@ -558,3 +560,7 @@ details summary:hover {
   .modal { padding: 12px; }
   .modal-card { padding: 14px; }
 }
+
+.mt-8 { margin-top: 8px; }
+.mt-12 { margin-top: 12px; }
+.mt-14 { margin-top: 14px; }

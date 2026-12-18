@@ -772,7 +772,7 @@ fn ac7_world_session_wires_interactive_item_over_msg_script_rpc() {
     // Attach Ed25519-signed read-only local shell descriptor.
     let shell = LocalShellDescriptor::sign(
         "6001",
-        worlds_core::blake3::hash(b"shell-asset"),
+        blake3::hash(b"shell-asset"),
         CollisionBounds {
             half_extents: Vec3d::new(1.0, 0.8, 2.0),
         },
