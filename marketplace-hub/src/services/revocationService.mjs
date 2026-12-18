@@ -7,6 +7,7 @@
  *   so federated worlds and remote WASM hosts can invalidate licenses offline.
  */
 
+import { codedError } from '../errors.mjs';
 import { createSignedRevocationList } from '../schemas/openSchemas.mjs';
 
 export class RevocationService {
@@ -33,10 +34,6 @@ export class RevocationService {
     return this.entries.has(licenseId);
   }
 
-  getRevocationEntry(licenseId) {
-    return this.entries.get(licenseId) || null;
-  }
-
   getSignedRevocationList() {
     return this.signedCrl;
   }
@@ -57,37 +54,34 @@ export class RevocationService {
       throw new Error('CheckoutService not attached to RevocationService');
     }
     if (reason !== 'refund' && reason !== 'chargeback') {
-      const err = new Error(`Invalid revocation reason: ${reason}`);
-      err.code = 'INVALID_REFUND_REASON';
-      throw err;
+      throw codedError('INVALID_REFUND_REASON', `Invalid revocation reason: ${reason}`);
     }
     if (reason === 'chargeback' && actorRole !== 'operator' && actorRole !== 'payment_processor') {
-      const err = new Error('Chargeback revocations require operator or payment processor authorization');
-      err.code = 'UNAUTHORIZED_CHARGEBACK';
-      throw err;
+      throw codedError(
+        'UNAUTHORIZED_CHARGEBACK',
+        'Chargeback revocations require operator or payment processor authorization',
+      );
     }
     const lic = this.checkoutService.licenses.get(licenseId);
     if (!lic) {
-      const err = new Error(`License not found: ${licenseId}`);
-      err.code = 'LICENSE_NOT_FOUND';
-      throw err;
+      throw codedError('LICENSE_NOT_FOUND', `License not found: ${licenseId}`);
     }
     if (reason === 'refund' && lic.purchaserDid !== requesterDid && lic.buyerDid !== requesterDid) {
-      const err = new Error('Only the purchaser or license owner may request a refund');
-      err.code = 'UNAUTHORIZED_REFUND';
-      throw err;
+      throw codedError(
+        'UNAUTHORIZED_REFUND',
+        'Only the purchaser or license owner may request a refund',
+      );
     }
     if (this.entries.has(licenseId)) {
-      const err = new Error(`License ${licenseId} is already revoked`);
-      err.code = 'ALREADY_REVOKED';
-      throw err;
+      throw codedError('ALREADY_REVOKED', `License ${licenseId} is already revoked`);
     }
 
     // Escrow window check applies to buyer refunds (chargebacks can occur post-escrow)
     if (reason === 'refund' && nowMs > Date.parse(lic.escrowReleasesAt)) {
-      const err = new Error('Escrow refund window has expired for this license');
-      err.code = 'ESCROW_WINDOW_EXPIRED';
-      throw err;
+      throw codedError(
+        'ESCROW_WINDOW_EXPIRED',
+        'Escrow refund window has expired for this license',
+      );
     }
 
     const refundRecord = this.paymentGateway.refundPayment({
