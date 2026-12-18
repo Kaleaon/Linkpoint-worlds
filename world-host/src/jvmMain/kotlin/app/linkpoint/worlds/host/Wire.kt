@@ -1,6 +1,7 @@
 package app.linkpoint.worlds.host
 
 import app.linkpoint.worlds.format.WorldObject
+import app.linkpoint.worlds.format.XmlEscape
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -9,7 +10,6 @@ import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.roundToInt
 
 /**
  * The Linden/OpenSim wire layer world-host speaks: packet framing, the
@@ -29,7 +29,6 @@ import kotlin.math.roundToInt
 object PacketFlags {
     const val ZEROCODE = 0x80
     const val RELIABLE = 0x40
-    const val RESENT = 0x20
     const val ACK = 0x10
 }
 
@@ -45,7 +44,6 @@ object Msg {
     val AgentUpdate = high(4)
     val LayerData = high(11)
     val ObjectUpdate = high(12)
-    val ObjectUpdateCompressed = high(13)
     val KillObject = high(16)
     val CoarseLocationUpdate = medium(6)
     val ObjectProperties = medium(9)
@@ -55,7 +53,6 @@ object Msg {
     val ChatFromViewer = low(80)
     val AgentThrottle = low(81)
     val ObjectSelect = low(110)
-    val ObjectDeselect = low(111)
     val ChatFromSimulator = low(139)
     val RegionHandshake = low(148)
     val RegionHandshakeReply = low(149)
@@ -208,15 +205,12 @@ class WireReader(bytes: ByteArray) {
     fun u8() = guard(1) { buf.get().toInt() and 0xFF }
     fun u16() = guard(2) { buf.short.toInt() and 0xFFFF }
     fun u32() = guard(4) { buf.int.toLong() and 0xFFFFFFFFL }
-    fun s32() = guard(4) { buf.int }
-    fun f32() = guard(4) { buf.float }
     fun uuid(): UUID = guard(16) {
         var msb = 0L; var lsb = 0L
         repeat(8) { msb = (msb shl 8) or (buf.get().toLong() and 0xFF) }
         repeat(8) { lsb = (lsb shl 8) or (buf.get().toLong() and 0xFF) }
         UUID(msb, lsb)
     }
-    fun vec3(): FloatArray = floatArrayOf(f32(), f32(), f32())
     fun bytes(n: Int): ByteArray = guard(n) { ByteArray(n).also { buf.get(it) } }
     fun str1(): String = text(bytes(u8()))
     fun str2(): String = text(bytes(u16()))
@@ -549,7 +543,5 @@ object LlsdXml {
         }
     }
 
-    fun escape(s: String): String = s
-        .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        .replace("\"", "&quot;")
+    fun escape(s: String): String = XmlEscape.escape(s)
 }

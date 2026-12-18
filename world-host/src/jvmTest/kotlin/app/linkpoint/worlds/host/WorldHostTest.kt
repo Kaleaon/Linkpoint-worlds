@@ -92,9 +92,11 @@ private fun syntheticPackage(): LpWorldPackage {
     )
 }
 
-private fun http(
+private data class HttpResponse(val status: Int, val contentType: String?, val body: ByteArray)
+
+private fun httpResponse(
     method: String, url: String, body: ByteArray? = null, type: String = "text/xml",
-): Pair<Int, ByteArray> {
+): HttpResponse {
     val conn = URL(url).openConnection() as HttpURLConnection
     conn.requestMethod = method
     conn.connectTimeout = 5000
@@ -105,10 +107,18 @@ private fun http(
         conn.outputStream.use { it.write(body) }
     }
     val status = conn.responseCode
+    val contentType = conn.contentType
     val stream = if (status in 200..299) conn.inputStream else conn.errorStream
     val data = stream?.readBytes() ?: ByteArray(0)
     conn.disconnect()
-    return status to data
+    return HttpResponse(status, contentType, data)
+}
+
+private fun http(
+    method: String, url: String, body: ByteArray? = null, type: String = "text/xml",
+): Pair<Int, ByteArray> {
+    val res = httpResponse(method, url, body, type)
+    return res.status to res.body
 }
 
 private fun llsdString(xml: String, key: String): String? =
@@ -173,6 +183,23 @@ fun main() {
         check("get_grid_info 200 + gridinfo fields",
             giStatus == 200 && gi.contains("<gridinfo>") && gi.contains("<login>$base/login</login>") &&
                 gi.contains("Host Test Isle"), gi.take(200))
+
+        // Welcome page at / and /welcome: valid semantic HTML5, UTF-8 header, lang, viewport, main landmark.
+        for (path in listOf("/", "/welcome")) {
+            val res = httpResponse("GET", "$base$path")
+            val html = res.body.toString(Charsets.UTF_8)
+            check("welcome page $path 200 + semantic HTML5 + UTF-8",
+                res.status == 200 &&
+                    res.contentType == "text/html; charset=utf-8" &&
+                    html.startsWith("<!doctype html><html lang=\"en\"><head>") &&
+                    html.contains("<meta charset=\"utf-8\">") &&
+                    html.contains("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">") &&
+                    html.contains("<title>Host Test Isle</title>") &&
+                    html.contains("<main>") &&
+                    html.contains("<h1>Host Test Isle</h1>") &&
+                    html.contains("</main></body></html>"),
+                "status=${res.status} type=${res.contentType} html=${html.take(300)}")
+        }
 
         // Invite auth: wrong code refused, MD5 form (what viewers send) accepted.
         val (_, badBody) = http("POST", "$base/login", loginXml("Joe", "Tester", "\$1\$" + WorldHost.md5Hex("wrong")))
@@ -651,14 +678,59 @@ fun main() {
     }
 
     // Open local mode: any name, password ignored, clearly labeled.
-    val open = WorldHost(pkg, HostConfig(port = 18805, eventQueueTimeoutMs = 100)).start()
+    // Also verify welcome page edge cases: blank description omits empty <p></p>,
+    // HTML special characters are escaped, and UTF-8 non-ASCII characters round-trip.
+    val edgePkg = LpWorldPackage(
+        manifest = pkg.manifest.copy(
+            title = "Café & <Isle>",
+            description = "   ",
+        ),
+        scene = pkg.scene,
+        entries = pkg.entries,
+    )
+    val open = WorldHost(edgePkg, HostConfig(port = 18805, eventQueueTimeoutMs = 100)).start()
     try {
         val (_, body) = http("POST", "http://127.0.0.1:18805/login", loginXml("Anyone", "Resident", "whatever"))
         check("open local mode login succeeds + labeled",
             body.decodeToString().contains("<string>true</string>") &&
                 body.decodeToString().contains("open local mode"))
+
+        val edgeWelcome = httpResponse("GET", "http://127.0.0.1:18805/welcome")
+        val edgeHtml = edgeWelcome.body.toString(Charsets.UTF_8)
+        check("welcome page omits blank description + escapes HTML + UTF-8",
+            edgeWelcome.status == 200 &&
+                edgeWelcome.contentType == "text/html; charset=utf-8" &&
+                edgeHtml.contains("<title>Café &amp; &lt;Isle&gt;</title>") &&
+                edgeHtml.contains("<h1>Café &amp; &lt;Isle&gt;</h1>") &&
+                !edgeHtml.contains("<p></p>") &&
+                !edgeHtml.contains("<p>   </p>"),
+            "status=${edgeWelcome.status} type=${edgeWelcome.contentType} html=${edgeHtml.take(300)}")
     } finally {
         open.close()
+    }
+
+    // LlsdXml.escape + WorldHost.xmlMember XML entity round-trips.
+    run {
+        val samples = listOf(
+            """A & B <tag> "quoted"""",
+            "&lt;already&gt; &amp; &quot;escaped&quot;",
+            "&amp;lt;double&amp;gt;",
+        )
+        for ((idx, sample) in samples.withIndex()) {
+            val escaped = LlsdXml.escape(sample)
+            val xml = "<member><name>field</name><value><string>$escaped</string></value></member>"
+            val decoded = WorldHost.xmlMember(xml, "field")
+            check("xmlMember round-trip sample #$idx", decoded == sample, "escaped=$escaped decoded=$decoded")
+        }
+        check(
+            "LlsdXml.escape encodes &, <, >, and \"",
+            LlsdXml.escape("""&<>""" + "\"") == "&amp;&lt;&gt;&quot;",
+            LlsdXml.escape("""&<>""" + "\""),
+        )
+        check(
+            "WorldHost.xmlMember preserves pre-escaped &amp;lt; as &lt;",
+            WorldHost.xmlMember("<member><name>k</name><value><string>&amp;lt;</string></value></member>", "k") == "&lt;",
+        )
     }
 
     println("world-host: $passed passed, $failed failed")

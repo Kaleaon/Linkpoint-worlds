@@ -8,6 +8,7 @@
 
 import crypto from 'node:crypto';
 import { isValidDidKey, verifyObject } from '../crypto/did.mjs';
+import { codedError } from '../errors.mjs';
 
 const VALID_ROLES = new Set(['user', 'operator', 'world_host']);
 
@@ -40,14 +41,10 @@ export class AuthService {
 
   assignRole(did, role = 'user') {
     if (!isValidDidKey(did)) {
-      const err = new Error(`Invalid DID for role assignment: ${did}`);
-      err.code = 'INVALID_DID';
-      throw err;
+      throw codedError('INVALID_DID', `Invalid DID for role assignment: ${did}`);
     }
     if (!VALID_ROLES.has(role)) {
-      const err = new Error(`Unsupported role: ${role}`);
-      err.code = 'INVALID_ROLE';
-      throw err;
+      throw codedError('INVALID_ROLE', `Unsupported role: ${role}`);
     }
     this.rolesByDid.set(did, role);
     return role;
@@ -70,9 +67,10 @@ export class AuthService {
    */
   issueChallenge(did, { ttlSeconds = this.challengeTtlSeconds, nowMs = Date.now() } = {}) {
     if (!isValidDidKey(did)) {
-      const err = new Error('A valid Ed25519 did:key is required to request an auth challenge');
-      err.code = 'INVALID_DID';
-      throw err;
+      throw codedError(
+        'INVALID_DID',
+        'A valid Ed25519 did:key is required to request an auth challenge',
+      );
     }
     this.pruneExpiredChallenges(nowMs);
 
@@ -107,16 +105,12 @@ export class AuthService {
     { ttlSeconds = this.tokenTtlSeconds, nowMs = Date.now() } = {},
   ) {
     if (!signedChallenge || typeof signedChallenge !== 'object') {
-      const err = new Error('Signed challenge object is required');
-      err.code = 'INVALID_CHALLENGE';
-      throw err;
+      throw codedError('INVALID_CHALLENGE', 'Signed challenge object is required');
     }
 
     const challengeId = signedChallenge.challengeId;
     if (typeof challengeId !== 'string' || !this.challenges.has(challengeId)) {
-      const err = new Error('Unknown, expired, or already used auth challenge');
-      err.code = 'INVALID_CHALLENGE';
-      throw err;
+      throw codedError('INVALID_CHALLENGE', 'Unknown, expired, or already used auth challenge');
     }
 
     // Consume challenge immediately to enforce single-use replay protection
@@ -124,22 +118,22 @@ export class AuthService {
     this.challenges.delete(challengeId);
 
     if (nowMs > challenge.expiresAtMs) {
-      const err = new Error('Auth challenge has expired');
-      err.code = 'INVALID_CHALLENGE';
-      throw err;
+      throw codedError('INVALID_CHALLENGE', 'Auth challenge has expired');
     }
 
     if (signedChallenge.did !== challenge.did || signedChallenge.nonce !== challenge.nonce) {
-      const err = new Error('Signed challenge DID or nonce does not match issued challenge');
-      err.code = 'INVALID_CHALLENGE';
-      throw err;
+      throw codedError(
+        'INVALID_CHALLENGE',
+        'Signed challenge DID or nonce does not match issued challenge',
+      );
     }
 
     const sigCheck = verifyObject(signedChallenge, challenge.did);
     if (!sigCheck.valid) {
-      const err = new Error(`DID challenge signature verification failed: ${sigCheck.reason}`);
-      err.code = 'INVALID_CHALLENGE';
-      throw err;
+      throw codedError(
+        'INVALID_CHALLENGE',
+        `DID challenge signature verification failed: ${sigCheck.reason}`,
+      );
     }
 
     const role = this.getRole(challenge.did);
