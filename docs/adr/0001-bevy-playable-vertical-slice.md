@@ -18,6 +18,7 @@ For the initial playable vertical slice, we lock the native client stack to four
 4. **Serverless P2P Transport:** `iroh` (`1`) + `iroh-tickets` (`1`) — direct QUIC connections for 2 to 8 peers via shareable `EndpointTicket`, syncing `WorldCrdt` snapshots/diffs over reliable bidirectional streams and streaming 32-byte `AvatarPacket` updates over unreliable QUIC datagrams.
 
 ### Hard Guardrails
+
 - **Never write 20–30 Hz avatar movement into `LoroDoc`.** Ephemeral movement travels exclusively over unreliable QUIC datagrams.
 - **Zero dedicated server requirement.** Standard desktop hardware hosts and joins private sessions directly.
 
