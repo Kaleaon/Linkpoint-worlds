@@ -4,6 +4,12 @@
 (function () {
   const C = window.LinkpointCrypto;
   const QR = window.LinkpointQR;
+  const A11y = window.LinkpointA11y;
+
+  let backupModalCtrl = null;
+  let restoreModalCtrl = null;
+  let backupTabsCtrl = null;
+  let restoreTabsCtrl = null;
 
   // Segregated federated storage keys (isolated from any SL credentials)
   const KEY_LOCAL_ENTROPY = "linkpoint.worlds.federated.did.v2.entropy";
@@ -184,11 +190,18 @@
     return { payload, links };
   }
 
+  function setInvitePanelOpen(isOpen) {
+    const open = Boolean(isOpen);
+    document.getElementById("invite-friends-panel").classList.toggle("hidden", !open);
+    document.getElementById("btn-toggle-invite").setAttribute("aria-expanded", String(open));
+  }
+
   function renderWorldScreen() {
     const s = state.activeSession;
     document.getElementById("start-screen").classList.toggle("hidden", Boolean(s));
     document.getElementById("world-screen").classList.toggle("hidden", !s);
     if (!s) {
+      setInvitePanelOpen(false);
       renderIdentityChrome();
       return;
     }
@@ -214,12 +227,19 @@
       document.getElementById("advanced-deep-link").textContent = `Desktop URI: ${s.invite.links.deepLink}`;
       document.getElementById("advanced-ticket-toggle").open = false;
 
-      document.getElementById("invite-switch-direct").className =
-        s.mode === "direct" ? "btn btn-primary" : "btn btn-secondary";
-      document.getElementById("invite-switch-swarm").className =
-        s.mode === "gossip_swarm" ? "btn btn-primary" : "btn btn-secondary";
+      const directSwitch = document.getElementById("invite-switch-direct");
+      const swarmSwitch = document.getElementById("invite-switch-swarm");
+      const isDirect = s.mode === "direct";
+      const isSwarm = s.mode === "gossip_swarm";
+      directSwitch.className = isDirect ? "btn btn-primary" : "btn btn-secondary";
+      directSwitch.setAttribute("aria-pressed", String(isDirect));
+      swarmSwitch.className = isSwarm ? "btn btn-primary" : "btn btn-secondary";
+      swarmSwitch.setAttribute("aria-pressed", String(isSwarm));
+
+      const panelOpen = !document.getElementById("invite-friends-panel").classList.contains("hidden");
+      inviteBtn.setAttribute("aria-expanded", String(panelOpen));
     } else {
-      document.getElementById("invite-friends-panel").classList.add("hidden");
+      setInvitePanelOpen(false);
     }
     renderIdentityChrome();
   }
@@ -265,14 +285,14 @@
     state.activeSession = null;
     state.onboarding.completedSessions += 1;
     saveOnboarding();
-    document.getElementById("invite-friends-panel").classList.add("hidden");
+    setInvitePanelOpen(false);
     renderWorldScreen();
   }
 
   // Backup modal helpers
-  async function openBackupModal(initialTab = "passkey") {
-    document.getElementById("backup-modal").classList.remove("hidden");
+  async function openBackupModal(initialTab = "passkey", triggerEl = null) {
     switchBackupTab(initialTab);
+    backupModalCtrl.open(triggerEl);
     const grid = document.getElementById("recovery-phrase-grid");
     grid.innerHTML = "";
     try {
@@ -294,24 +314,18 @@
   }
 
   function switchBackupTab(tab) {
-    ["passkey", "phrase", "file"].forEach((t) => {
-      document.getElementById(`tab-backup-${t}`).classList.toggle("active", t === tab);
-      document.getElementById(`panel-backup-${t}`).classList.toggle("hidden", t !== tab);
-    });
+    backupTabsCtrl.activateById(`tab-backup-${tab}`);
   }
 
-  function openRestoreModal(initialTab = "passkey") {
+  function openRestoreModal(initialTab = "passkey", triggerEl = null) {
     document.getElementById("restore-error-msg").textContent = "";
     state.pendingUploadedVaultBytes = null;
-    document.getElementById("restore-modal").classList.remove("hidden");
     switchRestoreTab(initialTab);
+    restoreModalCtrl.open(triggerEl);
   }
 
   function switchRestoreTab(tab) {
-    ["passkey", "phrase", "file"].forEach((t) => {
-      document.getElementById(`tab-restore-${t}`).classList.toggle("active", t === tab);
-      document.getElementById(`panel-restore-${t}`).classList.toggle("hidden", t !== tab);
-    });
+    restoreTabsCtrl.activateById(`tab-restore-${tab}`);
   }
 
   async function enablePasskeyBackup() {
@@ -384,7 +398,7 @@
     saveOnboarding();
 
     const assets = getOrCreateAssetState(restoredIdentity.did);
-    document.getElementById("restore-modal").classList.add("hidden");
+    restoreModalCtrl.close();
     const warningSuffix = migrationWarning ? ` ⚠️ ${migrationWarning}` : "";
     document.getElementById("restore-success-detail").textContent =
       `Verified ${shortDid(restoredIdentity.did)} via ${methodLabel}. Restored avatar (${assets.avatar}), ${assets.inventory.length} items, and ${assets.receipts.length} purchase receipts.${warningSuffix}`;
@@ -395,33 +409,40 @@
 
   // Event wiring
   function bindEvents() {
-    document.querySelectorAll(".mode-pill").forEach((btn) => {
-      btn.addEventListener("click", () => {
+    backupModalCtrl = A11y.createDialogController(document.getElementById("backup-modal"), {
+      fallbackFocus: ["#btn-open-backup-top", "h1"],
+    });
+    restoreModalCtrl = A11y.createDialogController(document.getElementById("restore-modal"), {
+      fallbackFocus: ["#btn-open-restore", "h1"],
+    });
+    backupTabsCtrl = A11y.initTabs(document.getElementById("backup-tablist"));
+    restoreTabsCtrl = A11y.initTabs(document.getElementById("restore-tablist"));
+
+    A11y.initRadioGroup(document.getElementById("session-mode-group"), {
+      onSelect: (btn) => {
         state.selectedMode = btn.dataset.mode;
-        document.querySelectorAll(".mode-pill").forEach((b) => {
-          b.classList.toggle("active", b.dataset.mode === state.selectedMode);
-        });
-      });
+      },
     });
 
     document.getElementById("btn-enter-world").addEventListener("click", () => enterHostedWorld());
     document.getElementById("btn-leave-world").addEventListener("click", leaveActiveWorld);
 
     document.getElementById("btn-toggle-invite").addEventListener("click", () => {
-      document.getElementById("invite-friends-panel").classList.toggle("hidden");
+      const isHidden = document.getElementById("invite-friends-panel").classList.contains("hidden");
+      setInvitePanelOpen(isHidden);
     });
 
     document.getElementById("invite-switch-direct").addEventListener("click", () => {
       if (state.activeSession && state.activeSession.isHost) {
         enterHostedWorld("direct");
-        document.getElementById("invite-friends-panel").classList.remove("hidden");
+        setInvitePanelOpen(true);
       }
     });
 
     document.getElementById("invite-switch-swarm").addEventListener("click", () => {
       if (state.activeSession && state.activeSession.isHost) {
         enterHostedWorld("gossip_swarm");
-        document.getElementById("invite-friends-panel").classList.remove("hidden");
+        setInvitePanelOpen(true);
       }
     });
 
@@ -451,8 +472,12 @@
 
     document.getElementById("btn-error-dismiss").addEventListener("click", hideInviteError);
 
-    document.getElementById("btn-protect-now").addEventListener("click", () => openBackupModal("passkey"));
-    document.getElementById("btn-open-backup-top").addEventListener("click", () => openBackupModal("passkey"));
+    document.getElementById("btn-protect-now").addEventListener("click", (ev) => {
+      openBackupModal("passkey", ev.currentTarget);
+    });
+    document.getElementById("btn-open-backup-top").addEventListener("click", (ev) => {
+      openBackupModal("passkey", ev.currentTarget);
+    });
     document.getElementById("btn-protect-later").addEventListener("click", () => {
       state.onboarding.promptDismissed = true;
       saveOnboarding();
@@ -460,12 +485,7 @@
     });
 
     document.getElementById("btn-close-backup-modal").addEventListener("click", () => {
-      document.getElementById("backup-modal").classList.add("hidden");
-    });
-
-    ["passkey", "phrase", "file"].forEach((t) => {
-      document.getElementById(`tab-backup-${t}`).addEventListener("click", () => switchBackupTab(t));
-      document.getElementById(`tab-restore-${t}`).addEventListener("click", () => switchRestoreTab(t));
+      backupModalCtrl.close();
     });
 
     document.getElementById("btn-enable-passkey-backup").addEventListener("click", enablePasskeyBackup);
@@ -522,9 +542,11 @@
       }
     });
 
-    document.getElementById("btn-open-restore").addEventListener("click", () => openRestoreModal("passkey"));
+    document.getElementById("btn-open-restore").addEventListener("click", (ev) => {
+      openRestoreModal("passkey", ev.currentTarget);
+    });
     document.getElementById("btn-close-restore-modal").addEventListener("click", () => {
-      document.getElementById("restore-modal").classList.add("hidden");
+      restoreModalCtrl.close();
     });
     document.getElementById("btn-dismiss-restore-banner").addEventListener("click", () => {
       document.getElementById("restore-success-banner").classList.add("hidden");

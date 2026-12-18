@@ -28,6 +28,7 @@ Before unlocking any Gate 1+ feature, run at least **3 structured co-op playtest
    - What single missing capability would make you return next week?
 
 ### Playtest Findings Log
+
 - **Session 1 (Pending human testers):** _Record date, peer count, NAT/relay success rate, qualitative quotes, and top 3 friction points._
 - **Session 2 (Pending human testers):** _Record date, peer count, retention check, and build complexity observed._
 - **Session 3 (Pending human testers):** _Record date, peer count, and go/no-go vote on Gate 1._
@@ -37,6 +38,7 @@ Before unlocking any Gate 1+ feature, run at least **3 structured co-op playtest
 ## 3. Gated Roadmap
 
 ### Phase 0 — Playable Vertical Slice (Current)
+
 - Deterministic spherical planetoid (`world_seed`, `planet_radius`) in Bevy + Rapier (`gravity = 0`).
 - `SphericalController` parallel-transport movement + clamped gimbal-free orbit camera.
 - `iroh` P2P host/join via `EndpointTicket` (2–8 peers).
@@ -44,17 +46,21 @@ Before unlocking any Gate 1+ feature, run at least **3 structured co-op playtest
 - Spawn, move, and delete primitive props with reconnect snapshot persistence.
 
 ### Gate 1 -> Expanded Building & World Persistence (Unlocked after 3 clean playtests)
+
 - **Entry criteria:** >= 80% successful NAT/relay joins; zero session-corrupting CRDT bugs; positive retention intent from playtesters.
 - **Scope:** Local disk save/load of `LoroDoc` snapshots, prop scale/color picker, undo/redo, and improved terrain/sky polish.
 
 ### Gate 2 -> Additional Manifolds (Ring World / Portals)
+
 - **Entry criteria:** >= 80% of testers report comfortable spherical pole traversal AND explicitly request new manifold topologies.
 - **Scope:** Ring manifold controller, then stencil-buffer portals if validated.
 
 ### Gate 3 -> Crowd Scaling (> 8 Peers)
+
 - **Entry criteria:** Real sessions routinely hit the 8-peer limit and demand 16–50+ concurrent visitors.
 - **Scope:** `iroh-gossip` swarm tier, optional community host node, and only later SFU / server meshing / `Quilkin` / Tiered AoI impostors if crowds exceed single-node capacity.
 
 ### Gate 4 -> Portable Identity (DIDs) & UGC Provenance Economy
+
 - **Entry criteria:** >= 40% 7-day playtest retention AND >= 50% of active testers building across multiple sessions and requesting external mesh imports.
 - **Scope:** Persistent Ed25519 keypairs/DIDs, content-addressed asset sharing (`iroh-blobs`), and incremental provenance/licensing layers.

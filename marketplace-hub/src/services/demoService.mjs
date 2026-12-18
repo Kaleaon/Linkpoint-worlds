@@ -8,6 +8,7 @@
  */
 
 import crypto from 'node:crypto';
+import { codedError } from '../errors.mjs';
 import { deriveEphemeralDemoKey, encryptAssetBundle, decryptAssetBundle } from '../crypto/encryption.mjs';
 import { createSignedDemoToken, verifyDemoToken } from '../schemas/openSchemas.mjs';
 
@@ -24,14 +25,10 @@ export class DemoService {
   createDemoSession({ listingId, viewerDid, ttlSeconds = 300, nowMs = Date.now() }) {
     const listing = this.catalogService.getListing(listingId);
     if (!listing) {
-      const err = new Error(`Listing not found: ${listingId}`);
-      err.code = 'LISTING_NOT_FOUND';
-      throw err;
+      throw codedError('LISTING_NOT_FOUND', `Listing not found: ${listingId}`);
     }
     if (!listing.demoEnabled) {
-      const err = new Error(`Try-on demo is disabled for listing ${listingId}`);
-      err.code = 'DEMO_DISABLED';
-      throw err;
+      throw codedError('DEMO_DISABLED', `Try-on demo is disabled for listing ${listingId}`);
     }
 
     const sessionId = `demo_${crypto.randomBytes(8).toString('hex')}`;
@@ -75,24 +72,18 @@ export class DemoService {
   streamDemoAsset(token, nowMs = Date.now()) {
     const verification = verifyDemoToken(token, this.hubIdentity.did, nowMs);
     if (!verification.valid) {
-      const err = new Error(`Demo session rejected: ${verification.reason}`);
-      err.code = 'INVALID_DEMO_TOKEN';
-      throw err;
+      throw codedError('INVALID_DEMO_TOKEN', `Demo session rejected: ${verification.reason}`);
     }
 
     const session = this.sessions.get(token.sessionId);
     if (!session) {
-      const err = new Error('Unknown or evicted demo session');
-      err.code = 'DEMO_SESSION_NOT_FOUND';
-      throw err;
+      throw codedError('DEMO_SESSION_NOT_FOUND', 'Unknown or evicted demo session');
     }
 
     const listing = this.catalogService.getListing(token.listingId);
     const blob = this.blobStore.getBlobRecord(token.assetHash);
     if (!listing || !blob) {
-      const err = new Error('Demo asset unavailable');
-      err.code = 'DEMO_ASSET_UNAVAILABLE';
-      throw err;
+      throw codedError('DEMO_ASSET_UNAVAILABLE', 'Demo asset unavailable');
     }
 
     // Re-wrap in volatile RAM with an ephemeral demo key + embedded 3D watermark header

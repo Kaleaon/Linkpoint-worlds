@@ -5,6 +5,7 @@ edition = "2021"
 description = "Playable Bevy + Rapier + Loro + iroh spherical planetoid vertical slice and curved-manifold controller for Linkpoint Worlds"
 license = "MIT"
 repository = "https://github.com/Kaleaon/Linkpoint-worlds"
+include = ["/Cargo.toml", "/Cargo.lock", "/README.md", "/src/**", "/tests/**"]
 
 [dependencies]
 anyhow = "1"
