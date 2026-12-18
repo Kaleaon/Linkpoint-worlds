@@ -279,7 +279,7 @@
           <div id="crlEntriesList" class="stack-sm"></div>
           <details style="margin-top: 12px;">
             <summary>View Raw Signed CRL JSON (<code>linkpoint.worlds/revocation-list/v1</code>)</summary>
-            <pre id="crlRawJson" class="code-block"></pre>
+            <pre id="crlRawJson" class="code-block" tabindex="0" role="region" aria-label="Raw signed cryptographic revocation list JSON"></pre>
           </details>
         </section>
       </div>
@@ -287,27 +287,36 @@
   </aside>
 
   <!-- TRY-ON PREVIEW MODAL -->
-  <div id="demoModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="demoModalTitle">
+  <dialog id="demoModal" class="modal" aria-labelledby="demoModalTitle" aria-describedby="demoModalMeta">
     <div class="modal-card">
       <div class="row-between">
         <div>
           <h2 id="demoModalTitle">Try-On Preview</h2>
           <p class="muted" id="demoModalMeta">Loading interactive 3D preview...</p>
         </div>
-        <button id="closeDemoBtn" class="btn ghost">Close</button>
+        <div class="modal-header-actions">
+          <button id="toggleDemoAnimBtn" type="button" class="btn ghost" aria-pressed="false">Pause animation</button>
+          <button id="closeDemoBtn" type="button" class="btn ghost">Close</button>
+        </div>
       </div>
       <div class="demo-viewport">
-        <canvas id="demoCanvas" width="640" height="300"></canvas>
+        <canvas
+          id="demoCanvas"
+          width="640"
+          height="300"
+          role="img"
+          aria-label="Interactive 3D wireframe preview for try-on preview"
+        >Interactive 3D wireframe preview for try-on preview.</canvas>
         <div class="demo-watermark-overlay" id="demoWatermarkOverlay">PREVIEW</div>
         <div class="demo-preview-badge">Try-On Preview</div>
       </div>
       <div class="demo-details" id="demoItemDetails"></div>
       <div class="row-between" style="margin-top: 14px;">
         <span class="muted">Like how it looks? Add it to your cart to keep it in your inventory.</span>
-        <button id="demoBuyNowBtn" class="btn primary">Add to Cart</button>
+        <button id="demoBuyNowBtn" type="button" class="btn primary">Add to Cart</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <!-- GIFT RECIPIENT PICKER MODAL -->
   <div id="giftModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="giftModalTitle">

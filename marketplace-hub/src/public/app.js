@@ -136,6 +136,11 @@ const state = {
   cart: { items: [], totalCents: 0, itemCount: 0 },
   inventory: [],
   demoAnimId: null,
+  demoAnimPaused: false,
+  demoAnimAngle: 0,
+  demoAccentColor: '#38bdf8',
+  demoOpener: null,
+  demoSkipFocusRestore: false,
   activeDemoListingId: null,
   activeGiftListingId: null,
 };
@@ -176,6 +181,11 @@ function resolveDisplayName(did) {
   const creator = (state.bootstrap?.actors?.creators || []).find((c) => c.did === did);
   if (creator) return creator.label;
   return 'Marketplace Member';
+}
+
+function renderCodeBlock(data, ariaLabel) {
+  const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+  return `<pre class="code-block" tabindex="0" role="region" aria-label="${escapeHtml(ariaLabel)}">${escapeHtml(text)}</pre>`;
 }
 
 async function api(path, options = {}) {
@@ -338,15 +348,20 @@ async function init() {
   });
 
   // Buyer Checkout & Modals
+  const demoModal = document.getElementById('demoModal');
   document.getElementById('checkoutBtn').addEventListener('click', handleBuyerCheckout);
-  document.getElementById('closeDemoBtn').addEventListener('click', closeDemoModal);
-  document.getElementById('demoModal').addEventListener('click', (e) => {
-    if (e.target.id === 'demoModal') closeDemoModal();
+  document.getElementById('toggleDemoAnimBtn').addEventListener('click', toggleDemoAnimation);
+  document.getElementById('closeDemoBtn').addEventListener('click', () => closeDemoModal());
+  demoModal.addEventListener('close', handleDemoModalClose);
+  demoModal.addEventListener('click', (event) => {
+    if (event.target === demoModal) {
+      closeDemoModal();
+    }
   });
   document.getElementById('demoBuyNowBtn').addEventListener('click', async () => {
     if (state.activeDemoListingId) {
       await addToCart(state.activeDemoListingId, null);
-      closeDemoModal();
+      closeDemoModal({ skipFocusRestore: true });
       switchRole('buyer');
       switchTab('cart');
     }
@@ -361,7 +376,6 @@ async function init() {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      closeDemoModal();
       closeGiftModal();
     }
   });
@@ -463,7 +477,7 @@ async function loadCatalog({ announce = false } = {}) {
     .join('');
 
   grid.querySelectorAll('[data-demo]').forEach((b) =>
-    b.addEventListener('click', () => openDemoModal(b.dataset.demo)),
+    b.addEventListener('click', (event) => openDemoModal(b.dataset.demo, event.currentTarget)),
   );
   grid.querySelectorAll('[data-add]').forEach((b) =>
     b.addEventListener('click', () => addToCart(b.dataset.add, null)),
@@ -473,7 +487,8 @@ async function loadCatalog({ announce = false } = {}) {
   );
 }
 
-async function openDemoModal(listingId) {
+async function openDemoModal(listingId, openerEl = document.activeElement) {
+  const opener = openerEl instanceof HTMLElement ? openerEl : document.activeElement;
   try {
     const { session } = await api('/api/demos/session', {
       method: 'POST',
@@ -483,7 +498,10 @@ async function openDemoModal(listingId) {
       }),
     });
     const listing = state.listings.find((l) => l.listingId === listingId);
+    const listingTitle = listing?.title || listingId;
     state.activeDemoListingId = listingId;
+    state.demoOpener = opener instanceof HTMLElement ? opener : null;
+    state.demoSkipFocusRestore = false;
     const perms = listing
       ? [
           listing.permissions.copy ? 'Copy' : 'No-Copy',
@@ -492,7 +510,7 @@ async function openDemoModal(listingId) {
         ].join(' / ')
       : 'Standard';
 
-    document.getElementById('demoModalTitle').textContent = `Try-On Preview — ${listing?.title || '3D Item'}`;
+    document.getElementById('demoModalTitle').textContent = `Try-On Preview — ${listingTitle}`;
     document.getElementById('demoModalMeta').textContent = `Live preview • Available until ${new Date(session.token.expiresAt).toLocaleTimeString()}`;
     document.getElementById('demoWatermarkOverlay').textContent = 'PREVIEW';
     document.getElementById('demoItemDetails').innerHTML = `
@@ -501,59 +519,134 @@ async function openDemoModal(listingId) {
       <div><strong>Price:</strong> ${listing ? fmtUsd(listing.priceCents) : '—'}</div>
       <div><strong>Permissions:</strong> ${escapeHtml(perms)}</div>
     `;
-    document.getElementById('demoModal').classList.remove('hidden');
+    const canvas = document.getElementById('demoCanvas');
+    const canvasDesc = `Interactive 3D wireframe preview of ${listingTitle} (${listing?.category || '3D asset'})`;
+    canvas.setAttribute('aria-label', canvasDesc);
+    canvas.textContent = `${canvasDesc}.`;
+
+    const demoModal = document.getElementById('demoModal');
+    if (!demoModal.open) {
+      demoModal.showModal();
+    }
+    document.getElementById('closeDemoBtn').focus();
     startDemoCanvas(listing?.previewMeshSpec?.accentColor || '#38bdf8');
   } catch (err) {
     showToast(err.message, true);
   }
 }
 
+function stopDemoAnimation() {
+  if (state.demoAnimId !== null) {
+    cancelAnimationFrame(state.demoAnimId);
+    state.demoAnimId = null;
+  }
+}
+
+function updateToggleDemoAnimBtn() {
+  const btn = document.getElementById('toggleDemoAnimBtn');
+  if (!btn) return;
+  btn.setAttribute('aria-pressed', String(state.demoAnimPaused));
+  btn.textContent = state.demoAnimPaused ? 'Resume animation' : 'Pause animation';
+}
+
+function drawDemoCanvasFrame(canvas, ctx, accentColor, angle) {
+  ctx.fillStyle = '#020617';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Draw subtle manifold horizon grid
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < canvas.width; x += 32) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
+  }
+  for (let y = 0; y < canvas.height; y += 32) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+  }
+
+  // Draw rotating wireframe 3D wearable mesh preview
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  ctx.strokeStyle = accentColor;
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 6; i++) {
+    const a = angle + (i * Math.PI) / 3;
+    const rx = 95 * Math.cos(a);
+    const ry = 54;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, Math.abs(rx) + 18, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+function stepDemoCanvas() {
+  if (state.demoAnimPaused) {
+    state.demoAnimId = null;
+    return;
+  }
+  const canvas = document.getElementById('demoCanvas');
+  const ctx = canvas.getContext('2d');
+  state.demoAnimAngle += 0.015;
+  drawDemoCanvasFrame(canvas, ctx, state.demoAccentColor, state.demoAnimAngle);
+  state.demoAnimId = requestAnimationFrame(stepDemoCanvas);
+}
+
 function startDemoCanvas(accentColor) {
   const canvas = document.getElementById('demoCanvas');
   const ctx = canvas.getContext('2d');
-  let angle = 0;
-  cancelAnimationFrame(state.demoAnimId);
+  stopDemoAnimation();
+  state.demoAccentColor = accentColor;
+  state.demoAnimAngle = 0;
 
-  function frame() {
-    ctx.fillStyle = '#020617';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const prefersReducedMotion = Boolean(
+    window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  );
+  state.demoAnimPaused = prefersReducedMotion;
+  updateToggleDemoAnimBtn();
 
-    // Subtle preview grid
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
-    ctx.lineWidth = 1;
-    for (let x = 0; x < canvas.width; x += 32) {
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
-    }
-    for (let y = 0; y < canvas.height; y += 32) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
-    }
-
-    // Rotating wireframe 3D wearable mesh preview
-    const cx = canvas.width / 2;
-    const cy = canvas.height / 2;
-    ctx.strokeStyle = accentColor;
-    ctx.lineWidth = 2;
-    for (let i = 0; i < 6; i++) {
-      const a = angle + (i * Math.PI) / 3;
-      const rx = 95 * Math.cos(a);
-      const ry = 54;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, Math.abs(rx) + 18, ry, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.beginPath();
-    ctx.arc(cx, cy, 34, 0, Math.PI * 2);
-    ctx.stroke();
-
-    angle += 0.015;
-    state.demoAnimId = requestAnimationFrame(frame);
+  drawDemoCanvasFrame(canvas, ctx, state.demoAccentColor, state.demoAnimAngle);
+  if (!state.demoAnimPaused) {
+    state.demoAnimId = requestAnimationFrame(stepDemoCanvas);
   }
-  frame();
 }
 
-function closeDemoModal() {
-  cancelAnimationFrame(state.demoAnimId);
-  document.getElementById('demoModal').classList.add('hidden');
+function toggleDemoAnimation() {
+  if (state.demoAnimPaused) {
+    state.demoAnimPaused = false;
+    updateToggleDemoAnimBtn();
+    state.demoAnimId = requestAnimationFrame(stepDemoCanvas);
+  } else {
+    state.demoAnimPaused = true;
+    stopDemoAnimation();
+    updateToggleDemoAnimBtn();
+  }
+}
+
+function handleDemoModalClose() {
+  stopDemoAnimation();
+  const opener = state.demoOpener;
+  const skipRestore = state.demoSkipFocusRestore;
+  state.demoOpener = null;
+  state.demoSkipFocusRestore = false;
+  if (!skipRestore) {
+    if (opener?.isConnected) {
+      opener.focus();
+    } else {
+      document.getElementById('searchQuery')?.focus();
+    }
+  }
+}
+
+function closeDemoModal({ skipFocusRestore = false } = {}) {
+  state.demoSkipFocusRestore = skipFocusRestore;
+  const demoModal = document.getElementById('demoModal');
+  if (demoModal.open) {
+    demoModal.close();
+  } else {
+    stopDemoAnimation();
+  }
 }
 
 function openGiftModal(listingId) {
@@ -699,7 +792,7 @@ async function executeCheckout(paymentMethodToken, targetResultBox) {
       </p>
       <details style="margin-top:10px;">
         <summary>Order receipt details</summary>
-        <pre class="code-block">${escapeHtml(JSON.stringify(data.licenses[0].receipt, null, 2))}</pre>
+        ${renderCodeBlock(data.licenses[0].receipt, 'Order receipt JSON')}
       </details>
     `;
     showToast(`Order confirmed! ${itemCount} ${itemWord} been added to your inventory.`, false, { announce: false });
@@ -764,7 +857,7 @@ async function loadOrders() {
         </div>
         <details style="margin-top:10px;">
           <summary>Receipt details</summary>
-          <pre class="code-block">${escapeHtml(JSON.stringify(lic.receipt, null, 2))}</pre>
+          ${renderCodeBlock(lic.receipt, `Receipt JSON for ${lic.listingTitle}`)}
         </details>
       </div>
     `,

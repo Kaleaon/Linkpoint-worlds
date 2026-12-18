@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { blake3Hex, Blake3Hasher } from '../src/crypto/blake3.mjs';
 import {
+  clearDidPublicKeyCache,
+  didToPublicKey,
   generateDidIdentity,
+  getDidPublicKeyCacheSize,
   isValidDidKey,
   signObject,
   verifyObject,
@@ -76,4 +79,25 @@ test('AES-256-GCM asset encryption round-trip and raw GLB/FBX detection', () => 
   const mutated = Buffer.from(enc.blobBytes);
   mutated[mutated.length - 1] ^= 0xff;
   assert.throws(() => decryptAssetBundle(mutated, enc.keyBase64Url, enc.aad));
+});
+
+test('DID key parsing caches KeyObject instances and rejects malformed DIDs without polluting cache', () => {
+  clearDidPublicKeyCache();
+  assert.equal(getDidPublicKeyCacheSize(), 0);
+
+  const id1 = generateDidIdentity('cache-test-1');
+  const id2 = generateDidIdentity('cache-test-2');
+
+  const key1First = didToPublicKey(id1.did);
+  const key1Second = didToPublicKey(id1.did);
+  assert.equal(key1First, key1Second, 'Expected cached KeyObject reference on repeat lookup');
+  assert.equal(getDidPublicKeyCacheSize(), 1);
+
+  assert.equal(isValidDidKey(id2.did), true);
+  assert.equal(getDidPublicKeyCacheSize(), 2);
+
+  // Malformed DIDs must not pollute the cache
+  assert.equal(isValidDidKey('did:key:not-valid'), false);
+  assert.equal(isValidDidKey(null), false);
+  assert.equal(getDidPublicKeyCacheSize(), 2);
 });
