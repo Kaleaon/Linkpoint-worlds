@@ -8,6 +8,7 @@ use std::time::Instant;
 use worlds_core::asset_loader::{AssetRenderState, EncryptedAssetLoader, PlaceholderKind};
 use worlds_core::blake3;
 use worlds_core::encrypted_cache::{encrypt_asset_for_streaming, EncryptedBlobCache};
+use worlds_core::identity::IdentityKeypair;
 use worlds_core::manifold::{
     step_kinematics, KinematicParams, KinematicState, ManifoldSurface, Quatd, Vec3d, VehicleInput,
 };
@@ -38,7 +39,7 @@ fn ac1_150ms_latency_keeps_manifold_steering_responsive_and_smooth() {
     let mut predictor =
         ClientPredictor::new(planet, initial, params, ReconciliationConfig::default());
 
-    let creator_key = [11u8; 32];
+    let creator = IdentityKeypair::from_seed([11u8; 32]);
     let shell = LocalShellDescriptor::sign(
         "rover-mk2",
         blake3::hash(b"rover-shell-ciphertext"),
@@ -46,7 +47,7 @@ fn ac1_150ms_latency_keeps_manifold_steering_responsive_and_smooth() {
             half_extents: Vec3d::new(1.2, 0.9, 2.0),
         },
         1.4,
-        &creator_key,
+        &creator,
     );
     let mut session = WasmResilienceSession::new(
         shell,
@@ -136,7 +137,7 @@ fn ac2_creator_disconnect_enters_local_shell_within_500ms_and_recovers() {
         center: Vec3d::ZERO,
         radius: 64.0,
     };
-    let creator_key = [22u8; 32];
+    let creator = IdentityKeypair::from_seed([22u8; 32]);
     let shell = LocalShellDescriptor::sign(
         "star-glider",
         blake3::hash(b"glider-shell-ciphertext"),
@@ -144,7 +145,7 @@ fn ac2_creator_disconnect_enters_local_shell_within_500ms_and_recovers() {
             half_extents: Vec3d::new(1.5, 0.7, 2.5),
         },
         1.6,
-        &creator_key,
+        &creator,
     );
     let mut session = WasmResilienceSession::new(
         shell,

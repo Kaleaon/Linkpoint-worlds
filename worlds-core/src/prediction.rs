@@ -72,6 +72,7 @@ pub struct LocalPredictor {
     pub crdt_writes: u32,
     pub rollback_count: u64,
     pub offline_locked_actions: u64,
+    blocked_offline_actions: Vec<(u64, crate::health::BlockedActionKind)>,
     boost_denied_until_release: bool,
 }
 
@@ -116,8 +117,16 @@ impl LocalPredictor {
             crdt_writes: 0,
             rollback_count: 0,
             offline_locked_actions: 0,
+            blocked_offline_actions: Vec::new(),
             boost_denied_until_release: false,
         }
+    }
+
+    /// Drains any commerce/progression actions blocked locally while in `OfflineLocal` mode.
+    pub fn drain_blocked_offline_actions(
+        &mut self,
+    ) -> Vec<(u64, crate::health::BlockedActionKind)> {
+        std::mem::take(&mut self.blocked_offline_actions)
     }
 
     pub fn set_mode(&mut self, mode: ItemDegradationMode) {
@@ -179,6 +188,8 @@ impl LocalPredictor {
             if self.mode == ItemDegradationMode::OfflineLocal {
                 if !is_replay {
                     self.offline_locked_actions += 1;
+                    self.blocked_offline_actions
+                        .push((input.tick, crate::health::BlockedActionKind::UnlockBoost));
                 }
             } else {
                 boost_now = true;
@@ -273,6 +284,10 @@ impl LocalPredictor {
                     if self.mode == ItemDegradationMode::OfflineLocal {
                         if !is_replay {
                             self.offline_locked_actions += 1;
+                            self.blocked_offline_actions.push((
+                                input.tick,
+                                crate::health::BlockedActionKind::SpendCurrency,
+                            ));
                         }
                     } else if self.state.predicted_currency >= input.predicted_spend
                         && input.predicted_spend <= self.hud_params.max_currency_cost_per_action
