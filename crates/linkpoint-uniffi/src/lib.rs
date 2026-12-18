@@ -9,9 +9,9 @@ use std::sync::Mutex;
 
 use glam::{Vec2, Vec3};
 use linkpoint_core::{
-    AvatarManifest, AvatarPacket, AvatarRigProfile, CompatError, IdentityMapping, InventoryReceipt,
-    LicensePermissions, LinkpointIdentityClaim, ManifoldKind, SphericalController, WorldCrdt,
-    WorldInviteLink, SCHEMA_VERSION,
+    AvatarManifest, AvatarPacket, AvatarRigProfile, ChatChannel, ChatError, ChatSessionState,
+    CompatError, IdentityMapping, InventoryReceipt, LicensePermissions, LinkpointIdentityClaim,
+    ManifoldKind, SphericalController, WorldCrdt, WorldInviteLink, SCHEMA_VERSION,
 };
 
 uniffi::setup_scaffolding!();
@@ -26,6 +26,16 @@ pub enum LinkpointFfiError {
     InvalidPacket,
     #[error("json serialization error: {reason}")]
     Json { reason: String },
+    #[error("chat error: {reason}")]
+    Chat { reason: String },
+}
+
+impl From<ChatError> for LinkpointFfiError {
+    fn from(value: ChatError) -> Self {
+        Self::Chat {
+            reason: value.to_string(),
+        }
+    }
 }
 
 impl From<CompatError> for LinkpointFfiError {
@@ -92,6 +102,45 @@ pub struct FfiWorldInviteLink {
     pub world_name: String,
     pub manifold: FfiManifoldKind,
     pub ticket: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiChatChannel {
+    Say,
+    Whisper,
+    Shout,
+    DirectMessage,
+}
+
+impl From<FfiChatChannel> for ChatChannel {
+    fn from(value: FfiChatChannel) -> Self {
+        match value {
+            FfiChatChannel::Say => ChatChannel::Say,
+            FfiChatChannel::Whisper => ChatChannel::Whisper,
+            FfiChatChannel::Shout => ChatChannel::Shout,
+            FfiChatChannel::DirectMessage => ChatChannel::DirectMessage,
+        }
+    }
+}
+
+impl From<ChatChannel> for FfiChatChannel {
+    fn from(value: ChatChannel) -> Self {
+        match value {
+            ChatChannel::Say => FfiChatChannel::Say,
+            ChatChannel::Whisper => FfiChatChannel::Whisper,
+            ChatChannel::Shout => FfiChatChannel::Shout,
+            ChatChannel::DirectMessage => FfiChatChannel::DirectMessage,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiChatMessage {
+    pub channel: FfiChatChannel,
+    pub sender_id: String,
+    pub recipient_id: Option<String>,
+    pub timestamp_ms: u64,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -441,9 +490,151 @@ impl FfiManifoldController {
     }
 }
 
+/// Thread-safe, non-blocking UniFFI handle for `TAG_CHAT = 0x08` send/drain and typing state.
+#[derive(uniffi::Object)]
+pub struct FfiChatSession {
+    inner: Mutex<ChatSessionState>,
+}
+
+#[uniffi::export]
+impl FfiChatSession {
+    #[uniffi::constructor]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(ChatSessionState::new()),
+        }
+    }
+
+    /// Validates, sanitizes, and encodes an outbound `TAG_CHAT` request payload.
+    pub fn send_chat(
+        &self,
+        channel: FfiChatChannel,
+        recipient_id: Option<String>,
+        body: String,
+    ) -> Result<Vec<u8>, LinkpointFfiError> {
+        let mut guard = self.inner.lock().expect("chat lock");
+        Ok(guard.send_chat(channel.into(), recipient_id.as_deref(), &body)?)
+    }
+
+    /// Ingests a host-stamped `TAG_CHAT` delivery payload into the 256-entry bounded inbox.
+    /// Returns `false` if suppressed due to local mute/block.
+    pub fn ingest_chat_frame(&self, bytes: Vec<u8>) -> Result<bool, LinkpointFfiError> {
+        let mut guard = self.inner.lock().expect("chat lock");
+        Ok(guard.ingest_chat_frame(&bytes)?)
+    }
+
+    /// Non-blocking drain of all buffered inbound chat messages for the render thread.
+    pub fn drain_chat(&self) -> Vec<FfiChatMessage> {
+        self.inner
+            .lock()
+            .expect("chat lock")
+            .drain_chat()
+            .into_iter()
+            .map(|msg| FfiChatMessage {
+                channel: msg.channel.into(),
+                sender_id: msg.sender.to_string(),
+                recipient_id: msg.recipient.map(|id| id.to_string()),
+                timestamp_ms: msg.timestamp_ms,
+                body: msg.text,
+            })
+            .collect()
+    }
+
+    /// Suppresses or restores incoming chat from a peer locally.
+    pub fn set_peer_muted(&self, peer_id: String, muted: bool) {
+        self.inner
+            .lock()
+            .expect("chat lock")
+            .set_peer_muted(&peer_id, muted);
+    }
+
+    /// Sets whether the local user is currently typing in the chat input bar.
+    pub fn set_typing(&self, typing: bool) {
+        self.inner.lock().expect("chat lock").set_typing(typing);
+    }
+
+    /// Returns whether the local user is currently typing.
+    pub fn is_typing(&self) -> bool {
+        self.inner.lock().expect("chat lock").is_typing()
+    }
+
+    /// Returns the avatar flag bitmask (sets `1 << 2` when typing).
+    pub fn avatar_flags(&self) -> u32 {
+        self.inner.lock().expect("chat lock").avatar_flags()
+    }
+
+    /// Updates typing indicator state for a remote peer.
+    pub fn set_peer_typing(&self, peer_id: String, typing: bool) {
+        self.inner
+            .lock()
+            .expect("chat lock")
+            .set_peer_typing(&peer_id, typing);
+    }
+
+    /// Returns the sorted list of remote peers currently typing.
+    pub fn typing_peers(&self) -> Vec<String> {
+        self.inner.lock().expect("chat lock").typing_peers()
+    }
+}
+
+impl Default for FfiChatSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use linkpoint_core::{encode_chat_delivery, ChatMessage, AVATAR_FLAG_TYPING};
+
+    #[test]
+    fn ffi_chat_send_drain_and_typing_state() {
+        let sender = iroh::SecretKey::from_bytes(&[3u8; 32]).public();
+        let recipient = iroh::SecretKey::from_bytes(&[4u8; 32]).public();
+
+        let chat = FfiChatSession::new();
+        assert!(!chat.is_typing());
+        assert_eq!(chat.avatar_flags(), 0);
+        chat.set_typing(true);
+        assert!(chat.is_typing());
+        assert_eq!(chat.avatar_flags(), AVATAR_FLAG_TYPING);
+
+        let payload = chat
+            .send_chat(
+                FfiChatChannel::DirectMessage,
+                Some(recipient.to_string()),
+                "hello\x00\nandroid".to_string(),
+            )
+            .expect("send dm");
+        assert!(!payload.is_empty());
+        assert!(chat
+            .send_chat(FfiChatChannel::Say, None, "   ".to_string())
+            .is_err());
+
+        let delivery = encode_chat_delivery(&ChatMessage {
+            channel: ChatChannel::Say,
+            sender,
+            recipient: None,
+            timestamp_ms: 42_000,
+            text: "hi from host".into(),
+        })
+        .unwrap();
+        assert!(chat.ingest_chat_frame(delivery.clone()).unwrap());
+        let drained = chat.drain_chat();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].channel, FfiChatChannel::Say);
+        assert_eq!(drained[0].sender_id, sender.to_string());
+        assert_eq!(drained[0].body, "hi from host");
+        assert!(chat.drain_chat().is_empty());
+
+        chat.set_peer_muted(sender.to_string(), true);
+        assert!(!chat.ingest_chat_frame(delivery).unwrap());
+        assert!(chat.drain_chat().is_empty());
+
+        chat.set_peer_typing("peer-1".into(), true);
+        assert_eq!(chat.typing_peers(), vec!["peer-1".to_string()]);
+    }
 
     #[test]
     fn ffi_packet_and_crdt_roundtrip() {

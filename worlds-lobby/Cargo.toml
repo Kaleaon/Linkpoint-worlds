@@ -6,4 +6,6 @@ license = "MIT"
 description = "Built-in Starter Lobby, single-instance IPC launcher, and linkpoint:// URI handler for Linkpoint Worlds."
 
 [dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 worlds-core = { path = "../worlds-core" }

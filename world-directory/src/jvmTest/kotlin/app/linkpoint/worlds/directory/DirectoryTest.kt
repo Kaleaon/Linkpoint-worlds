@@ -2,9 +2,12 @@ package app.linkpoint.worlds.directory
 
 import app.linkpoint.worlds.format.Author
 import app.linkpoint.worlds.format.ClassicSpec
+import app.linkpoint.worlds.format.Destination
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.ManifoldShape
 import app.linkpoint.worlds.format.ManifoldSpec
+import app.linkpoint.worlds.format.PlatformTier
+import app.linkpoint.worlds.format.PlatformTierBadge
 import app.linkpoint.worlds.format.Spawn
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.format.WorldManifest
@@ -89,6 +92,101 @@ fun main() {
     check("search by title substring", doc.search("planet").size == 1)
     check("upsert replaces by id", doc.upsert(classic.copy(title = "Renamed")).entries.size == 4)
     check("remove by id", doc.remove("world:planet-1").entries.size == 3)
+
+    // -- ValidationSummary, PlatformTierBadge, platformTiers, and toDestination -
+    val pkg = syntheticWorld()
+    val report = pkg.validate()
+    val richClassic = DirectoryEntry.forPackage(
+        manifest = pkg.manifest,
+        path = "worlds/rich.lpworld",
+        hasMapTile = false,
+        report = report,
+        importLossSummaries = listOf("Parcel music URL was not imported."),
+    )
+    check("forPackage(report) populates tierBadge", richClassic.platformSupport.tierBadge == PlatformTierBadge.FLIP_PHONE_READY)
+    check("forPackage(report) populates platformTiers", richClassic.platformSupport.platformTiers.size == PlatformTier.entries.size)
+    check("forPackage(report) populates validationSummary", richClassic.verification.validationSummary?.ok == true)
+    check("forPackage(report) preserves importLossSummaries", richClassic.pkg?.importLossSummaries == listOf("Parcel music URL was not imported."))
+    check(
+        "destinationLine surfaces tier badge and validation headline",
+        PlatformTierBadge.FLIP_PHONE_READY.label in richClassic.destinationLine() &&
+            richClassic.verification.validationSummary!!.headline in richClassic.destinationLine(),
+        "line=${richClassic.destinationLine()}",
+    )
+
+    val richReparsed = DirectoryDocument.parse(DirectoryDocument(entries = listOf(richClassic)).render()).entries.single()
+    check("tierBadge round-trips through JSON", richReparsed.platformSupport.tierBadge == PlatformTierBadge.FLIP_PHONE_READY)
+    check(
+        "platformTiers round-trip through JSON",
+        richReparsed.platformSupport.platformTiers == richClassic.platformSupport.platformTiers,
+    )
+    check(
+        "validationSummary round-trips through JSON",
+        richReparsed.verification.validationSummary == richClassic.verification.validationSummary,
+    )
+    check(
+        "importLossSummaries round-trip through JSON",
+        richReparsed.pkg?.importLossSummaries == listOf("Parcel music URL was not imported."),
+    )
+
+    // Backwards compatibility: legacy directory.json without new fields
+    val legacyDoc = DirectoryDocument.parse(
+        """{"schemaVersion":1,"entries":[
+          {"entryId":"world:legacy","entryKind":"lpworld_package","title":"Legacy World",
+           "package":{"path":"worlds/legacy.lpworld","worldId":"legacy","kind":"classic"},
+           "verification":{"signed":false,"authorKey":"","validationStatus":"errors"},
+           "platformSupport":{"classicViewer":true,"manifoldViewer":false,"textClient":true}}]}""",
+    )
+    val legacyEntry = legacyDoc.entries.single()
+    check("legacy entry defaults tierBadge to UNKNOWN", legacyEntry.platformSupport.tierBadge == PlatformTierBadge.UNKNOWN)
+    check("legacy entry defaults platformTiers to empty", legacyEntry.platformSupport.platformTiers.isEmpty())
+    check("legacy entry defaults validationSummary to null", legacyEntry.verification.validationSummary == null)
+    check("legacy entry detects errors status", legacyEntry.verification.hasErrors)
+    check(
+        "human-readable validationStatus fallbacks",
+        Verification(validationStatus = "ok").summaryHeadline() == "Valid" &&
+            Verification(validationStatus = "warnings").summaryHeadline() == "Ready with warnings" &&
+            Verification(validationStatus = "errors").summaryHeadline() == "Needs fixes (validation errors)" &&
+            Verification(validationStatus = "not_applicable").summaryHeadline() == "Not applicable" &&
+            Verification(validationStatus = "unchecked").summaryHeadline() == "Unchecked",
+    )
+    check(
+        "EntryKind exposes plain-language labels",
+        EntryKind.LIVE_GRID.label == "Live Grid" &&
+            EntryKind.LPWORLD_PACKAGE.label == "Local World" &&
+            EntryKind.LAN_INVITE.label == "Hosted World (LAN)" &&
+            EntryKind.MANIFOLD_TICKET.label == "Manifold World",
+    )
+
+    // toDestination() mapping across all entry kinds
+    val classicDest = richReparsed.toDestination()
+    check(
+        "LPWORLD_PACKAGE maps to Destination.ClassicPackage",
+        classicDest is Destination.ClassicPackage &&
+            classicDest.tierBadge == PlatformTierBadge.FLIP_PHONE_READY &&
+            classicDest.validationSummary == richReparsed.verification.validationSummary &&
+            classicDest.importLossSummaries == listOf("Parcel music URL was not imported."),
+    )
+    val gridDest = grid.toDestination()
+    check(
+        "LIVE_GRID maps to Destination.LindenGrid",
+        gridDest is Destination.LindenGrid &&
+            gridDest.loginUrl == "http://login.osgrid.org/" &&
+            gridDest.regionName == "Wright Plaza",
+    )
+    val lanDest = lan.toDestination()
+    check(
+        "LAN_INVITE maps to Destination.LindenGrid",
+        lanDest is Destination.LindenGrid &&
+            lanDest.loginUrl == "http://127.0.0.1:18805/login",
+    )
+    val manifoldDest = manifold.toDestination()
+    check(
+        "MANIFOLD_TICKET maps to Destination.ManifoldWorld with u64 seed",
+        manifoldDest is Destination.ManifoldWorld &&
+            manifoldDest.seed == "18446744073709551615" &&
+            manifoldDest.shape == ManifoldShape.SPHERE,
+    )
 
     // -- schema tolerance ------------------------------------------------------
     val future = DirectoryDocument.parse(
