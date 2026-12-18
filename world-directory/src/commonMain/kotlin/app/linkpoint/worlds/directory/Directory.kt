@@ -29,7 +29,10 @@ import app.linkpoint.worlds.format.jsonVec
  * an [InviteLink] the owner hands out, never in a published directory.
  * Second Life credentials are not representable here at all.
  */
-enum class EntryKind(val wire: String, val label: String) {
+enum class EntryKind(
+    val wire: String,
+    val label: String,
+) {
     LIVE_GRID("live_grid", "Live Grid"),
     LPWORLD_PACKAGE("lpworld_package", "Local World"),
     LAN_INVITE("lan_invite", "Hosted World (LAN)"),
@@ -50,15 +53,16 @@ data class GridRef(
     val spawn: List<Double> = emptyList(),
     val slurl: String = "",
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "gridKey" to gridKey.takeIf { it.isNotEmpty() }.json(),
-        "gridName" to gridName.takeIf { it.isNotEmpty() }.json(),
-        "loginUri" to loginUri.takeIf { it.isNotEmpty() }.json(),
-        "gridInfoUri" to gridInfoUri.takeIf { it.isNotEmpty() }.json(),
-        "regionName" to regionName.takeIf { it.isNotEmpty() }.json(),
-        "spawn" to spawn.takeIf { it.size == 3 }?.jsonVec(),
-        "slurl" to slurl.takeIf { it.isNotEmpty() }.json(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "gridKey" to gridKey.takeIf { it.isNotEmpty() }.json(),
+            "gridName" to gridName.takeIf { it.isNotEmpty() }.json(),
+            "loginUri" to loginUri.takeIf { it.isNotEmpty() }.json(),
+            "gridInfoUri" to gridInfoUri.takeIf { it.isNotEmpty() }.json(),
+            "regionName" to regionName.takeIf { it.isNotEmpty() }.json(),
+            "spawn" to spawn.takeIf { it.size == 3 }?.jsonVec(),
+            "slurl" to slurl.takeIf { it.isNotEmpty() }.json(),
+        )
 
     companion object {
         fun fromJson(o: Json.Obj?): GridRef? {
@@ -85,13 +89,14 @@ data class PackageRef(
     val hasMapTile: Boolean = false,
     val importLossSummaries: List<String> = emptyList(),
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "path" to path.takeIf { it.isNotEmpty() }.json(),
-        "worldId" to worldId.takeIf { it.isNotEmpty() }.json(),
-        "kind" to kind.name.lowercase().json(),
-        "hasMapTile" to hasMapTile.takeIf { it }?.json(),
-        "importLossSummaries" to importLossSummaries.takeIf { it.isNotEmpty() }?.jsonArr(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "path" to path.takeIf { it.isNotEmpty() }.json(),
+            "worldId" to worldId.takeIf { it.isNotEmpty() }.json(),
+            "kind" to kind.name.lowercase().json(),
+            "hasMapTile" to hasMapTile.takeIf { it }?.json(),
+            "importLossSummaries" to importLossSummaries.takeIf { it.isNotEmpty() }?.jsonArr(),
+        )
 
     companion object {
         fun fromJson(o: Json.Obj?): PackageRef? {
@@ -116,13 +121,14 @@ data class ManifoldRef(
     val radius: Double = 64.0,
     val ownerKey: String = "",
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "ticket" to ticket.takeIf { it.isNotEmpty() }.json(),
-        "shape" to shape.json(),
-        "seed" to seed.json(),
-        "radius" to radius.json(),
-        "ownerKey" to ownerKey.takeIf { it.isNotEmpty() }.json(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "ticket" to ticket.takeIf { it.isNotEmpty() }.json(),
+            "shape" to shape.json(),
+            "seed" to seed.json(),
+            "radius" to radius.json(),
+            "ownerKey" to ownerKey.takeIf { it.isNotEmpty() }.json(),
+        )
 
     companion object {
         fun fromJson(o: Json.Obj?): ManifoldRef? {
@@ -147,8 +153,9 @@ data class Verification(
     val validationSummary: ValidationSummary? = null,
 ) {
     val hasErrors: Boolean
-        get() = validationSummary?.let { !it.ok || it.errorCount > 0 }
-            ?: validationStatus.equals("errors", ignoreCase = true)
+        get() =
+            validationSummary?.let { !it.ok || it.errorCount > 0 }
+                ?: validationStatus.equals("errors", ignoreCase = true)
 
     fun summaryHeadline(): String {
         validationSummary?.headline?.takeIf { it.isNotBlank() }?.let { return it }
@@ -162,20 +169,22 @@ data class Verification(
         }
     }
 
-    fun toJson(): Json.Obj = jsonObj(
-        "signed" to signed.json(),
-        "authorKey" to authorKey.json(),
-        "validationStatus" to validationStatus.json(),
-        "validationSummary" to validationSummary?.toJson(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "signed" to signed.json(),
+            "authorKey" to authorKey.json(),
+            "validationStatus" to validationStatus.json(),
+            "validationSummary" to validationSummary?.toJson(),
+        )
 
     companion object {
-        fun fromJson(o: Json.Obj?): Verification = Verification(
-            signed = (o?.get("signed") as? Json.Bool)?.value ?: false,
-            authorKey = o?.str("authorKey") ?: "",
-            validationStatus = o?.str("validationStatus") ?: "unchecked",
-            validationSummary = o?.obj("validationSummary")?.let(ValidationSummary::fromJson),
-        )
+        fun fromJson(o: Json.Obj?): Verification =
+            Verification(
+                signed = (o?.get("signed") as? Json.Bool)?.value ?: false,
+                authorKey = o?.str("authorKey") ?: "",
+                validationStatus = o?.str("validationStatus") ?: "unchecked",
+                validationSummary = o?.obj("validationSummary")?.let(ValidationSummary::fromJson),
+            )
     }
 }
 
@@ -186,44 +195,63 @@ data class PlatformSupport(
     val tierBadge: PlatformTierBadge = PlatformTierBadge.UNKNOWN,
     val platformTiers: List<PlatformTierStatus> = emptyList(),
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "classicViewer" to classicViewer.json(),
-        "manifoldViewer" to manifoldViewer.json(),
-        "textClient" to textClient.json(),
-        "tierBadge" to tierBadge.takeIf { it != PlatformTierBadge.UNKNOWN }?.name?.lowercase()?.json(),
-        "platformTiers" to platformTiers.takeIf { it.isNotEmpty() }?.let { tiers ->
-            Json.Arr(tiers.map(::tierStatusToJson))
-        },
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "classicViewer" to classicViewer.json(),
+            "manifoldViewer" to manifoldViewer.json(),
+            "textClient" to textClient.json(),
+            "tierBadge" to
+                tierBadge
+                    .takeIf { it != PlatformTierBadge.UNKNOWN }
+                    ?.name
+                    ?.lowercase()
+                    ?.json(),
+            "platformTiers" to
+                platformTiers.takeIf { it.isNotEmpty() }?.let { tiers ->
+                    Json.Arr(tiers.map(::tierStatusToJson))
+                },
+        )
 
     companion object {
-        fun fromJson(o: Json.Obj?): PlatformSupport = PlatformSupport(
-            classicViewer = (o?.get("classicViewer") as? Json.Bool)?.value ?: true,
-            manifoldViewer = (o?.get("manifoldViewer") as? Json.Bool)?.value ?: false,
-            textClient = (o?.get("textClient") as? Json.Bool)?.value ?: true,
-            tierBadge = parseTierBadge(o?.str("tierBadge")),
-            platformTiers = o?.arr("platformTiers")
-                ?.mapNotNull { (it as? Json.Obj)?.let(::tierStatusFromJson) }
-                ?: emptyList(),
-        )
+        fun fromJson(o: Json.Obj?): PlatformSupport =
+            PlatformSupport(
+                classicViewer = (o?.get("classicViewer") as? Json.Bool)?.value ?: true,
+                manifoldViewer = (o?.get("manifoldViewer") as? Json.Bool)?.value ?: false,
+                textClient = (o?.get("textClient") as? Json.Bool)?.value ?: true,
+                tierBadge = parseTierBadge(o?.str("tierBadge")),
+                platformTiers =
+                    o
+                        ?.arr("platformTiers")
+                        ?.mapNotNull { (it as? Json.Obj)?.let(::tierStatusFromJson) }
+                        ?: emptyList(),
+            )
 
         private fun parseTierBadge(raw: String?): PlatformTierBadge =
             PlatformTierBadge.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) }
                 ?: PlatformTierBadge.UNKNOWN
 
-        private fun tierStatusToJson(t: PlatformTierStatus): Json.Obj = jsonObj(
-            "tier" to t.tier.name.lowercase().json(),
-            "status" to t.status.name.lowercase().json(),
-            "budgetBytes" to t.budgetBytes.json(),
-            "packageBytes" to t.packageBytes.json(),
-            "summary" to t.summary.takeIf { it.isNotEmpty() }.json(),
-        )
+        private fun tierStatusToJson(t: PlatformTierStatus): Json.Obj =
+            jsonObj(
+                "tier" to
+                    t.tier.name
+                        .lowercase()
+                        .json(),
+                "status" to
+                    t.status.name
+                        .lowercase()
+                        .json(),
+                "budgetBytes" to t.budgetBytes.json(),
+                "packageBytes" to t.packageBytes.json(),
+                "summary" to t.summary.takeIf { it.isNotEmpty() }.json(),
+            )
 
         private fun tierStatusFromJson(o: Json.Obj): PlatformTierStatus? {
-            val tier = PlatformTier.entries.firstOrNull { it.name.equals(o.str("tier"), ignoreCase = true) }
-                ?: return null
-            val status = TierStatus.entries.firstOrNull { it.name.equals(o.str("status"), ignoreCase = true) }
-                ?: return null
+            val tier =
+                PlatformTier.entries.firstOrNull { it.name.equals(o.str("tier"), ignoreCase = true) }
+                    ?: return null
+            val status =
+                TierStatus.entries.firstOrNull { it.name.equals(o.str("status"), ignoreCase = true) }
+                    ?: return null
             return PlatformTierStatus(
                 tier = tier,
                 status = status,
@@ -255,17 +283,23 @@ data class DirectoryEntry(
 ) {
     /** The destination a viewer picker would use, in one line. */
     fun destinationLine(): String {
-        val base = when (entryKind) {
-            EntryKind.LIVE_GRID, EntryKind.LAN_INVITE ->
-                "grid '${grid?.gridName?.ifBlank { title } ?: title}' login ${grid?.loginUri ?: "(none)"}" +
-                    if (inviteRequired) " (invite code required)" else ""
-            EntryKind.LPWORLD_PACKAGE -> "local package ${pkg?.path ?: "(none)"}"
-            EntryKind.MANIFOLD_TICKET -> {
-                val ticket = manifold?.ticket.orEmpty()
-                "manifold ${manifold?.shape ?: "sphere"} seed ${manifold?.seed ?: "0"}" +
-                    if (ticket.isEmpty()) " (local)" else " ticket ${ticket.take(24)}…"
+        val base =
+            when (entryKind) {
+                EntryKind.LIVE_GRID, EntryKind.LAN_INVITE -> {
+                    "grid '${grid?.gridName?.ifBlank { title } ?: title}' login ${grid?.loginUri ?: "(none)"}" +
+                        if (inviteRequired) " (invite code required)" else ""
+                }
+
+                EntryKind.LPWORLD_PACKAGE -> {
+                    "local package ${pkg?.path ?: "(none)"}"
+                }
+
+                EntryKind.MANIFOLD_TICKET -> {
+                    val ticket = manifold?.ticket.orEmpty()
+                    "manifold ${manifold?.shape ?: "sphere"} seed ${manifold?.seed ?: "0"}" +
+                        if (ticket.isEmpty()) " (local)" else " ticket ${ticket.take(24)}…"
+                }
             }
-        }
         val badge = platformSupport.tierBadge.takeIf { it != PlatformTierBadge.UNKNOWN }
         val headline = verification.validationSummary?.headline?.takeIf { it.isNotBlank() }
         return buildString {
@@ -276,74 +310,87 @@ data class DirectoryEntry(
     }
 
     /** Map this catalog entry to the canonical unified picker [Destination]. */
-    fun toDestination(): Destination = when (entryKind) {
-        EntryKind.LIVE_GRID, EntryKind.LAN_INVITE -> Destination.LindenGrid(
-            key = grid?.gridKey?.ifBlank { entryId } ?: entryId,
-            label = title.ifBlank { grid?.gridName ?: entryId },
-            loginUrl = grid?.loginUri ?: "",
-            gridInfoUrl = grid?.gridInfoUri ?: "",
-            regionName = grid?.regionName ?: "",
-            slurl = grid?.slurl ?: "",
-            mapTileUri = mapTileUrl,
-            description = description,
-        )
-        EntryKind.LPWORLD_PACKAGE -> Destination.ClassicPackage(
-            key = entryId,
-            label = title.ifBlank { pkg?.path ?: entryId },
-            packageUri = pkg?.path ?: "",
-            sourceFormat = if (pkg?.path?.endsWith(".oar", ignoreCase = true) == true) {
-                ClassicSourceFormat.OAR
-            } else {
-                ClassicSourceFormat.LPWORLD
-            },
-            mapTileUri = mapTileUrl,
-            description = description,
-            tierBadge = platformSupport.tierBadge,
-            validationSummary = verification.validationSummary,
-            importLossSummaries = pkg?.importLossSummaries ?: emptyList(),
-        )
-        EntryKind.MANIFOLD_TICKET -> Destination.ManifoldWorld(
-            key = entryId,
-            label = title.ifBlank { entryId },
-            seed = manifold?.seed?.takeIf { WorldSeeds.isValid(it) } ?: WorldSeeds.MIN_SEED,
-            ticket = manifold?.ticket ?: "",
-            shape = when (manifold?.shape?.lowercase()) {
-                "ring" -> ManifoldShape.RING
-                "flat" -> ManifoldShape.FLAT
-                else -> ManifoldShape.SPHERE
-            },
-            radius = manifold?.radius ?: 64.0,
-            ownerKey = manifold?.ownerKey ?: "",
-            mapTileUri = mapTileUrl,
-            description = description,
-        )
-    }
+    fun toDestination(): Destination =
+        when (entryKind) {
+            EntryKind.LIVE_GRID, EntryKind.LAN_INVITE -> {
+                Destination.LindenGrid(
+                    key = grid?.gridKey?.ifBlank { entryId } ?: entryId,
+                    label = title.ifBlank { grid?.gridName ?: entryId },
+                    loginUrl = grid?.loginUri ?: "",
+                    gridInfoUrl = grid?.gridInfoUri ?: "",
+                    regionName = grid?.regionName ?: "",
+                    slurl = grid?.slurl ?: "",
+                    mapTileUri = mapTileUrl,
+                    description = description,
+                )
+            }
 
-    fun toJson(): Json.Obj = jsonObj(
-        "entryId" to entryId.json(),
-        "entryKind" to entryKind.wire.json(),
-        "title" to title.json(),
-        "description" to description.takeIf { it.isNotEmpty() }.json(),
-        "owner" to owner.takeIf { it.isNotEmpty() }.json(),
-        "tags" to tags.takeIf { it.isNotEmpty() }?.jsonArr(),
-        "mapTileUrl" to mapTileUrl.takeIf { it.isNotEmpty() }.json(),
-        "inviteRequired" to inviteRequired.takeIf { it }?.json(),
-        "version" to version.json(),
-        "grid" to grid?.toJson(),
-        "package" to pkg?.toJson(),
-        "manifold" to manifold?.toJson(),
-        "verification" to verification.toJson(),
-        "platformSupport" to platformSupport.toJson(),
-    )
+            EntryKind.LPWORLD_PACKAGE -> {
+                Destination.ClassicPackage(
+                    key = entryId,
+                    label = title.ifBlank { pkg?.path ?: entryId },
+                    packageUri = pkg?.path ?: "",
+                    sourceFormat =
+                        if (pkg?.path?.endsWith(".oar", ignoreCase = true) == true) {
+                            ClassicSourceFormat.OAR
+                        } else {
+                            ClassicSourceFormat.LPWORLD
+                        },
+                    mapTileUri = mapTileUrl,
+                    description = description,
+                    tierBadge = platformSupport.tierBadge,
+                    validationSummary = verification.validationSummary,
+                    importLossSummaries = pkg?.importLossSummaries ?: emptyList(),
+                )
+            }
+
+            EntryKind.MANIFOLD_TICKET -> {
+                Destination.ManifoldWorld(
+                    key = entryId,
+                    label = title.ifBlank { entryId },
+                    seed = manifold?.seed?.takeIf { WorldSeeds.isValid(it) } ?: WorldSeeds.MIN_SEED,
+                    ticket = manifold?.ticket ?: "",
+                    shape =
+                        when (manifold?.shape?.lowercase()) {
+                            "ring" -> ManifoldShape.RING
+                            "flat" -> ManifoldShape.FLAT
+                            else -> ManifoldShape.SPHERE
+                        },
+                    radius = manifold?.radius ?: 64.0,
+                    ownerKey = manifold?.ownerKey ?: "",
+                    mapTileUri = mapTileUrl,
+                    description = description,
+                )
+            }
+        }
+
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "entryId" to entryId.json(),
+            "entryKind" to entryKind.wire.json(),
+            "title" to title.json(),
+            "description" to description.takeIf { it.isNotEmpty() }.json(),
+            "owner" to owner.takeIf { it.isNotEmpty() }.json(),
+            "tags" to tags.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "mapTileUrl" to mapTileUrl.takeIf { it.isNotEmpty() }.json(),
+            "inviteRequired" to inviteRequired.takeIf { it }?.json(),
+            "version" to version.json(),
+            "grid" to grid?.toJson(),
+            "package" to pkg?.toJson(),
+            "manifold" to manifold?.toJson(),
+            "verification" to verification.toJson(),
+            "platformSupport" to platformSupport.toJson(),
+        )
 
     companion object {
         /** Unknown fields ignored; unknown entryKind is a hard error (never guess). */
         fun fromJson(o: Json.Obj): DirectoryEntry {
-            val kind = EntryKind.fromWire(o.str("entryKind"))
-                ?: throw IllegalArgumentException(
-                    "directory entryKind must be live_grid|lpworld_package|lan_invite|manifold_ticket, " +
-                        "was '${o.str("entryKind")}'",
-                )
+            val kind =
+                EntryKind.fromWire(o.str("entryKind"))
+                    ?: throw IllegalArgumentException(
+                        "directory entryKind must be live_grid|lpworld_package|lan_invite|manifold_ticket, " +
+                            "was '${o.str("entryKind")}'",
+                    )
             return DirectoryEntry(
                 entryId = o.str("entryId") ?: "",
                 entryKind = kind,
@@ -370,11 +417,12 @@ data class DirectoryEntry(
             report: ValidationReport,
             importLossSummaries: List<String> = emptyList(),
         ): DirectoryEntry {
-            val status = when {
-                report.ok && report.issues.isEmpty() -> "ok"
-                report.ok -> "warnings"
-                else -> "errors"
-            }
+            val status =
+                when {
+                    report.ok && report.issues.isEmpty() -> "ok"
+                    report.ok -> "warnings"
+                    else -> "errors"
+                }
             val badge = if (!report.ok) PlatformTierBadge.NEEDS_FIXES else report.tierSummary.badge
             return buildPackageEntry(
                 manifest = manifest,
@@ -394,16 +442,17 @@ data class DirectoryEntry(
             path: String,
             hasMapTile: Boolean,
             validationStatus: String,
-        ): DirectoryEntry = buildPackageEntry(
-            manifest = manifest,
-            path = path,
-            hasMapTile = hasMapTile,
-            validationStatus = validationStatus,
-            validationSummary = null,
-            tierBadge = PlatformTierBadge.UNKNOWN,
-            platformTiers = emptyList(),
-            importLossSummaries = emptyList(),
-        )
+        ): DirectoryEntry =
+            buildPackageEntry(
+                manifest = manifest,
+                path = path,
+                hasMapTile = hasMapTile,
+                validationStatus = validationStatus,
+                validationSummary = null,
+                tierBadge = PlatformTierBadge.UNKNOWN,
+                platformTiers = emptyList(),
+                importLossSummaries = emptyList(),
+            )
 
         private fun buildPackageEntry(
             manifest: WorldManifest,
@@ -418,37 +467,41 @@ data class DirectoryEntry(
             val manifold = manifest.manifold
             return DirectoryEntry(
                 entryId = "world:${manifest.id}",
-                entryKind = if (manifest.kind == WorldKind.MANIFOLD) {
-                    EntryKind.MANIFOLD_TICKET
-                } else {
-                    EntryKind.LPWORLD_PACKAGE
-                },
+                entryKind =
+                    if (manifest.kind == WorldKind.MANIFOLD) {
+                        EntryKind.MANIFOLD_TICKET
+                    } else {
+                        EntryKind.LPWORLD_PACKAGE
+                    },
                 title = manifest.title,
                 description = manifest.description,
                 owner = manifest.author.name,
                 tags = manifest.tags,
                 pkg = PackageRef(path, manifest.id, manifest.kind, hasMapTile, importLossSummaries),
-                manifold = manifold?.let {
-                    ManifoldRef(
-                        shape = it.shape.name.lowercase(),
-                        seed = it.seed,
-                        radius = it.radius,
-                        ownerKey = it.ownerKey,
-                    )
-                },
-                verification = Verification(
-                    signed = false,
-                    authorKey = manifest.author.key,
-                    validationStatus = validationStatus,
-                    validationSummary = validationSummary,
-                ),
-                platformSupport = PlatformSupport(
-                    classicViewer = manifest.kind == WorldKind.CLASSIC,
-                    manifoldViewer = manifest.kind == WorldKind.MANIFOLD,
-                    textClient = true,
-                    tierBadge = tierBadge,
-                    platformTiers = platformTiers,
-                ),
+                manifold =
+                    manifold?.let {
+                        ManifoldRef(
+                            shape = it.shape.name.lowercase(),
+                            seed = it.seed,
+                            radius = it.radius,
+                            ownerKey = it.ownerKey,
+                        )
+                    },
+                verification =
+                    Verification(
+                        signed = false,
+                        authorKey = manifest.author.key,
+                        validationStatus = validationStatus,
+                        validationSummary = validationSummary,
+                    ),
+                platformSupport =
+                    PlatformSupport(
+                        classicViewer = manifest.kind == WorldKind.CLASSIC,
+                        manifoldViewer = manifest.kind == WorldKind.MANIFOLD,
+                        textClient = true,
+                        tierBadge = tierBadge,
+                        platformTiers = platformTiers,
+                    ),
             )
         }
     }
@@ -462,10 +515,11 @@ data class DirectoryDocument(
     val schemaVersion: Int = CURRENT_SCHEMA,
     val entries: List<DirectoryEntry> = emptyList(),
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "schemaVersion" to schemaVersion.json(),
-        "entries" to Json.Arr(entries.map { it.toJson() }),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "schemaVersion" to schemaVersion.json(),
+            "entries" to Json.Arr(entries.map { it.toJson() }),
+        )
 
     fun render(): String = toJson().render()
 
@@ -474,8 +528,7 @@ data class DirectoryDocument(
         return copy(entries = (rest + entry).sortedBy { it.title.lowercase() })
     }
 
-    fun remove(entryId: String): DirectoryDocument =
-        copy(entries = entries.filterNot { it.entryId == entryId })
+    fun remove(entryId: String): DirectoryDocument = copy(entries = entries.filterNot { it.entryId == entryId })
 
     fun find(entryIdOrTitle: String): DirectoryEntry? =
         entries.firstOrNull { it.entryId == entryIdOrTitle }
@@ -495,8 +548,9 @@ data class DirectoryDocument(
         const val CURRENT_SCHEMA = 1
 
         fun parse(text: String): DirectoryDocument {
-            val root = Json.parse(text) as? Json.Obj
-                ?: throw IllegalArgumentException("directory document root must be an object")
+            val root =
+                Json.parse(text) as? Json.Obj
+                    ?: throw IllegalArgumentException("directory document root must be an object")
             val schema = root.num("schemaVersion")?.toInt() ?: CURRENT_SCHEMA
             require(schema <= CURRENT_SCHEMA) {
                 "directory schemaVersion $schema is newer than supported $CURRENT_SCHEMA"
@@ -521,6 +575,7 @@ data class InviteLink(
     val worldName: String = "",
 ) {
     fun loginUri(): String = "http://$host:$port/login"
+
     fun directoryUri(): String = "http://$host:$port/directory.json"
 
     fun render(): String {
@@ -541,26 +596,38 @@ data class InviteLink(
             val authority = rest.substringBefore('?')
             val query = rest.substringAfter('?', "")
             val host = authority.substringBefore(':')
-            val port = authority.substringAfter(':', "18805").toIntOrNull()
-                ?: throw IllegalArgumentException("invite link port is not a number: $authority")
+            val port =
+                authority.substringAfter(':', "18805").toIntOrNull()
+                    ?: throw IllegalArgumentException("invite link port is not a number: $authority")
             require(host.isNotEmpty() && host.none { it.isWhitespace() || it == '/' }) {
                 "invite link host is invalid: '$host'"
             }
             require(port in 1..65535) { "invite link port out of range: $port" }
-            val params = query.split('&').filter { it.isNotEmpty() }.associate {
-                it.substringBefore('=') to percentDecode(it.substringAfter('=', ""))
-            }
+            val params =
+                query.split('&').filter { it.isNotEmpty() }.associate {
+                    it.substringBefore('=') to percentDecode(it.substringAfter('=', ""))
+                }
             return InviteLink(host, port, params["code"] ?: "", params["name"] ?: "")
         }
 
-        private fun percentEncode(s: String): String = buildString {
-            for (b in s.encodeToByteArray()) {
-                val c = b.toInt().toChar()
-                if (c.isLetterOrDigit() || c in "-._~") append(c) else append('%').append(
-                    b.toInt().and(0xFF).toString(16).uppercase().padStart(2, '0'),
-                )
+        private fun percentEncode(s: String): String =
+            buildString {
+                for (b in s.encodeToByteArray()) {
+                    val c = b.toInt().toChar()
+                    if (c.isLetterOrDigit() || c in "-._~") {
+                        append(c)
+                    } else {
+                        append('%').append(
+                            b
+                                .toInt()
+                                .and(0xFF)
+                                .toString(16)
+                                .uppercase()
+                                .padStart(2, '0'),
+                        )
+                    }
+                }
             }
-        }
 
         private fun percentDecode(s: String): String {
             val bytes = mutableListOf<Byte>()

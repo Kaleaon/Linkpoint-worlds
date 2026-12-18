@@ -15,37 +15,68 @@ import kotlin.jvm.JvmOverloads
  * strings in the manifest (see Manifest.kt).
  */
 sealed class Json {
-    data class Obj(val fields: LinkedHashMap<String, Json>) : Json() {
+    data class Obj(
+        val fields: LinkedHashMap<String, Json>,
+    ) : Json() {
         operator fun get(key: String): Json? = fields[key]
+
         fun str(key: String): String? = (fields[key] as? Str)?.value
+
         fun num(key: String): Double? = (fields[key] as? Num)?.value
+
         fun bool(key: String): Boolean? = (fields[key] as? Bool)?.value
+
         fun obj(key: String): Obj? = fields[key] as? Obj
+
         fun arr(key: String): List<Json> = (fields[key] as? Arr)?.items ?: emptyList()
     }
-    data class Arr(val items: List<Json>) : Json()
-    data class Str(val value: String) : Json()
-    data class Num(val value: Double) : Json()
-    data class Bool(val value: Boolean) : Json()
+
+    data class Arr(
+        val items: List<Json>,
+    ) : Json()
+
+    data class Str(
+        val value: String,
+    ) : Json()
+
+    data class Num(
+        val value: Double,
+    ) : Json()
+
+    data class Bool(
+        val value: Boolean,
+    ) : Json()
+
     object Null : Json() {
         override fun toString(): String = "null"
     }
 
     @JvmOverloads
-    fun render(indent: Int = 0, maxDepth: Int = DEFAULT_MAX_DEPTH): String {
+    fun render(
+        indent: Int = 0,
+        maxDepth: Int = DEFAULT_MAX_DEPTH,
+    ): String {
         require(maxDepth > 0) { "maxDepth must be positive: $maxDepth" }
         val sb = StringBuilder()
         write(sb, indent, depth = 0, maxDepth = maxDepth)
         return sb.toString()
     }
 
-    private fun write(sb: StringBuilder, indent: Int, depth: Int, maxDepth: Int) {
+    private fun write(
+        sb: StringBuilder,
+        indent: Int,
+        depth: Int,
+        maxDepth: Int,
+    ) {
         when (this) {
             is Obj -> {
                 if (depth >= maxDepth) {
                     throw IllegalArgumentException("JSON nesting depth exceeds maximum of $maxDepth")
                 }
-                if (fields.isEmpty()) { sb.append("{}"); return }
+                if (fields.isEmpty()) {
+                    sb.append("{}")
+                    return
+                }
                 sb.append("{\n")
                 val pad = "  ".repeat(indent + 1)
                 var first = true
@@ -57,11 +88,15 @@ sealed class Json {
                 }
                 sb.append("\n").append("  ".repeat(indent)).append("}")
             }
+
             is Arr -> {
                 if (depth >= maxDepth) {
                     throw IllegalArgumentException("JSON nesting depth exceeds maximum of $maxDepth")
                 }
-                if (items.isEmpty()) { sb.append("[]"); return }
+                if (items.isEmpty()) {
+                    sb.append("[]")
+                    return
+                }
                 // Short numeric arrays (vectors) stay on one line.
                 if (items.all { it is Num } && items.size <= 4) {
                     sb.append(items.joinToString(", ", "[", "]") { numText(it as Num) })
@@ -71,14 +106,27 @@ sealed class Json {
                 val pad = "  ".repeat(indent + 1)
                 items.forEachIndexed { i, v ->
                     if (i > 0) sb.append(",\n")
-                    sb.append(pad); v.write(sb, indent + 1, depth + 1, maxDepth)
+                    sb.append(pad)
+                    v.write(sb, indent + 1, depth + 1, maxDepth)
                 }
                 sb.append("\n").append("  ".repeat(indent)).append("]")
             }
-            is Str -> sb.append(quote(value))
-            is Num -> sb.append(numText(this))
-            is Bool -> sb.append(if (value) "true" else "false")
-            Null -> sb.append("null")
+
+            is Str -> {
+                sb.append(quote(value))
+            }
+
+            is Num -> {
+                sb.append(numText(this))
+            }
+
+            is Bool -> {
+                sb.append(if (value) "true" else "false")
+            }
+
+            Null -> {
+                sb.append("null")
+            }
         }
     }
 
@@ -86,7 +134,10 @@ sealed class Json {
         const val DEFAULT_MAX_DEPTH = 128
 
         @JvmOverloads
-        fun parse(text: String, maxDepth: Int = DEFAULT_MAX_DEPTH): Json {
+        fun parse(
+            text: String,
+            maxDepth: Int = DEFAULT_MAX_DEPTH,
+        ): Json {
             require(maxDepth >= 1) { "maxDepth must be >= 1, was $maxDepth" }
             val p = Parser(text, maxDepth)
             p.ws()
@@ -99,41 +150,77 @@ sealed class Json {
         internal fun numText(n: Num): String {
             val v = n.value
             require(v.isFinite()) { "JSON number must be finite, was $v" }
-            return if (v == v.toLong().toDouble() && v in -9.0e15..9.0e15) v.toLong().toString()
-            else v.toString()
+            return if (v == v.toLong().toDouble() && v in -9.0e15..9.0e15) {
+                v.toLong().toString()
+            } else {
+                v.toString()
+            }
         }
 
         internal fun quote(s: String): String {
             val sb = StringBuilder("\"")
-            for (c in s) when (c) {
-                '"' -> sb.append("\\\"")
-                '\\' -> sb.append("\\\\")
-                '\n' -> sb.append("\\n")
-                '\r' -> sb.append("\\r")
-                '\t' -> sb.append("\\t")
-                else -> if (c.code < 0x20) sb.append("\\u").append(c.code.toString(16).padStart(4, '0')) else sb.append(c)
+            for (c in s) {
+                when (c) {
+                    '"' -> sb.append("\\\"")
+                    '\\' -> sb.append("\\\\")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> if (c.code < 0x20) sb.append("\\u").append(c.code.toString(16).padStart(4, '0')) else sb.append(c)
+                }
             }
             return sb.append('"').toString()
         }
     }
 
-    private class Parser(private val s: String, private val maxDepth: Int = DEFAULT_MAX_DEPTH) {
+    private class Parser(
+        private val s: String,
+        private val maxDepth: Int = DEFAULT_MAX_DEPTH,
+    ) {
         var pos = 0
         private var depth = 0
+
         fun atEnd() = pos >= s.length
-        fun ws() { while (pos < s.length && s[pos] in " \t\r\n") pos++ }
+
+        fun ws() {
+            while (pos < s.length && s[pos] in " \t\r\n") pos++
+        }
+
         private fun fail(msg: String): Nothing = throw IllegalArgumentException("$msg at $pos")
 
         fun value(): Json {
             if (atEnd()) fail("unexpected end of JSON")
             return when (s[pos]) {
-                '{' -> obj()
-                '[' -> arr()
-                '"' -> Str(string())
-                't' -> { expect("true"); Bool(true) }
-                'f' -> { expect("false"); Bool(false) }
-                'n' -> { expect("null"); Null }
-                else -> number()
+                '{' -> {
+                    obj()
+                }
+
+                '[' -> {
+                    arr()
+                }
+
+                '"' -> {
+                    Str(string())
+                }
+
+                't' -> {
+                    expect("true")
+                    Bool(true)
+                }
+
+                'f' -> {
+                    expect("false")
+                    Bool(false)
+                }
+
+                'n' -> {
+                    expect("null")
+                    Null
+                }
+
+                else -> {
+                    number()
+                }
             }
         }
 
@@ -149,21 +236,34 @@ sealed class Json {
                 pos++ // {
                 val map = LinkedHashMap<String, Json>()
                 ws()
-                if (!atEnd() && s[pos] == '}') { pos++; return Obj(map) }
+                if (!atEnd() && s[pos] == '}') {
+                    pos++
+                    return Obj(map)
+                }
                 while (true) {
                     ws()
                     if (atEnd() || s[pos] != '"') fail("expected object key")
                     val key = string()
                     ws()
                     if (atEnd() || s[pos] != ':') fail("expected ':'")
-                    pos++; ws()
+                    pos++
+                    ws()
                     map[key] = value()
                     ws()
                     if (atEnd()) fail("unterminated object")
                     when (s[pos]) {
-                        ',' -> pos++
-                        '}' -> { pos++; return Obj(map) }
-                        else -> fail("expected ',' or '}'")
+                        ',' -> {
+                            pos++
+                        }
+
+                        '}' -> {
+                            pos++
+                            return Obj(map)
+                        }
+
+                        else -> {
+                            fail("expected ',' or '}'")
+                        }
                     }
                 }
             } finally {
@@ -178,16 +278,28 @@ sealed class Json {
                 pos++ // [
                 val items = mutableListOf<Json>()
                 ws()
-                if (!atEnd() && s[pos] == ']') { pos++; return Arr(items) }
+                if (!atEnd() && s[pos] == ']') {
+                    pos++
+                    return Arr(items)
+                }
                 while (true) {
                     ws()
                     items.add(value())
                     ws()
                     if (atEnd()) fail("unterminated array")
                     when (s[pos]) {
-                        ',' -> pos++
-                        ']' -> { pos++; return Arr(items) }
-                        else -> fail("expected ',' or ']'")
+                        ',' -> {
+                            pos++
+                        }
+
+                        ']' -> {
+                            pos++
+                            return Arr(items)
+                        }
+
+                        else -> {
+                            fail("expected ',' or ']'")
+                        }
                     }
                 }
             } finally {
@@ -195,12 +307,13 @@ sealed class Json {
             }
         }
 
-        private fun hexDigit(c: Char): Int = when (c) {
-            in '0'..'9' -> c - '0'
-            in 'a'..'f' -> c - 'a' + 10
-            in 'A'..'F' -> c - 'A' + 10
-            else -> -1
-        }
+        private fun hexDigit(c: Char): Int =
+            when (c) {
+                in '0'..'9' -> c - '0'
+                in 'a'..'f' -> c - 'a' + 10
+                in 'A'..'F' -> c - 'A' + 10
+                else -> -1
+            }
 
         private fun string(): String {
             pos++ // opening quote
@@ -213,18 +326,43 @@ sealed class Json {
                         pos++
                         return sb.toString()
                     }
+
                     c == '\\' -> {
                         pos++
                         if (atEnd()) fail("unterminated escape")
                         when (val e = s[pos++]) {
-                            '"' -> sb.append('"')
-                            '\\' -> sb.append('\\')
-                            '/' -> sb.append('/')
-                            'b' -> sb.append('\b')
-                            'f' -> sb.append('\u000C')
-                            'n' -> sb.append('\n')
-                            'r' -> sb.append('\r')
-                            't' -> sb.append('\t')
+                            '"' -> {
+                                sb.append('"')
+                            }
+
+                            '\\' -> {
+                                sb.append('\\')
+                            }
+
+                            '/' -> {
+                                sb.append('/')
+                            }
+
+                            'b' -> {
+                                sb.append('\b')
+                            }
+
+                            'f' -> {
+                                sb.append('\u000C')
+                            }
+
+                            'n' -> {
+                                sb.append('\n')
+                            }
+
+                            'r' -> {
+                                sb.append('\r')
+                            }
+
+                            't' -> {
+                                sb.append('\t')
+                            }
+
                             'u' -> {
                                 if (pos + 4 > s.length) fail("bad \\u escape")
                                 var code = 0
@@ -236,10 +374,17 @@ sealed class Json {
                                 sb.append(Char(code))
                                 pos += 4
                             }
-                            else -> fail("bad escape \\$e")
+
+                            else -> {
+                                fail("bad escape \\$e")
+                            }
                         }
                     }
-                    c.code < 0x20 -> fail("unescaped control character 0x${c.code.toString(16).padStart(2, '0')}")
+
+                    c.code < 0x20 -> {
+                        fail("unescaped control character 0x${c.code.toString(16).padStart(2, '0')}")
+                    }
+
                     else -> {
                         pos++
                         sb.append(c)
@@ -253,12 +398,18 @@ sealed class Json {
             if (!atEnd() && s[pos] == '-') pos++
             if (atEnd()) fail(if (pos == start) "expected a JSON value" else "bad number")
             when (s[pos]) {
-                '0' -> pos++
+                '0' -> {
+                    pos++
+                }
+
                 in '1'..'9' -> {
                     pos++
                     while (!atEnd() && s[pos] in '0'..'9') pos++
                 }
-                else -> fail(if (pos == start) "expected a JSON value" else "bad number")
+
+                else -> {
+                    fail(if (pos == start) "expected a JSON value" else "bad number")
+                }
             }
             if (!atEnd() && s[pos] == '.') {
                 pos++
@@ -284,10 +435,17 @@ fun jsonObj(vararg pairs: Pair<String, Json?>): Json.Obj {
     for ((k, v) in pairs) if (v != null) map[k] = v
     return Json.Obj(map)
 }
+
 fun String?.json(): Json? = this?.let { Json.Str(it) }
+
 fun Double.json(): Json = Json.Num(this)
+
 fun Int.json(): Json = Json.Num(toDouble())
+
 fun Long.json(): Json = Json.Num(toDouble())
+
 fun Boolean.json(): Json = Json.Bool(this)
+
 fun List<Double>.jsonVec(): Json = Json.Arr(map { Json.Num(it) })
+
 fun List<String>.jsonArr(): Json = Json.Arr(map { Json.Str(it) })

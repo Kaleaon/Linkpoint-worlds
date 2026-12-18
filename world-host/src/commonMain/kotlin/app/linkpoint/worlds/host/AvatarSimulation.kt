@@ -40,7 +40,11 @@ object AgentControlFlags {
 }
 
 /** 3D vector in Z-up region coordinates (meters). */
-data class Vec3(val x: Float, val y: Float, val z: Float) {
+data class Vec3(
+    val x: Float,
+    val y: Float,
+    val z: Float,
+) {
     fun toFloatArray(): FloatArray = floatArrayOf(x, y, z)
 
     companion object {
@@ -49,7 +53,12 @@ data class Vec3(val x: Float, val y: Float, val z: Float) {
 }
 
 /** Unit quaternion (x, y, z, w) in Z-up right-handed region coordinates. */
-data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
+data class Quat(
+    val x: Float,
+    val y: Float,
+    val z: Float,
+    val w: Float,
+) {
     fun normalized(): Quat {
         val mag = sqrt((x * x + y * y + z * z + w * w).toDouble()).toFloat()
         if (mag < 1e-6f) return IDENTITY
@@ -91,7 +100,11 @@ data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
         val IDENTITY = Quat(0f, 0f, 0f, 1f)
 
         /** Reconstruct a unit quaternion from SL wire XYZ (non-negative W). */
-        fun fromWireXyz(x: Float, y: Float, z: Float): Quat {
+        fun fromWireXyz(
+            x: Float,
+            y: Float,
+            z: Float,
+        ): Quat {
             if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return IDENTITY
             val sumSq = x * x + y * y + z * z
             if (sumSq >= 1f) {
@@ -107,7 +120,10 @@ data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
             return Quat(0f, 0f, sin(half.toDouble()).toFloat(), cos(half.toDouble()).toFloat())
         }
 
-        fun fromLookAt(dx: Float, dy: Float): Quat {
+        fun fromLookAt(
+            dx: Float,
+            dy: Float,
+        ): Quat {
             if (abs(dx) < 1e-5f && abs(dy) < 1e-5f) return IDENTITY
             return fromYaw(atan2(dy.toDouble(), dx.toDouble()).toFloat())
         }
@@ -118,6 +134,7 @@ data class Quat(val x: Float, val y: Float, val z: Float, val w: Float) {
 object KinematicConfig {
     const val TICK_RATE_HZ: Int = 20
     const val TICK_DT_SEC: Float = 1f / TICK_RATE_HZ
+
     /** Half of avatar height (avatar scale Z = 1.9 m). */
     const val AVATAR_HALF_HEIGHT: Float = 0.95f
     const val WALK_SPEED: Float = 3.2f
@@ -166,8 +183,9 @@ data class StepResult(
  * Pure deterministic kinematic simulator for classic 256x256 m regions.
  * No IO or JVM-only dependencies so unit tests can step ticks directly.
  */
-class AvatarSimulation(val terrain: HostTerrain) {
-
+class AvatarSimulation(
+    val terrain: HostTerrain,
+) {
     fun spawnPosition(spawn: FloatArray): Vec3 {
         val x = spawn.getOrElse(0) { 128f }
         val y = spawn.getOrElse(1) { 128f }
@@ -175,11 +193,17 @@ class AvatarSimulation(val terrain: HostTerrain) {
         return clampPosition(x, y, z)
     }
 
-    fun clampPosition(x: Float, y: Float, z: Float): Vec3 {
-        val cx = (if (x.isFinite()) x else 128f)
-            .coerceIn(KinematicConfig.MIN_REGION_COORD, KinematicConfig.MAX_REGION_COORD)
-        val cy = (if (y.isFinite()) y else 128f)
-            .coerceIn(KinematicConfig.MIN_REGION_COORD, KinematicConfig.MAX_REGION_COORD)
+    fun clampPosition(
+        x: Float,
+        y: Float,
+        z: Float,
+    ): Vec3 {
+        val cx =
+            (if (x.isFinite()) x else 128f)
+                .coerceIn(KinematicConfig.MIN_REGION_COORD, KinematicConfig.MAX_REGION_COORD)
+        val cy =
+            (if (y.isFinite()) y else 128f)
+                .coerceIn(KinematicConfig.MIN_REGION_COORD, KinematicConfig.MAX_REGION_COORD)
         val minZ = terrain.heightAt(cx, cy) + KinematicConfig.AVATAR_HALF_HEIGHT
         val cz = max(if (z.isFinite()) z else minZ, minZ)
         return Vec3(cx, cy, cz)
@@ -214,25 +238,30 @@ class AvatarSimulation(val terrain: HostTerrain) {
         offset: Vec3,
         nowMs: Long,
     ) {
-        val cleanOffset = Vec3(
-            if (offset.x.isFinite()) offset.x else 0f,
-            if (offset.y.isFinite()) offset.y else 0f,
-            if (offset.z.isFinite()) offset.z else 0f,
-        )
+        val cleanOffset =
+            Vec3(
+                if (offset.x.isFinite()) offset.x else 0f,
+                if (offset.y.isFinite()) offset.y else 0f,
+                if (offset.z.isFinite()) offset.z else 0f,
+            )
         state.parentLocalId = targetLocalId
         state.position = cleanOffset
         state.velocity = Vec3.ZERO
         state.controlFlags = state.controlFlags and AgentControlFlags.STAND_UP.inv()
         state.airborne = false
-        state.sitWorldPosition = clampPosition(
-            objectWorldPos.x + cleanOffset.x,
-            objectWorldPos.y + cleanOffset.y,
-            objectWorldPos.z + cleanOffset.z,
-        )
+        state.sitWorldPosition =
+            clampPosition(
+                objectWorldPos.x + cleanOffset.x,
+                objectWorldPos.y + cleanOffset.y,
+                objectWorldPos.z + cleanOffset.z,
+            )
         state.lastUpdateTimeMs = nowMs
     }
 
-    fun standUp(state: AvatarState, nowMs: Long): Boolean {
+    fun standUp(
+        state: AvatarState,
+        nowMs: Long,
+    ): Boolean {
         if (!state.isSeated) return false
         val worldPos = state.sitWorldPosition ?: state.position
         state.parentLocalId = 0L
@@ -267,7 +296,10 @@ class AvatarSimulation(val terrain: HostTerrain) {
         return clamped
     }
 
-    fun stepAvatar(state: AvatarState, dtSec: Float): StepResult {
+    fun stepAvatar(
+        state: AvatarState,
+        dtSec: Float,
+    ): StepResult {
         if (dtSec <= 0f) return StepResult(moved = false, stoodUp = false)
 
         if (state.isSeated) {
@@ -286,20 +318,25 @@ class AvatarSimulation(val terrain: HostTerrain) {
         val oldRot = state.rotation
         val oldVel = state.velocity
 
-        val turnDir = (if ((flags and (AgentControlFlags.YAW_POS or AgentControlFlags.TURN_LEFT)) != 0) 1f else 0f) -
-            (if ((flags and (AgentControlFlags.YAW_NEG or AgentControlFlags.TURN_RIGHT)) != 0) 1f else 0f)
-        val newRot = if (turnDir != 0f) {
-            oldRot.rotateYaw(turnDir * KinematicConfig.TURN_SPEED_RAD * dtSec)
-        } else {
-            oldRot
-        }
+        val turnDir =
+            (if ((flags and (AgentControlFlags.YAW_POS or AgentControlFlags.TURN_LEFT)) != 0) 1f else 0f) -
+                (if ((flags and (AgentControlFlags.YAW_NEG or AgentControlFlags.TURN_RIGHT)) != 0) 1f else 0f)
+        val newRot =
+            if (turnDir != 0f) {
+                oldRot.rotateYaw(turnDir * KinematicConfig.TURN_SPEED_RAD * dtSec)
+            } else {
+                oldRot
+            }
 
-        val fwd = (if ((flags and (AgentControlFlags.AT_POS or AgentControlFlags.NUDGE_AT_POS)) != 0) 1f else 0f) -
-            (if ((flags and (AgentControlFlags.AT_NEG or AgentControlFlags.NUDGE_AT_NEG)) != 0) 1f else 0f)
-        val left = (if ((flags and (AgentControlFlags.LEFT_POS or AgentControlFlags.NUDGE_LEFT_POS)) != 0) 1f else 0f) -
-            (if ((flags and (AgentControlFlags.LEFT_NEG or AgentControlFlags.NUDGE_LEFT_NEG)) != 0) 1f else 0f)
-        val up = (if ((flags and (AgentControlFlags.UP_POS or AgentControlFlags.NUDGE_UP_POS)) != 0) 1f else 0f) -
-            (if ((flags and (AgentControlFlags.UP_NEG or AgentControlFlags.NUDGE_UP_NEG)) != 0) 1f else 0f)
+        val fwd =
+            (if ((flags and (AgentControlFlags.AT_POS or AgentControlFlags.NUDGE_AT_POS)) != 0) 1f else 0f) -
+                (if ((flags and (AgentControlFlags.AT_NEG or AgentControlFlags.NUDGE_AT_NEG)) != 0) 1f else 0f)
+        val left =
+            (if ((flags and (AgentControlFlags.LEFT_POS or AgentControlFlags.NUDGE_LEFT_POS)) != 0) 1f else 0f) -
+                (if ((flags and (AgentControlFlags.LEFT_NEG or AgentControlFlags.NUDGE_LEFT_NEG)) != 0) 1f else 0f)
+        val up =
+            (if ((flags and (AgentControlFlags.UP_POS or AgentControlFlags.NUDGE_UP_POS)) != 0) 1f else 0f) -
+                (if ((flags and (AgentControlFlags.UP_NEG or AgentControlFlags.NUDGE_UP_NEG)) != 0) 1f else 0f)
 
         val flying = (flags and AgentControlFlags.FLY) != 0
         val running = (flags and (AgentControlFlags.FAST_AT or AgentControlFlags.FAST_LEFT)) != 0
@@ -310,11 +347,12 @@ class AvatarSimulation(val terrain: HostTerrain) {
             return StepResult(moved = false, stoodUp = false)
         }
 
-        val speed = when {
-            flying -> KinematicConfig.FLY_SPEED
-            running -> KinematicConfig.RUN_SPEED
-            else -> KinematicConfig.WALK_SPEED
-        }
+        val speed =
+            when {
+                flying -> KinematicConfig.FLY_SPEED
+                running -> KinematicConfig.RUN_SPEED
+                else -> KinematicConfig.WALK_SPEED
+            }
 
         val (fx, fy) = newRot.forwardXy()
         val (lx, ly) = newRot.leftXy()
@@ -350,14 +388,21 @@ class AvatarSimulation(val terrain: HostTerrain) {
             }
             state.airborne = false
         } else {
-            val vz = when {
-                up > 0f && !state.airborne && oldPos.z <= groundZ + 0.05f -> {
-                    state.airborne = true
-                    KinematicConfig.JUMP_SPEED
+            val vz =
+                when {
+                    up > 0f && !state.airborne && oldPos.z <= groundZ + 0.05f -> {
+                        state.airborne = true
+                        KinematicConfig.JUMP_SPEED
+                    }
+
+                    state.airborne -> {
+                        oldVel.z - KinematicConfig.GRAVITY * dtSec
+                    }
+
+                    else -> {
+                        0f
+                    }
                 }
-                state.airborne -> oldVel.z - KinematicConfig.GRAVITY * dtSec
-                else -> 0f
-            }
             if (state.airborne) {
                 val candidateZ = oldPos.z + vz * dtSec
                 if (candidateZ <= groundZ) {
@@ -377,13 +422,15 @@ class AvatarSimulation(val terrain: HostTerrain) {
         val newPos = Vec3(newX, newY, newZ)
         val newVel = Vec3(actualVx, actualVy, actualVz)
 
-        val posChanged = abs(newPos.x - oldPos.x) > 1e-4f ||
-            abs(newPos.y - oldPos.y) > 1e-4f ||
-            abs(newPos.z - oldPos.z) > 1e-4f
-        val rotChanged = abs(newRot.x - oldRot.x) > 1e-4f ||
-            abs(newRot.y - oldRot.y) > 1e-4f ||
-            abs(newRot.z - oldRot.z) > 1e-4f ||
-            abs(newRot.w - oldRot.w) > 1e-4f
+        val posChanged =
+            abs(newPos.x - oldPos.x) > 1e-4f ||
+                abs(newPos.y - oldPos.y) > 1e-4f ||
+                abs(newPos.z - oldPos.z) > 1e-4f
+        val rotChanged =
+            abs(newRot.x - oldRot.x) > 1e-4f ||
+                abs(newRot.y - oldRot.y) > 1e-4f ||
+                abs(newRot.z - oldRot.z) > 1e-4f ||
+                abs(newRot.w - oldRot.w) > 1e-4f
         val velStopped = (oldVel != Vec3.ZERO) && (newVel == Vec3.ZERO)
 
         state.position = newPos

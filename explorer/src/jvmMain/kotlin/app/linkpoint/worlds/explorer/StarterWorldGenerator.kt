@@ -62,24 +62,30 @@ enum class StarterTemplate(
         kind = WorldKind.MANIFOLD,
         defaultTitle = "My World",
         description = "Offline manifold sphere starter world with deterministic 64-bit seed.",
-    );
+    ),
+    ;
 
     companion object {
-        fun defaultFor(kind: WorldKind): StarterTemplate = when (kind) {
-            WorldKind.CLASSIC -> CLASSIC_HOME
-            WorldKind.MANIFOLD -> MY_WORLD
-        }
-
-        fun resolve(templateName: String?, kind: WorldKind?): StarterTemplate {
-            val resolved = if (templateName.isNullOrBlank()) {
-                defaultFor(kind ?: WorldKind.CLASSIC)
-            } else {
-                val normalized = templateName.trim().lowercase()
-                entries.firstOrNull { normalized in it.aliases }
-                    ?: throw IllegalArgumentException(
-                        "unknown template '$templateName' (expected one of: ${entries.joinToString(", ") { it.id }})",
-                    )
+        fun defaultFor(kind: WorldKind): StarterTemplate =
+            when (kind) {
+                WorldKind.CLASSIC -> CLASSIC_HOME
+                WorldKind.MANIFOLD -> MY_WORLD
             }
+
+        fun resolve(
+            templateName: String?,
+            kind: WorldKind?,
+        ): StarterTemplate {
+            val resolved =
+                if (templateName.isNullOrBlank()) {
+                    defaultFor(kind ?: WorldKind.CLASSIC)
+                } else {
+                    val normalized = templateName.trim().lowercase()
+                    entries.firstOrNull { normalized in it.aliases }
+                        ?: throw IllegalArgumentException(
+                            "unknown template '$templateName' (expected one of: ${entries.joinToString(", ") { it.id }})",
+                        )
+                }
             if (kind != null && resolved.kind != kind) {
                 throw IllegalArgumentException(
                     "template '${resolved.id}' is ${resolved.kind.name.lowercase()}, not ${kind.name.lowercase()}",
@@ -103,74 +109,80 @@ object StarterWorldGenerator {
      * (Agni, Aditi, OSgrid, Kitely). TPV-isolated: public grid URIs and
      * metadata only, never credentials.
      */
-    fun presetGridBookmarks(): List<DirectoryEntry> = listOf(
-        DirectoryEntry(
-            entryId = "grid:agni",
-            entryKind = EntryKind.LIVE_GRID,
-            title = "Second Life (Agni)",
-            description = "Second Life main grid (Agni).",
-            tags = listOf("preset", "second-life", "agni"),
-            grid = GridRef(
-                gridKey = "agni",
-                gridName = "Second Life (Agni)",
-                loginUri = "https://login.agni.lindenlab.com/cgi-bin/login.cgi",
+    fun presetGridBookmarks(): List<DirectoryEntry> =
+        listOf(
+            DirectoryEntry(
+                entryId = "grid:agni",
+                entryKind = EntryKind.LIVE_GRID,
+                title = "Second Life (Agni)",
+                description = "Second Life main grid (Agni).",
+                tags = listOf("preset", "second-life", "agni"),
+                grid =
+                    GridRef(
+                        gridKey = "agni",
+                        gridName = "Second Life (Agni)",
+                        loginUri = "https://login.agni.lindenlab.com/cgi-bin/login.cgi",
+                    ),
+                verification = Verification(validationStatus = "not_applicable"),
+                platformSupport = PlatformSupport(classicViewer = true, manifoldViewer = false, textClient = true),
             ),
-            verification = Verification(validationStatus = "not_applicable"),
-            platformSupport = PlatformSupport(classicViewer = true, manifoldViewer = false, textClient = true),
-        ),
-        DirectoryEntry(
-            entryId = "grid:aditi",
-            entryKind = EntryKind.LIVE_GRID,
-            title = "Second Life Beta (Aditi)",
-            description = "Second Life preview and beta grid (Aditi).",
-            tags = listOf("preset", "second-life", "aditi", "beta"),
-            grid = GridRef(
-                gridKey = "aditi",
-                gridName = "Second Life Beta (Aditi)",
-                loginUri = "https://login.aditi.lindenlab.com/cgi-bin/login.cgi",
+            DirectoryEntry(
+                entryId = "grid:aditi",
+                entryKind = EntryKind.LIVE_GRID,
+                title = "Second Life Beta (Aditi)",
+                description = "Second Life preview and beta grid (Aditi).",
+                tags = listOf("preset", "second-life", "aditi", "beta"),
+                grid =
+                    GridRef(
+                        gridKey = "aditi",
+                        gridName = "Second Life Beta (Aditi)",
+                        loginUri = "https://login.aditi.lindenlab.com/cgi-bin/login.cgi",
+                    ),
+                verification = Verification(validationStatus = "not_applicable"),
+                platformSupport = PlatformSupport(classicViewer = true, manifoldViewer = false, textClient = true),
             ),
-            verification = Verification(validationStatus = "not_applicable"),
-            platformSupport = PlatformSupport(classicViewer = true, manifoldViewer = false, textClient = true),
-        ),
-        DirectoryEntry(
-            entryId = "grid:osgrid",
-            entryKind = EntryKind.LIVE_GRID,
-            title = "OSgrid",
-            description = "OpenSimulator community grid (OSgrid).",
-            tags = listOf("preset", "opensim", "osgrid"),
-            grid = GridRef(
-                gridKey = "osgrid",
-                gridName = "OSgrid",
-                loginUri = "http://login.osgrid.org/",
-                gridInfoUri = "http://login.osgrid.org/get_grid_info",
-                regionName = "Wright Plaza",
+            DirectoryEntry(
+                entryId = "grid:osgrid",
+                entryKind = EntryKind.LIVE_GRID,
+                title = "OSgrid",
+                description = "OpenSimulator community grid (OSgrid).",
+                tags = listOf("preset", "opensim", "osgrid"),
+                grid =
+                    GridRef(
+                        gridKey = "osgrid",
+                        gridName = "OSgrid",
+                        loginUri = "http://login.osgrid.org/",
+                        gridInfoUri = "http://login.osgrid.org/get_grid_info",
+                        regionName = "Wright Plaza",
+                    ),
+                verification = Verification(validationStatus = "not_applicable"),
+                platformSupport = PlatformSupport(classicViewer = true, manifoldViewer = false, textClient = true),
             ),
-            verification = Verification(validationStatus = "not_applicable"),
-            platformSupport = PlatformSupport(classicViewer = true, manifoldViewer = false, textClient = true),
-        ),
-        DirectoryEntry(
-            entryId = "grid:kitely",
-            entryKind = EntryKind.LIVE_GRID,
-            title = "Kitely",
-            description = "Hosted OpenSimulator grid (Kitely).",
-            tags = listOf("preset", "opensim", "kitely"),
-            grid = GridRef(
-                gridKey = "kitely",
-                gridName = "Kitely",
-                loginUri = "http://grid.kitely.com:8002/",
-                gridInfoUri = "http://grid.kitely.com:8002/get_grid_info",
+            DirectoryEntry(
+                entryId = "grid:kitely",
+                entryKind = EntryKind.LIVE_GRID,
+                title = "Kitely",
+                description = "Hosted OpenSimulator grid (Kitely).",
+                tags = listOf("preset", "opensim", "kitely"),
+                grid =
+                    GridRef(
+                        gridKey = "kitely",
+                        gridName = "Kitely",
+                        loginUri = "http://grid.kitely.com:8002/",
+                        gridInfoUri = "http://grid.kitely.com:8002/get_grid_info",
+                    ),
+                verification = Verification(validationStatus = "not_applicable"),
+                platformSupport = PlatformSupport(classicViewer = true, manifoldViewer = false, textClient = true),
             ),
-            verification = Verification(validationStatus = "not_applicable"),
-            platformSupport = PlatformSupport(classicViewer = true, manifoldViewer = false, textClient = true),
-        ),
-    )
+        )
 
     /** Generate the default Classic starter home world used by first-run seeding. */
-    fun generateDefaultStarter(): LpWorldPackage = generate(
-        template = StarterTemplate.CLASSIC_HOME,
-        title = StarterTemplate.CLASSIC_HOME.defaultTitle,
-        worldId = DEFAULT_STARTER_WORLD_ID,
-    )
+    fun generateDefaultStarter(): LpWorldPackage =
+        generate(
+            template = StarterTemplate.CLASSIC_HOME,
+            title = StarterTemplate.CLASSIC_HOME.defaultTitle,
+            worldId = DEFAULT_STARTER_WORLD_ID,
+        )
 
     /**
      * Deterministically generate a validated starter [LpWorldPackage] for the
@@ -203,270 +215,315 @@ object StarterWorldGenerator {
     }
 
     fun slugify(text: String): String =
-        text.lowercase()
+        text
+            .lowercase()
             .replace(Regex("[^a-z0-9]+"), "-")
             .trim('-')
             .take(48)
 
-    private fun buildClassicHome(worldId: String, title: String, seed: String): LpWorldPackage {
-        val manifest = WorldManifest(
-            id = worldId,
-            kind = WorldKind.CLASSIC,
-            title = title,
-            description = StarterTemplate.CLASSIC_HOME.description,
-            tags = listOf("starter", "classic", "home"),
-            author = Author(name = "Linkpoint Worlds"),
-            license = "CC0-1.0",
-            maturity = MaturityRating.G,
-            spawn = Spawn(
-                position = listOf(128.0, 128.0, 23.0),
-                lookAt = listOf(128.0, 136.0, 23.0),
-            ),
-            classic = ClassicSpec(
-                regionSize = listOf(256, 256),
-                waterHeight = 20.0,
-            ),
-            procedural = ProceduralSpec(
-                version = ProceduralLimits.CURRENT_VERSION,
-                seed = seed,
-                budgets = ProceduralBudgets(
-                    maxVertices = 65_536,
-                    maxTextureResolution = 512,
-                    maxInstances = 256,
-                    maxOperators = 16,
-                ),
-                operators = listOf(
-                    ProceduralOperator(
-                        id = "terrain_base",
-                        kind = ProceduralOperatorKind.TERRAIN,
-                        op = "fbm_heightfield",
-                        params = mapOf(
-                            "baseHeight" to ProceduralParam.Num(22.0),
-                            "amplitude" to ProceduralParam.Num(2.5),
-                            "octaves" to ProceduralParam.Num(4.0),
+    private fun buildClassicHome(
+        worldId: String,
+        title: String,
+        seed: String,
+    ): LpWorldPackage {
+        val manifest =
+            WorldManifest(
+                id = worldId,
+                kind = WorldKind.CLASSIC,
+                title = title,
+                description = StarterTemplate.CLASSIC_HOME.description,
+                tags = listOf("starter", "classic", "home"),
+                author = Author(name = "Linkpoint Worlds"),
+                license = "CC0-1.0",
+                maturity = MaturityRating.G,
+                spawn =
+                    Spawn(
+                        position = listOf(128.0, 128.0, 23.0),
+                        lookAt = listOf(128.0, 136.0, 23.0),
+                    ),
+                classic =
+                    ClassicSpec(
+                        regionSize = listOf(256, 256),
+                        waterHeight = 20.0,
+                    ),
+                procedural =
+                    ProceduralSpec(
+                        version = ProceduralLimits.CURRENT_VERSION,
+                        seed = seed,
+                        budgets =
+                            ProceduralBudgets(
+                                maxVertices = 65_536,
+                                maxTextureResolution = 512,
+                                maxInstances = 256,
+                                maxOperators = 16,
+                            ),
+                        operators =
+                            listOf(
+                                ProceduralOperator(
+                                    id = "terrain_base",
+                                    kind = ProceduralOperatorKind.TERRAIN,
+                                    op = "fbm_heightfield",
+                                    params =
+                                        mapOf(
+                                            "baseHeight" to ProceduralParam.Num(22.0),
+                                            "amplitude" to ProceduralParam.Num(2.5),
+                                            "octaves" to ProceduralParam.Num(4.0),
+                                        ),
+                                ),
+                                ProceduralOperator(
+                                    id = "plaza_pad",
+                                    kind = ProceduralOperatorKind.ARCHITECTURE,
+                                    op = "starter_plaza",
+                                    inputs = listOf("terrain_base"),
+                                    params =
+                                        mapOf(
+                                            "width" to ProceduralParam.Num(24.0),
+                                            "depth" to ProceduralParam.Num(24.0),
+                                        ),
+                                ),
+                                ProceduralOperator(
+                                    id = "stone_mat",
+                                    kind = ProceduralOperatorKind.MATERIAL,
+                                    op = "cellular_stone",
+                                    params =
+                                        mapOf(
+                                            "roughness" to ProceduralParam.Num(0.65),
+                                            "scale" to ProceduralParam.Num(2.0),
+                                        ),
+                                ),
+                            ),
+                        outputs =
+                            ProceduralOutputs(
+                                terrainHeightmap = "terrain_base",
+                                architectureMeshes = listOf("plaza_pad"),
+                                materials = mapOf("plaza" to "stone_mat"),
+                            ),
+                    ),
+            )
+        val scene =
+            WorldScene(
+                objects =
+                    listOf(
+                        WorldObject(
+                            id = "starter-plaza-floor",
+                            name = "Welcome Plaza",
+                            position = listOf(128.0, 128.0, 21.5),
+                            scale = listOf(24.0, 24.0, 1.0),
+                        ),
+                        WorldObject(
+                            id = "starter-arch-west",
+                            name = "West Arch Pillar",
+                            position = listOf(124.0, 134.0, 25.0),
+                            scale = listOf(1.5, 1.5, 6.0),
+                        ),
+                        WorldObject(
+                            id = "starter-arch-east",
+                            name = "East Arch Pillar",
+                            position = listOf(132.0, 134.0, 25.0),
+                            scale = listOf(1.5, 1.5, 6.0),
+                        ),
+                        WorldObject(
+                            id = "starter-arch-lintel",
+                            name = "Welcome Arch",
+                            position = listOf(128.0, 134.0, 28.6),
+                            scale = listOf(10.0, 1.8, 1.2),
+                            text = "Welcome to $title",
+                        ),
+                        WorldObject(
+                            id = "starter-arrival-beacon",
+                            name = "Arrival Beacon",
+                            position = listOf(128.0, 131.0, 23.1),
+                            scale = listOf(0.8, 0.8, 2.2),
+                            text = "Linkpoint Worlds Starter",
                         ),
                     ),
-                    ProceduralOperator(
-                        id = "plaza_pad",
-                        kind = ProceduralOperatorKind.ARCHITECTURE,
-                        op = "starter_plaza",
-                        inputs = listOf("terrain_base"),
-                        params = mapOf(
-                            "width" to ProceduralParam.Num(24.0),
-                            "depth" to ProceduralParam.Num(24.0),
-                        ),
-                    ),
-                    ProceduralOperator(
-                        id = "stone_mat",
-                        kind = ProceduralOperatorKind.MATERIAL,
-                        op = "cellular_stone",
-                        params = mapOf(
-                            "roughness" to ProceduralParam.Num(0.65),
-                            "scale" to ProceduralParam.Num(2.0),
-                        ),
-                    ),
-                ),
-                outputs = ProceduralOutputs(
-                    terrainHeightmap = "terrain_base",
-                    architectureMeshes = listOf("plaza_pad"),
-                    materials = mapOf("plaza" to "stone_mat"),
-                ),
-            ),
-        )
-        val scene = WorldScene(
-            objects = listOf(
-                WorldObject(
-                    id = "starter-plaza-floor",
-                    name = "Welcome Plaza",
-                    position = listOf(128.0, 128.0, 21.5),
-                    scale = listOf(24.0, 24.0, 1.0),
-                ),
-                WorldObject(
-                    id = "starter-arch-west",
-                    name = "West Arch Pillar",
-                    position = listOf(124.0, 134.0, 25.0),
-                    scale = listOf(1.5, 1.5, 6.0),
-                ),
-                WorldObject(
-                    id = "starter-arch-east",
-                    name = "East Arch Pillar",
-                    position = listOf(132.0, 134.0, 25.0),
-                    scale = listOf(1.5, 1.5, 6.0),
-                ),
-                WorldObject(
-                    id = "starter-arch-lintel",
-                    name = "Welcome Arch",
-                    position = listOf(128.0, 134.0, 28.6),
-                    scale = listOf(10.0, 1.8, 1.2),
-                    text = "Welcome to $title",
-                ),
-                WorldObject(
-                    id = "starter-arrival-beacon",
-                    name = "Arrival Beacon",
-                    position = listOf(128.0, 131.0, 23.1),
-                    scale = listOf(0.8, 0.8, 2.2),
-                    text = "Linkpoint Worlds Starter",
-                ),
-            ),
-        )
+            )
         return LpWorldPackage(
             manifest = manifest,
             scene = scene,
-            entries = mapOf("map.png" to generateMapTilePng(baseR = 72, baseG = 148, baseB = 112, accentR = 214, accentG = 196, accentB = 152)),
+            entries =
+                mapOf("map.png" to generateMapTilePng(baseR = 72, baseG = 148, baseB = 112, accentR = 214, accentG = 196, accentB = 152)),
         )
     }
 
-    private fun buildClassicSandbox(worldId: String, title: String, seed: String): LpWorldPackage {
-        val manifest = WorldManifest(
-            id = worldId,
-            kind = WorldKind.CLASSIC,
-            title = title,
-            description = StarterTemplate.CLASSIC_SANDBOX.description,
-            tags = listOf("starter", "classic", "sandbox"),
-            author = Author(name = "Linkpoint Worlds"),
-            license = "CC0-1.0",
-            maturity = MaturityRating.G,
-            spawn = Spawn(
-                position = listOf(128.0, 128.0, 23.0),
-                lookAt = listOf(128.0, 144.0, 23.0),
-            ),
-            classic = ClassicSpec(
-                regionSize = listOf(256, 256),
-                waterHeight = 20.0,
-            ),
-            procedural = ProceduralSpec(
-                version = ProceduralLimits.CURRENT_VERSION,
-                seed = seed,
-                budgets = ProceduralBudgets(
-                    maxVertices = 32_768,
-                    maxTextureResolution = 512,
-                    maxInstances = 128,
-                    maxOperators = 16,
-                ),
-                operators = listOf(
-                    ProceduralOperator(
-                        id = "flat_terrain",
-                        kind = ProceduralOperatorKind.TERRAIN,
-                        op = "flat_plane",
-                        params = mapOf("height" to ProceduralParam.Num(22.0)),
+    private fun buildClassicSandbox(
+        worldId: String,
+        title: String,
+        seed: String,
+    ): LpWorldPackage {
+        val manifest =
+            WorldManifest(
+                id = worldId,
+                kind = WorldKind.CLASSIC,
+                title = title,
+                description = StarterTemplate.CLASSIC_SANDBOX.description,
+                tags = listOf("starter", "classic", "sandbox"),
+                author = Author(name = "Linkpoint Worlds"),
+                license = "CC0-1.0",
+                maturity = MaturityRating.G,
+                spawn =
+                    Spawn(
+                        position = listOf(128.0, 128.0, 23.0),
+                        lookAt = listOf(128.0, 144.0, 23.0),
                     ),
-                    ProceduralOperator(
-                        id = "sandbox_deck",
-                        kind = ProceduralOperatorKind.ARCHITECTURE,
-                        op = "build_deck",
-                        inputs = listOf("flat_terrain"),
-                        params = mapOf("size" to ProceduralParam.Num(48.0)),
+                classic =
+                    ClassicSpec(
+                        regionSize = listOf(256, 256),
+                        waterHeight = 20.0,
                     ),
-                    ProceduralOperator(
-                        id = "grid_mat",
-                        kind = ProceduralOperatorKind.MATERIAL,
-                        op = "grid_surface",
-                        params = mapOf("gridMeters" to ProceduralParam.Num(4.0)),
+                procedural =
+                    ProceduralSpec(
+                        version = ProceduralLimits.CURRENT_VERSION,
+                        seed = seed,
+                        budgets =
+                            ProceduralBudgets(
+                                maxVertices = 32_768,
+                                maxTextureResolution = 512,
+                                maxInstances = 128,
+                                maxOperators = 16,
+                            ),
+                        operators =
+                            listOf(
+                                ProceduralOperator(
+                                    id = "flat_terrain",
+                                    kind = ProceduralOperatorKind.TERRAIN,
+                                    op = "flat_plane",
+                                    params = mapOf("height" to ProceduralParam.Num(22.0)),
+                                ),
+                                ProceduralOperator(
+                                    id = "sandbox_deck",
+                                    kind = ProceduralOperatorKind.ARCHITECTURE,
+                                    op = "build_deck",
+                                    inputs = listOf("flat_terrain"),
+                                    params = mapOf("size" to ProceduralParam.Num(48.0)),
+                                ),
+                                ProceduralOperator(
+                                    id = "grid_mat",
+                                    kind = ProceduralOperatorKind.MATERIAL,
+                                    op = "grid_surface",
+                                    params = mapOf("gridMeters" to ProceduralParam.Num(4.0)),
+                                ),
+                            ),
+                        outputs =
+                            ProceduralOutputs(
+                                terrainHeightmap = "flat_terrain",
+                                architectureMeshes = listOf("sandbox_deck"),
+                                materials = mapOf("deck" to "grid_mat"),
+                            ),
                     ),
-                ),
-                outputs = ProceduralOutputs(
-                    terrainHeightmap = "flat_terrain",
-                    architectureMeshes = listOf("sandbox_deck"),
-                    materials = mapOf("deck" to "grid_mat"),
-                ),
-            ),
-        )
-        val scene = WorldScene(
-            objects = listOf(
-                WorldObject(
-                    id = "sandbox-deck",
-                    name = "Builder Deck",
-                    position = listOf(128.0, 128.0, 21.5),
-                    scale = listOf(48.0, 48.0, 1.0),
-                ),
-                WorldObject(
-                    id = "sandbox-marker-sw",
-                    name = "SW Corner Marker",
-                    position = listOf(106.0, 106.0, 23.0),
-                    scale = listOf(1.0, 1.0, 2.0),
-                ),
-                WorldObject(
-                    id = "sandbox-marker-ne",
-                    name = "NE Corner Marker",
-                    position = listOf(150.0, 150.0, 23.0),
-                    scale = listOf(1.0, 1.0, 2.0),
-                ),
-            ),
-        )
+            )
+        val scene =
+            WorldScene(
+                objects =
+                    listOf(
+                        WorldObject(
+                            id = "sandbox-deck",
+                            name = "Builder Deck",
+                            position = listOf(128.0, 128.0, 21.5),
+                            scale = listOf(48.0, 48.0, 1.0),
+                        ),
+                        WorldObject(
+                            id = "sandbox-marker-sw",
+                            name = "SW Corner Marker",
+                            position = listOf(106.0, 106.0, 23.0),
+                            scale = listOf(1.0, 1.0, 2.0),
+                        ),
+                        WorldObject(
+                            id = "sandbox-marker-ne",
+                            name = "NE Corner Marker",
+                            position = listOf(150.0, 150.0, 23.0),
+                            scale = listOf(1.0, 1.0, 2.0),
+                        ),
+                    ),
+            )
         return LpWorldPackage(
             manifest = manifest,
             scene = scene,
-            entries = mapOf("map.png" to generateMapTilePng(baseR = 96, baseG = 132, baseB = 168, accentR = 230, accentG = 230, accentB = 230)),
+            entries =
+                mapOf("map.png" to generateMapTilePng(baseR = 96, baseG = 132, baseB = 168, accentR = 230, accentG = 230, accentB = 230)),
         )
     }
 
-    private fun buildManifoldMyWorld(worldId: String, title: String, seed: String): LpWorldPackage {
+    private fun buildManifoldMyWorld(
+        worldId: String,
+        title: String,
+        seed: String,
+    ): LpWorldPackage {
         val radius = 64.0
-        val manifest = WorldManifest(
-            id = worldId,
-            kind = WorldKind.MANIFOLD,
-            title = title,
-            description = StarterTemplate.MY_WORLD.description,
-            tags = listOf("starter", "manifold", "my-world"),
-            author = Author(name = "Linkpoint Worlds"),
-            license = "CC0-1.0",
-            maturity = MaturityRating.G,
-            spawn = Spawn(
-                position = listOf(0.0, 0.0, radius + 1.5),
-                lookAt = listOf(1.0, 0.0, radius + 1.5),
-            ),
-            manifold = ManifoldSpec(
-                shape = ManifoldShape.SPHERE,
-                seed = seed,
-                genVersion = 1,
-                radius = radius,
-                ownerKey = "",
-            ),
-            procedural = ProceduralSpec(
-                version = ProceduralLimits.CURRENT_VERSION,
-                seed = seed,
-                budgets = ProceduralBudgets(
-                    maxVertices = 131_072,
-                    maxTextureResolution = 512,
-                    maxInstances = 512,
-                    maxOperators = 16,
-                ),
-                operators = listOf(
-                    ProceduralOperator(
-                        id = "planet_terrain",
-                        kind = ProceduralOperatorKind.TERRAIN,
-                        op = "sphere_fbm",
-                        params = mapOf(
-                            "radius" to ProceduralParam.Num(radius),
-                            "octaves" to ProceduralParam.Num(5.0),
-                            "amplitude" to ProceduralParam.Num(3.5),
-                        ),
+        val manifest =
+            WorldManifest(
+                id = worldId,
+                kind = WorldKind.MANIFOLD,
+                title = title,
+                description = StarterTemplate.MY_WORLD.description,
+                tags = listOf("starter", "manifold", "my-world"),
+                author = Author(name = "Linkpoint Worlds"),
+                license = "CC0-1.0",
+                maturity = MaturityRating.G,
+                spawn =
+                    Spawn(
+                        position = listOf(0.0, 0.0, radius + 1.5),
+                        lookAt = listOf(1.0, 0.0, radius + 1.5),
                     ),
-                    ProceduralOperator(
-                        id = "landing_pad",
-                        kind = ProceduralOperatorKind.ARCHITECTURE,
-                        op = "outpost_pad",
-                        inputs = listOf("planet_terrain"),
-                        params = mapOf("radius" to ProceduralParam.Num(6.0)),
+                manifold =
+                    ManifoldSpec(
+                        shape = ManifoldShape.SPHERE,
+                        seed = seed,
+                        genVersion = 1,
+                        radius = radius,
+                        ownerKey = "",
                     ),
-                    ProceduralOperator(
-                        id = "surface_mat",
-                        kind = ProceduralOperatorKind.MATERIAL,
-                        op = "biome_strata",
-                        params = mapOf("roughness" to ProceduralParam.Num(0.75)),
+                procedural =
+                    ProceduralSpec(
+                        version = ProceduralLimits.CURRENT_VERSION,
+                        seed = seed,
+                        budgets =
+                            ProceduralBudgets(
+                                maxVertices = 131_072,
+                                maxTextureResolution = 512,
+                                maxInstances = 512,
+                                maxOperators = 16,
+                            ),
+                        operators =
+                            listOf(
+                                ProceduralOperator(
+                                    id = "planet_terrain",
+                                    kind = ProceduralOperatorKind.TERRAIN,
+                                    op = "sphere_fbm",
+                                    params =
+                                        mapOf(
+                                            "radius" to ProceduralParam.Num(radius),
+                                            "octaves" to ProceduralParam.Num(5.0),
+                                            "amplitude" to ProceduralParam.Num(3.5),
+                                        ),
+                                ),
+                                ProceduralOperator(
+                                    id = "landing_pad",
+                                    kind = ProceduralOperatorKind.ARCHITECTURE,
+                                    op = "outpost_pad",
+                                    inputs = listOf("planet_terrain"),
+                                    params = mapOf("radius" to ProceduralParam.Num(6.0)),
+                                ),
+                                ProceduralOperator(
+                                    id = "surface_mat",
+                                    kind = ProceduralOperatorKind.MATERIAL,
+                                    op = "biome_strata",
+                                    params = mapOf("roughness" to ProceduralParam.Num(0.75)),
+                                ),
+                            ),
+                        outputs =
+                            ProceduralOutputs(
+                                terrainHeightmap = "planet_terrain",
+                                architectureMeshes = listOf("landing_pad"),
+                                materials = mapOf("surface" to "surface_mat"),
+                            ),
                     ),
-                ),
-                outputs = ProceduralOutputs(
-                    terrainHeightmap = "planet_terrain",
-                    architectureMeshes = listOf("landing_pad"),
-                    materials = mapOf("surface" to "surface_mat"),
-                ),
-            ),
-        )
+            )
         return LpWorldPackage(
             manifest = manifest,
             scene = WorldScene(),
-            entries = mapOf("map.png" to generateMapTilePng(baseR = 54, baseG = 92, baseB = 158, accentR = 118, accentG = 196, accentB = 148)),
+            entries =
+                mapOf("map.png" to generateMapTilePng(baseR = 54, baseG = 92, baseB = 158, accentR = 118, accentG = 196, accentB = 148)),
         )
     }
 
@@ -496,11 +553,13 @@ object StarterWorldGenerator {
                         raw.write(accentG)
                         raw.write(accentB)
                     }
+
                     onBorder -> {
                         raw.write((baseR * 3) / 4)
                         raw.write((baseG * 3) / 4)
                         raw.write((baseB * 3) / 4)
                     }
+
                     else -> {
                         raw.write(baseR)
                         raw.write(baseG)
@@ -514,15 +573,17 @@ object StarterWorldGenerator {
         // PNG signature
         out.write(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
         // IHDR: width, height, bit depth=8, color type=2 (RGB), compression=0, filter=0, interlace=0
-        val ihdr = ByteArrayOutputStream(13).apply {
-            writeIntBe(width)
-            writeIntBe(height)
-            write(8)
-            write(2)
-            write(0)
-            write(0)
-            write(0)
-        }.toByteArray()
+        val ihdr =
+            ByteArrayOutputStream(13)
+                .apply {
+                    writeIntBe(width)
+                    writeIntBe(height)
+                    write(8)
+                    write(2)
+                    write(0)
+                    write(0)
+                    write(0)
+                }.toByteArray()
         writePngChunk(out, "IHDR", ihdr)
         writePngChunk(out, "IDAT", compressed)
         writePngChunk(out, "IEND", ByteArray(0))
@@ -546,15 +607,21 @@ object StarterWorldGenerator {
         }
     }
 
-    private fun writePngChunk(out: ByteArrayOutputStream, type: String, payload: ByteArray) {
+    private fun writePngChunk(
+        out: ByteArrayOutputStream,
+        type: String,
+        payload: ByteArray,
+    ) {
         val typeBytes = type.toByteArray(Charsets.US_ASCII)
         out.writeIntBe(payload.size)
         out.write(typeBytes)
         out.write(payload)
-        val crc = CRC32().apply {
-            update(typeBytes)
-            update(payload)
-        }.value
+        val crc =
+            CRC32()
+                .apply {
+                    update(typeBytes)
+                    update(payload)
+                }.value
         out.writeIntBe(crc.toInt())
     }
 

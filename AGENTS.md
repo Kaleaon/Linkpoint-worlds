@@ -33,9 +33,12 @@ pre-commit run --all-files
 
 This runs:
 
-- Whitespace, final newline, LF line ending, merge-conflict marker, large-file, YAML, and TOML checks (`pre-commit-hooks`)
+- Whitespace, final newline, LF line ending, merge-conflict marker, large-file, YAML, TOML, and JSON checks (`pre-commit-hooks`, including `check-json`)
 - Secret scanning (`gitleaks`)
 - Markdown style linting (`markdownlint-cli2` using `.markdownlint.json`)
+- Shell script linting (`shellcheck` via `shellcheck-py` across all `*.sh` files)
+- Kotlin formatting checks (`pretty-format-kotlin` in check-only mode via `ktlint`, honoring `.editorconfig` across all `*.kt` and `*.kts` files)
+- Node.js syntax checks (`node --check` across all tracked `*.mjs` and `*.js` files, including `marketplace-hub/` and `web/invite-client/`)
 - Rust formatting (`cargo fmt --all -- --check` using `rustfmt.toml`) when any `Cargo.toml` exists
 - Rust linting (`cargo clippy --workspace --all-targets -- -D warnings` using `clippy.toml`) when any `Cargo.toml` exists
 
@@ -51,28 +54,37 @@ cargo test --workspace
 
 ## Module verification harnesses
 
-Run the `worlds-core` verification harness before committing changes to `worlds-core/` (resolves `cargo` from `PATH`, running `cargo fmt -- --check` and `cargo test --locked`):
+Run the verification script for every touched module before committing or opening a pull request:
 
 ```sh
-bash worlds-core/verify.sh
-```
-
-Run the Kotlin module verification harnesses before committing changes to `world-format/`, `world-host/`, `world-directory/`, or `explorer/` (each script resolves `java` and `kotlinc` from `PATH`, or honors explicit `JAVA_HOME` / `KOTLINC` overrides):
-
-```sh
+# Track A Kotlin modules (resolve java and kotlinc from PATH, or honor explicit JAVA_HOME / KOTLINC overrides)
 bash world-format/verify.sh
 bash world-host/verify.sh
 bash world-directory/verify.sh
 bash explorer/verify.sh
+
+# Track B Rust crates (worlds-core/verify.sh resolves cargo from PATH, running cargo fmt -- --check and cargo test --locked)
+bash worlds-core/verify.sh
+bash worlds-identity/verify.sh
+
+# Node.js marketplace hub (zero external dependencies)
+bash marketplace-hub/verify.sh
 ```
 
-Or run each module's Gradle build and verification task (`verifyFormat`, `verifyHost`, `verifyDirectory`, `verifyExplorer`) with JDK 21:
+Or run each Kotlin module's Gradle build and verification task (`verifyFormat`, `verifyHost`, `verifyDirectory`, `verifyExplorer`) with JDK 21:
 
 ```sh
 (cd world-format && ./gradlew check)
 (cd world-host && ./gradlew check)
 (cd world-directory && ./gradlew check)
 (cd explorer && ./gradlew check)
+```
+
+For `marketplace-hub/`, you can also run the Node.js test suite directly:
+
+```sh
+(cd marketplace-hub && npm test)
+(cd marketplace-hub && node --test test/*.test.mjs)
 ```
 
 ## UniFFI Kotlin and Android ARM64 verification

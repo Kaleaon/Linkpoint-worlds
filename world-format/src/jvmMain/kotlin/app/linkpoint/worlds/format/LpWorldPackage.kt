@@ -15,23 +15,43 @@ import java.util.zip.ZipOutputStream
 
 internal const val STREAM_COPY_BUFFER_BYTES = 65_536
 
-internal fun validateEntryPath(rawPath: String): String =
-    LpWorldPackage.validateEntryPath(rawPath)
+internal fun validateEntryPath(rawPath: String): String = LpWorldPackage.validateEntryPath(rawPath)
 
-internal class NonClosingOutputStream(private val delegate: OutputStream) : OutputStream() {
+internal class NonClosingOutputStream(
+    private val delegate: OutputStream,
+) : OutputStream() {
     override fun write(b: Int) = delegate.write(b)
+
     override fun write(b: ByteArray) = delegate.write(b)
-    override fun write(b: ByteArray, off: Int, len: Int) = delegate.write(b, off, len)
+
+    override fun write(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ) = delegate.write(b, off, len)
+
     override fun flush() = delegate.flush()
+
     override fun close() = delegate.flush()
 }
 
-internal class NonClosingInputStream(private val delegate: InputStream) : InputStream() {
+internal class NonClosingInputStream(
+    private val delegate: InputStream,
+) : InputStream() {
     override fun read(): Int = delegate.read()
+
     override fun read(b: ByteArray): Int = delegate.read(b)
-    override fun read(b: ByteArray, off: Int, len: Int): Int = delegate.read(b, off, len)
+
+    override fun read(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ): Int = delegate.read(b, off, len)
+
     override fun skip(n: Long): Long = delegate.skip(n)
+
     override fun available(): Int = delegate.available()
+
     override fun close() {}
 }
 
@@ -45,30 +65,36 @@ class LpWorldPackage(
     /** Non-manifest/scene entries by path, e.g. "assets/<uuid>", "terrain/heightmap.r32". */
     val entries: Map<String, ByteArray> = emptyMap(),
 ) {
-    fun assetIds(): Set<String> = entries.keys
-        .filter { it.startsWith("assets/") }
-        .map { it.removePrefix("assets/").substringBefore('.').substringBefore('/') }
-        .toSet()
+    fun assetIds(): Set<String> =
+        entries.keys
+            .filter { it.startsWith("assets/") }
+            .map { it.removePrefix("assets/").substringBefore('.').substringBefore('/') }
+            .toSet()
 
-    fun contents(): PackageContents = PackageContents(
-        manifest = manifest,
-        scene = scene,
-        assetIds = assetIds(),
-        entrySizes = entries.mapValues { it.value.size.toLong() },
-        hasMapTile = entries.containsKey("map.png"),
-        terrainSamples = entries["terrain/heightmap.r32"]?.let { it.size / 4 },
-        textureDimensions = entries
-            .filterKeys { it.startsWith("assets/") }
-            .mapNotNull { (path, data) -> TextureHeaderReader.readDimensions(data)?.let { path to it } }
-            .toMap(),
-        textureHeadersInspected = true,
-    )
+    fun contents(): PackageContents =
+        PackageContents(
+            manifest = manifest,
+            scene = scene,
+            assetIds = assetIds(),
+            entrySizes = entries.mapValues { it.value.size.toLong() },
+            hasMapTile = entries.containsKey("map.png"),
+            terrainSamples = entries["terrain/heightmap.r32"]?.let { it.size / 4 },
+            textureDimensions =
+                entries
+                    .filterKeys { it.startsWith("assets/") }
+                    .mapNotNull { (path, data) -> TextureHeaderReader.readDimensions(data)?.let { path to it } }
+                    .toMap(),
+            textureHeadersInspected = true,
+        )
 
     fun validate(): ValidationReport = WorldValidator.validate(contents())
 
     fun writeTo(output: OutputStream) {
         ZipOutputStream(NonClosingOutputStream(output)).use { zip ->
-            fun add(path: String, data: ByteArray) {
+            fun add(
+                path: String,
+                data: ByteArray,
+            ) {
                 val safePath = validateEntryPath(path)
                 zip.putNextEntry(ZipEntry(safePath))
                 zip.write(data)
@@ -87,11 +113,13 @@ class LpWorldPackage(
     }
 
     companion object {
-        internal fun validateEntryPath(rawPath: String): String =
-            validateArchiveEntryPath(rawPath)
+        internal fun validateEntryPath(rawPath: String): String = validateArchiveEntryPath(rawPath)
 
         @JvmOverloads
-        fun fromBytes(bytes: ByteArray, limits: ArchiveLimits = ArchiveLimits.DEFAULT): LpWorldPackage {
+        fun fromBytes(
+            bytes: ByteArray,
+            limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+        ): LpWorldPackage {
             val raw = LinkedHashMap<String, ByteArray>()
             val counting = CountingInputStream(ByteArrayInputStream(bytes))
             val budget = ArchiveBudget(limits) { counting.bytesRead }
@@ -110,11 +138,13 @@ class LpWorldPackage(
                     e = zip.nextEntry
                 }
             }
-            val manifestJson = raw.remove("world.json")
-                ?: throw IllegalArgumentException(".lpworld has no world.json")
+            val manifestJson =
+                raw.remove("world.json")
+                    ?: throw IllegalArgumentException(".lpworld has no world.json")
             val manifest = WorldManifest.fromJson(Json.parse(manifestJson.decodeToString()))
-            val scene = raw.remove("scene.json")?.let { WorldScene.fromJson(Json.parse(it.decodeToString())) }
-                ?: WorldScene()
+            val scene =
+                raw.remove("scene.json")?.let { WorldScene.fromJson(Json.parse(it.decodeToString())) }
+                    ?: WorldScene()
             return LpWorldPackage(manifest, scene, raw)
         }
     }
@@ -135,7 +165,6 @@ class LpWorldArchive private constructor(
     private val limits: ArchiveLimits,
     private val archiveFileBytes: Long,
 ) : Closeable {
-
     private data class TextureInspection(
         val dimensions: Map<String, Pair<Int, Int>>,
         val allInspected: Boolean,
@@ -147,10 +176,11 @@ class LpWorldArchive private constructor(
 
     val terrainSamples: Int? get() = entrySizes["terrain/heightmap.r32"]?.let { (it / 4L).toInt() }
 
-    fun assetIds(): Set<String> = entrySizes.keys
-        .filter { it.startsWith("assets/") }
-        .map { it.removePrefix("assets/").substringBefore('.').substringBefore('/') }
-        .toSet()
+    fun assetIds(): Set<String> =
+        entrySizes.keys
+            .filter { it.startsWith("assets/") }
+            .map { it.removePrefix("assets/").substringBefore('.').substringBefore('/') }
+            .toSet()
 
     fun contents(): PackageContents {
         val inspection = textureInspection
@@ -221,11 +251,16 @@ class LpWorldArchive private constructor(
         internal const val MAX_TEXTURE_HEADER_BYTES: Int = 64 * 1024
 
         @JvmOverloads
-        fun open(path: Path, limits: ArchiveLimits = ArchiveLimits.DEFAULT): LpWorldArchive =
-            open(path.toFile(), limits)
+        fun open(
+            path: Path,
+            limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+        ): LpWorldArchive = open(path.toFile(), limits)
 
         @JvmOverloads
-        fun open(file: File, limits: ArchiveLimits = ArchiveLimits.DEFAULT): LpWorldArchive {
+        fun open(
+            file: File,
+            limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+        ): LpWorldArchive {
             val zipFile = ZipFile(file)
             try {
                 val archiveFileBytes = maxOf(1L, file.length())
@@ -245,35 +280,40 @@ class LpWorldArchive private constructor(
                         }
                         entriesByPath[name] = entry
                         if (name != "world.json" && name != "scene.json") {
-                            val size = if (entry.size >= 0L) {
-                                if (entry.size > limits.maxEntryBytes) {
-                                    throw IllegalArgumentException(
-                                        "archive entry '$name' exceeds max entry size (${limits.maxEntryBytes} bytes)",
-                                    )
+                            val size =
+                                if (entry.size >= 0L) {
+                                    if (entry.size > limits.maxEntryBytes) {
+                                        throw IllegalArgumentException(
+                                            "archive entry '$name' exceeds max entry size (${limits.maxEntryBytes} bytes)",
+                                        )
+                                    }
+                                    budget.addDecompressedBytes(entry.size)
+                                    entry.size
+                                } else {
+                                    val buf = scratchBuf ?: ByteArray(8192).also { scratchBuf = it }
+                                    measureEntrySizeBounded(zipFile, entry, name, budget, buf)
                                 }
-                                budget.addDecompressedBytes(entry.size)
-                                entry.size
-                            } else {
-                                val buf = scratchBuf ?: ByteArray(8192).also { scratchBuf = it }
-                                measureEntrySizeBounded(zipFile, entry, name, budget, buf)
-                            }
                             entrySizes[name] = size
                         }
                     }
                 }
 
-                val manifestEntry = entriesByPath["world.json"]
-                    ?: throw IllegalArgumentException(".lpworld has no world.json")
-                val manifestBytes = zipFile.getInputStream(manifestEntry).use { stream ->
-                    readStreamBounded(stream, budget, "world.json")
-                }
-                val manifest = WorldManifest.fromJson(Json.parse(manifestBytes.decodeToString()))
-                val scene = entriesByPath["scene.json"]?.let { sceneEntry ->
-                    val sceneBytes = zipFile.getInputStream(sceneEntry).use { stream ->
-                        readStreamBounded(stream, budget, "scene.json")
+                val manifestEntry =
+                    entriesByPath["world.json"]
+                        ?: throw IllegalArgumentException(".lpworld has no world.json")
+                val manifestBytes =
+                    zipFile.getInputStream(manifestEntry).use { stream ->
+                        readStreamBounded(stream, budget, "world.json")
                     }
-                    WorldScene.fromJson(Json.parse(sceneBytes.decodeToString()))
-                } ?: WorldScene()
+                val manifest = WorldManifest.fromJson(Json.parse(manifestBytes.decodeToString()))
+                val scene =
+                    entriesByPath["scene.json"]?.let { sceneEntry ->
+                        val sceneBytes =
+                            zipFile.getInputStream(sceneEntry).use { stream ->
+                                readStreamBounded(stream, budget, "scene.json")
+                            }
+                        WorldScene.fromJson(Json.parse(sceneBytes.decodeToString()))
+                    } ?: WorldScene()
 
                 return LpWorldArchive(
                     zipFile = zipFile,

@@ -19,7 +19,7 @@ import app.linkpoint.worlds.host.WorldHost
 import java.io.File
 import java.io.PrintStream
 
-/**
+/*
  * Standalone explorer v1 (Track A4): the local world library + LAN
  * directory client as a CLI, seeding the standalone app. It proves the
  * directory + host + invite flow end to end; the GUI (linkpoint-design
@@ -35,13 +35,16 @@ import java.io.PrintStream
  * Second Life credentials. Invite codes are passed through to the
  * world-host that issued them and are not persisted.
  */
+
 /** Result of seeding starter worlds and preset grid bookmarks into an [ExplorerHome]. */
 data class SeedResult(
     val addedEntries: List<DirectoryEntry>,
     val skippedEntryIds: List<String>,
 )
 
-class ExplorerHome(val root: File) {
+class ExplorerHome(
+    val root: File,
+) {
     val store = DirectoryStore(File(root, "directory.json"))
     val worldsDir: File get() = File(root, "worlds")
 
@@ -84,17 +87,20 @@ class ExplorerHome(val root: File) {
             worldsDir.mkdirs()
             val dest = File(worldsDir, "${StarterWorldGenerator.DEFAULT_STARTER_WORLD_ID}.lpworld")
             dest.writeBytes(pkg.toBytes())
-            val baseEntry = DirectoryEntry.forPackage(
-                manifest = pkg.manifest,
-                path = "worlds/${dest.name}",
-                hasMapTile = pkg.entries.containsKey("map.png"),
-                report = report,
-            )
-            val entry = baseEntry.copy(
-                verification = baseEntry.verification.copy(
-                    validationStatus = validationStatus(report),
-                ),
-            )
+            val baseEntry =
+                DirectoryEntry.forPackage(
+                    manifest = pkg.manifest,
+                    path = "worlds/${dest.name}",
+                    hasMapTile = pkg.entries.containsKey("map.png"),
+                    report = report,
+                )
+            val entry =
+                baseEntry.copy(
+                    verification =
+                        baseEntry.verification.copy(
+                            validationStatus = validationStatus(report),
+                        ),
+                )
             doc = doc.upsert(entry)
             added += entry
         } else {
@@ -125,9 +131,10 @@ class ExplorerHome(val root: File) {
         templateName: String? = null,
         kind: WorldKind? = null,
     ): Pair<DirectoryEntry, ValidationReport> {
-        val cleanTitle = title.trim().ifBlank {
-            throw IllegalArgumentException("create needs a title")
-        }
+        val cleanTitle =
+            title.trim().ifBlank {
+                throw IllegalArgumentException("create needs a title")
+            }
         val template = StarterTemplate.resolve(templateName, kind)
         val doc = load()
         val baseId = StarterWorldGenerator.slugify(cleanTitle).ifBlank { template.id }
@@ -146,17 +153,20 @@ class ExplorerHome(val root: File) {
         worldsDir.mkdirs()
         val dest = File(worldsDir, "$candidateId.lpworld")
         dest.writeBytes(pkg.toBytes())
-        val baseEntry = DirectoryEntry.forPackage(
-            manifest = pkg.manifest,
-            path = "worlds/${dest.name}",
-            hasMapTile = pkg.entries.containsKey("map.png"),
-            report = report,
-        )
-        val entry = baseEntry.copy(
-            verification = baseEntry.verification.copy(
-                validationStatus = validationStatus(report),
-            ),
-        )
+        val baseEntry =
+            DirectoryEntry.forPackage(
+                manifest = pkg.manifest,
+                path = "worlds/${dest.name}",
+                hasMapTile = pkg.entries.containsKey("map.png"),
+                report = report,
+            )
+        val entry =
+            baseEntry.copy(
+                verification =
+                    baseEntry.verification.copy(
+                        validationStatus = validationStatus(report),
+                    ),
+            )
         save(doc.upsert(entry))
         return entry to report
     }
@@ -167,7 +177,10 @@ class ExplorerHome(val root: File) {
      *
      * Packages with validation errors are refused unless [allowErrors] is true.
      */
-    fun add(file: File, allowErrors: Boolean = false): Pair<DirectoryEntry, String> {
+    fun add(
+        file: File,
+        allowErrors: Boolean = false,
+    ): Pair<DirectoryEntry, String> {
         require(file.isFile) { "no such file: ${file.path}" }
         val pkg: LpWorldPackage
         val importNote: String
@@ -178,15 +191,23 @@ class ExplorerHome(val root: File) {
                 importNote = "Imported .lpworld package."
                 importLossSummaries = emptyList()
             }
+
             file.name.endsWith(".oar", ignoreCase = true) -> {
-                val title = file.name.removeSuffix(".oar").replace('_', ' ').trim()
-                    .ifBlank { "Imported World" }
+                val title =
+                    file.name
+                        .removeSuffix(".oar")
+                        .replace('_', ' ')
+                        .trim()
+                        .ifBlank { "Imported World" }
                 val result = OarImporter.importOar(file.readBytes(), title)
                 pkg = result.pkg
                 importNote = "Converted .oar archive.\n" + result.loss.renderUserFacing()
                 importLossSummaries = result.loss.userSummaries()
             }
-            else -> throw IllegalArgumentException("expected a .lpworld or .oar file: ${file.name}")
+
+            else -> {
+                throw IllegalArgumentException("expected a .lpworld or .oar file: ${file.name}")
+            }
         }
         val report = pkg.validate()
         val renderedReport = report.renderUserFacing()
@@ -200,56 +221,76 @@ class ExplorerHome(val root: File) {
             )
         }
         worldsDir.mkdirs()
-        val safeId = pkg.manifest.id.replace(Regex("[^A-Za-z0-9._-]"), "-").ifBlank { "world" }
+        val safeId =
+            pkg.manifest.id
+                .replace(Regex("[^A-Za-z0-9._-]"), "-")
+                .ifBlank { "world" }
         val dest = File(worldsDir, "$safeId.lpworld")
         dest.writeBytes(pkg.toBytes())
-        val entry = DirectoryEntry.forPackage(
-            manifest = pkg.manifest,
-            path = "worlds/${dest.name}",
-            hasMapTile = pkg.entries.containsKey("map.png"),
-            report = report,
-            importLossSummaries = importLossSummaries,
-        )
+        val entry =
+            DirectoryEntry.forPackage(
+                manifest = pkg.manifest,
+                path = "worlds/${dest.name}",
+                hasMapTile = pkg.entries.containsKey("map.png"),
+                report = report,
+                importLossSummaries = importLossSummaries,
+            )
         save(load().upsert(entry))
-        val output = buildString {
-            if (!report.ok) {
-                append("WARNING: Saved with validation errors (--allow-errors). ")
-                append("Fix the issues below before hosting or sharing this world.\n")
+        val output =
+            buildString {
+                if (!report.ok) {
+                    append("WARNING: Saved with validation errors (--allow-errors). ")
+                    append("Fix the issues below before hosting or sharing this world.\n")
+                }
+                append(importNote)
+                append("\n")
+                append(renderedReport)
             }
-            append(importNote)
-            append("\n")
-            append(renderedReport)
-        }
         return entry to output
     }
 
     /** Bookmark a live SL/OpenSim grid beside local worlds (no credentials). */
-    fun addGrid(name: String, loginUri: String, region: String = ""): DirectoryEntry {
+    fun addGrid(
+        name: String,
+        loginUri: String,
+        region: String = "",
+    ): DirectoryEntry {
         require(loginUri.startsWith("http://") || loginUri.startsWith("https://")) {
             "login URI must be http(s): $loginUri"
         }
-        val key = name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "grid" }
-        val entry = DirectoryEntry(
-            entryId = "grid:$key",
-            entryKind = EntryKind.LIVE_GRID,
-            title = name,
-            grid = GridRef(
-                gridKey = key,
-                gridName = name,
-                loginUri = loginUri,
-                gridInfoUri = loginUri.trimEnd('/').removeSuffix("/login") + "/get_grid_info",
-                regionName = region,
-            ),
-            verification = Verification(validationStatus = "not_applicable"),
-        )
+        val key =
+            name
+                .lowercase()
+                .replace(Regex("[^a-z0-9]+"), "-")
+                .trim('-')
+                .ifBlank { "grid" }
+        val entry =
+            DirectoryEntry(
+                entryId = "grid:$key",
+                entryKind = EntryKind.LIVE_GRID,
+                title = name,
+                grid =
+                    GridRef(
+                        gridKey = key,
+                        gridName = name,
+                        loginUri = loginUri,
+                        gridInfoUri = loginUri.trimEnd('/').removeSuffix("/login") + "/get_grid_info",
+                        regionName = region,
+                    ),
+                verification = Verification(validationStatus = "not_applicable"),
+            )
         save(load().upsert(entry))
         return entry
     }
 
-    fun rename(entryIdOrTitle: String, newTitle: String): DirectoryEntry {
+    fun rename(
+        entryIdOrTitle: String,
+        newTitle: String,
+    ): DirectoryEntry {
         val doc = load()
-        val entry = doc.find(entryIdOrTitle)
-            ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
+        val entry =
+            doc.find(entryIdOrTitle)
+                ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
         val renamed = entry.copy(title = newTitle, version = entry.version + 1)
         save(doc.upsert(renamed))
         return renamed
@@ -258,8 +299,9 @@ class ExplorerHome(val root: File) {
     /** Remove from catalog; local package files are deleted too. */
     fun remove(entryIdOrTitle: String): DirectoryEntry {
         val doc = load()
-        val entry = doc.find(entryIdOrTitle)
-            ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
+        val entry =
+            doc.find(entryIdOrTitle)
+                ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
         entry.pkg?.path?.let { path ->
             runCatching { resolvePackageFile(path) }.getOrNull()?.delete()
         }
@@ -302,8 +344,9 @@ class ExplorerHome(val root: File) {
         advertisedHost: String = "127.0.0.1",
         port: Int = 18805,
     ): Pair<WorldHost, InviteLink> {
-        val entry = load().find(entryIdOrTitle)
-            ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
+        val entry =
+            load().find(entryIdOrTitle)
+                ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
         require(entry.entryKind != EntryKind.MANIFOLD_TICKET && entry.pkg?.kind != WorldKind.MANIFOLD) {
             "'${entry.title}' is a Manifold world and requires a Manifold host rather than a Classic LAN host."
         }
@@ -312,15 +355,16 @@ class ExplorerHome(val root: File) {
                 "(${entry.verification.summaryHeadline()}). Fix the package issues and re-import it before hosting."
         }
         val pkg = LpWorldPackage.fromBytes(packageFile(entry).readBytes())
-        val host = WorldHost(
-            pkg,
-            HostConfig(
-                port = port,
-                advertisedHost = advertisedHost,
-                bindAddress = bindAddress,
-                inviteCode = inviteCode,
-            ),
-        ).start()
+        val host =
+            WorldHost(
+                pkg,
+                HostConfig(
+                    port = port,
+                    advertisedHost = advertisedHost,
+                    bindAddress = bindAddress,
+                    inviteCode = inviteCode,
+                ),
+            ).start()
         return host to InviteLink(advertisedHost, port, inviteCode ?: "", entry.title)
     }
 
@@ -345,7 +389,8 @@ class ExplorerHome(val root: File) {
     }
 }
 
-internal fun usage(): String = """
+internal fun usage(): String =
+    """
     explorer — Linkpoint Worlds local library + LAN directory
 
     usage: explorer [--home DIR] [--no-seed] <command> [args]
@@ -372,17 +417,18 @@ internal fun usage(): String = """
 
     Entries are addressed by entryId or exact title. Invite codes are
     never stored. Second Life credentials are never asked for.
-""".trimIndent()
+    """.trimIndent()
 
-internal fun formatCatalogEntry(e: DirectoryEntry): String = buildString {
-    append("${e.entryId}  [${e.entryKind.label}]  ${e.title}")
-    append("\n    ${e.destinationLine()}")
-    if (e.description.isNotEmpty()) append("\n    ${e.description}")
-    if (e.platformSupport.tierBadge != PlatformTierBadge.UNKNOWN) {
-        append("\n    readiness : ${e.platformSupport.tierBadge.label}")
+internal fun formatCatalogEntry(e: DirectoryEntry): String =
+    buildString {
+        append("${e.entryId}  [${e.entryKind.label}]  ${e.title}")
+        append("\n    ${e.destinationLine()}")
+        if (e.description.isNotEmpty()) append("\n    ${e.description}")
+        if (e.platformSupport.tierBadge != PlatformTierBadge.UNKNOWN) {
+            append("\n    readiness : ${e.platformSupport.tierBadge.label}")
+        }
+        append("\n    status    : ${e.verification.summaryHeadline()}")
     }
-    append("\n    status    : ${e.verification.summaryHeadline()}")
-}
 
 fun runCli(
     args: Array<String>,
@@ -419,7 +465,10 @@ fun runCli(
         }
 
         when (cmd) {
-            null, "help", "--help" -> out.println(usage())
+            null, "help", "--help" -> {
+                out.println(usage())
+            }
+
             "list" -> {
                 val doc = explorer.load()
                 val query = argv.getOrElse(1) { "" }
@@ -438,6 +487,7 @@ fun runCli(
                     out.println(formatCatalogEntry(e))
                 }
             }
+
             "init" -> {
                 val result = explorer.init()
                 if (result.addedEntries.isEmpty()) {
@@ -452,6 +502,7 @@ fun runCli(
                     }
                 }
             }
+
             "create" -> {
                 var templateName: String? = null
                 var kind: WorldKind? = null
@@ -466,19 +517,24 @@ fun runCli(
                             templateName = argv[i + 1]
                             i += 2
                         }
+
                         "--kind" -> {
                             if (i + 1 >= argv.size) {
                                 throw IllegalArgumentException("--kind requires 'classic' or 'manifold'")
                             }
-                            kind = when (val raw = argv[i + 1].trim().lowercase()) {
-                                "classic" -> WorldKind.CLASSIC
-                                "manifold" -> WorldKind.MANIFOLD
-                                else -> throw IllegalArgumentException(
-                                    "kind must be classic or manifold, was '$raw'",
-                                )
-                            }
+                            kind =
+                                when (val raw = argv[i + 1].trim().lowercase()) {
+                                    "classic" -> WorldKind.CLASSIC
+
+                                    "manifold" -> WorldKind.MANIFOLD
+
+                                    else -> throw IllegalArgumentException(
+                                        "kind must be classic or manifold, was '$raw'",
+                                    )
+                                }
                             i += 2
                         }
+
                         else -> {
                             if (token.startsWith("--")) {
                                 throw IllegalArgumentException("unknown create option: $token")
@@ -495,42 +551,50 @@ fun runCli(
                 out.println("  ${entry.destinationLine()}")
                 out.println("  validation: ${entry.verification.validationStatus}")
             }
+
             "add" -> {
                 val addArgs = argv.drop(1)
                 val allowErrors = "--allow-errors" in addArgs
-                val file = addArgs.firstOrNull { it != "--allow-errors" }
-                    ?: throw IllegalArgumentException("add needs a file")
+                val file =
+                    addArgs.firstOrNull { it != "--allow-errors" }
+                        ?: throw IllegalArgumentException("add needs a file")
                 val (entry, note) = explorer.add(File(file), allowErrors = allowErrors)
                 out.println("added ${entry.entryId}  ${entry.title}")
                 out.println(note)
             }
+
             "add-grid" -> {
                 val name = argv.getOrNull(1) ?: throw IllegalArgumentException("add-grid needs a name")
                 val uri = argv.getOrNull(2) ?: throw IllegalArgumentException("add-grid needs a login URI")
                 val entry = explorer.addGrid(name, uri, argv.getOrElse(3) { "" })
                 out.println("bookmarked ${entry.entryId}  ${entry.destinationLine()}")
             }
+
             "rename" -> {
                 val entry = argv.getOrNull(1) ?: throw IllegalArgumentException("rename needs an entry")
-                val title = argv.drop(2).joinToString(" ").ifBlank {
-                    throw IllegalArgumentException("rename needs a new title")
-                }
+                val title =
+                    argv.drop(2).joinToString(" ").ifBlank {
+                        throw IllegalArgumentException("rename needs a new title")
+                    }
                 val renamed = explorer.rename(entry, title)
                 out.println("renamed ${renamed.entryId} -> ${renamed.title}")
             }
+
             "remove" -> {
                 val entry = argv.getOrNull(1) ?: throw IllegalArgumentException("remove needs an entry")
                 val removed = explorer.remove(entry)
                 out.println("removed ${removed.entryId}  ${removed.title}")
             }
+
             "host" -> {
                 val entry = argv.getOrNull(1) ?: throw IllegalArgumentException("host needs an entry")
-                val (host, link) = explorer.host(
-                    entry,
-                    inviteCode = opt("--invite"),
-                    bindAddress = opt("--bind") ?: "127.0.0.1",
-                    advertisedHost = opt("--host") ?: "127.0.0.1",
-                )
+                val (host, link) =
+                    explorer.host(
+                        entry,
+                        inviteCode = opt("--invite"),
+                        bindAddress = opt("--bind") ?: "127.0.0.1",
+                        advertisedHost = opt("--host") ?: "127.0.0.1",
+                    )
                 out.println("hosting '${host.regionName}'")
                 out.println("  login URI : ${host.loginUrl}")
                 out.println("  access    : ${host.config.authModeLabel}")
@@ -545,6 +609,7 @@ fun runCli(
                     Thread.currentThread().join()
                 }
             }
+
             "join" -> {
                 val text = argv.getOrNull(1) ?: throw IllegalArgumentException("join needs an invite link")
                 when (val result = explorer.join(InviteLink.parse(text))) {
@@ -557,12 +622,14 @@ fun runCli(
                                 if (result.entry.inviteRequired) " (invite code as the password)." else ".",
                         )
                     }
+
                     is JoinResult.Refused -> {
                         err.println("join refused: ${result.reason}")
                         return 2
                     }
                 }
             }
+
             "discover" -> {
                 val authority = argv.getOrNull(1) ?: throw IllegalArgumentException("discover needs host[:port]")
                 val host = authority.substringBefore(':')
@@ -573,6 +640,7 @@ fun runCli(
                 }
                 if (doc.entries.isEmpty()) out.println("host announced no worlds")
             }
+
             else -> {
                 err.println("unknown command: $cmd\n")
                 err.println(usage())
