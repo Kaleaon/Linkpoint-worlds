@@ -336,6 +336,10 @@ async function init() {
     'filterCategory',
     'filterMaturity',
     'filterStorefront',
+    'filterSort',
+    'filterMinPrice',
+    'filterMaxPrice',
+    'filterFreeOnly',
     'filterCopy',
     'filterModify',
     'filterTransfer',
@@ -415,6 +419,17 @@ async function loadCatalog({ announce = false } = {}) {
   params.set('maturityRating', document.getElementById('filterMaturity').value);
   const sf = document.getElementById('filterStorefront').value;
   if (sf) params.set('storefront', sf);
+  const sort = document.getElementById('filterSort').value;
+  if (sort) params.set('sort', sort);
+  const minPriceVal = document.getElementById('filterMinPrice').value.trim();
+  if (minPriceVal !== '' && Number.isFinite(Number(minPriceVal)) && Number(minPriceVal) >= 0) {
+    params.set('minPriceCents', String(Math.round(Number(minPriceVal) * 100)));
+  }
+  const maxPriceVal = document.getElementById('filterMaxPrice').value.trim();
+  if (maxPriceVal !== '' && Number.isFinite(Number(maxPriceVal)) && Number(maxPriceVal) >= 0) {
+    params.set('maxPriceCents', String(Math.round(Number(maxPriceVal) * 100)));
+  }
+  if (document.getElementById('filterFreeOnly').checked) params.set('freeOnly', 'true');
   if (document.getElementById('filterCopy').checked) params.set('copy', 'true');
   if (document.getElementById('filterModify').checked) params.set('modify', 'true');
   if (document.getElementById('filterTransfer').checked) params.set('transfer', 'true');
@@ -450,16 +465,18 @@ async function loadCatalog({ announce = false } = {}) {
         l.permissions.transfer ? 'Transfer' : 'No-Trans',
       ];
       const ratingText = l.averageRating ? `★ ${l.averageRating} (${l.reviewCount})` : 'No reviews yet';
+      const isFree = l.priceCents === 0;
       return `
         <article class="listing-card">
           <div>
             <div class="listing-header">
               <h3 class="listing-title">${escapeHtml(l.title)}</h3>
-              <span class="price">${fmtUsd(l.priceCents)}</span>
+              <span class="price ${isFree ? 'free' : ''}">${isFree ? 'FREE' : fmtUsd(l.priceCents)}</span>
             </div>
             <p class="muted">By <strong>${escapeHtml(l.storefrontName)}</strong> • ${escapeHtml(l.category)} • ${escapeHtml(ratingText)}</p>
             <p class="muted">${escapeHtml(l.description)}</p>
             <div class="tags" style="margin-top:8px;">
+              ${isFree ? '<span class="badge green">Free</span>' : ''}
               <span class="badge">${escapeHtml(l.maturityRating)}</span>
               ${perms.map((p) => `<span class="badge purple">${escapeHtml(p)}</span>`).join('')}
               ${l.wasmScriptId ? `<span class="badge amber">Interactive</span>` : ''}
@@ -712,14 +729,23 @@ function renderCart() {
   document.getElementById('cartCountBadge').textContent = String(state.cart.itemCount || 0);
   const listEl = document.getElementById('cartItemsList');
   const totalsEl = document.getElementById('checkoutTotals');
+  const paymentMethodField = document.getElementById('paymentMethodField');
+  const checkoutBtn = document.getElementById('checkoutBtn');
+
   if (!state.cart.items.length) {
     listEl.innerHTML = `<p class="muted">Your cart is empty. Browse the Catalog to try on items or add them to your cart.</p>`;
     totalsEl.innerHTML = `
       <div class="row-between"><span>Subtotal (0 items)</span><span>$0.00</span></div>
       <div class="row-between total-divider"><strong>Total</strong><strong>$0.00</strong></div>
     `;
+    if (paymentMethodField) paymentMethodField.classList.remove('hidden');
+    checkoutBtn.textContent = 'Complete Purchase';
     return;
   }
+
+  const isFreeCart = state.cart.totalCents === 0;
+  if (paymentMethodField) paymentMethodField.classList.toggle('hidden', isFreeCart);
+  checkoutBtn.textContent = isFreeCart ? 'Claim Free Items' : 'Complete Purchase';
 
   listEl.innerHTML = state.cart.items
     .map((i) => {
@@ -727,15 +753,16 @@ function renderCart() {
       const recipientText = i.giftToDid
         ? `Gift for: <strong>${escapeHtml(recipientName)}</strong> <span class="badge purple">Gift</span>`
         : `For: <strong>${escapeHtml(recipientName)}</strong>`;
+      const isFree = i.priceCents === 0;
       return `
         <div class="status-card" style="margin-bottom:10px;">
           <div class="row-between">
             <div>
               <strong>${escapeHtml(i.title)}</strong>
-              <div class="muted">${escapeHtml(i.storefrontName)} • ${recipientText}</div>
+              <div class="muted">${escapeHtml(i.storefrontName)} • ${recipientText} ${isFree ? '<span class="badge green">Free</span>' : ''}</div>
             </div>
             <div style="display:flex;align-items:center;gap:10px;">
-              <span class="price">${fmtUsd(i.priceCents)}</span>
+              <span class="price ${isFree ? 'free' : ''}">${isFree ? 'FREE' : fmtUsd(i.priceCents)}</span>
               <button class="btn danger" data-remove-cart="${escapeHtml(i.cartItemId)}">Remove</button>
             </div>
           </div>
@@ -776,32 +803,39 @@ function renderCart() {
 async function executeCheckout(paymentMethodToken, targetResultBox) {
   const resultBox = targetResultBox || document.getElementById('checkoutResult');
   try {
+    const payload = paymentMethodToken ? { paymentMethodToken } : {};
     const data = await api('/api/checkout', {
       method: 'POST',
-      body: JSON.stringify({
-        paymentMethodToken,
-      }),
+      body: JSON.stringify(payload),
     });
+    const isFreeOrder = data.order.totalCents === 0;
     const itemCount = data.licenses.length;
     const itemWord = itemCount === 1 ? 'item has' : 'items have';
     resultBox.classList.remove('hidden');
     resultBox.innerHTML = `
-      <div class="badge green">Order Confirmed</div>
+      <div class="badge green">${isFreeOrder ? 'Free Items Claimed' : 'Order Confirmed'}</div>
       <p class="muted" style="margin-top:8px;">
-        Thank you for your purchase! Order <strong>${escapeHtml(data.order.orderId)}</strong> is complete, and ${itemCount} ${itemWord} been delivered to your inventory.
+        ${isFreeOrder ? 'Your free order' : 'Thank you for your purchase! Order'} <strong>${escapeHtml(data.order.orderId)}</strong> is complete, and ${itemCount} ${itemWord} been delivered to your inventory.
       </p>
       <details style="margin-top:10px;">
         <summary>Order receipt details</summary>
         ${renderCodeBlock(data.licenses[0].receipt, 'Order receipt JSON')}
       </details>
     `;
-    showToast(`Order confirmed! ${itemCount} ${itemWord} been added to your inventory.`, false, { announce: false });
+    showToast(
+      isFreeOrder
+        ? `Free items claimed! ${itemCount} ${itemWord} been added to your inventory.`
+        : `Order confirmed! ${itemCount} ${itemWord} been added to your inventory.`,
+      false,
+      { announce: false },
+    );
     announceStatus(
       `Order ${data.order.orderId} confirmed. ${itemCount} ${itemWord} been delivered to your inventory.`,
     );
     await Promise.all([
       loadCart(),
       loadOrders(),
+      loadCatalog(),
       state.devInspectorOpen ? loadVerifierView() : Promise.resolve(),
     ]);
   } catch (err) {
@@ -816,6 +850,11 @@ async function executeCheckout(paymentMethodToken, targetResultBox) {
 }
 
 async function handleBuyerCheckout() {
+  const isFreeCart = state.cart.items.length > 0 && state.cart.totalCents === 0;
+  if (isFreeCart) {
+    await executeCheckout(null, document.getElementById('checkoutResult'));
+    return;
+  }
   const methodKey = document.getElementById('paymentMethodSelect').value;
   const token = PAYMENT_METHOD_TOKENS[methodKey] || PAYMENT_METHOD_TOKENS.visa_4242;
   await executeCheckout(token, document.getElementById('checkoutResult'));
@@ -844,6 +883,7 @@ async function loadOrders() {
           <div>
             <h3 style="margin:0;">${escapeHtml(lic.listingTitle)}
               <span class="badge ${lic.revoked ? 'red' : 'green'}">${lic.revoked ? 'Refunded' : 'Active'}</span>
+              ${lic.priceCents === 0 ? '<span class="badge green">Free</span>' : ''}
               ${lic.isGift ? '<span class="badge purple">Gift</span>' : ''}
             </h3>
             <p class="muted">
@@ -852,7 +892,7 @@ async function loadOrders() {
           </div>
           <div class="card-actions">
             <button class="btn primary" data-redeliver="${escapeHtml(lic.licenseId)}">Redeliver Item</button>
-            ${!lic.revoked ? `<button class="btn danger" data-refund="${escapeHtml(lic.licenseId)}">Request Refund</button>` : ''}
+            ${!lic.revoked && lic.priceCents > 0 ? `<button class="btn danger" data-refund="${escapeHtml(lic.licenseId)}">Request Refund</button>` : ''}
           </div>
         </div>
         <details style="margin-top:10px;">
@@ -919,13 +959,29 @@ async function handleRefund(licenseId) {
 }
 
 function updateLiveFeePreview({ announce = false } = {}) {
-  const rawPrice = Number(document.getElementById('pubPrice').value || 0);
+  const rawStr = document.getElementById('pubPrice').value.trim();
+  const rawPrice = Number(rawStr || 0);
   const cents = Number.isFinite(rawPrice) && rawPrice > 0 ? Math.round(rawPrice * 100) : 0;
+  const previewEl = document.getElementById('liveFeeSplit');
+
+  if (rawStr !== '' && Number.isFinite(rawPrice) && cents > 0 && cents < 50) {
+    previewEl.innerHTML = `
+      <strong>Invalid Price:</strong> Paid listings must be at least <strong>$0.50</strong> (or set <strong>$0.00</strong> to publish a freebie).
+    `;
+    if (announce) {
+      announceStatus('Invalid price: paid listings must be at least $0.50, or $0.00 for a freebie.', {
+        debounceMs: 350,
+      });
+    }
+    return;
+  }
+
   const platformFee = cents > 0 ? Math.round(cents * 0.1) : 0;
   const procFee = cents > 0 ? Math.round(cents * 0.029) + 30 : 0;
   const net = Math.max(0, cents - platformFee - procFee);
-  document.getElementById('liveFeeSplit').innerHTML = `
-    <strong>Estimated Earnings Preview:</strong>
+  const freeLabel = rawStr !== '' && cents === 0 ? ' (Freebie)' : '';
+  previewEl.innerHTML = `
+    <strong>Estimated Earnings Preview${freeLabel}:</strong>
     List Price ${fmtUsd(cents)} → Marketplace Fee (10%): ${fmtUsd(platformFee)} • Processing Fee: ${fmtUsd(procFee)} •
     <strong>Your Estimated Earnings: ${fmtUsd(net)}</strong>
   `;

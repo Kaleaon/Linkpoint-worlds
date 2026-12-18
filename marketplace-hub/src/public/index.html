@@ -79,9 +79,29 @@
             <option value="">All Creators</option>
           </select>
         </label>
+        <label class="field field-compact" for="filterSort">
+          <span>Sort by</span>
+          <select id="filterSort">
+            <option value="relevance">Relevance</option>
+            <option value="price_asc">Price: Low to High</option>
+            <option value="price_desc">Price: High to Low</option>
+            <option value="newest">Newest First</option>
+            <option value="rating">Highest Rated</option>
+            <option value="best_selling">Best Selling</option>
+          </select>
+        </label>
+        <label class="field field-compact" for="filterMinPrice">
+          <span>Min price (USD)</span>
+          <input type="number" id="filterMinPrice" class="price-input" min="0" step="0.01" placeholder="0.00" />
+        </label>
+        <label class="field field-compact" for="filterMaxPrice">
+          <span>Max price (USD)</span>
+          <input type="number" id="filterMaxPrice" class="price-input" min="0" step="0.01" placeholder="Any" />
+        </label>
         <fieldset class="filter-group">
-          <legend>Permissions</legend>
+          <legend>Filters &amp; permissions</legend>
           <div class="filter-group-options">
+            <label class="chk" for="filterFreeOnly"><input type="checkbox" id="filterFreeOnly" /> Free Only</label>
             <label class="chk" for="filterCopy"><input type="checkbox" id="filterCopy" /> Copy</label>
             <label class="chk" for="filterModify"><input type="checkbox" id="filterModify" /> Modify</label>
             <label class="chk" for="filterTransfer"><input type="checkbox" id="filterTransfer" /> Transfer</label>
@@ -106,7 +126,7 @@
           <div class="security-banner">
             <strong>Secure Payments:</strong> Payments are processed by our certified payment partner. Card numbers are never stored by Linkpoint Worlds.
           </div>
-          <label class="field">
+          <label class="field" id="paymentMethodField">
             <span>Payment Method</span>
             <select id="paymentMethodSelect">
               <option value="visa_4242">Visa ending in 4242</option>
@@ -169,7 +189,7 @@
             </label>
             <label class="field">
               <span>Price (USD)</span>
-              <input type="number" id="pubPrice" step="0.01" min="0.50" value="" placeholder="19.99" required />
+              <input type="number" id="pubPrice" step="0.01" min="0" value="" placeholder="19.99" required />
             </label>
           </div>
           <div class="perm-row">
