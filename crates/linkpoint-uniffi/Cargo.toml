@@ -24,3 +24,6 @@ linkpoint-core.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uniffi.workspace = true
+
+[dev-dependencies]
+iroh.workspace = true

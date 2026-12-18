@@ -4,9 +4,11 @@
 //! - Persistent `WorldCrdt` (`LoroDoc`) primitive prop building (spawn, select, move, delete)
 //! - Serverless `iroh` P2P session (`NetHandle`) with 32-byte `AvatarPacket` datagrams
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
+use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::MouseMotion;
+use bevy::input::ButtonState;
 use bevy::prelude::*;
 use bevy_rapier3d::prelude::*;
 use loro::TreeID;
@@ -17,7 +19,10 @@ use crate::net::{NetEvent, NetHandle, NetMode};
 use crate::planet::{
     build_planet_mesh_and_collider, surface_radius_at, PlanetParams, DEFAULT_SUBDIVISIONS,
 };
-use crate::protocol::{AvatarPacket, EmoteKind, EmotePacket, EMOTE_FLAG_VOICE_ACTIVE, MAX_PEERS};
+use crate::protocol::{
+    flags, AvatarPacket, ChatChannel, ChatMessage, EmoteKind, EmotePacket, CHAT_INBOX_CAPACITY,
+    EMOTE_FLAG_VOICE_ACTIVE, MAX_CHAT_BODY_BYTES, MAX_PEERS,
+};
 
 /// Default client LOD0 triangle budget before falling back to `capsule_fallback`.
 pub const DEFAULT_MAX_LOD0_TRIANGLES: u32 = 20_000;
@@ -199,6 +204,7 @@ pub fn run_app(mode: NetMode) {
         .insert_resource(NetResource(net_handle))
         .insert_resource(SyncedProps::default())
         .insert_resource(RemoteAvatars::default())
+        .insert_resource(ChatUiState::default())
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!("Linkpoint Worlds — Spherical Vertical Slice ({mode_label})"),
@@ -216,6 +222,7 @@ pub fn run_app(mode: NetMode) {
             Update,
             (
                 poll_network_events,
+                chat_input_system,
                 rebuild_planet_if_needed,
                 player_controller_system,
                 emote_and_avatar_input_system,
@@ -228,6 +235,7 @@ pub fn run_app(mode: NetMode) {
                 update_remote_nameplates_system,
                 stream_local_avatar_system,
                 update_hud_system,
+                update_chat_hud_system,
             )
                 .chain(),
         )
@@ -282,6 +290,38 @@ struct RemoteAvatars {
     nameplates: HashMap<u8, (Entity, Entity)>,
 }
 
+#[derive(Resource)]
+struct ChatUiState {
+    messages: VecDeque<ChatMessage>,
+    input_active: bool,
+    input_buffer: String,
+    channel: ChatChannel,
+    dm_target_slot: Option<u8>,
+    typing_peers: HashSet<u8>,
+}
+
+impl Default for ChatUiState {
+    fn default() -> Self {
+        Self {
+            messages: VecDeque::with_capacity(CHAT_INBOX_CAPACITY),
+            input_active: false,
+            input_buffer: String::new(),
+            channel: ChatChannel::Say,
+            dm_target_slot: None,
+            typing_peers: HashSet::new(),
+        }
+    }
+}
+
+impl ChatUiState {
+    fn push_message(&mut self, msg: ChatMessage) {
+        if self.messages.len() >= CHAT_INBOX_CAPACITY {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(msg);
+    }
+}
+
 #[derive(Component)]
 struct PlanetMarker;
 
@@ -301,6 +341,9 @@ struct PlacementReticle;
 
 #[derive(Component)]
 struct HudText;
+
+#[derive(Component)]
+struct ChatHudText;
 
 #[derive(Component)]
 struct RemoteAvatarMarker {
@@ -458,12 +501,39 @@ fn setup_hud(mut commands: Commands) {
                 TextColor(Color::srgb(0.92, 0.96, 1.0)),
             ));
         });
+
+    // Compact bottom-left chat HUD and input bar.
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(12.0),
+                left: Val::Px(12.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                max_width: Val::Px(540.0),
+                min_width: Val::Px(360.0),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.04, 0.06, 0.12, 0.80)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                ChatHudText,
+                Text::new("Chat: Press [Enter] or [T] to type"),
+                TextFont {
+                    font_size: 13.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.90, 0.95, 1.0)),
+            ));
+        });
 }
 
 fn poll_network_events(
     net: Res<NetResource>,
     mut world_state: ResMut<WorldState>,
     mut remote_avatars: ResMut<RemoteAvatars>,
+    mut chat_ui: ResMut<ChatUiState>,
 ) {
     for event in net.0.drain_events() {
         match event {
@@ -490,6 +560,9 @@ fn poll_network_events(
                 world_state.status_line = format!("Connected to host {short}...");
                 world_state.peer_count = world_state.peer_count.max(2);
                 world_state.crdt_dirty = true;
+                if chat_ui.dm_target_slot.is_none() {
+                    chat_ui.dm_target_slot = Some(0);
+                }
             }
             NetEvent::PeerJoined {
                 peer_slot,
@@ -499,12 +572,19 @@ fn poll_network_events(
                 remote_avatars.peer_ids.insert(peer_slot, remote_id.clone());
                 world_state.peer_count = (world_state.peer_count + 1).min(MAX_PEERS);
                 world_state.status_line = format!("Peer #{peer_slot} ({short}...) joined");
+                if chat_ui.dm_target_slot.is_none() {
+                    chat_ui.dm_target_slot = Some(peer_slot);
+                }
             }
             NetEvent::PeerLeft { peer_slot } => {
                 world_state.peer_count = world_state.peer_count.saturating_sub(1).max(1);
                 remote_avatars.targets.remove(&peer_slot);
                 remote_avatars.peer_ids.remove(&peer_slot);
                 remote_avatars.social.remove(&peer_slot);
+                chat_ui.typing_peers.remove(&peer_slot);
+                if chat_ui.dm_target_slot == Some(peer_slot) {
+                    chat_ui.dm_target_slot = remote_avatars.targets.keys().next().copied();
+                }
                 world_state.status_line = format!("Peer #{peer_slot} disconnected");
             }
             NetEvent::CrdtUpdated => {
@@ -513,12 +593,24 @@ fn poll_network_events(
                 }
                 world_state.crdt_dirty = true;
             }
-            NetEvent::RemoteAvatar { peer_slot, packet } => {
+            NetEvent::RemoteAvatar {
+                peer_slot,
+                packet,
+                flags: avatar_flags,
+            } => {
                 let pos = Vec3::from_array(packet.pos);
                 let rot = Quat::from_array(packet.rot).normalize();
                 if pos.is_finite() && rot.is_finite() {
                     remote_avatars.targets.insert(peer_slot, (pos, rot));
                 }
+                if (avatar_flags & flags::TYPING) != 0 {
+                    chat_ui.typing_peers.insert(peer_slot);
+                } else {
+                    chat_ui.typing_peers.remove(&peer_slot);
+                }
+            }
+            NetEvent::ChatReceived(msg) => {
+                chat_ui.push_message(msg);
             }
             NetEvent::RemoteEmote { peer_slot, packet } => {
                 let entry = remote_avatars.social.entry(peer_slot).or_default();
@@ -532,6 +624,78 @@ fn poll_network_events(
             NetEvent::Error(msg) => {
                 world_state.status_line = format!("Network error: {msg}");
             }
+        }
+    }
+}
+
+fn chat_input_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut key_events: EventReader<KeyboardInput>,
+    net: Res<NetResource>,
+    remote_avatars: Res<RemoteAvatars>,
+    mut chat_ui: ResMut<ChatUiState>,
+) {
+    if !chat_ui.input_active {
+        // Drain stale key events while chat is unfocused.
+        key_events.clear();
+        if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::KeyT) {
+            chat_ui.input_active = true;
+        }
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::Escape) {
+        chat_ui.input_buffer.clear();
+        chat_ui.input_active = false;
+        key_events.clear();
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::Tab) {
+        chat_ui.channel = chat_ui.channel.next();
+        if chat_ui.channel == ChatChannel::DirectMessage && chat_ui.dm_target_slot.is_none() {
+            chat_ui.dm_target_slot = remote_avatars.targets.keys().next().copied().or(Some(0));
+        }
+    }
+
+    if keys.just_pressed(KeyCode::Enter) {
+        let body = std::mem::take(&mut chat_ui.input_buffer);
+        if !body.trim().is_empty() {
+            let recipient = if chat_ui.channel == ChatChannel::DirectMessage {
+                chat_ui.dm_target_slot.or(Some(0))
+            } else {
+                None
+            };
+            net.0.send_chat(chat_ui.channel, recipient, body);
+        }
+        chat_ui.input_active = false;
+        key_events.clear();
+        return;
+    }
+
+    for ev in key_events.read() {
+        if ev.state != ButtonState::Pressed {
+            continue;
+        }
+        match &ev.logical_key {
+            Key::Backspace => {
+                chat_ui.input_buffer.pop();
+            }
+            Key::Space => {
+                if chat_ui.input_buffer.len() < MAX_CHAT_BODY_BYTES {
+                    chat_ui.input_buffer.push(' ');
+                }
+            }
+            Key::Character(s) => {
+                for ch in s.chars() {
+                    if !ch.is_control()
+                        && chat_ui.input_buffer.len() + ch.len_utf8() <= MAX_CHAT_BODY_BYTES
+                    {
+                        chat_ui.input_buffer.push(ch);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -593,7 +757,7 @@ fn player_controller_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut mouse_motion: EventReader<MouseMotion>,
-    world_state: Res<WorldState>,
+    (world_state, chat_ui): (Res<WorldState>, Res<ChatUiState>),
     mut player_q: Query<(&mut LocalPlayer, &mut Transform, &mut Velocity)>,
     mut camera_q: Query<&mut Transform, (With<OrbitCamera>, Without<LocalPlayer>)>,
 ) {
@@ -603,17 +767,19 @@ fn player_controller_system(
 
     let dt = time.delta_secs().min(0.05);
     let mut move_input = Vec2::ZERO;
-    if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
-        move_input.y += 1.0;
-    }
-    if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
-        move_input.y -= 1.0;
-    }
-    if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
-        move_input.x += 1.0;
-    }
-    if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
-        move_input.x -= 1.0;
+    if !chat_ui.input_active {
+        if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+            move_input.y += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+            move_input.y -= 1.0;
+        }
+        if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
+            move_input.x += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
+            move_input.x -= 1.0;
+        }
     }
 
     let mut look_delta = Vec2::ZERO;
@@ -625,23 +791,25 @@ fn player_controller_system(
         look_delta = raw_mouse * 0.005;
     }
     // Keyboard camera orbit fallback for trackpads/testing.
-    if keys.pressed(KeyCode::KeyQ) {
-        look_delta.x -= 1.8 * dt;
-    }
-    if keys.pressed(KeyCode::KeyE) {
-        look_delta.x += 1.8 * dt;
-    }
-    if keys.pressed(KeyCode::KeyR) {
-        look_delta.y -= 1.2 * dt;
-    }
-    if keys.pressed(KeyCode::KeyF) {
-        look_delta.y += 1.2 * dt;
+    if !chat_ui.input_active {
+        if keys.pressed(KeyCode::KeyQ) {
+            look_delta.x -= 1.8 * dt;
+        }
+        if keys.pressed(KeyCode::KeyE) {
+            look_delta.x += 1.8 * dt;
+        }
+        if keys.pressed(KeyCode::KeyR) {
+            look_delta.y -= 1.2 * dt;
+        }
+        if keys.pressed(KeyCode::KeyF) {
+            look_delta.y += 1.2 * dt;
+        }
     }
 
     let dir = player_tf.translation.normalize_or(Vec3::Y);
     let ground_r = surface_radius_at(dir, world_state.params.seed, world_state.params.radius);
     let is_grounded = player_tf.translation.length() <= ground_r + 1.35;
-    let jump_pressed = keys.just_pressed(KeyCode::Space);
+    let jump_pressed = !chat_ui.input_active && keys.just_pressed(KeyCode::Space);
 
     let (new_vel, cam_pos, cam_rot) = player.controller.compute_step_velocity(StepInput {
         planet_center: Vec3::ZERO,
@@ -664,14 +832,18 @@ fn player_controller_system(
 }
 
 /// Handles quick-action emote hotkeys (`4..9`), avatar preset switching (`C`),
-/// Safe Mode toggle (`V`), and `VOICE_ACTIVE` speaking indicator toggle (`T`).
+/// Safe Mode toggle (`V`), and `VOICE_ACTIVE` speaking indicator toggle (`P`).
 fn emote_and_avatar_input_system(
     keys: Res<ButtonInput<KeyCode>>,
     net: Res<NetResource>,
+    chat_ui: Res<ChatUiState>,
     mut world_state: ResMut<WorldState>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     local_visual_q: Query<&MeshMaterial3d<StandardMaterial>, With<LocalAvatarVisual>>,
 ) {
+    if chat_ui.input_active {
+        return;
+    }
     let triggered_emote = if keys.just_pressed(KeyCode::Digit4) {
         Some(EmoteKind::Wave)
     } else if keys.just_pressed(KeyCode::Digit5) {
@@ -703,7 +875,7 @@ fn emote_and_avatar_input_system(
         world_state.status_line = format!("Emote: {}", emote.label());
     }
 
-    if keys.just_pressed(KeyCode::KeyT) {
+    if keys.just_pressed(KeyCode::KeyP) {
         world_state.local_voice_active = !world_state.local_voice_active;
         let flags = if world_state.local_voice_active {
             EMOTE_FLAG_VOICE_ACTIVE
@@ -808,9 +980,13 @@ fn prop_editing_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     net: Res<NetResource>,
+    chat_ui: Res<ChatUiState>,
     mut world_state: ResMut<WorldState>,
     player_q: Query<&Transform, With<LocalPlayer>>,
 ) {
+    if chat_ui.input_active {
+        return;
+    }
     if keys.just_pressed(KeyCode::Digit1) {
         world_state.selected_kind = PropKind::Cube;
     }
@@ -1279,6 +1455,7 @@ fn update_remote_nameplates_system(
 fn stream_local_avatar_system(
     time: Res<Time>,
     net: Res<NetResource>,
+    chat_ui: Res<ChatUiState>,
     mut world_state: ResMut<WorldState>,
     player_q: Query<&Transform, With<LocalPlayer>>,
 ) {
@@ -1295,7 +1472,62 @@ fn stream_local_avatar_system(
         tick: world_state.avatar_tick,
     };
     world_state.avatar_tick = world_state.avatar_tick.wrapping_add(1);
-    net.0.publish_local_avatar(pkt);
+    let mut avatar_flags = 0u32;
+    if chat_ui.input_active {
+        avatar_flags |= flags::TYPING;
+    }
+    if world_state.local_voice_active {
+        avatar_flags |= flags::VOICE_ACTIVE;
+    }
+    net.0.publish_local_avatar_with_flags(pkt, avatar_flags);
+}
+
+fn update_chat_hud_system(
+    chat_ui: Res<ChatUiState>,
+    mut chat_q: Query<&mut Text, With<ChatHudText>>,
+) {
+    let Ok(mut text) = chat_q.get_single_mut() else {
+        return;
+    };
+
+    let mut lines = Vec::new();
+    let start = chat_ui.messages.len().saturating_sub(6);
+    for msg in chat_ui.messages.iter().skip(start) {
+        let short_id = &msg.sender_id[..msg.sender_id.len().min(8)];
+        let ch = msg.channel.label();
+        lines.push(format!("[{ch}] {short_id}: {}", msg.body));
+    }
+
+    if !chat_ui.typing_peers.is_empty() {
+        let mut slots: Vec<u8> = chat_ui.typing_peers.iter().copied().collect();
+        slots.sort_unstable();
+        let labels: Vec<String> = slots
+            .into_iter()
+            .map(|s| {
+                if s == 0 {
+                    "Host".to_string()
+                } else {
+                    format!("Peer #{s}")
+                }
+            })
+            .collect();
+        lines.push(format!("... {} typing", labels.join(", ")));
+    }
+
+    if chat_ui.input_active {
+        let ch_label = match chat_ui.channel {
+            ChatChannel::DirectMessage => format!("DM->#{}", chat_ui.dm_target_slot.unwrap_or(0)),
+            other => other.label().to_string(),
+        };
+        lines.push(format!(
+            "[{ch_label}] (Tab: channel, Esc: cancel) > {}_",
+            chat_ui.input_buffer
+        ));
+    } else {
+        lines.push("Chat: Press [Enter] or [T] to type".to_string());
+    }
+
+    text.0 = lines.join("\n");
 }
 
 fn update_hud_system(
@@ -1323,7 +1555,7 @@ fn update_hud_system(
     text.0 = format!(
         "Linkpoint Worlds [{}]  |  Seed: {}  Radius: {:.1}m  |  Peers: {}/{}  Props: {}\n\
          Shape: [1] Cube  [2] Sphere  [3] Pillar  (Active: {})\n\
-         Emotes: [4] Wave [5] Nod [6] Cheer [7] Clap [8] Sit [9] Shrug  |  [T] Voice\n\
+         Emotes: [4] Wave [5] Nod [6] Cheer [7] Clap [8] Sit [9] Shrug  |  [P] Voice\n\
          Avatar: [C] {}  |  [V] Safe Mode: {}\n\
          Move: WASD + Space  |  Orbit: Right-Drag or Q/E/R/F\n\
          Build: Left-Click/B Place  |  Tab Select  |  M Move  |  X Delete\n\

@@ -253,6 +253,21 @@ pub struct AvatarDatagram {
 }
 
 impl AvatarDatagram {
+    /// Returns `true` if the `typing` bit (`AvatarFlags::TYPING`) is set.
+    pub fn is_typing(&self) -> bool {
+        (self.flags & AvatarFlags::TYPING) != 0
+    }
+
+    /// Returns a copy of this datagram with the `typing` bit set or cleared.
+    pub fn with_typing(mut self, typing: bool) -> Self {
+        if typing {
+            self.flags |= AvatarFlags::TYPING;
+        } else {
+            self.flags &= !AvatarFlags::TYPING;
+        }
+        self
+    }
+
     /// Returns `true` if the `voice-active` bit (`AvatarFlags::VOICE_ACTIVE`) is set.
     pub fn is_voice_active(&self) -> bool {
         (self.flags & AvatarFlags::VOICE_ACTIVE) != 0
@@ -529,6 +544,14 @@ mod tests {
         let muted = decoded.with_voice_active(false);
         assert!(!muted.is_voice_active());
         assert_eq!(muted.flags, AvatarFlags::GROUNDED);
+
+        assert!(!muted.is_typing());
+        let typing = muted.with_typing(true);
+        assert!(typing.is_typing());
+        assert_eq!(typing.flags, AvatarFlags::GROUNDED | AvatarFlags::TYPING);
+        let roundtripped = AvatarDatagram::decode(&typing.encode()).unwrap();
+        assert!(roundtripped.is_typing());
+        assert!(!roundtripped.with_typing(false).is_typing());
     }
 
     #[test]

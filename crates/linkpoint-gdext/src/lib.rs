@@ -7,8 +7,8 @@
 use glam::{Vec2, Vec3};
 use godot::prelude::*;
 use linkpoint_core::{
-    AvatarManifest, AvatarPacket, AvatarSafetyPolicy, EmotePacket, ManifoldKind,
-    SphericalController, WorldCrdt, WorldInviteLink, EMOTE_FLAG_VOICE_ACTIVE,
+    AvatarManifest, AvatarPacket, AvatarSafetyPolicy, ChatChannel, ChatSessionState, EmotePacket,
+    ManifoldKind, SphericalController, WorldCrdt, WorldInviteLink, EMOTE_FLAG_VOICE_ACTIVE,
 };
 
 struct LinkpointWorldsExtension;
@@ -25,6 +25,7 @@ pub struct LinkpointWorldBridge {
     controller: SphericalController,
     world: WorldCrdt,
     avatar_safety: AvatarSafetyPolicy,
+    chat: ChatSessionState,
 }
 
 #[godot_api]
@@ -38,6 +39,7 @@ impl INode for LinkpointWorldBridge {
             controller,
             world,
             avatar_safety: AvatarSafetyPolicy::default(),
+            chat: ChatSessionState::new(),
         }
     }
 }
@@ -300,5 +302,139 @@ impl LinkpointWorldBridge {
             }
         }
         dict
+    }
+
+    /// Validates, sanitizes, and encodes an outbound `TAG_CHAT = 0x08` payload for
+    /// channel (`say`, `whisper`, `shout`, or `dm`) and optional `recipient_id`.
+    /// Returns an empty `PackedByteArray` if validation fails.
+    #[func]
+    pub fn send_chat(
+        &mut self,
+        channel: GString,
+        recipient_id: GString,
+        body: GString,
+    ) -> PackedByteArray {
+        let Some(ch) = ChatChannel::parse(&channel.to_string()) else {
+            return PackedByteArray::new();
+        };
+        let rcpt_str = recipient_id.to_string();
+        let rcpt = (!rcpt_str.trim().is_empty()).then_some(rcpt_str.as_str());
+        match self.chat.send_chat(ch, rcpt, &body.to_string()) {
+            Ok(bytes) => PackedByteArray::from(bytes.as_slice()),
+            Err(_) => PackedByteArray::new(),
+        }
+    }
+
+    /// Ingests a host-stamped `TAG_CHAT` delivery payload into the 256-entry bounded inbox.
+    /// Returns `true` if accepted, `false` if malformed or suppressed by mute/block.
+    #[func]
+    pub fn ingest_chat_frame(&mut self, bytes: PackedByteArray) -> bool {
+        self.chat
+            .ingest_chat_frame(bytes.as_slice())
+            .unwrap_or(false)
+    }
+
+    /// Non-blocking drain of all buffered inbound chat messages as Godot dictionaries
+    /// (`channel`, `sender_id`, `recipient_id`, `timestamp_ms`, `body`).
+    #[func]
+    pub fn drain_chat(&mut self) -> Array<VarDictionary> {
+        let mut out = Array::new();
+        for msg in self.chat.drain_chat() {
+            let mut dict = VarDictionary::new();
+            dict.set("channel", msg.channel.as_str());
+            dict.set("sender_id", msg.sender.to_string());
+            dict.set(
+                "recipient_id",
+                msg.recipient.map(|id| id.to_string()).unwrap_or_default(),
+            );
+            dict.set("timestamp_ms", msg.timestamp_ms as i64);
+            dict.set("body", msg.text);
+            out.push(&dict);
+        }
+        out
+    }
+
+    /// Suppresses or restores incoming chat from a peer locally.
+    #[func]
+    pub fn set_peer_muted(&mut self, peer_id: GString, muted: bool) {
+        self.chat.set_peer_muted(&peer_id.to_string(), muted);
+    }
+
+    /// Sets whether the local player is currently typing in the chat input bar.
+    #[func]
+    pub fn set_typing(&mut self, typing: bool) {
+        self.chat.set_typing(typing);
+    }
+
+    /// Returns whether the local player is currently typing.
+    #[func]
+    pub fn is_typing(&self) -> bool {
+        self.chat.is_typing()
+    }
+
+    /// Returns the avatar flag bitmask (`1 << 2` when typing).
+    #[func]
+    pub fn get_avatar_flags(&self) -> i64 {
+        self.chat.avatar_flags() as i64
+    }
+
+    /// Updates typing indicator state for a remote peer.
+    #[func]
+    pub fn set_peer_typing(&mut self, peer_id: GString, typing: bool) {
+        self.chat.set_peer_typing(&peer_id.to_string(), typing);
+    }
+
+    /// Returns the sorted list of remote peer IDs currently typing.
+    #[func]
+    pub fn get_typing_peers(&self) -> PackedStringArray {
+        let mut arr = PackedStringArray::new();
+        for peer in self.chat.typing_peers() {
+            arr.push(peer.as_str());
+        }
+        arr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linkpoint_core::{encode_chat_delivery, ChatMessage, AVATAR_FLAG_TYPING};
+
+    #[test]
+    fn gdext_chat_state_send_drain_and_typing() {
+        let sender = iroh::SecretKey::from_bytes(&[11u8; 32]).public();
+        let recipient = iroh::SecretKey::from_bytes(&[12u8; 32]).public();
+        let mut chat = ChatSessionState::new();
+
+        assert!(!chat.is_typing());
+        chat.set_typing(true);
+        assert!(chat.is_typing());
+        assert_eq!(chat.avatar_flags(), AVATAR_FLAG_TYPING);
+
+        let dm_bytes = chat
+            .send_chat(
+                ChatChannel::parse("dm").unwrap(),
+                Some(&recipient.to_string()),
+                "hello godot",
+            )
+            .expect("send dm");
+        assert!(!dm_bytes.is_empty());
+
+        let delivery = encode_chat_delivery(&ChatMessage {
+            channel: ChatChannel::Shout,
+            sender,
+            recipient: None,
+            timestamp_ms: 999,
+            text: "planet shout".into(),
+        })
+        .unwrap();
+        assert!(chat.ingest_chat_frame(&delivery).unwrap());
+        let drained = chat.drain_chat();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].channel, ChatChannel::Shout);
+        assert_eq!(drained[0].text, "planet shout");
+
+        chat.set_peer_typing("peer-godot", true);
+        assert_eq!(chat.typing_peers(), vec!["peer-godot".to_string()]);
     }
 }

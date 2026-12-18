@@ -7,6 +7,8 @@
 //! Ephemeral avatar movement (20-30 Hz) travels exclusively over unreliable
 //! QUIC datagrams and is NEVER written into `LoroDoc`.
 
+use std::time::Instant;
+
 /// Application-Layer Protocol Negotiation identifier for the vertical slice.
 pub const ALPN: &[u8] = b"linkpoint-worlds/mvp/1";
 
@@ -72,6 +74,82 @@ impl EmoteKind {
     }
 }
 
+/// Framed chat tag matching `worlds-core::chat::TAG_CHAT` (`0x08`).
+pub const TAG_CHAT: u8 = 0x08;
+
+/// 5-byte magic prefix distinguishing chat frames from Loro CRDT updates on the reliable stream.
+pub const CHAT_FRAME_MAGIC: [u8; 5] = [b'L', b'P', b'C', b'H', TAG_CHAT];
+
+/// Binary wire version for chat frames.
+pub const CHAT_PAYLOAD_VERSION: u8 = 1;
+
+/// Maximum UTF-8 chat body length in bytes.
+pub const MAX_CHAT_BODY_BYTES: usize = 2048;
+
+/// Maximum buffered chat messages in the UI/session inbox (drop-oldest).
+pub const CHAT_INBOX_CAPACITY: usize = 256;
+
+/// Avatar datagram bitflags matching `worlds_core::packet::flags`.
+pub mod flags {
+    pub const GROUNDED: u32 = 1 << 0;
+    pub const FLYING: u32 = 1 << 1;
+    pub const TYPING: u32 = 1 << 2;
+    pub const VOICE_ACTIVE: u32 = 1 << 3;
+}
+
+/// In-world chat channel / routing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ChatChannel {
+    Say = 0,
+    Whisper = 1,
+    Shout = 2,
+    DirectMessage = 3,
+}
+
+impl ChatChannel {
+    pub fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Say),
+            1 => Some(Self::Whisper),
+            2 => Some(Self::Shout),
+            3 => Some(Self::DirectMessage),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn range_meters(self) -> Option<f32> {
+        match self {
+            Self::Whisper => Some(10.0),
+            Self::Say => Some(20.0),
+            Self::Shout => Some(100.0),
+            Self::DirectMessage => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Say => "Say",
+            Self::Whisper => "Whisper",
+            Self::Shout => "Shout",
+            Self::DirectMessage => "DM",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Say => Self::Whisper,
+            Self::Whisper => Self::Shout,
+            Self::Shout => Self::DirectMessage,
+            Self::DirectMessage => Self::Say,
+        }
+    }
+}
+
 /// Ephemeral 8-byte length-tagged emote & presence-flag datagram.
 ///
 /// Distinct in length from 32-byte [`AvatarPacket`] so v1 clients safely ignore it,
@@ -129,6 +207,240 @@ impl EmotePacket {
     }
 }
 
+/// Authenticated, host-stamped chat message delivered to Bevy clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub channel: ChatChannel,
+    pub sender_slot: u8,
+    pub sender_id: String,
+    pub recipient_slot: Option<u8>,
+    pub timestamp_ms: u64,
+    pub body: String,
+}
+
+/// Client -> Host chat request payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatRequest {
+    pub channel: ChatChannel,
+    pub recipient_slot: Option<u8>,
+    pub body: String,
+}
+
+/// Strips control characters except `\n` and enforces `1..=2048` bytes.
+pub fn sanitize_chat_body(raw: &str) -> Option<String> {
+    if raw.len() > MAX_CHAT_BODY_BYTES {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n')
+        .collect();
+    if cleaned.trim().is_empty() || cleaned.len() > MAX_CHAT_BODY_BYTES {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// Returns `true` if a reliable stream frame carries a `TAG_CHAT` payload.
+pub fn is_chat_frame(bytes: &[u8]) -> bool {
+    bytes.len() >= CHAT_FRAME_MAGIC.len() && bytes[..CHAT_FRAME_MAGIC.len()] == CHAT_FRAME_MAGIC
+}
+
+/// Encodes a client -> host `TAG_CHAT` request frame for the Bevy reliable stream.
+pub fn encode_chat_request_frame(
+    channel: ChatChannel,
+    recipient_slot: Option<u8>,
+    body: &str,
+) -> Option<Vec<u8>> {
+    if (channel == ChatChannel::DirectMessage) != recipient_slot.is_some() {
+        return None;
+    }
+    let sanitized = sanitize_chat_body(body)?;
+    let body_bytes = sanitized.as_bytes();
+    let body_len = u16::try_from(body_bytes.len()).ok()?;
+    let mut out = Vec::with_capacity(CHAT_FRAME_MAGIC.len() + 6 + body_bytes.len());
+    out.extend_from_slice(&CHAT_FRAME_MAGIC);
+    out.push(CHAT_PAYLOAD_VERSION);
+    out.push(channel.as_u8());
+    match recipient_slot {
+        Some(slot) => {
+            out.push(1);
+            out.push(slot);
+        }
+        None => {
+            out.push(0);
+            out.push(0);
+        }
+    }
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.extend_from_slice(body_bytes);
+    Some(out)
+}
+
+/// Decodes a client -> host `TAG_CHAT` request frame.
+pub fn decode_chat_request_frame(bytes: &[u8]) -> Option<ChatRequest> {
+    if !is_chat_frame(bytes) || bytes.len() < CHAT_FRAME_MAGIC.len() + 6 {
+        return None;
+    }
+    let p = &bytes[CHAT_FRAME_MAGIC.len()..];
+    if p[0] != CHAT_PAYLOAD_VERSION {
+        return None;
+    }
+    let channel = ChatChannel::from_u8(p[1])?;
+    let recipient_slot = match p[2] {
+        0 => None,
+        1 => Some(p[3]),
+        _ => return None,
+    };
+    if (channel == ChatChannel::DirectMessage) != recipient_slot.is_some() {
+        return None;
+    }
+    let body_len = u16::from_le_bytes([p[4], p[5]]) as usize;
+    if body_len > MAX_CHAT_BODY_BYTES || p.len() != 6 + body_len {
+        return None;
+    }
+    let raw = std::str::from_utf8(&p[6..]).ok()?;
+    let body = sanitize_chat_body(raw)?;
+    Some(ChatRequest {
+        channel,
+        recipient_slot,
+        body,
+    })
+}
+
+/// Encodes a host -> peer `TAG_CHAT` delivery frame.
+pub fn encode_chat_delivery_frame(msg: &ChatMessage) -> Option<Vec<u8>> {
+    let sanitized = sanitize_chat_body(&msg.body)?;
+    let sender_bytes = msg.sender_id.as_bytes();
+    let sender_len = u16::try_from(sender_bytes.len()).ok()?;
+    let body_bytes = sanitized.as_bytes();
+    let body_len = u16::try_from(body_bytes.len()).ok()?;
+
+    let mut out =
+        Vec::with_capacity(CHAT_FRAME_MAGIC.len() + 16 + sender_bytes.len() + body_bytes.len());
+    out.extend_from_slice(&CHAT_FRAME_MAGIC);
+    out.push(CHAT_PAYLOAD_VERSION);
+    out.push(msg.channel.as_u8());
+    out.push(msg.sender_slot);
+    match msg.recipient_slot {
+        Some(slot) => {
+            out.push(1);
+            out.push(slot);
+        }
+        None => {
+            out.push(0);
+            out.push(0);
+        }
+    }
+    out.extend_from_slice(&msg.timestamp_ms.to_le_bytes());
+    out.extend_from_slice(&sender_len.to_le_bytes());
+    out.extend_from_slice(sender_bytes);
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.extend_from_slice(body_bytes);
+    Some(out)
+}
+
+/// Decodes a host -> peer `TAG_CHAT` delivery frame.
+pub fn decode_chat_delivery_frame(bytes: &[u8]) -> Option<ChatMessage> {
+    if !is_chat_frame(bytes) || bytes.len() < CHAT_FRAME_MAGIC.len() + 17 {
+        return None;
+    }
+    let p = &bytes[CHAT_FRAME_MAGIC.len()..];
+    if p[0] != CHAT_PAYLOAD_VERSION {
+        return None;
+    }
+    let channel = ChatChannel::from_u8(p[1])?;
+    let sender_slot = p[2];
+    let recipient_slot = match p[3] {
+        0 => None,
+        1 => Some(p[4]),
+        _ => return None,
+    };
+    let timestamp_ms = u64::from_le_bytes(p[5..13].try_into().ok()?);
+    let sender_len = u16::from_le_bytes([p[13], p[14]]) as usize;
+    let mut offset = 15usize;
+    if p.len() < offset + sender_len + 2 {
+        return None;
+    }
+    let sender_id = std::str::from_utf8(&p[offset..offset + sender_len])
+        .ok()?
+        .to_string();
+    offset += sender_len;
+    let body_len = u16::from_le_bytes([p[offset], p[offset + 1]]) as usize;
+    offset += 2;
+    if body_len > MAX_CHAT_BODY_BYTES || p.len() != offset + body_len {
+        return None;
+    }
+    let raw = std::str::from_utf8(&p[offset..]).ok()?;
+    let body = sanitize_chat_body(raw)?;
+    Some(ChatMessage {
+        channel,
+        sender_slot,
+        sender_id,
+        recipient_slot,
+        timestamp_ms,
+        body,
+    })
+}
+
+/// Returns `true` if `sender_pos` and `target_pos` are within the proximity channel's range.
+pub fn within_chat_range(
+    channel: ChatChannel,
+    sender_pos: Option<[f32; 3]>,
+    target_pos: Option<[f32; 3]>,
+) -> bool {
+    let Some(range) = channel.range_meters() else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (sender_pos, target_pos) else {
+        return true;
+    };
+    let dx = (a[0] as f64) - (b[0] as f64);
+    let dy = (a[1] as f64) - (b[1] as f64);
+    let dz = (a[2] as f64) - (b[2] as f64);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let r = range as f64;
+    dist_sq.is_finite() && dist_sq <= r * r
+}
+
+/// Per-peer token bucket rate limiter (`5 messages / 5 s`, burst `8`).
+#[derive(Debug, Clone)]
+pub struct ChatRateLimiter {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl Default for ChatRateLimiter {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+impl ChatRateLimiter {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            tokens: 8.0,
+            last_refill: now,
+        }
+    }
+
+    pub fn try_acquire(&mut self, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed).min(8.0);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Ephemeral 32-byte avatar state packet streamed over unreliable QUIC datagrams.
 ///
 /// Layout (little-endian):
@@ -178,12 +490,31 @@ impl AvatarPacket {
 ///   avatar update for another peer in a 3-to-8 peer session.
 /// - An 8-byte datagram (`[0xE1][emote][expr][flags][tick]`) is a direct `EmotePacket`.
 /// - A 9-byte datagram (`[peer_slot: u8][8B EmotePacket]`) is a host-relayed emote update.
+/// - A 36-byte datagram (`[32B AvatarPacket][flags: u32 LE]`) carries `flags` (such as
+///   `flags::TYPING`).
+/// - A 37-byte datagram (`[peer_slot: u8][32B AvatarPacket][flags: u32 LE]`) is a
+///   host-relayed avatar update with `flags`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AvatarDatagram {
     Direct(AvatarPacket),
-    Relayed { peer_slot: u8, packet: AvatarPacket },
+    Relayed {
+        peer_slot: u8,
+        packet: AvatarPacket,
+    },
     DirectEmote(EmotePacket),
-    RelayedEmote { peer_slot: u8, packet: EmotePacket },
+    RelayedEmote {
+        peer_slot: u8,
+        packet: EmotePacket,
+    },
+    DirectWithFlags {
+        packet: AvatarPacket,
+        flags: u32,
+    },
+    RelayedWithFlags {
+        peer_slot: u8,
+        packet: AvatarPacket,
+        flags: u32,
+    },
 }
 
 impl AvatarDatagram {
@@ -204,6 +535,28 @@ impl AvatarDatagram {
         buf
     }
 
+    pub fn encode_direct_with_flags(
+        packet: &AvatarPacket,
+        flags: u32,
+    ) -> [u8; AVATAR_PACKET_BYTES + 4] {
+        let mut buf = [0u8; AVATAR_PACKET_BYTES + 4];
+        buf[..AVATAR_PACKET_BYTES].copy_from_slice(&packet.to_bytes());
+        buf[AVATAR_PACKET_BYTES..].copy_from_slice(&flags.to_le_bytes());
+        buf
+    }
+
+    pub fn encode_relayed_with_flags(
+        peer_slot: u8,
+        packet: &AvatarPacket,
+        flags: u32,
+    ) -> [u8; AVATAR_PACKET_BYTES + 5] {
+        let mut buf = [0u8; AVATAR_PACKET_BYTES + 5];
+        buf[0] = peer_slot;
+        buf[1..1 + AVATAR_PACKET_BYTES].copy_from_slice(&packet.to_bytes());
+        buf[1 + AVATAR_PACKET_BYTES..].copy_from_slice(&flags.to_le_bytes());
+        buf
+    }
+
     pub fn decode(buf: &[u8]) -> Option<Self> {
         match buf.len() {
             AVATAR_PACKET_BYTES => AvatarPacket::from_bytes(buf).map(Self::Direct),
@@ -217,6 +570,21 @@ impl AvatarDatagram {
                 let peer_slot = buf[0];
                 EmotePacket::from_bytes(&buf[1..])
                     .map(|packet| Self::RelayedEmote { peer_slot, packet })
+            }
+            len if len == AVATAR_PACKET_BYTES + 4 => {
+                let packet = AvatarPacket::from_bytes(&buf[..AVATAR_PACKET_BYTES])?;
+                let flags = u32::from_le_bytes(buf[AVATAR_PACKET_BYTES..].try_into().ok()?);
+                Some(Self::DirectWithFlags { packet, flags })
+            }
+            len if len == AVATAR_PACKET_BYTES + 5 => {
+                let peer_slot = buf[0];
+                let packet = AvatarPacket::from_bytes(&buf[1..1 + AVATAR_PACKET_BYTES])?;
+                let flags = u32::from_le_bytes(buf[1 + AVATAR_PACKET_BYTES..].try_into().ok()?);
+                Some(Self::RelayedWithFlags {
+                    peer_slot,
+                    packet,
+                    flags,
+                })
             }
             _ => None,
         }

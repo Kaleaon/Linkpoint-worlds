@@ -325,3 +325,94 @@ fn peers_sync_profiles_and_exchange_ephemeral_emotes_with_zero_crdt_writes() {
     guest.shutdown();
     host.shutdown();
 }
+
+#[test]
+fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
+    use linkpoint_worlds::protocol::{flags, ChatChannel};
+
+    let mut host = NetHandle::start(NetMode::Host {
+        seed: 777,
+        radius: 36.0,
+    });
+    let ticket = wait_for_ticket(&host, Duration::from_secs(10));
+    let mut peer1 = NetHandle::start(NetMode::Join { ticket });
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = peer1.drain_events();
+            let _ = host.drain_events();
+            peer1.crdt.world_params() == Some((777, 36.0))
+        }),
+        "peer1 did not sync initial snapshot"
+    );
+
+    // Publish local avatar with TYPING flag set from peer1 to host.
+    let mut tick = 10u32;
+    host.publish_local_avatar_with_flags(
+        AvatarPacket {
+            pos: [2.0, 36.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick,
+        },
+        0,
+    );
+
+    let mut host_saw_typing = false;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            tick += 1;
+            peer1.publish_local_avatar_with_flags(
+                AvatarPacket {
+                    pos: [0.0, 36.0, 0.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                    tick,
+                },
+                flags::TYPING,
+            );
+            for ev in host.drain_events() {
+                if let NetEvent::RemoteAvatar { flags: f, .. } = ev {
+                    if (f & flags::TYPING) != 0 {
+                        host_saw_typing = true;
+                    }
+                }
+            }
+            let _ = peer1.drain_events();
+            host_saw_typing
+        }),
+        "host did not observe TYPING flag on remote avatar"
+    );
+
+    // Exchange Say and DirectMessage chat frames.
+    peer1.send_chat(ChatChannel::Say, None, "hello\x07 host");
+    host.send_chat(ChatChannel::DirectMessage, Some(1), "private reply");
+
+    let mut host_got_say = false;
+    let mut peer1_got_dm = false;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            for ev in host.drain_events() {
+                if let NetEvent::ChatReceived(msg) = ev {
+                    if msg.channel == ChatChannel::Say && msg.body == "hello host" {
+                        host_got_say = true;
+                    }
+                }
+            }
+            for ev in peer1.drain_events() {
+                if let NetEvent::ChatReceived(msg) = ev {
+                    if msg.channel == ChatChannel::DirectMessage && msg.body == "private reply" {
+                        peer1_got_dm = true;
+                    }
+                }
+            }
+            host_got_say && peer1_got_dm
+        }),
+        "chat messages did not arrive (host_got_say={host_got_say}, peer1_got_dm={peer1_got_dm})"
+    );
+
+    // Chat must never mutate WorldCrdt props.
+    assert!(host.crdt.list_props().is_empty());
+    assert!(peer1.crdt.list_props().is_empty());
+
+    peer1.shutdown();
+    host.shutdown();
+}
