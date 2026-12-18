@@ -12,7 +12,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::Mutex;
 use worlds_core::identity::{
@@ -21,10 +20,9 @@ use worlds_core::identity::{
 };
 use worlds_core::manifold::Manifold;
 use worlds_core::net::{
-    bind_host_with_key, bind_local_join_with_key, bind_local_with_key, ticket_for, HostSession,
-    PeerSession, MAX_PEERS,
+    bind_host_with_key, bind_local_join_with_key, bind_local_with_key, send_circular_avatar_loop,
+    ticket_for, HostSession, PeerSession, MAX_PEERS,
 };
-use worlds_core::packet::{flags, AvatarPacket};
 use worlds_core::terrain::PlanetParams;
 use worlds_core::world_doc::WorldDoc;
 
@@ -113,17 +111,7 @@ async fn main() {
                     if session.delta { "delta sync" } else { "snapshot sync" },
                     session.snapshot_entities
                 );
-                for tick in 1..=30u32 {
-                    let angle = tick as f32 * 0.05;
-                    let _ = session.send_avatar(&AvatarPacket {
-                        pos: [angle.cos() * 64.0, angle.sin() * 64.0, 0.0],
-                        rot: [0.0, 0.0, 0.0, 1.0],
-                        vel: [0.0, 6.0, 0.0],
-                        tick,
-                        flags: flags::GROUNDED,
-                    });
-                    tokio::time::sleep(Duration::from_millis(33)).await;
-                }
+                let _ = send_circular_avatar_loop(|pkt| session.send_avatar(pkt)).await;
                 if args.iter().any(|a| a == "--edit") {
                     let diff = {
                         let d = session.doc.lock().await;
