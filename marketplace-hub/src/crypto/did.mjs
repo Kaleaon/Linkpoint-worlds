@@ -101,9 +101,29 @@ export function publicKeyToDid(publicKey) {
   return `did:key:z${base58Encode(multicodec)}`;
 }
 
+export const DID_PUBLIC_KEY_CACHE_MAX = 10_000;
+
+/** @type {Map<string, crypto.KeyObject>} */
+const didPublicKeyCache = new Map();
+
+export function clearDidPublicKeyCache() {
+  didPublicKeyCache.clear();
+}
+
+export function getDidPublicKeyCacheSize() {
+  return didPublicKeyCache.size;
+}
+
 export function didToPublicKey(did) {
   if (typeof did !== 'string' || !did.startsWith('did:key:z')) {
     throw new Error(`Unsupported or malformed DID: ${did}`);
+  }
+  const cached = didPublicKeyCache.get(did);
+  if (cached !== undefined) {
+    // Refresh LRU recency
+    didPublicKeyCache.delete(did);
+    didPublicKeyCache.set(did, cached);
+    return cached;
   }
   const decoded = base58Decode(did.slice('did:key:z'.length));
   if (
@@ -115,10 +135,21 @@ export function didToPublicKey(did) {
   }
   const rawPubKey = decoded.subarray(2);
   const spki = Buffer.concat([ED25519_SPKI_PREFIX, rawPubKey]);
-  return crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+  const keyObject = crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+  if (didPublicKeyCache.size >= DID_PUBLIC_KEY_CACHE_MAX) {
+    const oldestKey = didPublicKeyCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      didPublicKeyCache.delete(oldestKey);
+    }
+  }
+  didPublicKeyCache.set(did, keyObject);
+  return keyObject;
 }
 
 export function isValidDidKey(did) {
+  if (typeof did !== 'string') {
+    return false;
+  }
   try {
     didToPublicKey(did);
     return true;

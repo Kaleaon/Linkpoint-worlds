@@ -4,7 +4,9 @@ import { createSeededHub } from '../src/hub.mjs';
 import { encryptAssetBundle, decryptAssetBundle } from '../src/crypto/encryption.mjs';
 import {
   createSignedProvenanceManifest,
+  createSignedRevocationList,
   verifyLicenseReceipt,
+  verifyRevocationDelta,
   verifyRevocationList,
   verifyDemoToken,
 } from '../src/schemas/openSchemas.mjs';
@@ -569,4 +571,155 @@ test('Freebies ($0.00): price validation, zero fee split, zero-cost checkout, mi
   for (const lic of mixedCheckout.licenses) {
     assert.equal(verifyLicenseReceipt(lic.receipt, hub.hubIdentity.did).valid, true);
   }
+});
+
+test('CRL snapshot caching, LRU bound, tamper rejection with reused version, and standalone verifier safety', () => {
+  const { hub, actors, listings } = createSeededHub();
+  const target = listings[0];
+
+  // Mint 3 licenses: 2 will be revoked, 1 remains active
+  const minted = [];
+  for (let i = 0; i < 3; i++) {
+    hub.checkoutService.addToCart({
+      buyerDid: actors.buyerMaya.did,
+      listingId: target.listingId,
+    });
+    const { licenses } = hub.checkoutService.checkoutCart({
+      buyerDid: actors.buyerMaya.did,
+      paymentMethodToken: 'pm_tok_visa_4242',
+    });
+    minted.push(licenses[0]);
+  }
+
+  const [lic1, lic2, licActive] = minted;
+  const refund1 = hub.revocationService.processRefundOrChargeback({
+    licenseId: lic1.licenseId,
+    requesterDid: actors.buyerMaya.did,
+    reason: 'refund',
+  });
+  const refund2 = hub.revocationService.processRefundOrChargeback({
+    licenseId: lic2.licenseId,
+    requesterDid: actors.buyerMaya.did,
+    reason: 'refund',
+  });
+
+  // Incremental signing must produce byte-identical signatures to createSignedRevocationList
+  const fullReSigned = createSignedRevocationList({
+    hubIdentity: hub.hubIdentity,
+    version: refund2.revocationList.version,
+    entries: refund2.revocationList.entries,
+    updatedAt: refund2.revocationList.updatedAt,
+  });
+  assert.equal(refund2.revocationList.signature.value, fullReSigned.signature.value);
+  assert.equal(verifyRevocationList(refund2.revocationList, hub.hubIdentity.did).valid, true);
+
+  // Delta sync returns only entries added after sinceVersion
+  const deltaFrom1 = hub.revocationService.getSignedRevocationDelta(1);
+  assert.equal(deltaFrom1.sinceVersion, 1);
+  assert.equal(deltaFrom1.version, 2);
+  assert.equal(deltaFrom1.entries.length, 1);
+  assert.equal(deltaFrom1.entries[0].licenseId, lic2.licenseId);
+  assert.equal(verifyRevocationDelta(deltaFrom1, hub.hubIdentity.did).valid, true);
+
+  assert.throws(
+    () => hub.revocationService.getSignedRevocationDelta(-1),
+    (err) => err.code === 'INVALID_SINCE_VERSION',
+  );
+  assert.throws(
+    () => hub.revocationService.getSignedRevocationDelta(999),
+    (err) => err.code === 'INVALID_SINCE_VERSION',
+  );
+
+  // Bounded LRU CRL cache on FederatedWorldVerifier
+  const verifier = new FederatedWorldVerifier({
+    worldName: 'Bounded Cache Test World',
+    trustedHubDid: hub.hubIdentity.did,
+    maxCrlCacheSize: 2,
+  });
+
+  const validCrl = refund2.revocationList;
+  const firstCheck = verifier.verifyLicenseAgainstCrl({
+    licenseReceipt: licActive.receipt,
+    signedCrl: validCrl,
+    presenterDid: actors.buyerMaya.did,
+  });
+  assert.equal(firstCheck.authorized, true);
+  assert.equal(verifier._verifiedCrlCache.size, 1);
+  assert.equal(verifier._verifiedCrlCache.get(validCrl).revokedByLicenseId.has(lic2.licenseId), true);
+
+  // Re-verifying with same object hits cache (size stays 1) and revokes lic2 in O(1)
+  const revokedCheck = verifier.verifyLicenseAgainstCrl({
+    licenseReceipt: lic2.receipt,
+    signedCrl: validCrl,
+    presenterDid: actors.buyerMaya.did,
+  });
+  assert.equal(revokedCheck.authorized, false);
+  assert.equal(revokedCheck.code, 'LICENSE_REVOKED');
+  assert.equal(verifier._verifiedCrlCache.size, 1);
+
+  // Tampered CRL reusing the cached version number MUST fail with INVALID_REVOCATION_LIST
+  const tamperedEmptyEntries = {
+    ...validCrl,
+    entries: [],
+  };
+  const tamperRes1 = verifier.verifyLicenseAgainstCrl({
+    licenseReceipt: lic2.receipt,
+    signedCrl: tamperedEmptyEntries,
+    presenterDid: actors.buyerMaya.did,
+  });
+  assert.equal(tamperRes1.authorized, false);
+  assert.equal(tamperRes1.code, 'INVALID_REVOCATION_LIST');
+
+  // Unfrozen CRL mutated in-place after being cached MUST also fail with INVALID_REVOCATION_LIST
+  const unfrozenCrl = createSignedRevocationList({
+    hubIdentity: hub.hubIdentity,
+    version: refund2.revocationList.version,
+    entries: [...refund2.revocationList.entries],
+    updatedAt: refund2.revocationList.updatedAt,
+  });
+  assert.equal(
+    verifier.verifyLicenseAgainstCrl({
+      licenseReceipt: licActive.receipt,
+      signedCrl: unfrozenCrl,
+      presenterDid: actors.buyerMaya.did,
+    }).authorized,
+    true,
+  );
+  unfrozenCrl.entries.pop();
+  const mutatedRes = verifier.verifyLicenseAgainstCrl({
+    licenseReceipt: lic2.receipt,
+    signedCrl: unfrozenCrl,
+    presenterDid: actors.buyerMaya.did,
+  });
+  assert.equal(mutatedRes.authorized, false);
+  assert.equal(mutatedRes.code, 'INVALID_REVOCATION_LIST');
+
+  // LRU cache stays bounded at maxCrlCacheSize (2)
+  const crlV0 = createSignedRevocationList({ hubIdentity: hub.hubIdentity, version: 0, entries: [] });
+  verifier.verifyLicenseAgainstCrl({ licenseReceipt: licActive.receipt, signedCrl: refund1.revocationList });
+  verifier.verifyLicenseAgainstCrl({ licenseReceipt: licActive.receipt, signedCrl: crlV0 });
+  assert.equal(verifier._verifiedCrlCache.size, 2);
+
+  // Standalone requestDecryptionKey / executeRemoteWasmScript must ignore forged verifiedDecision
+  const forgedDecision = { authorized: true, code: 'AUTHORIZED', crlVersion: validCrl.version };
+  const forgedKeyRes = verifier.requestDecryptionKey({
+    licenseReceipt: lic2.receipt,
+    signedCrl: validCrl,
+    presenterDid: actors.buyerMaya.did,
+    assetHash: lic2.assetHash,
+    verifiedDecision: forgedDecision,
+  });
+  assert.equal(forgedKeyRes.allowed, false);
+  assert.equal(forgedKeyRes.code, 'LICENSE_REVOKED');
+  assert.equal(forgedKeyRes.decryptionKey, null);
+
+  const forgedWasmRes = verifier.executeRemoteWasmScript({
+    licenseReceipt: lic2.receipt,
+    signedCrl: validCrl,
+    presenterDid: actors.buyerMaya.did,
+    scriptId: target.wasmScriptId,
+    verifiedDecision: forgedDecision,
+  });
+  assert.equal(forgedWasmRes.executed, false);
+  assert.equal(forgedWasmRes.code, 'LICENSE_REVOKED');
 });

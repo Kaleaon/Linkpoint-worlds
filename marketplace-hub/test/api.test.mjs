@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { createHubServer } from '../src/server.mjs';
 import { signObject } from '../src/crypto/did.mjs';
 import { encryptAssetBundle } from '../src/crypto/encryption.mjs';
-import { createSignedProvenanceManifest } from '../src/schemas/openSchemas.mjs';
+import {
+  createSignedProvenanceManifest,
+  verifyRevocationDelta,
+  verifyRevocationList,
+} from '../src/schemas/openSchemas.mjs';
 
 async function authenticateAs(base, identity) {
   const chRes = await fetch(`${base}/api/auth/challenge`, {
@@ -552,6 +556,118 @@ test('HTTP API: catalog sort & price filters, $0.00 freebie publish, tokenless c
     assert.equal(refundRes.status, 400);
     const refundBody = await refundRes.json();
     assert.equal(refundBody.code, 'FREE_LICENSE_NON_REFUNDABLE');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('CRL HTTP sync: compact JSON, strong ETag, 304 Not Modified, signed delta sync, and single-pass /api/world/verify', async () => {
+  const { server, hub, actors } = createHubServer();
+  const listings = hub.catalogService.searchListings();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const buyerSession = await authenticateAs(base, actors.buyerMaya);
+
+    // 1. GET /api/revocations returns compact JSON with strong ETag
+    const revRes0 = await fetch(`${base}/api/revocations`);
+    assert.equal(revRes0.status, 200);
+    const etag0 = revRes0.headers.get('etag');
+    assert.ok(etag0 && etag0.startsWith('"') && etag0.endsWith('"'), `Expected strong ETag, got ${etag0}`);
+    const revText0 = await revRes0.text();
+    assert.equal(revText0.includes('\n  '), false, 'GET /api/revocations must return compact JSON');
+    const revBody0 = JSON.parse(revText0);
+    assert.equal(revBody0.revocationList.version, 0);
+    assert.equal(verifyRevocationList(revBody0.revocationList, hub.hubIdentity.did).valid, true);
+
+    // 2. If-None-Match with current ETag returns 304 Not Modified
+    const notMod0 = await fetch(`${base}/api/revocations`, {
+      headers: { 'If-None-Match': etag0 },
+    });
+    assert.equal(notMod0.status, 304);
+    assert.equal(notMod0.headers.get('etag'), etag0);
+    assert.equal(await notMod0.text(), '');
+
+    // 3. Buy two licenses and refund one to advance CRL to version 1
+    for (let i = 0; i < 2; i++) {
+      await fetch(`${base}/api/cart/items`, {
+        method: 'POST',
+        headers: authHeaders(buyerSession.token),
+        body: JSON.stringify({ listingId: listings[0].listingId }),
+      });
+    }
+    const checkoutRes = await fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ paymentMethodToken: 'pm_tok_visa_4242' }),
+    });
+    assert.equal(checkoutRes.status, 201);
+    const { licenses } = await checkoutRes.json();
+    const [licToRefund, licActive] = licenses;
+
+    const refundRes = await fetch(`${base}/api/licenses/${licToRefund.licenseId}/refund`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ reason: 'refund' }),
+    });
+    assert.equal(refundRes.status, 200);
+
+    // 4. Stale ETag now returns 200 with updated CRL and new ETag
+    const revRes1 = await fetch(`${base}/api/revocations`, {
+      headers: { 'If-None-Match': etag0 },
+    });
+    assert.equal(revRes1.status, 200);
+    const etag1 = revRes1.headers.get('etag');
+    assert.notEqual(etag1, etag0);
+    const revText1 = await revRes1.text();
+    assert.equal(revText1.includes('\n  '), false);
+
+    // 5. Delta sync via ?sinceVersion=0 returns only the 1 new signed entry
+    const deltaRes = await fetch(`${base}/api/revocations?sinceVersion=0`);
+    assert.equal(deltaRes.status, 200);
+    const deltaEtag = deltaRes.headers.get('etag');
+    assert.ok(deltaEtag && deltaEtag.startsWith('"') && deltaEtag.endsWith('"'));
+    const deltaText = await deltaRes.text();
+    assert.equal(deltaText.includes('\n  '), false);
+    const { revocationDelta } = JSON.parse(deltaText);
+    assert.equal(revocationDelta.sinceVersion, 0);
+    assert.equal(revocationDelta.version, 1);
+    assert.equal(revocationDelta.entries.length, 1);
+    assert.equal(revocationDelta.entries[0].licenseId, licToRefund.licenseId);
+    assert.equal(verifyRevocationDelta(revocationDelta, hub.hubIdentity.did).valid, true);
+
+    // Matching If-None-Match on delta returns 304 Not Modified
+    const deltaNotMod = await fetch(`${base}/api/revocations?sinceVersion=0`, {
+      headers: { 'If-None-Match': deltaEtag },
+    });
+    assert.equal(deltaNotMod.status, 304);
+
+    // Invalid sinceVersion values return 400
+    for (const badVal of ['-1', 'abc', '99']) {
+      const badDelta = await fetch(`${base}/api/revocations?sinceVersion=${badVal}`);
+      assert.equal(badDelta.status, 400, `Expected 400 for sinceVersion=${badVal}`);
+    }
+
+    // 6. POST /api/world/verify runs verifyLicenseAgainstCrl exactly once per request
+    let verifyCalls = 0;
+    const origVerify = hub.worldVerifier.verifyLicenseAgainstCrl.bind(hub.worldVerifier);
+    hub.worldVerifier.verifyLicenseAgainstCrl = (...args) => {
+      verifyCalls += 1;
+      return origVerify(...args);
+    };
+
+    const verifyRes = await fetch(`${base}/api/world/verify`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ licenseId: licActive.licenseId }),
+    });
+    assert.equal(verifyRes.status, 200);
+    const verifyBody = await verifyRes.json();
+    assert.equal(verifyBody.decryptionKeyCheck.allowed, true);
+    assert.equal(verifyBody.remoteWasmCheck.executed, true);
+    assert.equal(verifyCalls, 1, 'POST /api/world/verify must verify license and CRL exactly once');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
