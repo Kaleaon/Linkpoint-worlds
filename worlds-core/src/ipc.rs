@@ -2,7 +2,7 @@
 //! is already running forwards the URI to the existing process instead of
 //! spawning a second window.
 
-use crate::json::{self, obj, JsonValue};
+use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(any(not(unix), test))]
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -37,11 +37,11 @@ pub fn default_ipc_socket_path() -> PathBuf {
 }
 
 fn send_ipc_uri_request<S: Read + Write>(stream: &mut S, uri: &str) -> io::Result<IpcResponse> {
-    let payload = obj(vec![
-        ("cmd", JsonValue::String("open_uri".into())),
-        ("uri", JsonValue::String(uri.to_string())),
-    ])
-    .to_json_string();
+    let payload = json!({
+        "cmd": "open_uri",
+        "uri": uri,
+    })
+    .to_string();
     writeln!(stream, "{payload}")?;
     stream.flush()?;
 
@@ -54,16 +54,16 @@ fn send_ipc_uri_request<S: Read + Write>(stream: &mut S, uri: &str) -> io::Resul
             message: "Forwarded to running instance.".into(),
         });
     }
-    let val =
-        json::parse(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let val: Value = serde_json::from_str(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(IpcResponse {
         accepted: val
             .get("accepted")
-            .and_then(JsonValue::as_bool)
+            .and_then(Value::as_bool)
             .unwrap_or(false),
         message: val
             .get("message")
-            .and_then(JsonValue::as_str)
+            .and_then(Value::as_str)
             .unwrap_or("Forwarded")
             .to_string(),
     })
@@ -266,11 +266,11 @@ fn serve_ipc_tcp_stream(mut stream: TcpStream, tx: &mpsc::Sender<String>) {
 }
 
 fn write_ipc_response<S: Write>(stream: &mut S, resp: IpcResponse) {
-    let resp_json = obj(vec![
-        ("accepted", JsonValue::Bool(resp.accepted)),
-        ("message", JsonValue::String(resp.message)),
-    ])
-    .to_json_string();
+    let resp_json = json!({
+        "accepted": resp.accepted,
+        "message": resp.message,
+    })
+    .to_string();
     let _ = writeln!(stream, "{resp_json}");
     let _ = stream.flush();
 }
@@ -303,7 +303,7 @@ fn handle_ipc_connection<S: Read>(stream: &mut S, tx: &mpsc::Sender<String>) -> 
         Ok(_) => {}
     }
 
-    let parsed = match json::parse(line.trim()) {
+    let parsed: Value = match serde_json::from_str(line.trim()) {
         Ok(v) => v,
         Err(_) => {
             return IpcResponse {
@@ -313,9 +313,9 @@ fn handle_ipc_connection<S: Read>(stream: &mut S, tx: &mpsc::Sender<String>) -> 
         }
     };
 
-    match parsed.get("cmd").and_then(JsonValue::as_str) {
+    match parsed.get("cmd").and_then(Value::as_str) {
         Some("open_uri") => {
-            if let Some(uri) = parsed.get("uri").and_then(JsonValue::as_str) {
+            if let Some(uri) = parsed.get("uri").and_then(Value::as_str) {
                 let _ = tx.send(uri.to_string());
                 IpcResponse {
                     accepted: true,
@@ -355,10 +355,8 @@ mod tests {
 
     #[test]
     fn forwards_deep_link_to_running_instance() {
-        let sock = std::env::temp_dir().join(format!(
-            "lp_worlds_ipc_test_{}.sock",
-            crate::crypto::random_u64()
-        ));
+        let sock =
+            std::env::temp_dir().join(format!("lp_worlds_ipc_test_{}.sock", rand::random::<u64>()));
         assert!(try_forward_uri(&sock, "linkpoint://join#test")
             .unwrap()
             .is_none());
@@ -377,7 +375,7 @@ mod tests {
     fn forwards_deep_link_via_tcp_ipc() {
         let endpoint = std::env::temp_dir().join(format!(
             "lp_worlds_ipc_tcp_test_{}.sock",
-            crate::crypto::random_u64()
+            rand::random::<u64>()
         ));
         assert!(try_forward_uri_tcp(&endpoint, "linkpoint://join#test")
             .unwrap()
@@ -437,7 +435,7 @@ mod tests {
     fn accepted_nonblocking_unix_stream_waits_for_delayed_client_write() {
         let sock = std::env::temp_dir().join(format!(
             "lp_worlds_ipc_nb_test_{}.sock",
-            crate::crypto::random_u64()
+            rand::random::<u64>()
         ));
         let listener = UnixListener::bind(&sock).unwrap();
         let (tx, rx) = mpsc::channel::<String>();

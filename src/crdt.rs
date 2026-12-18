@@ -7,6 +7,7 @@
 //!
 //! Guardrail: 20-30 Hz ephemeral avatar movement is NEVER written into `WorldCrdt`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
@@ -66,7 +67,26 @@ pub struct SceneProp {
     pub color: [f32; 4],
 }
 
-/// Thread-safe wrapper around `LoroDoc` for persistent world & prop edits.
+/// Persistent per-peer profile metadata stored in the CRDT `profile` map,
+/// keyed by the authenticated peer endpoint ID.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerProfile {
+    pub display_name: String,
+    pub avatar_manifest_hash: Option<String>,
+    pub capsule_color: [f32; 4],
+}
+
+impl Default for PeerProfile {
+    fn default() -> Self {
+        Self {
+            display_name: "Explorer".to_string(),
+            avatar_manifest_hash: None,
+            capsule_color: [0.20, 0.75, 0.95, 1.0],
+        }
+    }
+}
+
+/// Thread-safe wrapper around `LoroDoc` for persistent world, prop, & profile edits.
 ///
 /// Supports atomic `replace_from_snapshot` during host-signed checkpoint rollback while
 /// preserving active local-update subscribers across document replacement.
@@ -172,6 +192,11 @@ impl WorldCrdt {
     /// Returns the deep root `LoroValue` of the document.
     pub fn deep_value(&self) -> LoroValue {
         self.doc.read().expect("crdt read lock").get_deep_value()
+    }
+
+    /// Returns the current oplog version vector of the underlying `LoroDoc`.
+    pub fn oplog_vv(&self) -> loro::VersionVector {
+        self.doc.read().expect("crdt read lock").oplog_vv()
     }
 
     /// Returns `(world_seed, planet_radius)` if present in the `world` container.
@@ -287,6 +312,106 @@ impl WorldCrdt {
         props
     }
 
+    /// Writes a peer's `display_name`, optional `avatar_manifest_hash`, and RGBA
+    /// `capsule_color` into the CRDT `profile` map keyed by the authenticated `peer_key`.
+    pub fn set_profile(&self, peer_key: &str, profile: &PeerProfile) -> Result<()> {
+        anyhow::ensure!(!peer_key.trim().is_empty(), "peer_key must not be empty");
+        anyhow::ensure!(
+            profile.capsule_color.iter().all(|c| c.is_finite()),
+            "capsule_color channels must be finite"
+        );
+        let doc = self.doc.read().expect("crdt read lock");
+        let profiles = doc.get_map("profile");
+        let entry = profiles
+            .ensure_mergeable_map(peer_key)
+            .map_err(|e| anyhow::anyhow!("ensure profile entry failed: {e}"))?;
+        entry.insert("display_name", profile.display_name.as_str())?;
+        match profile
+            .avatar_manifest_hash
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(hash) => {
+                entry.insert("avatar_manifest_hash", hash)?;
+            }
+            None => {
+                entry.delete("avatar_manifest_hash")?;
+            }
+        }
+        entry.insert("capsule_color", pack_f32s(&profile.capsule_color))?;
+        doc.commit();
+        Ok(())
+    }
+
+    /// Reads a peer's [`PeerProfile`] from the CRDT `profile` map.
+    pub fn get_profile(&self, peer_key: &str) -> Option<PeerProfile> {
+        let doc = self.doc.read().expect("crdt read lock");
+        let profiles = doc.get_map("profile");
+        let loro::ValueOrContainer::Container(loro::Container::Map(entry)) =
+            profiles.get(peer_key)?
+        else {
+            return None;
+        };
+        let LoroValue::Map(map) = entry.get_deep_value() else {
+            return None;
+        };
+        let display_name = match map.get("display_name") {
+            Some(LoroValue::String(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        let avatar_manifest_hash = match map.get("avatar_manifest_hash") {
+            Some(LoroValue::String(s)) if !s.trim().is_empty() => Some(s.to_string()),
+            _ => None,
+        };
+        let capsule_color = map
+            .get("capsule_color")
+            .and_then(unpack_f32::<4>)
+            .filter(|c| c.iter().all(|v| v.is_finite()))
+            .unwrap_or([0.20, 0.75, 0.95, 1.0]);
+        Some(PeerProfile {
+            display_name,
+            avatar_manifest_hash,
+            capsule_color,
+        })
+    }
+
+    /// Lists all peer profiles currently stored in the CRDT `profile` map.
+    pub fn list_profiles(&self) -> HashMap<String, PeerProfile> {
+        let doc = self.doc.read().expect("crdt read lock");
+        let profiles = doc.get_map("profile");
+        let LoroValue::Map(root) = profiles.get_deep_value() else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        for (peer_key, val) in root.iter() {
+            let LoroValue::Map(map) = val else {
+                continue;
+            };
+            let display_name = match map.get("display_name") {
+                Some(LoroValue::String(s)) => s.to_string(),
+                _ => String::new(),
+            };
+            let avatar_manifest_hash = match map.get("avatar_manifest_hash") {
+                Some(LoroValue::String(s)) if !s.trim().is_empty() => Some(s.to_string()),
+                _ => None,
+            };
+            let capsule_color = map
+                .get("capsule_color")
+                .and_then(unpack_f32::<4>)
+                .filter(|c| c.iter().all(|v| v.is_finite()))
+                .unwrap_or([0.20, 0.75, 0.95, 1.0]);
+            out.insert(
+                peer_key.clone(),
+                PeerProfile {
+                    display_name,
+                    avatar_manifest_hash,
+                    capsule_color,
+                },
+            );
+        }
+        out
+    }
+
     /// Exports a full `LoroDoc` snapshot for newly joining or reconnecting peers.
     pub fn export_snapshot(&self) -> Result<Vec<u8>> {
         self.doc
@@ -387,5 +512,36 @@ mod tests {
         };
         assert!(!map.contains_key("avatars"));
         assert!(!map.contains_key("avatar"));
+    }
+
+    #[test]
+    fn profile_map_syncs_display_name_avatar_hash_and_capsule_color() {
+        let host = WorldCrdt::new(7, 32.0);
+        let hash = format!("blake3:{}", "c".repeat(64));
+        let profile = PeerProfile {
+            display_name: "Nova".to_string(),
+            avatar_manifest_hash: Some(hash.clone()),
+            capsule_color: [0.95, 0.42, 0.18, 1.0],
+        };
+        host.set_profile("peer-1", &profile).expect("set profile");
+        assert!(host.set_profile("", &profile).is_err());
+
+        let snap = host.export_snapshot().expect("export snapshot");
+        let peer = WorldCrdt::new_empty();
+        peer.import_bytes(&snap).expect("import snapshot");
+
+        let synced = peer.get_profile("peer-1").expect("synced profile");
+        assert_eq!(synced, profile);
+
+        // Renaming updates the existing entry in place.
+        let renamed = PeerProfile {
+            display_name: "Nova Star".to_string(),
+            ..profile
+        };
+        peer.set_profile("peer-1", &renamed).expect("rename");
+        assert_eq!(
+            peer.get_profile("peer-1").map(|p| p.display_name),
+            Some("Nova Star".to_string())
+        );
     }
 }

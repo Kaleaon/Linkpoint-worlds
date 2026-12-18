@@ -5,7 +5,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::collections::HashMap;
 
@@ -15,8 +15,15 @@ use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
+use crate::chat::{
+    decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
+    within_chat_range, ChatChannel, ChatMessage, ChatRateLimiter, CHAT_INBOX_CAPACITY,
+    STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED, STATUS_CHAT_RECIPIENT_NOT_FOUND,
+};
 use crate::envelope::{DiffKind, SignedDiffEnvelope};
 use crate::packet::{flags, is_newer_tick, AvatarPacket};
+use crate::safety::PeerSafetyStore;
+use crate::session::WorldSession;
 use crate::world_doc::WorldDoc;
 
 /// Bounded capacity of the remote avatar pose stream. Slow consumers drop older
@@ -41,9 +48,14 @@ const TAG_HELLO: u8 = 0x06;
 /// map keyed by the connection's authenticated id and fans out
 /// `origin\nname` to the other peers; a name is never self-keyed.
 const TAG_PROFILE: u8 = 0x07;
+/// Bidirectional ephemeral in-world text chat (`docs/SUBSYSTEM-SPECS.md` §1.4).
+/// Never written to `WorldDoc` CRDT; host stamps `conn.remote_id()` and UTC
+/// `timestamp_ms`, enforces sanitization/length/rate limits, and filters by
+/// channel distance or unicast DM recipient.
+pub const TAG_CHAT: u8 = crate::chat::TAG_CHAT;
 /// Host -> peers: host-signed `SignedDiffEnvelope` with `DiffKind::CheckpointRestore`.
 /// Peers verify the host's Ed25519 signature and atomically replace their `WorldDoc`.
-const TAG_CHECKPOINT_RESTORE: u8 = 0x08;
+const TAG_CHECKPOINT_RESTORE: u8 = 0x09;
 
 /// Default bound on concurrently hosted peers (B2 host loop).
 pub const MAX_PEERS: usize = 16;
@@ -440,8 +452,17 @@ pub async fn join_with_endpoint(
 pub type OnWorldChanged = Arc<dyn Fn() + Send + Sync>;
 
 struct PeerHandle {
+    endpoint_id: EndpointId,
     conn: Connection,
     send: Arc<Mutex<SendStream>>,
+    last_pos: Option<[f32; 3]>,
+}
+
+fn now_utc_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 struct HostState {
@@ -474,7 +495,10 @@ impl HostState {
     async fn relay_datagram(&self, origin: &EndpointId, pkt: &AvatarPacket) {
         let origin_id = origin.to_string();
         let targets: Vec<Connection> = {
-            let peers = self.peers.lock().await;
+            let mut peers = self.peers.lock().await;
+            if let Some(sender_handle) = peers.get_mut(&origin_id) {
+                sender_handle.last_pos = Some(pkt.pos);
+            }
             peers
                 .iter()
                 .filter(|(id, _)| id.as_str() != origin_id)
@@ -485,6 +509,55 @@ impl HostState {
         for conn in targets {
             let _ = conn.send_datagram(bytes.clone());
         }
+    }
+
+    /// Route an authenticated `TAG_CHAT` message to either proximity peers within range
+    /// (`Whisper`, `Say`, `Shout`) or strictly to the target recipient + sender echo (`DirectMessage`).
+    /// Returns `Err(status_message)` when a DM recipient is not connected.
+    async fn route_chat(&self, msg: &ChatMessage) -> Result<(), &'static str> {
+        let Ok(encoded) = encode_chat_delivery(msg) else {
+            return Err(STATUS_CHAT_INVALID);
+        };
+        let sender_key = msg.sender.to_string();
+
+        let targets: Vec<Arc<Mutex<SendStream>>> = match msg.channel {
+            ChatChannel::DirectMessage => {
+                let Some(recipient_id) = msg.recipient else {
+                    return Err(STATUS_CHAT_INVALID);
+                };
+                let recipient_key = recipient_id.to_string();
+                let peers = self.peers.lock().await;
+                let Some(recipient_handle) = peers.get(&recipient_key) else {
+                    return Err(STATUS_CHAT_RECIPIENT_NOT_FOUND);
+                };
+                let mut list = vec![recipient_handle.send.clone()];
+                if recipient_id != msg.sender {
+                    if let Some(sender_handle) = peers.get(&sender_key) {
+                        list.push(sender_handle.send.clone());
+                    }
+                }
+                list
+            }
+            ChatChannel::Whisper | ChatChannel::Say | ChatChannel::Shout => {
+                let peers = self.peers.lock().await;
+                let sender_pos = peers.get(&sender_key).and_then(|h| h.last_pos);
+                peers
+                    .iter()
+                    .filter(|(id, h)| {
+                        id.as_str() != sender_key
+                            && h.endpoint_id != msg.sender
+                            && within_chat_range(msg.channel, sender_pos, h.last_pos)
+                    })
+                    .map(|(_, h)| h.send.clone())
+                    .collect()
+            }
+        };
+
+        for send in targets {
+            let mut send = send.lock().await;
+            let _ = write_frame(&mut send, TAG_CHAT, &encoded).await;
+        }
+        Ok(())
     }
 }
 
@@ -590,8 +663,10 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
     state.peers.lock().await.insert(
         peer.clone(),
         PeerHandle {
+            endpoint_id: peer_id,
             conn: conn.clone(),
             send: send.clone(),
+            last_pos: None,
         },
     );
 
@@ -610,6 +685,8 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
             }
         }
     });
+
+    let mut chat_rate_limiter = ChatRateLimiter::new(Instant::now());
 
     // Frame loop until the peer leaves or the stream breaks.
     while let Ok((tag, payload)) = read_frame(&mut recv).await {
@@ -664,6 +741,34 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
                 )
                 .await;
             }
+            TAG_CHAT => {
+                let req = match decode_chat_request(&payload) {
+                    Ok(req) => req,
+                    Err(_) => {
+                        let mut s = send.lock().await;
+                        let _ =
+                            write_frame(&mut s, TAG_STATUS, STATUS_CHAT_INVALID.as_bytes()).await;
+                        continue;
+                    }
+                };
+                if !chat_rate_limiter.try_acquire(Instant::now()) {
+                    let mut s = send.lock().await;
+                    let _ =
+                        write_frame(&mut s, TAG_STATUS, STATUS_CHAT_RATE_LIMITED.as_bytes()).await;
+                    continue;
+                }
+                let delivery = ChatMessage {
+                    channel: req.channel,
+                    sender: peer_id,
+                    recipient: req.recipient,
+                    timestamp_ms: now_utc_ms(),
+                    text: req.body,
+                };
+                if let Err(err_status) = state.route_chat(&delivery).await {
+                    let mut s = send.lock().await;
+                    let _ = write_frame(&mut s, TAG_STATUS, err_status.as_bytes()).await;
+                }
+            }
             _ => break,
         }
     }
@@ -683,9 +788,12 @@ pub struct PeerSession {
     pub initial_bytes: usize,
     pub snapshot_entities: usize,
     pub doc: Arc<Mutex<WorldDoc>>,
+    world_session: Arc<WorldSession>,
     conn: Connection,
     send: Arc<Mutex<SendStream>>,
     status_rx: Mutex<mpsc::Receiver<String>>,
+    chat_tx: broadcast::Sender<ChatMessage>,
+    chat_rx: Mutex<broadcast::Receiver<ChatMessage>>,
     avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
     avatar_rx: Mutex<broadcast::Receiver<(String, AvatarPacket)>>,
 }
@@ -720,15 +828,23 @@ impl PeerSession {
             snapshot_entities,
         } = join_handshake(endpoint, ticket, &doc).await?;
         // Re-wrap so owner reflects the imported document.
+        let shared_world = Arc::new(WorldDoc::from_doc(doc.doc().clone()));
+        let safety_store = safety
+            .clone()
+            .unwrap_or_else(|| Arc::new(PeerSafetyStore::new()));
+        let world_session = Arc::new(WorldSession::new(shared_world, safety_store));
         let doc = Arc::new(Mutex::new(WorldDoc::from_doc(doc.doc().clone())));
         if let Some(name) = display_name {
             write_frame(&mut send, TAG_PROFILE, name.as_bytes()).await?;
         }
         let send = Arc::new(Mutex::new(send));
 
-        let (status_tx, status_rx) = mpsc::channel::<String>(16);
+        let (status_tx, status_rx) = mpsc::channel::<String>(32);
+        let (chat_tx, chat_rx) = broadcast::channel::<ChatMessage>(CHAT_INBOX_CAPACITY);
         let reader_doc = doc.clone();
         let expected_host = host.clone();
+        let reader_session = world_session.clone();
+        let reader_chat_tx = chat_tx.clone();
         tokio::spawn(async move {
             while let Ok((tag, payload)) = read_frame(&mut recv).await {
                 match tag {
@@ -759,6 +875,13 @@ impl PeerSession {
                             if let Some((origin, name)) = text.split_once('\n') {
                                 let d = reader_doc.lock().await;
                                 d.set_profile_name(origin, name);
+                            }
+                        }
+                    }
+                    TAG_CHAT => {
+                        if let Ok(msg) = decode_chat_delivery(&payload) {
+                            if reader_session.ingest_chat_message(msg.clone()) {
+                                let _ = reader_chat_tx.send(msg);
                             }
                         }
                     }
@@ -796,12 +919,76 @@ impl PeerSession {
             initial_bytes,
             snapshot_entities,
             doc,
+            world_session,
             conn,
             send,
             status_rx: Mutex::new(status_rx),
+            chat_tx,
+            chat_rx: Mutex::new(chat_rx),
             avatar_tx,
             avatar_rx: Mutex::new(avatar_rx),
         })
+    }
+
+    /// Access the client-side [`WorldSession`] coordinating `PeerSafetyStore` filtering
+    /// and the bounded 256-entry chat inbox.
+    pub fn world_session(&self) -> &Arc<WorldSession> {
+        &self.world_session
+    }
+
+    /// Sends an ephemeral `TAG_CHAT` message over the reliable QUIC stream.
+    ///
+    /// For [`ChatChannel::DirectMessage`], `recipient` must be `Some(target_endpoint_id)`.
+    /// For proximity channels (`Whisper`, `Say`, `Shout`), `recipient` must be `None`.
+    pub async fn send_chat(
+        &self,
+        channel: ChatChannel,
+        recipient: Option<EndpointId>,
+        body: &str,
+    ) -> Result<(), BoxError> {
+        let payload = encode_chat_request(channel, recipient, body)?;
+        self.send_raw_chat_frame(&payload).await
+    }
+
+    /// Sends a raw `TAG_CHAT` payload frame (useful for testing host validation/rejection).
+    pub async fn send_raw_chat_frame(&self, payload: &[u8]) -> Result<(), BoxError> {
+        let mut send = self.send.lock().await;
+        write_frame(&mut send, TAG_CHAT, payload).await?;
+        Ok(())
+    }
+
+    /// Non-blocking drain of all accepted `TAG_CHAT` messages from `WorldSession`.
+    /// Messages from muted or blocked senders are already dropped at ingress.
+    pub fn drain_chat(&self) -> Vec<ChatMessage> {
+        self.world_session.drain_chat_messages()
+    }
+
+    /// Subscribe to the bounded async stream of accepted `TAG_CHAT` messages.
+    pub fn subscribe_chat(&self) -> broadcast::Receiver<ChatMessage> {
+        self.chat_tx.subscribe()
+    }
+
+    /// Waits up to `window` for the next accepted `TAG_CHAT` message.
+    pub async fn recv_chat(&self, window: Duration) -> Option<ChatMessage> {
+        let mut rx = self.chat_rx.lock().await;
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(msg)) => return Some(msg),
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return None,
+            }
+        }
+    }
+
+    /// Waits up to `window` for a host `TAG_STATUS` frame (for example, chat validation
+    /// or rate-limit rejection errors).
+    pub async fn recv_status(&self, window: Duration) -> Option<String> {
+        let mut rx = self.status_rx.lock().await;
+        match tokio::time::timeout(window, rx.recv()).await {
+            Ok(Some(status)) => Some(status),
+            _ => None,
+        }
     }
 
     /// Send a CRDT diff for host admission; returns the host's verdict.

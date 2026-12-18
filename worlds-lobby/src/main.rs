@@ -2,6 +2,8 @@
 //! OS `linkpoint://join` custom URI handler, and P2P DID-signed social graph
 //! (`friends.json`, `iroh` presence beacons, Join Friend, Request Invite).
 
+use ed25519_dalek::SigningKey;
+use serde_json::{json, Value};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -9,11 +11,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use worlds_core::crdt::CheckpointMeta;
-use worlds_core::crypto::Keypair;
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
 use worlds_core::identity::{default_state_dir, Identity, SAFETY_FILE};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
-use worlds_core::json::{self, obj, JsonValue};
 use worlds_core::safety::PeerSafetyStore;
 use worlds_core::signed_invite::{
     parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE,
@@ -43,7 +43,7 @@ struct PendingDeepLink {
 }
 
 struct LobbyState {
-    keypair: Keypair,
+    signing_key: SigningKey,
     display_name: String,
     https_fallback_base: String,
     state_dir: PathBuf,
@@ -64,7 +64,7 @@ impl LobbyState {
     ) -> Self {
         let identity = Identity::load_or_create(&state_dir, display_name.as_deref())
             .expect("failed to load or create persistent federated identity");
-        let keypair = identity.to_crypto_keypair();
+        let signing_key = identity.to_signing_key();
         let resolved_name = identity.display_name.clone();
 
         let safety_path = state_dir.join(SAFETY_FILE);
@@ -93,7 +93,7 @@ impl LobbyState {
             ))
             .expect("failed to start iroh social node");
         Self {
-            keypair,
+            signing_key,
             display_name: resolved_name,
             https_fallback_base,
             state_dir,
@@ -135,133 +135,73 @@ impl LobbyState {
         let (session_val, invite_val) = match &self.session {
             Some(ActiveSession::Hosting { host, invite }) => {
                 let doc = host.current_doc();
-                let s = obj(vec![
-                    ("role", JsonValue::String("host".into())),
-                    ("world", doc.config.to_json()),
-                    (
-                        "guests",
-                        JsonValue::Array(
-                            host.connected_guests()
-                                .into_iter()
-                                .map(JsonValue::String)
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "checkpoints",
-                        JsonValue::Array(
-                            host.list_checkpoints()
-                                .iter()
-                                .map(checkpoint_meta_to_json)
-                                .collect(),
-                        ),
-                    ),
-                ]);
-                let inv = obj(vec![
-                    ("custom_uri", JsonValue::String(invite.to_custom_uri())),
-                    (
-                        "https_url",
-                        JsonValue::String(invite.to_https_url(&self.https_fallback_base)),
-                    ),
-                    ("raw_ticket", JsonValue::String(invite.ticket.clone())),
-                ]);
+                let checkpoints: Vec<Value> = host
+                    .list_checkpoints()
+                    .iter()
+                    .map(checkpoint_meta_to_json)
+                    .collect();
+                let s = json!({
+                    "role": "host",
+                    "world": doc.config.to_json(),
+                    "guests": host.connected_guests(),
+                    "checkpoints": checkpoints,
+                });
+                let inv = json!({
+                    "custom_uri": invite.to_custom_uri(),
+                    "https_url": invite.to_https_url(&self.https_fallback_base),
+                    "raw_ticket": invite.ticket,
+                });
                 (s, inv)
             }
             Some(ActiveSession::Joined { doc, invite_uri }) => {
-                let s = obj(vec![
-                    ("role", JsonValue::String("guest".into())),
-                    ("world", doc.config.to_json()),
-                ]);
-                let inv = obj(vec![
-                    ("custom_uri", JsonValue::String(invite_uri.clone())),
-                    ("https_url", JsonValue::String(invite_uri.clone())),
-                    ("raw_ticket", JsonValue::String(String::new())),
-                ]);
+                let s = json!({
+                    "role": "guest",
+                    "world": doc.config.to_json(),
+                });
+                let inv = json!({
+                    "custom_uri": invite_uri,
+                    "https_url": invite_uri,
+                    "raw_ticket": "",
+                });
                 (s, inv)
             }
-            None => (JsonValue::Null, JsonValue::Null),
+            None => (Value::Null, Value::Null),
         };
 
         let pending_val = match &self.pending_deep_link {
-            Some(p) => obj(vec![
-                ("raw_uri", JsonValue::String(p.raw_uri.clone())),
-                ("valid", JsonValue::Bool(p.error.is_none())),
-                (
-                    "preview",
-                    p.preview
-                        .as_ref()
-                        .map(InvitePayload::to_preview_json)
-                        .unwrap_or(JsonValue::Null),
-                ),
-                (
-                    "error",
-                    p.error
-                        .as_ref()
-                        .map(|e| JsonValue::String(e.clone()))
-                        .unwrap_or(JsonValue::Null),
-                ),
-            ]),
-            None => JsonValue::Null,
+            Some(p) => json!({
+                "raw_uri": p.raw_uri,
+                "valid": p.error.is_none(),
+                "preview": p.preview.as_ref().map(InvitePayload::to_preview_json),
+                "error": p.error,
+            }),
+            None => Value::Null,
         };
 
-        let base_str = obj(vec![
-            (
-                "identity_fingerprint",
-                JsonValue::String(self.keypair.fingerprint()),
-            ),
-            ("session", session_val),
-            ("invite", invite_val),
-            ("pending_deep_link", pending_val),
-            ("history", self.history.to_json()),
-        ])
-        .to_json_string();
-
-        let mut merged: serde_json::Value =
-            serde_json::from_str(&base_str).unwrap_or_else(|_| serde_json::json!({}));
+        let fingerprint = hex::encode(&self.signing_key.verifying_key().as_bytes()[..8]);
         let social_snap = self.social.snapshot();
-        if let Some(map) = merged.as_object_mut() {
-            map.insert(
-                "did".into(),
-                serde_json::Value::String(social_snap.did.clone()),
-            );
-            map.insert(
-                "display_name".into(),
-                serde_json::Value::String(social_snap.display_name.clone()),
-            );
-            map.insert(
-                "friend_code".into(),
-                serde_json::Value::String(social_snap.friend_code.clone()),
-            );
-            map.insert(
-                "presence_status".into(),
-                serde_json::to_value(social_snap.presence_status)
-                    .unwrap_or(serde_json::Value::String("online".into())),
-            );
-            map.insert(
-                "friends".into(),
-                serde_json::to_value(&social_snap.friends).unwrap_or(serde_json::json!([])),
-            );
-            map.insert(
-                "pending_friend_requests".into(),
-                serde_json::to_value(&social_snap.pending_friend_requests)
-                    .unwrap_or(serde_json::json!([])),
-            );
-            map.insert(
-                "pending_invite_requests".into(),
-                serde_json::to_value(&social_snap.pending_invite_requests)
-                    .unwrap_or(serde_json::json!([])),
-            );
-            map.insert(
-                "received_invites".into(),
-                serde_json::to_value(&social_snap.received_invites)
-                    .unwrap_or(serde_json::json!([])),
-            );
-            map.insert(
-                "blocked_peers".into(),
-                serde_json::to_value(&social_snap.blocked_peers).unwrap_or(serde_json::json!([])),
-            );
-        }
-        serde_json::to_string(&merged).unwrap_or(base_str)
+        json!({
+            "identity_fingerprint": fingerprint,
+            "session": session_val,
+            "invite": invite_val,
+            "pending_deep_link": pending_val,
+            "history": self.history.to_json(),
+            "did": social_snap.did,
+            "display_name": social_snap.display_name,
+            "friend_code": social_snap.friend_code,
+            "presence_status": serde_json::to_value(social_snap.presence_status)
+                .unwrap_or_else(|_| Value::String("online".into())),
+            "friends": serde_json::to_value(&social_snap.friends).unwrap_or_else(|_| json!([])),
+            "pending_friend_requests": serde_json::to_value(&social_snap.pending_friend_requests)
+                .unwrap_or_else(|_| json!([])),
+            "pending_invite_requests": serde_json::to_value(&social_snap.pending_invite_requests)
+                .unwrap_or_else(|_| json!([])),
+            "received_invites": serde_json::to_value(&social_snap.received_invites)
+                .unwrap_or_else(|_| json!([])),
+            "blocked_peers": serde_json::to_value(&social_snap.blocked_peers)
+                .unwrap_or_else(|_| json!([])),
+        })
+        .to_string()
     }
 }
 
@@ -487,23 +427,23 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
         }
         ("POST", "/api/host") => {
             let resp = handle_api_host(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/preview") => {
             let resp = handle_api_preview(&body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/join") => {
             let resp = handle_api_join(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/rotate-topic") => {
             let resp = handle_api_rotate_topic(&state);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/lock") => {
             let resp = handle_api_lock(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/leave") => {
             let (social, rt) = {
@@ -516,16 +456,16 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
                 &mut stream,
                 200,
                 "application/json",
-                &obj(vec![("ok", JsonValue::Bool(true))]).to_json_string(),
+                &json!({ "ok": true }).to_string(),
             );
         }
         ("POST", "/api/bookmark") => {
             let resp = handle_api_bookmark(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/ipc/confirm") => {
             let resp = handle_api_ipc_confirm(&state);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/ipc/dismiss") => {
             state.lock().unwrap().pending_deep_link = None;
@@ -533,20 +473,20 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
                 &mut stream,
                 200,
                 "application/json",
-                &obj(vec![("ok", JsonValue::Bool(true))]).to_json_string(),
+                &json!({ "ok": true }).to_string(),
             );
         }
         ("GET", "/api/checkpoints") => {
             let resp = handle_api_checkpoints_list(&state);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/checkpoints/save") => {
             let resp = handle_api_checkpoints_save(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/checkpoints/restore") => {
             let resp = handle_api_checkpoints_restore(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/social/status") => {
             let resp = handle_api_social_status(&state, &body_str);
@@ -608,34 +548,32 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
     }
 }
 
-fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let name = val
-        .get("world_name")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
+    let name = val.get("world_name").and_then(Value::as_str).unwrap_or("");
     let manifold = val
         .get("manifold")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .and_then(ManifoldKind::from_str_loose)
         .unwrap_or(ManifoldKind::Sphere);
     let radius = val
         .get("radius")
-        .and_then(JsonValue::as_f64)
+        .and_then(Value::as_f64)
         .unwrap_or(DEFAULT_WORLD_RADIUS_METERS);
 
     let (resp, host_arc, social, rt) = {
         let mut guard = state.lock().unwrap();
-        let cfg = match WorldConfig::new_random(name, manifold, radius, guard.keypair.public) {
+        let owner_pubkey = guard.signing_key.verifying_key().to_bytes();
+        let cfg = match WorldConfig::new_random(name, manifold, radius, owner_pubkey) {
             Ok(c) => c,
             Err(e) => return api_err(&e.to_string()),
         };
 
         let host = match WorldHost::start_with_state_dir(
-            guard.keypair.clone(),
+            guard.signing_key.clone(),
             cfg.clone(),
             "127.0.0.1:0",
             &guard.state_dir,
@@ -667,18 +605,15 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         let rt = Arc::clone(&guard.runtime);
         guard.session = Some(ActiveSession::Hosting { host, invite });
 
-        let resp = obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("world", cfg.to_json()),
-            (
-                "invite",
-                obj(vec![
-                    ("custom_uri", JsonValue::String(custom_uri)),
-                    ("https_url", JsonValue::String(https_url)),
-                    ("raw_ticket", JsonValue::String(raw_ticket)),
-                ]),
-            ),
-        ]);
+        let resp = json!({
+            "ok": true,
+            "world": cfg.to_json(),
+            "invite": {
+                "custom_uri": custom_uri,
+                "https_url": https_url,
+                "raw_ticket": raw_ticket,
+            },
+        });
         (resp, host_for_social, social, rt)
     };
 
@@ -686,51 +621,45 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
     resp
 }
 
-fn handle_api_preview(body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_preview(body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let input = val.get("input").and_then(JsonValue::as_str).unwrap_or("");
+    let input = val.get("input").and_then(Value::as_str).unwrap_or("");
     match parse_join_input(input) {
-        Ok(JoinInput::Invite(invite)) => obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("kind", JsonValue::String("invite".into())),
-            ("preview", invite.to_preview_json()),
-        ]),
-        Ok(JoinInput::RawTicket(ticket)) => obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("kind", JsonValue::String("raw_ticket".into())),
-            (
-                "host_fingerprint",
-                JsonValue::String(worlds_core::crypto::hex_encode(&ticket.node_id[..8])),
-            ),
-            (
-                "addrs",
-                JsonValue::Array(ticket.addrs.into_iter().map(JsonValue::String).collect()),
-            ),
-        ]),
+        Ok(JoinInput::Invite(invite)) => json!({
+            "ok": true,
+            "kind": "invite",
+            "preview": invite.to_preview_json(),
+        }),
+        Ok(JoinInput::RawTicket(ticket)) => json!({
+            "ok": true,
+            "kind": "raw_ticket",
+            "host_fingerprint": hex::encode(&ticket.node_id[..8]),
+            "addrs": ticket.addrs,
+        }),
         Err(e) => api_err(&e.to_string()),
     }
 }
 
-fn handle_api_join(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_join(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let input = val.get("input").and_then(JsonValue::as_str).unwrap_or("");
+    let input = val.get("input").and_then(Value::as_str).unwrap_or("");
     let default_name = state.lock().unwrap().display_name.clone();
     let guest_name = val
         .get("guest_name")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&default_name);
 
     perform_join(state, input, guest_name)
 }
 
-fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -> JsonValue {
+fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -> Value {
     let doc = match join_world_from_input(input, guest_name) {
         Ok(d) => d,
         Err(e) => return api_err(&e.to_string()),
@@ -760,13 +689,13 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
     };
     rt.block_on(social.set_hosted_world(None));
 
-    obj(vec![
-        ("ok", JsonValue::Bool(true)),
-        ("world", cfg.to_json()),
-    ])
+    json!({
+        "ok": true,
+        "world": cfg.to_json(),
+    })
 }
 
-fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
+fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> Value {
     let mut guard = state.lock().unwrap();
     let fallback_base = guard.https_fallback_base.clone();
     if let Some(ActiveSession::Hosting { host, invite }) = &mut guard.session {
@@ -789,38 +718,32 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
             bookmarked: false,
             is_hosted_by_me: true,
         });
-        obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            (
-                "topic_fingerprint",
-                JsonValue::String(cfg.topic_fingerprint()),
-            ),
-            ("https_url", JsonValue::String(https_url)),
-            ("custom_uri", JsonValue::String(custom_uri)),
-        ])
+        json!({
+            "ok": true,
+            "topic_fingerprint": cfg.topic_fingerprint(),
+            "https_url": https_url,
+            "custom_uri": custom_uri,
+        })
     } else {
         api_err("No hosted world is active.")
     }
 }
 
-fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let locked = val
-        .get("locked")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(true);
+    let locked = val.get("locked").and_then(Value::as_bool).unwrap_or(true);
     let (resp, social, rt) = {
         let mut guard = state.lock().unwrap();
         if let Some(ActiveSession::Hosting { host, .. }) = &mut guard.session {
             host.set_locked(locked);
             (
-                obj(vec![
-                    ("ok", JsonValue::Bool(true)),
-                    ("locked", JsonValue::Bool(locked)),
-                ]),
+                json!({
+                    "ok": true,
+                    "locked": locked,
+                }),
                 Some(Arc::clone(&guard.social)),
                 Some(Arc::clone(&guard.runtime)),
             )
@@ -834,24 +757,24 @@ fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
     resp
 }
 
-fn handle_api_bookmark(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_bookmark(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let id = val.get("id").and_then(JsonValue::as_str).unwrap_or("");
+    let id = val.get("id").and_then(Value::as_str).unwrap_or("");
     let bookmarked = val
         .get("bookmarked")
-        .and_then(JsonValue::as_bool)
+        .and_then(Value::as_bool)
         .unwrap_or(true);
     let mut guard = state.lock().unwrap();
     match guard.history.set_bookmarked(id, bookmarked) {
-        Ok(found) => obj(vec![("ok", JsonValue::Bool(found))]),
+        Ok(found) => json!({ "ok": found }),
         Err(e) => api_err(&e.to_string()),
     }
 }
 
-fn handle_api_ipc_confirm(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
+fn handle_api_ipc_confirm(state: &Arc<Mutex<LobbyState>>) -> Value {
     let (raw_uri, guest_name) = {
         let mut guard = state.lock().unwrap();
         let name = guard.display_name.clone();
@@ -964,7 +887,7 @@ fn handle_api_social_join_friend(state: &Arc<Mutex<LobbyState>>, body: &str) -> 
     match rt.block_on(social.join_friend(peer_did)) {
         Ok(invite) => {
             let uri = invite.to_custom_uri();
-            perform_join(state, &uri, &display_name).to_json_string()
+            perform_join(state, &uri, &display_name).to_string()
         }
         Err(e) => json_err(&e.to_string()),
     }
@@ -1011,7 +934,7 @@ fn handle_api_social_accept_received_invite(state: &Arc<Mutex<LobbyState>>, body
     let Some(received) = social.take_received_invite(request_id) else {
         return json_err("Approved invite not found.");
     };
-    perform_join(state, &received.invite_uri, &display_name).to_json_string()
+    perform_join(state, &received.invite_uri, &display_name).to_string()
 }
 
 fn handle_api_social_dismiss_received_invite(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
@@ -1082,60 +1005,54 @@ fn handle_api_social_vault_import(state: &Arc<Mutex<LobbyState>>, body: &str) ->
     }
 }
 
-fn checkpoint_meta_to_json(meta: &CheckpointMeta) -> JsonValue {
-    obj(vec![
-        ("name", JsonValue::String(meta.name.clone())),
-        (
-            "created_at_unix_secs",
-            JsonValue::Number(meta.created_at_unix_secs as f64),
-        ),
-        ("acl_epoch", JsonValue::Number(meta.acl_epoch as f64)),
-        (
-            "snapshot_bytes_len",
-            JsonValue::Number(meta.snapshot_bytes_len as f64),
-        ),
-        ("automatic", JsonValue::Bool(meta.automatic)),
-    ])
+fn checkpoint_meta_to_json(meta: &CheckpointMeta) -> Value {
+    json!({
+        "name": meta.name,
+        "created_at_unix_secs": meta.created_at_unix_secs,
+        "acl_epoch": meta.acl_epoch,
+        "snapshot_bytes_len": meta.snapshot_bytes_len,
+        "automatic": meta.automatic,
+    })
 }
 
-fn handle_api_checkpoints_list(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
+fn handle_api_checkpoints_list(state: &Arc<Mutex<LobbyState>>) -> Value {
     let guard = state.lock().unwrap();
     if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
-        let items: Vec<JsonValue> = host
+        let items: Vec<Value> = host
             .list_checkpoints()
             .iter()
             .map(checkpoint_meta_to_json)
             .collect();
-        obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("checkpoints", JsonValue::Array(items)),
-        ])
+        json!({
+            "ok": true,
+            "checkpoints": items,
+        })
     } else {
         api_err("No hosted world is active.")
     }
 }
 
-fn handle_api_checkpoints_save(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = if body.trim().is_empty() {
-        obj(vec![])
+fn handle_api_checkpoints_save(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = if body.trim().is_empty() {
+        json!({})
     } else {
-        match json::parse(body) {
+        match serde_json::from_str(body) {
             Ok(v) => v,
             Err(e) => return api_err(&format!("Invalid JSON: {e}")),
         }
     };
-    let name = val.get("name").and_then(JsonValue::as_str);
+    let name = val.get("name").and_then(Value::as_str);
     let automatic = val
         .get("automatic")
-        .and_then(JsonValue::as_bool)
+        .and_then(Value::as_bool)
         .unwrap_or(false);
     let guard = state.lock().unwrap();
     if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
         match host.save_checkpoint(name, automatic) {
-            Ok(meta) => obj(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("checkpoint", checkpoint_meta_to_json(&meta)),
-            ]),
+            Ok(meta) => json!({
+                "ok": true,
+                "checkpoint": checkpoint_meta_to_json(&meta),
+            }),
             Err(e) => api_err(&e),
         }
     } else {
@@ -1143,14 +1060,14 @@ fn handle_api_checkpoints_save(state: &Arc<Mutex<LobbyState>>, body: &str) -> Js
     }
 }
 
-fn handle_api_checkpoints_restore(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_checkpoints_restore(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
     let Some(name) = val
         .get("name")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
@@ -1159,12 +1076,12 @@ fn handle_api_checkpoints_restore(state: &Arc<Mutex<LobbyState>>, body: &str) ->
     let guard = state.lock().unwrap();
     if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
         match host.restore_checkpoint(name) {
-            Ok((meta, doc)) => obj(vec![
-                ("ok", JsonValue::Bool(true)),
-                ("restored", checkpoint_meta_to_json(&meta)),
-                ("world", doc.config.to_json()),
-                ("revision", JsonValue::Number(doc.revision as f64)),
-            ]),
+            Ok((meta, doc)) => json!({
+                "ok": true,
+                "restored": checkpoint_meta_to_json(&meta),
+                "world": doc.config.to_json(),
+                "revision": doc.revision,
+            }),
             Err(e) => api_err(&e),
         }
     } else {
@@ -1172,11 +1089,11 @@ fn handle_api_checkpoints_restore(state: &Arc<Mutex<LobbyState>>, body: &str) ->
     }
 }
 
-fn api_err(message: &str) -> JsonValue {
-    obj(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("error", JsonValue::String(message.to_string())),
-    ])
+fn api_err(message: &str) -> Value {
+    json!({
+        "ok": false,
+        "error": message,
+    })
 }
 
 fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
@@ -1225,19 +1142,19 @@ mod tests {
         assert_eq!(
             handle_api_checkpoints_list(&state)
                 .get("ok")
-                .and_then(JsonValue::as_bool),
+                .and_then(Value::as_bool),
             Some(false)
         );
         assert_eq!(
             handle_api_checkpoints_save(&state, r#"{"name":"before"}"#)
                 .get("ok")
-                .and_then(JsonValue::as_bool),
+                .and_then(Value::as_bool),
             Some(false)
         );
         assert_eq!(
             handle_api_checkpoints_restore(&state, r#"{"name":"before"}"#)
                 .get("ok")
-                .and_then(JsonValue::as_bool),
+                .and_then(Value::as_bool),
             Some(false)
         );
 
@@ -1246,7 +1163,7 @@ mod tests {
             &state,
             r#"{"world_name":"Checkpoint Island","manifold":"sphere","radius":64}"#,
         );
-        assert_eq!(host_resp.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(host_resp.get("ok").and_then(Value::as_bool), Some(true));
 
         // Add an initial object and save a named checkpoint.
         {
@@ -1256,12 +1173,12 @@ mod tests {
             }
         }
         let save_resp = handle_api_checkpoints_save(&state, r#"{"name":"before_grief"}"#);
-        assert_eq!(save_resp.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(save_resp.get("ok").and_then(Value::as_bool), Some(true));
 
         // List checkpoints shows our saved checkpoint.
         let list_resp = handle_api_checkpoints_list(&state);
-        assert_eq!(list_resp.get("ok").and_then(JsonValue::as_bool), Some(true));
-        let list_json = list_resp.to_json_string();
+        assert_eq!(list_resp.get("ok").and_then(Value::as_bool), Some(true));
+        let list_json = list_resp.to_string();
         assert!(list_json.contains("before_grief"));
 
         // Mutate scene and lock the world, then restore checkpoint.
@@ -1273,10 +1190,7 @@ mod tests {
             }
         }
         let restore_resp = handle_api_checkpoints_restore(&state, r#"{"name":"before_grief"}"#);
-        assert_eq!(
-            restore_resp.get("ok").and_then(JsonValue::as_bool),
-            Some(true)
-        );
+        assert_eq!(restore_resp.get("ok").and_then(Value::as_bool), Some(true));
 
         // Scene reverted to obj-1 only, while lock state remained intact.
         {
