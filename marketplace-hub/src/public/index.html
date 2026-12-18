@@ -172,6 +172,17 @@
           <div id="creatorLedgerList" class="stack-sm"></div>
         </div>
       </div>
+
+      <div class="card" style="margin-top: 20px;">
+        <div class="row-between">
+          <div>
+            <h2>My Listings (Lifecycle &amp; Version Management)</h2>
+            <p class="muted">Edit metadata or pricing, toggle active/unlisted visibility without breaking prior buyer redelivery, or ship patched asset versions with fresh Ed25519 provenance.</p>
+          </div>
+          <button id="refreshMyListingsBtn" class="btn">Refresh My Listings</button>
+        </div>
+        <div id="myListingsTable" class="stack-sm" style="margin-top: 14px;"></div>
+      </div>
     </section>
 
     <!-- TAB 5: FEDERATED WORLD & WASM VERIFIER -->
@@ -203,6 +214,94 @@
       </div>
     </section>
   </main>
+
+  <!-- EDIT LISTING MODAL -->
+  <div id="editListingModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="row-between">
+        <div>
+          <h2>Edit Listing Metadata &amp; Pricing</h2>
+          <p class="muted" id="editListingMeta">Past order totals and already-minted buyer permissions remain unchanged.</p>
+        </div>
+        <button id="closeEditListingBtn" class="btn ghost">Close</button>
+      </div>
+      <form id="editListingForm" class="form-stack" style="margin-top: 14px;">
+        <input type="hidden" id="editListingId" />
+        <label class="field">
+          <span>Listing Title</span>
+          <input type="text" id="editTitle" required />
+        </label>
+        <label class="field">
+          <span>Description</span>
+          <textarea id="editDesc" rows="2"></textarea>
+        </label>
+        <div class="row-grid">
+          <label class="field">
+            <span>Category</span>
+            <select id="editCategory">
+              <option>Wearables</option>
+              <option>Vehicles</option>
+              <option>Architecture</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Maturity</span>
+            <select id="editMaturity">
+              <option>General</option>
+              <option>Moderate</option>
+              <option>Adult</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Price (USD)</span>
+            <input type="number" id="editPrice" step="0.01" min="0.50" required />
+          </label>
+        </div>
+        <div class="perm-row">
+          <label class="chk"><input type="checkbox" id="editCopy" /> Copy</label>
+          <label class="chk"><input type="checkbox" id="editModify" /> Modify</label>
+          <label class="chk"><input type="checkbox" id="editTransfer" /> Transfer</label>
+          <label class="chk"><input type="checkbox" id="editDemo" /> Enable RAM Demo</label>
+        </div>
+        <div class="row-actions" style="justify-content: flex-end; margin-top: 8px;">
+          <button type="button" id="cancelEditListingBtn" class="btn ghost">Cancel</button>
+          <button type="submit" class="btn primary">Save Listing Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- PUBLISH NEW VERSION MODAL -->
+  <div id="publishVersionModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="row-between">
+        <div>
+          <h2 id="pubVersionModalTitle">Publish Patched Asset Version</h2>
+          <p class="muted" id="pubVersionModalMeta">Encrypts in browser (AES-256-GCM), signs fresh Ed25519 provenance, and keeps all prior blobs pinned for rollback.</p>
+        </div>
+        <button id="closePubVersionBtn" class="btn ghost">Close</button>
+      </div>
+      <form id="publishVersionForm" class="form-stack" style="margin-top: 14px;">
+        <input type="hidden" id="pubVersionListingId" />
+        <label class="field">
+          <span>Release Notes</span>
+          <input type="text" id="pubVersionNotes" placeholder="Fixed mesh rigging weights and updated HUD script" required />
+        </label>
+        <label class="field">
+          <span>Remote WASM Script ID (optional)</span>
+          <input type="text" id="pubVersionWasmId" placeholder="e.g. wasm_visor_hud_v3" />
+        </label>
+        <label class="field">
+          <span>Patched Asset Payload Summary (encrypted client-side before upload)</span>
+          <textarea id="pubVersionMeshPayload" rows="2">patched-mesh-rigging-v2</textarea>
+        </label>
+        <div class="row-actions" style="justify-content: flex-end; margin-top: 8px;">
+          <button type="button" id="cancelPubVersionBtn" class="btn ghost">Cancel</button>
+          <button type="submit" class="btn primary">Encrypt, Sign &amp; Publish New Version</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <!-- RAM-ONLY DEMO MODAL -->
   <div id="demoModal" class="modal hidden" role="dialog" aria-modal="true">

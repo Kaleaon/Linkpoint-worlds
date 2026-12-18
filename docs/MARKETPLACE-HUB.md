@@ -104,14 +104,22 @@ Monotonically versioned, Ed25519-signed list updated immediately on every refund
 
 Short-lived signed token granting volatile RAM-only encrypted streaming with an ephemeral HKDF-derived demo key (never exposing the persistent buyer key) and a visible 3D demo watermark.
 
-## 3. Security Guardrails
+## 3. Listing Lifecycle, Version History & Hub-Reissued Redelivery
 
-1. **No Raw Meshes on Hub or Buyer Disks**: `PinnedBlobStore` rejects any payload matching `.glb` (`glTF`), binary/ASCII `.fbx`, or unencrypted glTF JSON headers. All streams set `Cache-Control: no-store` and `X-Storage-Policy: volatile-ram-only`.
-2. **Mandatory Creator DID Provenance**: `CatalogService` verifies the Ed25519 provenance signature and BLAKE3 digest match before accepting any listing.
+Creators manage published listings in-place without creating duplicate catalog entries:
+
+- **Lifecycle States (`active` | `unlisted`)**: Listings start `active`. Creators can edit metadata, pricing, permissions, demo availability, or toggle visibility via `PATCH /api/listings/:id` (enforcing creator DID ownership with HTTP `403` on unauthorized callers). Unlisting hides an item from public `GET /api/listings` search and blocks new cart additions, checkouts, and RAM demos with HTTP `409` (`LISTING_UNLISTED`), while keeping prior buyer licenses active and redeliverable. Editing price or permissions never alters past order totals, escrow amounts, or already-minted license permissions.
+- **Append-Only Version History**: Creators publish patched asset versions via `POST /api/listings/:id/versions` (and inspect history via `GET /api/listings/:id/versions`). Every version upload enforces the same security guardrails as initial publication — rejecting raw unencrypted `.glb`/`.fbx` payloads and requiring a fresh Ed25519 `linkpoint.worlds/provenance/v1` signature matching the encrypted blob's BLAKE3 digest. All prior encrypted blobs remain pinned in `PinnedBlobStore` so buyers can roll back at any time.
+- **Hub-Reissued Versioned Redelivery**: `POST /api/licenses/:id/redeliver` accepts an optional `version` parameter (defaulting to `listing.currentVersion`). When the requested version's `assetHash` or `wasmScriptId` differs from the buyer's current receipt, the hub streams the target pinned blob and re-signs a standard `linkpoint.worlds/license/v1` receipt preserving the original `licenseId`, `orderId`, `settlementRef`, `buyerDid`, and purchase-time `permissions`. Because the v1 schema and `licenseId` are preserved, `FederatedWorldVerifier` verifies reissued receipts offline with zero verifier changes, and a single CRL entry revokes all versions of a refunded license at once.
+
+## 4. Security Guardrails
+
+1. **No Raw Meshes on Hub or Buyer Disks**: `PinnedBlobStore` rejects any payload matching `.glb` (`glTF`), binary/ASCII `.fbx`, or unencrypted glTF JSON headers on both initial listing publication and every subsequent version upload. All streams set `Cache-Control: no-store` and `X-Storage-Policy: volatile-ram-only`.
+2. **Mandatory Creator DID Provenance**: `CatalogService` verifies the Ed25519 provenance signature and BLAKE3 digest match before accepting any listing or new asset version.
 3. **Delegated Fiat Custody**: `DelegatedPaymentGateway` accepts only processor-issued tokens (`pm_tok_*`) and rejects any payload containing raw card fields (`cardNumber`, `pan`, `cvv`, `expiry`, etc.). KYC and tax reporting (W-9/1099-K) are delegated to the processor.
 4. **Offline Revocation Enforcement**: `FederatedWorldVerifier` verifies both the DID License Receipt and the Signed CRL offline before issuing decryption keys or running paid remote WASM scripts.
 
-## 4. Running & Verifying Locally
+## 5. Running & Verifying Locally
 
 ```sh
 # Run all cryptographic, service, guardrail, and HTTP API tests (zero dependencies)

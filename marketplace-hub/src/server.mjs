@@ -98,6 +98,9 @@ function errorStatus(err) {
     PROVENANCE_HASH_MISMATCH: 400,
     INVALID_MATURITY_RATING: 400,
     INVALID_PRICE: 400,
+    INVALID_LISTING_STATUS: 400,
+    INVALID_LISTING_UPDATE: 400,
+    INVALID_VERSION: 400,
     INVALID_RATING: 400,
     INVALID_DID: 400,
     INVALID_GIFT_DID: 400,
@@ -109,10 +112,12 @@ function errorStatus(err) {
     UNAUTHORIZED_REDELIVERY: 403,
     UNAUTHORIZED_REFUND: 403,
     LICENSE_REVOKED: 403,
+    LISTING_UNLISTED: 409,
     ESCROW_WINDOW_EXPIRED: 409,
     ALREADY_REVOKED: 409,
     PAYMENT_DECLINED: 402,
     LISTING_NOT_FOUND: 404,
+    VERSION_NOT_FOUND: 404,
     BLOB_NOT_FOUND: 404,
     LICENSE_NOT_FOUND: 404,
     DEMO_SESSION_NOT_FOUND: 404,
@@ -236,8 +241,35 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         });
       }
 
-      // Catalog search & listings (public read-only)
+      // Catalog search & listings (public read-only; includeUnlisted requires creator/operator auth)
       if (pathname === '/api/listings' && method === 'GET') {
+        const wantUnlisted = url.searchParams.get('includeUnlisted') === 'true';
+        let storefrontFilter = url.searchParams.get('storefront') || undefined;
+
+        if (wantUnlisted) {
+          const authCheck = authenticateRequest(req);
+          if (!authCheck.valid) {
+            return sendJson(
+              res,
+              401,
+              { error: 'Authentication required to include unlisted listings', code: 'UNAUTHORIZED' },
+              { 'WWW-Authenticate': 'Bearer' },
+            );
+          }
+          if (req.auth.role !== 'operator') {
+            if (storefrontFilter && storefrontFilter !== req.auth.did) {
+              const sf = hub.catalogService.getStorefront(storefrontFilter);
+              if (!sf || sf.creatorDid !== req.auth.did) {
+                return sendJson(res, 403, {
+                  error: 'Cannot view another creator\'s unlisted listings',
+                  code: 'FORBIDDEN_CREATOR_MISMATCH',
+                });
+              }
+            }
+            storefrontFilter = req.auth.did;
+          }
+        }
+
         const filters = {
           q: url.searchParams.get('q') || undefined,
           category: url.searchParams.get('category') || undefined,
@@ -246,11 +278,48 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           modify: url.searchParams.get('modify') || undefined,
           transfer: url.searchParams.get('transfer') || undefined,
           demoOnly: url.searchParams.get('demoOnly') || undefined,
-          storefront: url.searchParams.get('storefront') || undefined,
+          storefront: storefrontFilter,
+          includeUnlisted: wantUnlisted,
         };
         return sendJson(res, 200, {
           listings: hub.catalogService.searchListings(filters),
           storefronts: hub.catalogService.listStorefronts(),
+        });
+      }
+
+      // Listing version history (public for active listings; creator/operator/prior-buyer for unlisted)
+      const versionsGetMatch = pathname.match(/^\/api\/listings\/([^/]+)\/versions$/);
+      if (versionsGetMatch && method === 'GET') {
+        const listingId = versionsGetMatch[1];
+        const listing = hub.catalogService.getListing(listingId);
+        if (!listing) {
+          return sendJson(res, 404, { error: `Listing not found: ${listingId}`, code: 'LISTING_NOT_FOUND' });
+        }
+        if (listing.status === 'unlisted') {
+          const authCheck = authenticateRequest(req);
+          if (!authCheck.valid) {
+            return sendJson(
+              res,
+              401,
+              { error: 'Authentication required to view versions of an unlisted listing', code: 'UNAUTHORIZED' },
+              { 'WWW-Authenticate': 'Bearer' },
+            );
+          }
+          const isCreatorOrOp =
+            req.auth.did === listing.creatorDid || req.auth.role === 'operator';
+          const isPriorBuyer = hub.checkoutService.hasActivePurchase(req.auth.did, listingId);
+          if (!isCreatorOrOp && !isPriorBuyer) {
+            return sendJson(res, 403, {
+              error: 'Not authorized to view version history for this unlisted listing',
+              code: 'FORBIDDEN_CREATOR_MISMATCH',
+            });
+          }
+        }
+        return sendJson(res, 200, {
+          listingId: listing.listingId,
+          status: listing.status,
+          currentVersion: listing.currentVersion,
+          versions: hub.catalogService.getListingVersions(listingId),
         });
       }
 
@@ -343,6 +412,102 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         return sendJson(res, 201, { listing });
       }
 
+      // Edit listing metadata, pricing, permissions, demo toggle, or visibility status
+      const listingPatchMatch = pathname.match(/^\/api\/listings\/([^/]+)$/);
+      if (listingPatchMatch && method === 'PATCH') {
+        const listingId = listingPatchMatch[1];
+        const body = await readJsonBody(req);
+        const listing = hub.catalogService.updateListing({
+          listingId,
+          requesterDid: req.auth.did,
+          title: body.title,
+          description: body.description,
+          category: body.category,
+          maturityRating: body.maturityRating,
+          priceCents: body.priceCents !== undefined ? Number(body.priceCents) : undefined,
+          permissions: body.permissions,
+          demoEnabled: body.demoEnabled,
+          status: body.status,
+          wasmScriptId: body.wasmScriptId,
+          previewMeshSpec: body.previewMeshSpec,
+        });
+        return sendJson(res, 200, { listing });
+      }
+
+      // Publish a new patched asset version for an existing listing
+      const versionsPostMatch = pathname.match(/^\/api\/listings\/([^/]+)\/versions$/);
+      if (versionsPostMatch && method === 'POST') {
+        const listingId = versionsPostMatch[1];
+        const body = await readJsonBody(req);
+
+        if (body.signWithSandboxCreatorDid) {
+          if (!allowSandboxSigning) {
+            return sendJson(res, 403, {
+              error: 'Server-side sandbox signing is disabled; submit a client-signed provenanceManifest',
+              code: 'SANDBOX_SIGNING_DISABLED',
+            });
+          }
+          if (body.signWithSandboxCreatorDid !== req.auth.did) {
+            return sendJson(res, 403, {
+              error: 'Cannot publish a listing version under another creator DID',
+              code: 'FORBIDDEN_DID_MISMATCH',
+            });
+          }
+          const creatorIdentity = sandboxIdentities.get(body.signWithSandboxCreatorDid);
+          if (!creatorIdentity) {
+            return sendJson(res, 404, { error: 'Unknown sandbox creator DID' });
+          }
+          const rawMeshBytes = Buffer.from(
+            body.rawMeshText || `synthetic-mesh:${listingId}:vNext:${Date.now()}`,
+            'utf8',
+          );
+          const result = hub.signAndPublishListingVersionAsCreator({
+            creatorIdentity,
+            listingId,
+            rawMeshBytes,
+            assetFormat: body.assetFormat,
+            wasmScriptId: body.wasmScriptId,
+            previewMeshSpec: body.previewMeshSpec || null,
+            releaseNotes: body.releaseNotes || '',
+          });
+          return sendJson(res, 201, result);
+        }
+
+        // Direct signed upload path: enforce signer & creator match authenticated DID
+        const manifest = body.provenanceManifest;
+        if (manifest && typeof manifest === 'object') {
+          const signerDid = manifest.signature?.signerDid;
+          if (
+            (signerDid && signerDid !== req.auth.did) ||
+            (manifest.creatorDid && manifest.creatorDid !== req.auth.did)
+          ) {
+            return sendJson(res, 403, {
+              error: 'Provenance manifest signerDid and creatorDid must match authenticated DID',
+              code: 'FORBIDDEN_CREATOR_MISMATCH',
+            });
+          }
+          if (!signerDid) {
+            return sendJson(res, 400, {
+              error: 'Provenance manifest signature.signerDid is required',
+              code: 'INVALID_PROVENANCE_SIGNATURE',
+            });
+          }
+        }
+
+        const result = hub.catalogService.publishListingVersion({
+          listingId,
+          requesterDid: req.auth.did,
+          encryptedBlobBytes: Buffer.from(body.encryptedBlobBase64 || '', 'base64'),
+          contentKeyBase64Url: body.contentKeyBase64Url,
+          assetFormat: body.assetFormat,
+          provenanceManifest: body.provenanceManifest,
+          wasmScriptId: body.wasmScriptId,
+          previewMeshSpec: body.previewMeshSpec,
+          releaseNotes: body.releaseNotes || '',
+        });
+        return sendJson(res, 201, result);
+      }
+
       // Reviews
       const reviewMatch = pathname.match(/^\/api\/listings\/([^/]+)\/reviews$/);
       if (reviewMatch && method === 'POST') {
@@ -423,14 +588,17 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         });
       }
 
-      // Self-service redelivery from pinned iroh-blobs mirror
+      // Self-service redelivery from pinned iroh-blobs mirror (optional version for upgrades/rollbacks)
       const redeliveryMatch = pathname.match(/^\/api\/licenses\/([^/]+)\/redeliver$/);
       if (redeliveryMatch && method === 'POST') {
         const body = await readJsonBody(req);
         const requesterDid = assertDidMatchesAuth(body.requesterDid, req.auth);
+        const requestedVersion =
+          body.version !== undefined && body.version !== null ? Number(body.version) : null;
         const delivery = hub.checkoutService.requestRedelivery({
           licenseId: redeliveryMatch[1],
           requesterDid,
+          version: requestedVersion,
         });
         return sendJson(res, 200, delivery, delivery.encryptedStream.headers);
       }

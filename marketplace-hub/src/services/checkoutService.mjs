@@ -86,6 +86,11 @@ export class CheckoutService {
       err.code = 'LISTING_NOT_FOUND';
       throw err;
     }
+    if (listing.status === 'unlisted') {
+      const err = new Error(`Listing ${listingId} is currently unlisted and cannot be added to cart`);
+      err.code = 'LISTING_UNLISTED';
+      throw err;
+    }
     if (!this.carts.has(buyerDid)) this.carts.set(buyerDid, []);
     this.carts.get(buyerDid).push({
       cartItemId: `ci_${crypto.randomBytes(4).toString('hex')}`,
@@ -121,6 +126,21 @@ export class CheckoutService {
       const err = new Error('Cannot checkout an empty cart');
       err.code = 'EMPTY_CART';
       throw err;
+    }
+
+    // Reject checkout before payment settlement if any cart item has been unlisted
+    for (const item of cart.items) {
+      const listing = this.catalogService.getListing(item.listingId);
+      if (!listing) {
+        const err = new Error(`Listing not found: ${item.listingId}`);
+        err.code = 'LISTING_NOT_FOUND';
+        throw err;
+      }
+      if (listing.status === 'unlisted') {
+        const err = new Error(`Listing "${listing.title}" (${listing.listingId}) is unlisted and cannot be purchased`);
+        err.code = 'LISTING_UNLISTED';
+        throw err;
+      }
     }
 
     const orderId = `ord_${crypto.randomBytes(6).toString('hex')}`;
@@ -176,6 +196,7 @@ export class CheckoutService {
         storefrontName: listing.storefrontName,
         priceCents: listing.priceCents,
         assetHash: listing.assetHash,
+        assetVersion: listing.currentVersion || 1,
         assetFormat: listing.assetFormat,
         buyerDid: item.recipientDid,
         purchaserDid: buyerDid,
@@ -239,8 +260,34 @@ export class CheckoutService {
   enrichLicense(rec) {
     if (!rec) return null;
     const revoked = this.revocationService.isLicenseRevoked(rec.licenseId);
+    const listing = this.catalogService.getListing(rec.listingId);
+    const ownedVersion = rec.assetVersion || 1;
+    const latestVersion = listing ? listing.currentVersion : ownedVersion;
+    const availableVersions = listing
+      ? listing.versions.map((v) => ({
+          version: v.version,
+          assetHash: v.assetHash,
+          wasmScriptId: v.wasmScriptId,
+          releaseNotes: v.releaseNotes,
+          publishedAt: v.publishedAt,
+        }))
+      : [
+          {
+            version: ownedVersion,
+            assetHash: rec.assetHash,
+            wasmScriptId: rec.wasmScriptId,
+            releaseNotes: 'Purchased version',
+            publishedAt: rec.issuedAt,
+          },
+        ];
+
     return {
       ...rec,
+      ownedVersion,
+      latestVersion,
+      updateAvailable: latestVersion > ownedVersion,
+      listingStatus: listing ? listing.status : 'active',
+      availableVersions,
       status: revoked ? 'revoked' : rec.status,
       revoked,
       creatorNodeOnline: this.blobStore.isCreatorNodeOnline(rec.creatorDid),
@@ -262,9 +309,12 @@ export class CheckoutService {
 
   /**
    * Self-service redelivery from the hub's pinned `iroh-blobs` mirror (Requirement 5).
-   * Works even when the creator's origin node is offline, while blocking revoked licenses.
+   * Works even when the creator's origin node is offline or the listing is unlisted,
+   * while blocking revoked licenses. Supports optional `version` (defaults to
+   * `listing.currentVersion`) and re-mints a `linkpoint.worlds/license/v1` receipt
+   * preserving `licenseId` and original `permissions` when the asset version changes.
    */
-  requestRedelivery({ licenseId, requesterDid }) {
+  requestRedelivery({ licenseId, requesterDid, version = null }) {
     const rec = this.licenses.get(licenseId);
     if (!rec) {
       const err = new Error(`License not found: ${licenseId}`);
@@ -288,14 +338,72 @@ export class CheckoutService {
       throw err;
     }
 
-    const stream = this.blobStore.streamEncryptedAsset(rec.assetHash);
+    const listing = this.catalogService.getListing(rec.listingId);
+    let targetVersionNumber = listing ? listing.currentVersion : (rec.assetVersion || 1);
+
+    if (version !== null && version !== undefined) {
+      if (!Number.isInteger(version) || version < 1) {
+        const err = new Error(`Invalid asset version requested: ${version}`);
+        err.code = 'INVALID_VERSION';
+        throw err;
+      }
+      targetVersionNumber = version;
+    }
+
+    let targetAssetHash = rec.assetHash;
+    let targetWasmScriptId = rec.wasmScriptId;
+
+    if (listing && Array.isArray(listing.versions) && listing.versions.length > 0) {
+      const targetVersionEntry = listing.versions.find((v) => v.version === targetVersionNumber);
+      if (!targetVersionEntry) {
+        const err = new Error(
+          `Version ${targetVersionNumber} not found for listing ${rec.listingId}`,
+        );
+        err.code = 'VERSION_NOT_FOUND';
+        throw err;
+      }
+      targetAssetHash = targetVersionEntry.assetHash;
+      targetWasmScriptId = targetVersionEntry.wasmScriptId;
+    }
+
+    const stream = this.blobStore.streamEncryptedAsset(targetAssetHash);
+    const nowIso = new Date().toISOString();
+
+    let receiptToReturn = rec.receipt;
+    let receiptReissued = false;
+
+    if (targetAssetHash !== rec.assetHash || targetWasmScriptId !== rec.wasmScriptId) {
+      receiptToReturn = createSignedLicenseReceipt({
+        hubIdentity: this.hubIdentity,
+        licenseId: rec.licenseId,
+        orderId: rec.orderId,
+        listingId: rec.listingId,
+        assetHash: targetAssetHash,
+        buyerDid: rec.buyerDid,
+        purchaserDid: rec.purchaserDid,
+        creatorDid: rec.creatorDid,
+        permissions: rec.receipt.permissions,
+        wasmScriptId: targetWasmScriptId,
+        settlementRef: rec.settlementRef,
+        issuedAt: nowIso,
+      });
+      rec.receipt = receiptToReturn;
+      rec.assetHash = targetAssetHash;
+      rec.wasmScriptId = targetWasmScriptId;
+      receiptReissued = true;
+    }
+
+    rec.assetVersion = targetVersionNumber;
     rec.redeliveryCount += 1;
-    rec.lastRedeliveredAt = new Date().toISOString();
+    rec.lastRedeliveredAt = nowIso;
 
     return {
       licenseId,
       orderId: rec.orderId,
       listingTitle: rec.listingTitle,
+      version: targetVersionNumber,
+      latestVersion: listing ? listing.currentVersion : targetVersionNumber,
+      receiptReissued,
       redeliveryCount: rec.redeliveryCount,
       redeliveredAt: rec.lastRedeliveredAt,
       creatorNodeOnline: stream.creatorNodeOnline,
@@ -309,7 +417,7 @@ export class CheckoutService {
         ciphertextBase64: stream.ciphertextBase64,
         headers: stream.headers,
       },
-      licenseReceipt: rec.receipt,
+      licenseReceipt: receiptToReturn,
     };
   }
 }

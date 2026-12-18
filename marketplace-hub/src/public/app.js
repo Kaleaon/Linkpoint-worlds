@@ -104,6 +104,7 @@ const state = {
   authToken: null,
   authRole: null,
   listings: [],
+  myListings: [],
   cart: { items: [], totalCents: 0 },
   inventory: [],
   orders: [],
@@ -114,6 +115,13 @@ const state = {
 
 const fmtUsd = (cents) => `$${(cents / 100).toFixed(2)}`;
 const shortDid = (did) => (did ? `${did.slice(0, 16)}…${did.slice(-8)}` : '—');
+const escapeHtml = (str) =>
+  String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 
 async function api(path, options = {}) {
   const headers = {
@@ -165,7 +173,10 @@ function switchTab(tabId) {
   });
   if (tabId === 'cart') loadCart();
   if (tabId === 'orders') loadOrders();
-  if (tabId === 'creator') loadCreatorPayouts();
+  if (tabId === 'creator') {
+    loadCreatorPayouts();
+    loadMyListings();
+  }
   if (tabId === 'verifier') loadVerifierView();
 }
 
@@ -208,9 +219,16 @@ async function init() {
   document.getElementById('ledgerCreatorSelect').addEventListener('change', loadCreatorPayouts);
   document.getElementById('runPayoutBtn').addEventListener('click', handleRunPayout);
   document.getElementById('runVerifyBtn').addEventListener('click', handleWorldVerify);
+  document.getElementById('refreshMyListingsBtn').addEventListener('click', loadMyListings);
+  document.getElementById('closeEditListingBtn').addEventListener('click', closeEditListingModal);
+  document.getElementById('cancelEditListingBtn').addEventListener('click', closeEditListingModal);
+  document.getElementById('editListingForm').addEventListener('submit', handleSaveListingEdit);
+  document.getElementById('closePubVersionBtn').addEventListener('click', closePublishVersionModal);
+  document.getElementById('cancelPubVersionBtn').addEventListener('click', closePublishVersionModal);
+  document.getElementById('publishVersionForm').addEventListener('submit', handlePublishListingVersion);
 
   updateLiveFeePreview();
-  await Promise.all([loadCatalog(), loadCart(), loadOrders(), loadVerifierView()]);
+  await Promise.all([loadCatalog(), loadCart(), loadOrders(), loadVerifierView(), loadMyListings()]);
 }
 
 async function loadCatalog() {
@@ -252,6 +270,7 @@ async function loadCatalog() {
             <p class="muted">By <strong>${l.storefrontName}</strong> • ${l.category} • ${ratingText}</p>
             <p class="muted">${l.description}</p>
             <div class="tags" style="margin-top:8px;">
+              <span class="badge">v${l.currentVersion || 1}</span>
               <span class="badge">${l.maturityRating}</span>
               ${perms.map((p) => `<span class="badge purple">${p}</span>`).join('')}
               ${l.wasmScriptId ? `<span class="badge amber">Remote WASM</span>` : ''}
@@ -499,22 +518,42 @@ async function loadOrders() {
   }
 
   listEl.innerHTML = state.inventory
-    .map(
-      (lic) => `
+    .map((lic) => {
+      const versions = Array.isArray(lic.availableVersions) && lic.availableVersions.length
+        ? lic.availableVersions
+        : [{ version: lic.ownedVersion || 1, releaseNotes: 'Purchased version' }];
+      const ownedVersion = lic.ownedVersion || 1;
+      const latestVersion = lic.latestVersion || ownedVersion;
+      const versionOptions = versions
+        .slice()
+        .sort((a, b) => b.version - a.version)
+        .map(
+          (v) =>
+            `<option value="${v.version}" ${v.version === latestVersion ? 'selected' : ''}>v${v.version}${v.version === latestVersion ? ' (Latest)' : ''}${v.version === ownedVersion ? ' [Owned]' : ''} — ${escapeHtml(v.releaseNotes || 'Release')}</option>`,
+        )
+        .join('');
+
+      return `
       <div class="card">
         <div class="row-between">
           <div>
-            <h3 style="margin:0;">${lic.listingTitle}
+            <h3 style="margin:0;">${escapeHtml(lic.listingTitle)}
               <span class="badge ${lic.revoked ? 'red' : 'green'}">${lic.revoked ? 'REVOKED (REFUNDED)' : 'ACTIVE DID LICENSE'}</span>
               ${lic.isGift ? '<span class="badge purple">GIFT</span>' : ''}
+              ${lic.updateAvailable ? `<span class="badge amber">UPDATE AVAILABLE (v${latestVersion})</span>` : ''}
+              ${lic.listingStatus === 'unlisted' ? '<span class="badge">UNLISTED • REDELIVERY ACTIVE</span>' : ''}
             </h3>
             <p class="muted">
               License: <code>${lic.licenseId}</code> • Order: <code>${lic.orderId}</code> •
               Owner DID: <code>${shortDid(lic.buyerDid)}</code> •
+              Owned: <strong>v${ownedVersion}</strong> / Latest: <strong>v${latestVersion}</strong> •
               Creator Node: <strong>${lic.creatorNodeOnline ? 'Online' : 'Offline (Hub Mirror Active)'}</strong>
             </p>
           </div>
-          <div class="card-actions">
+          <div class="card-actions version-controls">
+            <select class="version-select" data-version-select="${lic.licenseId}" aria-label="Select asset version for redelivery">
+              ${versionOptions}
+            </select>
             <button class="btn primary" data-redeliver="${lic.licenseId}">Self-Service Redelivery</button>
             ${!lic.revoked ? `<button class="btn danger" data-refund="${lic.licenseId}">Request Refund (Escrow)</button>` : ''}
           </div>
@@ -524,36 +563,46 @@ async function loadOrders() {
           <pre class="code-block">${JSON.stringify(lic.receipt, null, 2)}</pre>
         </details>
       </div>
-    `,
-    )
+    `;
+    })
     .join('');
 
   listEl.querySelectorAll('[data-redeliver]').forEach((b) =>
-    b.addEventListener('click', () => handleRedelivery(b.dataset.redeliver)),
+    b.addEventListener('click', () => {
+      const sel = listEl.querySelector(`[data-version-select="${b.dataset.redeliver}"]`);
+      const version = sel ? Number(sel.value) : null;
+      handleRedelivery(b.dataset.redeliver, version);
+    }),
   );
   listEl.querySelectorAll('[data-refund]').forEach((b) =>
     b.addEventListener('click', () => handleRefund(b.dataset.refund)),
   );
 }
 
-async function handleRedelivery(licenseId) {
+async function handleRedelivery(licenseId, version = null) {
   const out = document.getElementById('redeliveryOutput');
   try {
+    const payload = version ? { version } : {};
     const res = await api(`/api/licenses/${licenseId}/redeliver`, {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify(payload),
     });
     out.classList.remove('hidden');
     out.innerHTML = `
-      <div class="badge green">Encrypted Stream Delivered from Pinned Mirror</div>
-      <h3 style="margin:8px 0 4px;">${res.listingTitle} (Redelivery #${res.redeliveryCount})</h3>
-      <p class="muted">Source: <strong>${res.servedFrom}</strong> • Cipher: <code>${res.encryptedStream.algorithm}</code> • BLAKE3: <code>${res.encryptedStream.blake3Hash.slice(0, 24)}…</code> • Size: ${res.encryptedStream.sizeBytes} bytes</p>
+      <div class="tags">
+        <span class="badge green">Encrypted Stream Delivered (v${res.version})</span>
+        ${res.receiptReissued ? '<span class="badge purple">Re-signed linkpoint.worlds/license/v1 Receipt</span>' : ''}
+      </div>
+      <h3 style="margin:8px 0 4px;">${escapeHtml(res.listingTitle)} — v${res.version} (Redelivery #${res.redeliveryCount})</h3>
+      <p class="muted">Source: <strong>${escapeHtml(res.servedFrom)}</strong> • Cipher: <code>${res.encryptedStream.algorithm}</code> • BLAKE3: <code>${res.encryptedStream.blake3Hash.slice(0, 24)}…</code> • Size: ${res.encryptedStream.sizeBytes} bytes</p>
     `;
-    showToast(`Redelivered encrypted asset from ${res.servedFrom}`);
-    await loadOrders();
+    showToast(
+      `Redelivered v${res.version}${res.receiptReissued ? ' with re-signed v1 license receipt' : ''} from ${res.servedFrom}`,
+    );
+    await Promise.all([loadOrders(), loadVerifierView()]);
   } catch (err) {
     out.classList.remove('hidden');
-    out.innerHTML = `<div class="badge red">Redelivery Blocked</div><p class="muted">${err.message}</p>`;
+    out.innerHTML = `<div class="badge red">Redelivery Blocked</div><p class="muted">${escapeHtml(err.message)}</p>`;
     showToast(err.message, true);
   }
 }
@@ -637,7 +686,208 @@ async function handlePublishListing(e) {
       }),
     });
     showToast(`Published '${listing.title}' with Ed25519 provenance & pinned BLAKE3 blob!`);
-    await loadCatalog();
+    await Promise.all([loadCatalog(), loadMyListings()]);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function loadMyListings() {
+  const container = document.getElementById('myListingsTable');
+  if (!container || !state.identity) return;
+  try {
+    const params = new URLSearchParams({
+      storefront: state.identity.did,
+      includeUnlisted: 'true',
+    });
+    const { listings } = await api(`/api/listings?${params.toString()}`);
+    state.myListings = listings;
+    if (!listings.length) {
+      container.innerHTML = `<p class="muted">You haven't published any listings under this DID yet. Publish an asset above to manage its metadata, visibility, and patched versions here.</p>`;
+      return;
+    }
+
+    container.innerHTML = listings
+      .map((l) => {
+        const isUnlisted = l.status === 'unlisted';
+        const perms = [
+          l.permissions.copy ? 'Copy' : 'No-Copy',
+          l.permissions.modify ? 'Modify' : 'No-Mod',
+          l.permissions.transfer ? 'Transfer' : 'No-Trans',
+        ].join(' / ');
+        const latestNotes =
+          Array.isArray(l.versions) && l.versions.length
+            ? l.versions[l.versions.length - 1].releaseNotes
+            : 'Initial release';
+        return `
+        <div class="status-card my-listing-row">
+          <div>
+            <div class="tags" style="margin-bottom: 6px;">
+              <strong>${escapeHtml(l.title)}</strong>
+              <span class="badge ${isUnlisted ? 'amber' : 'green'}">${isUnlisted ? 'UNLISTED' : 'ACTIVE'}</span>
+              <span class="badge">v${l.currentVersion || 1}</span>
+              <span class="badge purple">${fmtUsd(l.priceCents)}</span>
+            </div>
+            <div class="muted">
+              ${escapeHtml(l.category)} • ${escapeHtml(l.maturityRating)} • ${perms} • Demo: ${l.demoEnabled ? 'On' : 'Off'}
+              ${l.wasmScriptId ? ` • WASM: <code>${escapeHtml(l.wasmScriptId)}</code>` : ''}
+            </div>
+            <div class="muted" style="font-size:0.78rem;">
+              BLAKE3: <code>${l.assetHash.slice(0, 18)}…</code> • Latest note: ${escapeHtml(latestNotes)}
+            </div>
+          </div>
+          <div class="card-actions">
+            <button class="btn" data-edit-listing="${l.listingId}">Edit</button>
+            <button class="btn ${isUnlisted ? 'primary' : 'danger'}" data-toggle-status="${l.listingId}" data-next-status="${isUnlisted ? 'active' : 'unlisted'}">
+              ${isUnlisted ? 'Relist' : 'Unlist'}
+            </button>
+            <button class="btn secondary" data-publish-version="${l.listingId}">Publish New Version</button>
+          </div>
+        </div>
+      `;
+      })
+      .join('');
+
+    container.querySelectorAll('[data-edit-listing]').forEach((b) =>
+      b.addEventListener('click', () => openEditListingModal(b.dataset.editListing)),
+    );
+    container.querySelectorAll('[data-toggle-status]').forEach((b) =>
+      b.addEventListener('click', () =>
+        handleToggleListingStatus(b.dataset.toggleStatus, b.dataset.nextStatus),
+      ),
+    );
+    container.querySelectorAll('[data-publish-version]').forEach((b) =>
+      b.addEventListener('click', () => openPublishVersionModal(b.dataset.publishVersion)),
+    );
+  } catch (err) {
+    container.innerHTML = `<p class="muted">Unable to load creator listings: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function openEditListingModal(listingId) {
+  const listing = state.myListings.find((l) => l.listingId === listingId);
+  if (!listing) return;
+  document.getElementById('editListingId').value = listing.listingId;
+  document.getElementById('editTitle').value = listing.title;
+  document.getElementById('editDesc').value = listing.description || '';
+  document.getElementById('editCategory').value = listing.category;
+  document.getElementById('editMaturity').value = listing.maturityRating;
+  document.getElementById('editPrice').value = (listing.priceCents / 100).toFixed(2);
+  document.getElementById('editCopy').checked = Boolean(listing.permissions?.copy);
+  document.getElementById('editModify').checked = Boolean(listing.permissions?.modify);
+  document.getElementById('editTransfer').checked = Boolean(listing.permissions?.transfer);
+  document.getElementById('editDemo').checked = Boolean(listing.demoEnabled);
+  document.getElementById('editListingModal').classList.remove('hidden');
+}
+
+function closeEditListingModal() {
+  document.getElementById('editListingModal').classList.add('hidden');
+}
+
+async function handleSaveListingEdit(e) {
+  e.preventDefault();
+  const listingId = document.getElementById('editListingId').value;
+  try {
+    const payload = {
+      title: document.getElementById('editTitle').value.trim(),
+      description: document.getElementById('editDesc').value,
+      category: document.getElementById('editCategory').value,
+      maturityRating: document.getElementById('editMaturity').value,
+      priceCents: Math.round(Number(document.getElementById('editPrice').value) * 100),
+      permissions: {
+        copy: document.getElementById('editCopy').checked,
+        modify: document.getElementById('editModify').checked,
+        transfer: document.getElementById('editTransfer').checked,
+      },
+      demoEnabled: document.getElementById('editDemo').checked,
+    };
+    const { listing } = await api(`/api/listings/${listingId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    closeEditListingModal();
+    showToast(`Updated '${listing.title}' (${fmtUsd(listing.priceCents)})`);
+    await Promise.all([loadMyListings(), loadCatalog()]);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function handleToggleListingStatus(listingId, nextStatus) {
+  try {
+    const { listing } = await api(`/api/listings/${listingId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: nextStatus }),
+    });
+    showToast(
+      nextStatus === 'unlisted'
+        ? `Unlisted '${listing.title}' — hidden from catalog, prior buyer redelivery remains active.`
+        : `Relisted '${listing.title}' — now visible in Marketplace Catalog.`,
+    );
+    await Promise.all([loadMyListings(), loadCatalog(), loadOrders()]);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function openPublishVersionModal(listingId) {
+  const listing = state.myListings.find((l) => l.listingId === listingId);
+  if (!listing) return;
+  const nextVer = (listing.currentVersion || 1) + 1;
+  document.getElementById('pubVersionListingId').value = listing.listingId;
+  document.getElementById('pubVersionModalTitle').textContent = `Publish v${nextVer} — ${listing.title}`;
+  document.getElementById('pubVersionNotes').value = `Version ${nextVer} rigging & script patch`;
+  document.getElementById('pubVersionWasmId').value = listing.wasmScriptId || '';
+  document.getElementById('pubVersionMeshPayload').value = `patched-mesh:${listing.title}:v${nextVer}`;
+  document.getElementById('publishVersionModal').classList.remove('hidden');
+}
+
+function closePublishVersionModal() {
+  document.getElementById('publishVersionModal').classList.add('hidden');
+}
+
+async function handlePublishListingVersion(e) {
+  e.preventDefault();
+  const listingId = document.getElementById('pubVersionListingId').value;
+  const listing = state.myListings.find((l) => l.listingId === listingId);
+  if (!listing) return;
+  try {
+    const releaseNotes = document.getElementById('pubVersionNotes').value.trim();
+    const wasmScriptId = document.getElementById('pubVersionWasmId').value.trim() || null;
+    const rawText = document.getElementById('pubVersionMeshPayload').value || `patched:${listingId}`;
+    const rawMeshBytes = new TextEncoder().encode(rawText);
+    const encrypted = await encryptAssetInBrowser(rawMeshBytes);
+    const provenanceManifest = await signObjectInBrowser(
+      {
+        schema: 'linkpoint.worlds/provenance/v1',
+        creatorDid: state.identity.did,
+        assetHash: encrypted.blake3Hash,
+        assetFormat: listing.assetFormat || 'glb',
+        encrypted: true,
+        encryptedSizeBytes: encrypted.sizeBytes,
+        title: listing.title,
+        permissions: listing.permissions,
+        demoEnabled: listing.demoEnabled,
+        wasmScriptId,
+        createdAt: new Date().toISOString(),
+      },
+      state.identity,
+    );
+
+    const res = await api(`/api/listings/${listingId}/versions`, {
+      method: 'POST',
+      body: JSON.stringify({
+        assetFormat: listing.assetFormat || 'glb',
+        encryptedBlobBase64: encrypted.encryptedBlobBase64,
+        contentKeyBase64Url: encrypted.keyBase64Url,
+        provenanceManifest,
+        wasmScriptId,
+        releaseNotes,
+      }),
+    });
+    closePublishVersionModal();
+    showToast(`Published v${res.version.version} of '${res.listing.title}' — buyers can now self-redeliver!`);
+    await Promise.all([loadMyListings(), loadCatalog(), loadOrders()]);
   } catch (err) {
     showToast(err.message, true);
   }

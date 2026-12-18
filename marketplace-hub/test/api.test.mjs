@@ -433,3 +433,272 @@ test('Security: challenge replay/forgery rejected, cross-DID isolation enforced,
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('HTTP API listing lifecycle: PATCH edits, unlist 409 guards, POST/GET versions, versioned redelivery & cross-version CRL revocation', async () => {
+  const { server, hub, actors } = createHubServer(undefined, { allowSandboxSigning: true });
+  const target = hub.catalogService.searchListings()[0]; // Nova Atelier's Solstice Holo-Visor
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Unauthenticated PATCH / POST versions / includeUnlisted must return 401
+    const unauthPatch = await fetch(`${base}/api/listings/${target.listingId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'No Auth' }),
+    });
+    assert.equal(unauthPatch.status, 401);
+
+    const unauthVer = await fetch(`${base}/api/listings/${target.listingId}/versions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ releaseNotes: 'No Auth' }),
+    });
+    assert.equal(unauthVer.status, 401);
+
+    const unauthIncludeUnlisted = await fetch(`${base}/api/listings?includeUnlisted=true`);
+    assert.equal(unauthIncludeUnlisted.status, 401);
+
+    // Authenticate buyer, creator Nova, and creator Kestrel
+    const buyerSession = await authenticateAs(base, actors.buyerMaya);
+    const novaSession = await authenticateAs(base, actors.creatorNova);
+    const kestrelSession = await authenticateAs(base, actors.creatorKestrel);
+
+    // Buyer purchases v1
+    await fetch(`${base}/api/cart/items`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ listingId: target.listingId }),
+    });
+    const checkoutRes = await fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ paymentMethodToken: 'pm_tok_visa_4242' }),
+    });
+    assert.equal(checkoutRes.status, 201);
+    const { licenses } = await checkoutRes.json();
+    const licenseId = licenses[0].licenseId;
+    const v1Receipt = licenses[0].receipt;
+
+    // 1. Unauthorized DID receives HTTP 403 on PATCH /api/listings/:id
+    const forbiddenPatch = await fetch(`${base}/api/listings/${target.listingId}`, {
+      method: 'PATCH',
+      headers: authHeaders(kestrelSession.token),
+      body: JSON.stringify({ title: 'Unauthorized Edit' }),
+    });
+    assert.equal(forbiddenPatch.status, 403);
+
+    // 2. Owner edits metadata, price, permissions, and demo toggle via PATCH /api/listings/:id
+    const editRes = await fetch(`${base}/api/listings/${target.listingId}`, {
+      method: 'PATCH',
+      headers: authHeaders(novaSession.token),
+      body: JSON.stringify({
+        title: 'Solstice Holo-Visor (Edition 2)',
+        description: 'Refined fit and shaders',
+        category: 'Wearables',
+        maturityRating: 'Moderate',
+        priceCents: 1999,
+        permissions: { copy: true, modify: false, transfer: false },
+        demoEnabled: true,
+      }),
+    });
+    assert.equal(editRes.status, 200);
+    const editBody = await editRes.json();
+    assert.equal(editBody.listing.title, 'Solstice Holo-Visor (Edition 2)');
+    assert.equal(editBody.listing.priceCents, 1999);
+    assert.equal(editBody.listing.maturityRating, 'Moderate');
+
+    // 3. Unlisting hides from public GET /api/listings, blocks cart & demos with HTTP 409, keeps prior redelivery working
+    const unlistRes = await fetch(`${base}/api/listings/${target.listingId}`, {
+      method: 'PATCH',
+      headers: authHeaders(novaSession.token),
+      body: JSON.stringify({ status: 'unlisted' }),
+    });
+    assert.equal(unlistRes.status, 200);
+    assert.equal((await unlistRes.json()).listing.status, 'unlisted');
+
+    const publicListRes = await fetch(`${base}/api/listings`);
+    const publicListBody = await publicListRes.json();
+    assert.equal(publicListBody.listings.some((l) => l.listingId === target.listingId), false);
+
+    // Creator can still see own unlisted listing via includeUnlisted=true
+    const myListRes = await fetch(
+      `${base}/api/listings?storefront=${encodeURIComponent(actors.creatorNova.did)}&includeUnlisted=true`,
+      { headers: authHeaders(novaSession.token) },
+    );
+    assert.equal(myListRes.status, 200);
+    assert.equal((await myListRes.json()).listings.some((l) => l.listingId === target.listingId), true);
+
+    // Other creator cannot list Nova's unlisted items (403)
+    const otherUnlistedRes = await fetch(
+      `${base}/api/listings?storefront=${encodeURIComponent(actors.creatorNova.did)}&includeUnlisted=true`,
+      { headers: authHeaders(kestrelSession.token) },
+    );
+    assert.equal(otherUnlistedRes.status, 403);
+
+    // Cart add & demo session return HTTP 409 for unlisted listing
+    const unlistedCartRes = await fetch(`${base}/api/cart/items`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ listingId: target.listingId }),
+    });
+    assert.equal(unlistedCartRes.status, 409);
+
+    const unlistedDemoRes = await fetch(`${base}/api/demos/session`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ listingId: target.listingId }),
+    });
+    assert.equal(unlistedDemoRes.status, 409);
+
+    // Prior buyer can still redeliver unlisted listing (200)
+    const unlistedRedeliverRes = await fetch(`${base}/api/licenses/${licenseId}/redeliver`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({}),
+    });
+    assert.equal(unlistedRedeliverRes.status, 200);
+
+    // 4. Publish version 2: reject raw unencrypted .glb (400) and invalid signature (400)
+    const rawGlb = Buffer.concat([Buffer.from('glTF', 'ascii'), Buffer.from([2, 0, 0, 0, 1, 2, 3, 4])]);
+    const rawManifest = createSignedProvenanceManifest({
+      creatorIdentity: actors.creatorNova,
+      assetHash: 'c'.repeat(64),
+      assetFormat: 'glb',
+      encryptedSizeBytes: rawGlb.length,
+      title: 'Solstice Holo-Visor (Edition 2)',
+      permissions: { copy: true, modify: false, transfer: false },
+    });
+    const rawUploadRes = await fetch(`${base}/api/listings/${target.listingId}/versions`, {
+      method: 'POST',
+      headers: authHeaders(novaSession.token),
+      body: JSON.stringify({
+        assetFormat: 'glb',
+        encryptedBlobBase64: rawGlb.toString('base64'),
+        contentKeyBase64Url: 'unused',
+        provenanceManifest: rawManifest,
+      }),
+    });
+    assert.equal(rawUploadRes.status, 400);
+
+    const encV2 = encryptAssetBundle(Buffer.from('patched-mesh-v2-rigging-fix', 'utf8'));
+    const badSigRes = await fetch(`${base}/api/listings/${target.listingId}/versions`, {
+      method: 'POST',
+      headers: authHeaders(novaSession.token),
+      body: JSON.stringify({
+        assetFormat: 'glb',
+        encryptedBlobBase64: encV2.blobBytes.toString('base64'),
+        contentKeyBase64Url: encV2.keyBase64Url,
+        provenanceManifest: {
+          schema: 'linkpoint.worlds/provenance/v1',
+          creatorDid: actors.creatorNova.did,
+          assetHash: encV2.blake3Hash,
+          encrypted: true,
+          signature: { alg: 'Ed25519', signerDid: actors.creatorNova.did, value: 'bad-sig' },
+        },
+      }),
+    });
+    assert.equal(badSigRes.status, 400);
+
+    // Valid client-signed v2 upload succeeds (201)
+    const v2Manifest = createSignedProvenanceManifest({
+      creatorIdentity: actors.creatorNova,
+      assetHash: encV2.blake3Hash,
+      assetFormat: 'glb',
+      encryptedSizeBytes: encV2.sizeBytes,
+      title: 'Solstice Holo-Visor (Edition 2)',
+      permissions: { copy: true, modify: false, transfer: false },
+      wasmScriptId: 'wasm_visor_hud_v3',
+    });
+    const v2UploadRes = await fetch(`${base}/api/listings/${target.listingId}/versions`, {
+      method: 'POST',
+      headers: authHeaders(novaSession.token),
+      body: JSON.stringify({
+        assetFormat: 'glb',
+        encryptedBlobBase64: encV2.blobBytes.toString('base64'),
+        contentKeyBase64Url: encV2.keyBase64Url,
+        provenanceManifest: v2Manifest,
+        wasmScriptId: 'wasm_visor_hud_v3',
+        releaseNotes: 'Patched rigging weights and HUD v3',
+      }),
+    });
+    assert.equal(v2UploadRes.status, 201);
+    const v2UploadBody = await v2UploadRes.json();
+    assert.equal(v2UploadBody.listing.currentVersion, 2);
+    assert.equal(v2UploadBody.version.version, 2);
+
+    // Sandbox creator signing path also works when allowSandboxSigning is enabled (v3)
+    const v3SandboxRes = await fetch(`${base}/api/listings/${target.listingId}/versions`, {
+      method: 'POST',
+      headers: authHeaders(novaSession.token),
+      body: JSON.stringify({
+        signWithSandboxCreatorDid: actors.creatorNova.did,
+        rawMeshText: 'patched-mesh-v3-sandbox',
+        wasmScriptId: 'wasm_visor_hud_v4',
+        releaseNotes: 'Sandbox signed v3',
+      }),
+    });
+    assert.equal(v3SandboxRes.status, 201);
+    const v3Body = await v3SandboxRes.json();
+    assert.equal(v3Body.listing.currentVersion, 3);
+
+    // GET /api/listings/:id/versions accessible to prior buyer even while unlisted
+    const versionsRes = await fetch(`${base}/api/listings/${target.listingId}/versions`, {
+      headers: authHeaders(buyerSession.token),
+    });
+    assert.equal(versionsRes.status, 200);
+    const versionsBody = await versionsRes.json();
+    assert.equal(versionsBody.currentVersion, 3);
+    assert.equal(versionsBody.versions.length, 3);
+
+    // 5. Redeliver v2 explicitly and verify re-signed v1 receipt passes POST /api/world/verify
+    const redeliverV2Res = await fetch(`${base}/api/licenses/${licenseId}/redeliver`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ version: 2 }),
+    });
+    assert.equal(redeliverV2Res.status, 200);
+    const redeliverV2Body = await redeliverV2Res.json();
+    assert.equal(redeliverV2Body.version, 2);
+    assert.equal(redeliverV2Body.receiptReissued, true);
+    assert.equal(redeliverV2Body.encryptedStream.blake3Hash, encV2.blake3Hash);
+    const v2Receipt = redeliverV2Body.licenseReceipt;
+    assert.equal(v2Receipt.assetHash, encV2.blake3Hash);
+    assert.equal(v2Receipt.wasmScriptId, 'wasm_visor_hud_v3');
+
+    const verifyV2Res = await fetch(`${base}/api/world/verify`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ licenseReceipt: v2Receipt, scriptId: 'wasm_visor_hud_v3' }),
+    });
+    assert.equal(verifyV2Res.status, 200);
+    const verifyV2Body = await verifyV2Res.json();
+    assert.equal(verifyV2Body.decryptionKeyCheck.allowed, true);
+    assert.equal(verifyV2Body.remoteWasmCheck.executed, true);
+
+    // 6. Refund revokes BOTH v1 and v2 receipts in POST /api/world/verify
+    const refundRes = await fetch(`${base}/api/licenses/${licenseId}/refund`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ reason: 'refund' }),
+    });
+    assert.equal(refundRes.status, 200);
+
+    for (const receipt of [v1Receipt, v2Receipt]) {
+      const verifyRevoked = await fetch(`${base}/api/world/verify`, {
+        method: 'POST',
+        headers: authHeaders(buyerSession.token),
+        body: JSON.stringify({ licenseReceipt: receipt }),
+      });
+      assert.equal(verifyRevoked.status, 200);
+      const vrBody = await verifyRevoked.json();
+      assert.equal(vrBody.decryptionKeyCheck.allowed, false);
+      assert.equal(vrBody.decryptionKeyCheck.code, 'LICENSE_REVOKED');
+      assert.equal(vrBody.remoteWasmCheck.executed, false);
+      assert.equal(vrBody.remoteWasmCheck.code, 'LICENSE_REVOKED');
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

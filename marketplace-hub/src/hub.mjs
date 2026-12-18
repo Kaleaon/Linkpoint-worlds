@@ -119,6 +119,55 @@ export class ManagedMarketplaceHub {
       provenanceManifest,
     });
   }
+
+  /**
+   * Helper for creators to encrypt a patched mesh in client memory, sign a fresh
+   * provenance manifest with their DID, and publish a new version of an existing listing.
+   */
+  signAndPublishListingVersionAsCreator({
+    creatorIdentity,
+    listingId,
+    rawMeshBytes,
+    assetFormat,
+    wasmScriptId,
+    previewMeshSpec = null,
+    releaseNotes = '',
+  }) {
+    const existing = this.catalogService.getListing(listingId);
+    if (!existing) {
+      const err = new Error(`Listing not found: ${listingId}`);
+      err.code = 'LISTING_NOT_FOUND';
+      throw err;
+    }
+
+    const resolvedFormat = assetFormat || existing.assetFormat || 'glb';
+    const resolvedWasmScriptId =
+      wasmScriptId !== undefined ? wasmScriptId || null : existing.wasmScriptId;
+
+    const encrypted = encryptAssetBundle(rawMeshBytes);
+    const provenanceManifest = createSignedProvenanceManifest({
+      creatorIdentity,
+      assetHash: encrypted.blake3Hash,
+      assetFormat: resolvedFormat,
+      encryptedSizeBytes: encrypted.sizeBytes,
+      title: existing.title,
+      permissions: existing.permissions,
+      demoEnabled: existing.demoEnabled,
+      wasmScriptId: resolvedWasmScriptId,
+    });
+
+    return this.catalogService.publishListingVersion({
+      listingId,
+      requesterDid: creatorIdentity.did,
+      encryptedBlobBytes: encrypted.blobBytes,
+      contentKeyBase64Url: encrypted.keyBase64Url,
+      assetFormat: resolvedFormat,
+      provenanceManifest,
+      wasmScriptId: resolvedWasmScriptId,
+      previewMeshSpec,
+      releaseNotes,
+    });
+  }
 }
 
 /**

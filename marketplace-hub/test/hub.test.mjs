@@ -358,3 +358,273 @@ test('Security guards: hub.identities omits privateKey, chargeback requires priv
   });
   assert.equal(cbRes.revocationEntry.reason, 'chargeback');
 });
+
+test('Listing lifecycle: edit metadata/price/perms without altering past orders, unlist/relist guards, versioned redelivery & rollback, and cross-version CRL revocation', () => {
+  const { hub, actors, listings } = createSeededHub();
+  const visor = listings[0]; // Nova Atelier, $14.99, copy=true, modify=true, transfer=false, wasm_visor_hud_v2
+  const originalPriceCents = visor.priceCents;
+  const originalHashV1 = visor.assetHash;
+
+  assert.equal(visor.status, 'active');
+  assert.equal(visor.currentVersion, 1);
+  assert.equal(visor.versions.length, 1);
+
+  // Buyer purchases v1 before any creator edits
+  hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: visor.listingId,
+  });
+  const checkout = hub.checkoutService.checkoutCart({
+    buyerDid: actors.buyerMaya.did,
+    paymentMethodToken: 'pm_tok_visa_4242',
+  });
+  const license = checkout.licenses[0];
+  const v1Receipt = license.receipt;
+  const originalEscrowLedger = hub.payoutService.getCreatorSummary(actors.creatorNova.did).ledger[0];
+  assert.equal(originalEscrowLedger.grossAmountCents, originalPriceCents);
+
+  // Unauthorized creator DID cannot edit listing
+  assert.throws(
+    () =>
+      hub.catalogService.updateListing({
+        listingId: visor.listingId,
+        requesterDid: actors.creatorKestrel.did,
+        title: 'Hijacked Title',
+      }),
+    (err) => err.code === 'FORBIDDEN_CREATOR_MISMATCH',
+  );
+
+  // Authorized creator edits metadata, price, permissions, and demo toggle
+  const edited = hub.catalogService.updateListing({
+    listingId: visor.listingId,
+    requesterDid: actors.creatorNova.did,
+    title: 'Solstice Holo-Visor Mk II',
+    description: 'Updated description with improved shaders.',
+    category: 'Wearables',
+    maturityRating: 'Moderate',
+    priceCents: 2499,
+    permissions: { copy: false, modify: false, transfer: true },
+    demoEnabled: false,
+  });
+  assert.equal(edited.title, 'Solstice Holo-Visor Mk II');
+  assert.equal(edited.priceCents, 2499);
+  assert.equal(edited.maturityRating, 'Moderate');
+  assert.equal(edited.demoEnabled, false);
+  assert.deepEqual(edited.permissions, { copy: false, modify: false, transfer: true });
+
+  // Past order totals, escrow amounts, and already-minted permissions MUST NOT change
+  const ordersAfterEdit = hub.checkoutService.getOrdersForBuyer(actors.buyerMaya.did);
+  assert.equal(ordersAfterEdit[0].totalCents, originalPriceCents);
+  const escrowAfterEdit = hub.payoutService.getCreatorSummary(actors.creatorNova.did).ledger[0];
+  assert.equal(escrowAfterEdit.grossAmountCents, originalPriceCents);
+  assert.deepEqual(hub.checkoutService.getLicense(license.licenseId).receipt.permissions, {
+    copy: true,
+    modify: true,
+    transfer: false,
+  });
+
+  // Unlist listing: hidden from default search, visible with includeUnlisted, blocks cart/checkout/demo
+  // First put item in Devon's cart while active, then unlist to test checkoutCart guard too
+  hub.catalogService.updateListing({
+    listingId: visor.listingId,
+    requesterDid: actors.creatorNova.did,
+    demoEnabled: true,
+  });
+  hub.checkoutService.addToCart({
+    buyerDid: actors.friendDevon.did,
+    listingId: visor.listingId,
+  });
+
+  const unlisted = hub.catalogService.updateListing({
+    listingId: visor.listingId,
+    requesterDid: actors.creatorNova.did,
+    status: 'unlisted',
+  });
+  assert.equal(unlisted.status, 'unlisted');
+  assert.equal(
+    hub.catalogService.searchListings().some((l) => l.listingId === visor.listingId),
+    false,
+  );
+  assert.equal(
+    hub.catalogService.searchListings({ includeUnlisted: true }).some((l) => l.listingId === visor.listingId),
+    true,
+  );
+
+  // Unlisted blocks addToCart, checkoutCart (without charging), and createDemoSession
+  assert.throws(
+    () =>
+      hub.checkoutService.addToCart({
+        buyerDid: actors.buyerMaya.did,
+        listingId: visor.listingId,
+      }),
+    (err) => err.code === 'LISTING_UNLISTED',
+  );
+  assert.throws(
+    () =>
+      hub.checkoutService.checkoutCart({
+        buyerDid: actors.friendDevon.did,
+        paymentMethodToken: 'pm_tok_visa_4242',
+      }),
+    (err) => err.code === 'LISTING_UNLISTED',
+  );
+  assert.equal(hub.checkoutService.getInventoryForDid(actors.friendDevon.did).length, 0);
+  assert.throws(
+    () =>
+      hub.demoService.createDemoSession({
+        listingId: visor.listingId,
+        viewerDid: actors.friendDevon.did,
+      }),
+    (err) => err.code === 'LISTING_UNLISTED',
+  );
+
+  // Prior buyer can STILL redeliver while listing is unlisted
+  const unlistedRedelivery = hub.checkoutService.requestRedelivery({
+    licenseId: license.licenseId,
+    requesterDid: actors.buyerMaya.did,
+  });
+  assert.equal(unlistedRedelivery.version, 1);
+  assert.equal(unlistedRedelivery.encryptedStream.blake3Hash, originalHashV1);
+
+  // Guardrails on version 2 upload: reject raw unencrypted .glb and invalid provenance signature
+  const rawGlbV2 = Buffer.concat([Buffer.from('glTF', 'ascii'), Buffer.from([2, 0, 0, 0, 9, 8, 7, 6])]);
+  const rawProv = createSignedProvenanceManifest({
+    creatorIdentity: actors.creatorNova,
+    assetHash: 'b'.repeat(64),
+    assetFormat: 'glb',
+    encryptedSizeBytes: rawGlbV2.length,
+    title: edited.title,
+    permissions: edited.permissions,
+  });
+  assert.throws(
+    () =>
+      hub.catalogService.publishListingVersion({
+        listingId: visor.listingId,
+        requesterDid: actors.creatorNova.did,
+        encryptedBlobBytes: rawGlbV2,
+        contentKeyBase64Url: 'unused',
+        assetFormat: 'glb',
+        provenanceManifest: rawProv,
+      }),
+    (err) => err.code === 'RAW_UNENCRYPTED_ASSET_REJECTED',
+  );
+
+  const encBadSig = encryptAssetBundle(rawGlbV2);
+  assert.throws(
+    () =>
+      hub.catalogService.publishListingVersion({
+        listingId: visor.listingId,
+        requesterDid: actors.creatorNova.did,
+        encryptedBlobBytes: encBadSig.blobBytes,
+        contentKeyBase64Url: encBadSig.keyBase64Url,
+        assetFormat: 'glb',
+        provenanceManifest: {
+          schema: 'linkpoint.worlds/provenance/v1',
+          creatorDid: actors.creatorNova.did,
+          assetHash: encBadSig.blake3Hash,
+          encrypted: true,
+          signature: { alg: 'Ed25519', signerDid: actors.creatorNova.did, value: 'forged' },
+        },
+      }),
+    (err) => err.code === 'INVALID_PROVENANCE_SIGNATURE',
+  );
+
+  // Publish valid v2 with new WASM script ID
+  const v2Result = hub.signAndPublishListingVersionAsCreator({
+    creatorIdentity: actors.creatorNova,
+    listingId: visor.listingId,
+    rawMeshBytes: rawGlbV2,
+    assetFormat: 'glb',
+    wasmScriptId: 'wasm_visor_hud_v3',
+    releaseNotes: 'Fixed avatar ear rigging + upgraded HUD shader',
+  });
+  assert.equal(v2Result.listing.currentVersion, 2);
+  assert.equal(v2Result.version.version, 2);
+  assert.notEqual(v2Result.version.assetHash, originalHashV1);
+  // Both v1 and v2 blobs remain pinned in PinnedBlobStore
+  assert.ok(hub.blobStore.getBlobRecord(originalHashV1));
+  assert.ok(hub.blobStore.getBlobRecord(v2Result.version.assetHash));
+
+  // Buyer inventory reflects updateAvailable
+  const invBeforeRedeliver = hub.checkoutService.getInventoryForDid(actors.buyerMaya.did);
+  assert.equal(invBeforeRedeliver[0].ownedVersion, 1);
+  assert.equal(invBeforeRedeliver[0].latestVersion, 2);
+  assert.equal(invBeforeRedeliver[0].updateAvailable, true);
+
+  // Redelivery defaults to latest (v2) and re-mints linkpoint.worlds/license/v1 preserving licenseId & original permissions
+  const redeliverV2 = hub.checkoutService.requestRedelivery({
+    licenseId: license.licenseId,
+    requesterDid: actors.buyerMaya.did,
+  });
+  assert.equal(redeliverV2.version, 2);
+  assert.equal(redeliverV2.receiptReissued, true);
+  assert.equal(redeliverV2.encryptedStream.blake3Hash, v2Result.version.assetHash);
+  const v2Receipt = redeliverV2.licenseReceipt;
+  assert.equal(v2Receipt.schema, 'linkpoint.worlds/license/v1');
+  assert.equal(v2Receipt.licenseId, v1Receipt.licenseId);
+  assert.equal(v2Receipt.orderId, v1Receipt.orderId);
+  assert.equal(v2Receipt.settlementRef, v1Receipt.settlementRef);
+  assert.equal(v2Receipt.buyerDid, v1Receipt.buyerDid);
+  assert.deepEqual(v2Receipt.permissions, v1Receipt.permissions); // purchase-time permissions preserved
+  assert.equal(v2Receipt.assetHash, v2Result.version.assetHash);
+  assert.equal(v2Receipt.wasmScriptId, 'wasm_visor_hud_v3');
+  assert.equal(verifyLicenseReceipt(v2Receipt, hub.hubIdentity.did).valid, true);
+
+  // Offline FederatedWorldVerifier verifies v2 receipt with zero verifier changes
+  const crlActive = hub.revocationService.getSignedRevocationList();
+  const keyV2 = hub.worldVerifier.requestDecryptionKey({
+    licenseReceipt: v2Receipt,
+    signedCrl: crlActive,
+    presenterDid: actors.buyerMaya.did,
+    assetHash: v2Result.version.assetHash,
+  });
+  assert.equal(keyV2.allowed, true);
+  assert.ok(keyV2.decryptionKey.keyBase64Url);
+
+  const wasmV2 = hub.worldVerifier.executeRemoteWasmScript({
+    licenseReceipt: v2Receipt,
+    signedCrl: crlActive,
+    presenterDid: actors.buyerMaya.did,
+    scriptId: 'wasm_visor_hud_v3',
+    action: 'render_hud',
+  });
+  assert.equal(wasmV2.executed, true);
+
+  // Rollback redelivery to v1 streams still-pinned v1 blob with matching v1 receipt
+  const rollbackV1 = hub.checkoutService.requestRedelivery({
+    licenseId: license.licenseId,
+    requesterDid: actors.buyerMaya.did,
+    version: 1,
+  });
+  assert.equal(rollbackV1.version, 1);
+  assert.equal(rollbackV1.receiptReissued, true);
+  assert.equal(rollbackV1.encryptedStream.blake3Hash, originalHashV1);
+  assert.equal(rollbackV1.licenseReceipt.assetHash, originalHashV1);
+  assert.equal(rollbackV1.licenseReceipt.wasmScriptId, 'wasm_visor_hud_v2');
+
+  // Revoking the license blocks BOTH v1 and v2 receipts in FederatedWorldVerifier
+  const refundRes = hub.revocationService.processRefundOrChargeback({
+    licenseId: license.licenseId,
+    requesterDid: actors.buyerMaya.did,
+    reason: 'refund',
+    notes: 'Testing cross-version revocation',
+  });
+  const crlRevoked = refundRes.revocationList;
+
+  const checkV1AfterRevoke = hub.worldVerifier.requestDecryptionKey({
+    licenseReceipt: v1Receipt,
+    signedCrl: crlRevoked,
+    presenterDid: actors.buyerMaya.did,
+    assetHash: originalHashV1,
+  });
+  assert.equal(checkV1AfterRevoke.allowed, false);
+  assert.equal(checkV1AfterRevoke.code, 'LICENSE_REVOKED');
+
+  const checkV2AfterRevoke = hub.worldVerifier.requestDecryptionKey({
+    licenseReceipt: v2Receipt,
+    signedCrl: crlRevoked,
+    presenterDid: actors.buyerMaya.did,
+    assetHash: v2Result.version.assetHash,
+  });
+  assert.equal(checkV2AfterRevoke.allowed, false);
+  assert.equal(checkV2AfterRevoke.code, 'LICENSE_REVOKED');
+});
