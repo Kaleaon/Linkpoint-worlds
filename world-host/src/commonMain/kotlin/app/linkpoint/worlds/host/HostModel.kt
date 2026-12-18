@@ -25,6 +25,12 @@ data class HostConfig(
     val inviteCode: String? = null,
     /** Event-queue long-poll timeout; tests shorten it. */
     val eventQueueTimeoutMs: Long = 25_000,
+    /** Fixed kinematic simulation tick rate in Hz (default 20 Hz). */
+    val tickRateHz: Int = 20,
+    /** Minimum interval between periodic CoarseLocationUpdate broadcasts in ms. */
+    val coarseLocationIntervalMs: Long = 1_000L,
+    /** Inactivity timeout before evicting a silent client with KillObject, in ms. */
+    val clientTimeoutMs: Long = 60_000L,
 ) {
     val authModeLabel: String
         get() =

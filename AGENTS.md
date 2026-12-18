@@ -52,18 +52,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## Module verification scripts
+## Module verification harnesses
 
 Run the verification script for every touched module before committing or opening a pull request:
 
 ```sh
-# Track A Kotlin modules (resolve java/kotlinc from PATH or JAVA_HOME / KOTLINC)
+# Track A Kotlin modules (resolve java and kotlinc from PATH, or honor explicit JAVA_HOME / KOTLINC overrides)
 bash world-format/verify.sh
 bash world-host/verify.sh
 bash world-directory/verify.sh
 bash explorer/verify.sh
 
-# Track B Rust crates
+# Track B Rust crates (worlds-core/verify.sh resolves cargo from PATH, running cargo fmt -- --check and cargo test --locked)
 bash worlds-core/verify.sh
 bash worlds-identity/verify.sh
 
@@ -71,10 +71,13 @@ bash worlds-identity/verify.sh
 bash marketplace-hub/verify.sh
 ```
 
-For `world-format/`, you can also run the self-contained Gradle build and `verifyFormat` task (JDK 21):
+Or run each Kotlin module's Gradle build and verification task (`verifyFormat`, `verifyHost`, `verifyDirectory`, `verifyExplorer`) with JDK 21:
 
 ```sh
 (cd world-format && ./gradlew check)
+(cd world-host && ./gradlew check)
+(cd world-directory && ./gradlew check)
+(cd explorer && ./gradlew check)
 ```
 
 For `marketplace-hub/`, you can also run the Node.js test suite directly:

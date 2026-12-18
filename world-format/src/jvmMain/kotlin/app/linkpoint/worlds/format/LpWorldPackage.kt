@@ -14,7 +14,6 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 internal const val STREAM_COPY_BUFFER_BYTES = 65_536
-private const val DEFAULT_CHUNK_BYTES = 8192
 
 internal fun validateEntryPath(rawPath: String): String = LpWorldPackage.validateEntryPath(rawPath)
 
@@ -291,7 +290,7 @@ class LpWorldArchive private constructor(
                                     budget.addDecompressedBytes(entry.size)
                                     entry.size
                                 } else {
-                                    val buf = scratchBuf ?: ByteArray(DEFAULT_CHUNK_BYTES).also { scratchBuf = it }
+                                    val buf = scratchBuf ?: ByteArray(8192).also { scratchBuf = it }
                                     measureEntrySizeBounded(zipFile, entry, name, budget, buf)
                                 }
                             entrySizes[name] = size

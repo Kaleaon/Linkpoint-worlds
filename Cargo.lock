@@ -4491,6 +4491,7 @@ version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
  "godot",
+ "iroh",
  "linkpoint-core",
 ]
 
@@ -4499,6 +4500,7 @@ name = "linkpoint-uniffi"
 version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
+ "iroh",
  "linkpoint-core",
  "serde_json",
  "thiserror 2.0.21",
@@ -9506,6 +9508,7 @@ dependencies = [
  "tracing-subscriber",
  "wasmi",
  "wat",
+ "worlds-identity",
  "x25519-dalek",
  "zeroize",
 ]
@@ -9518,6 +9521,11 @@ version = "0.1.0"
 name = "worlds-lobby"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "rand 0.8.8",
+ "serde_json",
+ "tokio",
  "worlds-core",
 ]
 
