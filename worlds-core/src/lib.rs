@@ -68,6 +68,7 @@ pub mod glb;
 pub mod health;
 pub mod history;
 pub mod identity;
+pub mod inverse_compiler;
 pub mod invite;
 pub mod ipc;
 pub mod json;
@@ -135,6 +136,10 @@ pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
 pub use identity::{
     decode_did_key, did_to_verifying_key, encode_did_key, verify_did_signature, verify_domain,
     verifying_key_to_did, BuyerReceipt, IdentityError, IdentityKeypair, ViewerSessionKeypair,
+};
+pub use inverse_compiler::{
+    compile_mesh, parse_obj, CompileReport, CompiledProgram, InputMesh, InverseCompileError,
+    InverseCompileOptions, InverseCompilerLimits,
 };
 pub use loader::{ClientAssetLoader, LoadedAsset};
 pub use mesh::{
