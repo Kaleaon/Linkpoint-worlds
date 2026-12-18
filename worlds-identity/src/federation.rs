@@ -189,7 +189,8 @@ impl FederatedWorldNode {
     }
 
     /// Sync a Root DID's key-state log in a single sync cycle by fetching the
-    /// BLAKE3-addressed blob and verifying the full Root-signed hash chain.
+    /// BLAKE3-addressed blob and verifying only new suffix entries when a log
+    /// already exists for the Root DID.
     pub fn sync_from_announcement(
         &mut self,
         announcement: &LogSyncAnnouncement,
@@ -198,15 +199,15 @@ impl FederatedWorldNode {
         let bytes = store
             .get_blob(&announcement.log_blob_hash)
             .ok_or(FederationError::BlobNotFound)?;
-        let incoming = KeyStateLog::from_bytes(bytes).map_err(FederationError::KeyLog)?;
-        if incoming.root_did() != announcement.root_did {
-            return Err(FederationError::KeyLog(KeyLogError::RootDidMismatch));
-        }
         match self.logs.get_mut(&announcement.root_did) {
             Some(existing) => existing
-                .merge_from(&incoming)
+                .merge_from_bytes(bytes)
                 .map_err(FederationError::KeyLog),
             None => {
+                let incoming = KeyStateLog::from_bytes(bytes).map_err(FederationError::KeyLog)?;
+                if incoming.root_did() != announcement.root_did {
+                    return Err(FederationError::KeyLog(KeyLogError::RootDidMismatch));
+                }
                 let len = incoming.entries().len();
                 self.logs.insert(announcement.root_did.clone(), incoming);
                 Ok(len)
@@ -224,7 +225,7 @@ impl FederatedWorldNode {
             .logs
             .get(root_did)
             .ok_or(FederationError::UnknownRootDid)?;
-        if log.view().is_device_active(endpoint_id) {
+        if log.view_ref().is_device_active(endpoint_id) {
             Ok(())
         } else {
             Err(FederationError::EndpointRevokedOrUnauthorized)
@@ -241,7 +242,7 @@ impl FederatedWorldNode {
             .logs
             .get(&provenance.creator_root_did)
             .ok_or(FederationError::UnknownRootDid)?;
-        let view = log.view();
+        let view = log.view_ref();
         if !view.is_creator_key_valid_at(
             &provenance.creator_pubkey,
             provenance.issued_at_seq,
@@ -277,7 +278,7 @@ impl FederatedWorldNode {
             .logs
             .get(&receipt.creator_root_did)
             .ok_or(FederationError::UnknownRootDid)?;
-        let view = log.view();
+        let view = log.view_ref();
         if !view.is_creator_key_valid_at(
             &receipt.creator_pubkey,
             receipt.issued_at_seq,
@@ -344,4 +345,290 @@ fn receipt_signing_bytes(
 fn write_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key_log::{DeviceGrant, DevicePlatform, KeyStateEvent};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn build_log_with_entries(seed_base: u8, total_entries: usize) -> (KeyStateLog, [u8; 32]) {
+        assert!(total_entries >= 1);
+        let root = Ed25519Keypair::from_seed([seed_base; 32]);
+        let initial_dev = Ed25519Keypair::from_seed([seed_base.wrapping_add(1); 32]);
+        let mut log = KeyStateLog::create_genesis(
+            &root,
+            DeviceGrant {
+                endpoint_id: initial_dev.public_key(),
+                label: "Desktop-0".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            10_000,
+        );
+        for i in 1..total_entries {
+            let mut dev_seed = [0u8; 32];
+            dev_seed[0] = seed_base;
+            dev_seed[1..9].copy_from_slice(&(i as u64).to_le_bytes());
+            let dev = Ed25519Keypair::from_seed(dev_seed);
+            log.append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev.public_key(),
+                        label: format!("Device-{i}"),
+                        platform: DevicePlatform::Android,
+                    },
+                },
+                10_000 + i as u64,
+            )
+            .unwrap();
+        }
+        (log, initial_dev.public_key())
+    }
+
+    #[test]
+    fn sync_from_announcement_rejects_forks_for_shorter_equal_and_longer_logs() {
+        let mut store = InMemoryBlobStore::new();
+        let root = Ed25519Keypair::from_seed([50u8; 32]);
+        let dev0 = Ed25519Keypair::from_seed([51u8; 32]);
+        let dev1 = Ed25519Keypair::from_seed([52u8; 32]);
+        let dev2a = Ed25519Keypair::from_seed([53u8; 32]);
+        let dev2b = Ed25519Keypair::from_seed([54u8; 32]);
+        let dev3 = Ed25519Keypair::from_seed([55u8; 32]);
+        let dev4 = Ed25519Keypair::from_seed([56u8; 32]);
+
+        let mut prefix = KeyStateLog::create_genesis(
+            &root,
+            DeviceGrant {
+                endpoint_id: dev0.public_key(),
+                label: "Desktop".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            5000,
+        );
+        prefix
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev1.public_key(),
+                        label: "Laptop".to_string(),
+                        platform: DevicePlatform::Desktop,
+                    },
+                },
+                5010,
+            )
+            .unwrap();
+
+        let mut main_log = prefix.clone();
+        main_log
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev2a.public_key(),
+                        label: "A2".to_string(),
+                        platform: DevicePlatform::Android,
+                    },
+                },
+                5020,
+            )
+            .unwrap();
+        main_log
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev3.public_key(),
+                        label: "A3".to_string(),
+                        platform: DevicePlatform::Ios,
+                    },
+                },
+                5030,
+            )
+            .unwrap();
+
+        let mut node = FederatedWorldNode::new();
+        let main_ann = publish_key_log(&mut store, &main_log);
+        assert_eq!(node.sync_from_announcement(&main_ann, &store).unwrap(), 4);
+
+        let mut fork_shorter = prefix.clone();
+        fork_shorter
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev2b.public_key(),
+                        label: "B2".to_string(),
+                        platform: DevicePlatform::Xr,
+                    },
+                },
+                5021,
+            )
+            .unwrap();
+
+        let mut fork_equal = fork_shorter.clone();
+        fork_equal
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev3.public_key(),
+                        label: "B3".to_string(),
+                        platform: DevicePlatform::Ios,
+                    },
+                },
+                5031,
+            )
+            .unwrap();
+
+        let mut fork_longer = fork_equal.clone();
+        fork_longer
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev4.public_key(),
+                        label: "B4".to_string(),
+                        platform: DevicePlatform::HeadlessHost,
+                    },
+                },
+                5041,
+            )
+            .unwrap();
+
+        for forked in [&fork_shorter, &fork_equal, &fork_longer] {
+            let ann = publish_key_log(&mut store, forked);
+            assert_eq!(
+                node.sync_from_announcement(&ann, &store),
+                Err(FederationError::KeyLog(KeyLogError::EquivocationDetected {
+                    seq: 2
+                }))
+            );
+            // Existing state remains intact.
+            assert!(node
+                .admit_endpoint(main_log.root_did(), &dev2a.public_key())
+                .is_ok());
+            assert_eq!(
+                node.admit_endpoint(main_log.root_did(), &dev2b.public_key()),
+                Err(FederationError::EndpointRevokedOrUnauthorized)
+            );
+        }
+    }
+
+    /// Regression test verifying that `KeyStateLog::view()` and
+    /// `FederatedWorldNode::admit_endpoint()` do not scale linearly with log
+    /// length (reverting the materialized `KeyStateView` cache would cause ~20x
+    /// slowdown between N=10 and N=200 and fail this test).
+    #[test]
+    fn view_and_admit_endpoint_stay_within_tight_latency_ratio_between_10_and_200_entries() {
+        let (log_10, dev_10) = build_log_with_entries(60, 10);
+        let (log_200, dev_200) = build_log_with_entries(70, 200);
+
+        let mut store = InMemoryBlobStore::new();
+        let ann_10 = publish_key_log(&mut store, &log_10);
+        let ann_200 = publish_key_log(&mut store, &log_200);
+
+        let mut node = FederatedWorldNode::new();
+        node.sync_from_announcement(&ann_10, &store).unwrap();
+        node.sync_from_announcement(&ann_200, &store).unwrap();
+
+        // Warm up caches/allocators.
+        for _ in 0..8 {
+            black_box(log_10.view());
+            black_box(log_200.view());
+            assert!(black_box(node.admit_endpoint(log_10.root_did(), &dev_10)).is_ok());
+            assert!(black_box(node.admit_endpoint(log_200.root_did(), &dev_200)).is_ok());
+        }
+
+        // Measure admit_endpoint() (reads through view_ref() -> O(1) lookup).
+        const ADMIT_ITERS: usize = 2000;
+        let t0 = Instant::now();
+        for _ in 0..ADMIT_ITERS {
+            assert!(black_box(node.admit_endpoint(log_10.root_did(), &dev_10)).is_ok());
+        }
+        let admit_10 = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..ADMIT_ITERS {
+            assert!(black_box(node.admit_endpoint(log_200.root_did(), &dev_200)).is_ok());
+        }
+        let admit_200 = t1.elapsed();
+
+        // Floor the denominator at 100us to avoid coarse timer jitter on CI runners.
+        let admit_base_ns = admit_10.as_nanos().max(100_000) as f64;
+        let admit_ratio = admit_200.as_nanos() as f64 / admit_base_ns;
+        assert!(
+            admit_ratio < 5.0,
+            "admit_endpoint() latency ratio N=200/N=10 too high: {admit_ratio:.2}x (N=10: {admit_10:?}, N=200: {admit_200:?})"
+        );
+
+        // Measure view() on logs with bounded active-device maps (re-authorizing
+        // updates to the same device) so O(1) signature work is isolated from
+        // HashMap clone size.
+        let root_a = Ed25519Keypair::from_seed([80u8; 32]);
+        let dev_a = Ed25519Keypair::from_seed([81u8; 32]);
+        let mut bounded_10 = KeyStateLog::create_genesis(
+            &root_a,
+            DeviceGrant {
+                endpoint_id: dev_a.public_key(),
+                label: "D0".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            20_000,
+        );
+        for i in 1..10u64 {
+            bounded_10
+                .append_signed(
+                    &root_a,
+                    KeyStateEvent::AuthorizeDevice {
+                        device: DeviceGrant {
+                            endpoint_id: dev_a.public_key(),
+                            label: format!("D-{i}"),
+                            platform: DevicePlatform::Desktop,
+                        },
+                    },
+                    20_000 + i,
+                )
+                .unwrap();
+        }
+        let mut bounded_200 = bounded_10.clone();
+        for i in 10..200u64 {
+            bounded_200
+                .append_signed(
+                    &root_a,
+                    KeyStateEvent::AuthorizeDevice {
+                        device: DeviceGrant {
+                            endpoint_id: dev_a.public_key(),
+                            label: format!("D-{i}"),
+                            platform: DevicePlatform::Desktop,
+                        },
+                    },
+                    20_000 + i,
+                )
+                .unwrap();
+        }
+
+        const VIEW_ITERS: usize = 1000;
+        let v0 = Instant::now();
+        for _ in 0..VIEW_ITERS {
+            black_box(bounded_10.view());
+        }
+        let view_10 = v0.elapsed();
+
+        let v1 = Instant::now();
+        for _ in 0..VIEW_ITERS {
+            black_box(bounded_200.view());
+        }
+        let view_200 = v1.elapsed();
+
+        let view_base_ns = view_10.as_nanos().max(100_000) as f64;
+        let view_ratio = view_200.as_nanos() as f64 / view_base_ns;
+        assert!(
+            view_ratio < 5.0,
+            "KeyStateLog::view() latency ratio N=200/N=10 too high: {view_ratio:.2}x (N=10: {view_10:?}, N=200: {view_200:?})"
+        );
+    }
 }
