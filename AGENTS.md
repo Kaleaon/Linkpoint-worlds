@@ -63,6 +63,60 @@ Or run the self-contained Gradle build and `verifyFormat` task (JDK 21):
 (cd world-format && ./gradlew check)
 ```
 
+## UniFFI Kotlin and Android ARM64 verification
+
+Matches the `uniffi-kotlin-and-android` job in `.github/workflows/ci.yml`.
+
+### 1. Generate and compile UniFFI Kotlin bindings
+
+Requires `kotlinc` on `PATH` and a JNA JAR (`net.java.dev.jna:jna`, version `5.12.0` or newer; CI pins `5.16.0`):
+
+```bash
+set -euo pipefail
+
+cargo build -p linkpoint-uniffi --features bindgen-cli
+cargo run -p linkpoint-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
+  generate --library target/debug/liblinkpoint_uniffi.so \
+  --language kotlin --out-dir target/uniffi-kotlin
+
+JNA_VERSION="5.16.0"
+JNA_JAR="${HOME}/.cache/linkpoint-uniffi-kotlin/jna-${JNA_VERSION}.jar"
+mkdir -p "$(dirname "${JNA_JAR}")"
+if [[ ! -f "${JNA_JAR}" ]]; then
+  curl -fsSL \
+    "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.jar" \
+    -o "${JNA_JAR}"
+fi
+
+kotlinc \
+  -cp "${JNA_JAR}" \
+  -d target/uniffi-kotlin/linkpoint_uniffi.jar \
+  target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
+test -s target/uniffi-kotlin/linkpoint_uniffi.jar
+```
+
+### 2. Cross-compile Android ARM64 shared libraries
+
+Requires the `aarch64-linux-android` Rust target (`rustup target add aarch64-linux-android`) and Android NDK (`ANDROID_NDK_LATEST_HOME` or `ANDROID_NDK_HOME`):
+
+```bash
+set -euo pipefail
+
+NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+test -d "${NDK_HOME}"
+NDK_TOOLCHAIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+test -x "${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+test -x "${NDK_TOOLCHAIN}/llvm-ar"
+
+export CC_aarch64_linux_android="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+export AR_aarch64_linux_android="${NDK_TOOLCHAIN}/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+
+cargo build -p linkpoint-core -p linkpoint-uniffi -p linkpoint-gdext --target aarch64-linux-android
+test -s target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
+test -s target/aarch64-linux-android/debug/liblinkpoint_gdext.so
+```
+
 ## CI Parity Checks
 
 The repository CI workflow lives in `.github/workflows/ci.yml` and runs on every pull request targeting `main` and every push to `main`. Before pushing changes, run the matching local checks below.
