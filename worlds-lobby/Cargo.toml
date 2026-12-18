@@ -8,7 +8,9 @@ description = "Built-in Starter Lobby, single-instance IPC launcher, and linkpoi
 [dependencies]
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 hex = "0.4"
+iroh.workspace = true
+iroh-tickets.workspace = true
 rand = "0.8"
 serde_json.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true }
 worlds-core = { path = "../worlds-core" }

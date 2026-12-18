@@ -76,16 +76,40 @@ struct HostSharedState {
     approved_invite_sigs: HashSet<String>,
 }
 
-/// Live serverless world host bound to a local socket (modeling an `iroh` endpoint).
+/// Live serverless world host bound to a local socket (modeling an `iroh` endpoint)
+/// or backed by an external `iroh` `HostSession` ticket.
 pub struct WorldHost {
     signing_key: SigningKey,
     listen_addr: SocketAddr,
+    external_ticket: Option<String>,
     shared: Arc<Mutex<HostSharedState>>,
     shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl WorldHost {
+    /// Creates a `WorldHost` state handle backed by an external `iroh` ticket
+    /// (e.g. from `worlds_core::net::HostSession`) without binding a loopback TCP socket.
+    pub fn from_iroh_ticket(
+        signing_key: SigningKey,
+        config: WorldConfig,
+        iroh_ticket: String,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(HostSharedState {
+            doc: WorldDoc::new(config),
+            connected_guests: Vec::new(),
+            approved_invite_sigs: HashSet::new(),
+        }));
+        Self {
+            signing_key,
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            external_ticket: Some(iroh_ticket),
+            shared,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
     pub fn start(
         signing_key: SigningKey,
         config: WorldConfig,
@@ -122,6 +146,7 @@ impl WorldHost {
         Ok(Self {
             signing_key,
             listen_addr,
+            external_ticket: None,
             shared,
             shutdown,
             handle: Some(handle),
@@ -154,8 +179,12 @@ impl WorldHost {
 
     pub fn create_invite(&self, ttl_secs: Option<u64>) -> InvitePayload {
         let cfg = self.current_config();
-        let ticket = self.ticket();
-        InvitePayload::create_signed(&cfg, &ticket, &self.signing_key, ttl_secs)
+        if let Some(ref ext) = self.external_ticket {
+            InvitePayload::create_signed_with_ticket(&cfg, ext, &self.signing_key, ttl_secs)
+        } else {
+            let ticket = self.ticket();
+            InvitePayload::create_signed(&cfg, &ticket, &self.signing_key, ttl_secs)
+        }
     }
 
     /// Creates a scoped signed invite and registers its signature as explicitly
@@ -314,6 +343,10 @@ pub fn join_world_from_input(raw_input: &str, guest_name: &str) -> Result<WorldD
             let ticket = invite.decoded_ticket()?;
             let sig_hex = hex::encode(invite.signature);
             dial_host_with_invite_sig(&ticket, Some(&invite.topic_id), Some(&sig_hex), guest_name)
+        }
+        JoinInput::LegacyInvite(legacy) => {
+            let ticket = EndpointTicket::decode(&legacy.ticket)?;
+            dial_host(&ticket, None, guest_name)
         }
         JoinInput::RawTicket(ticket) => dial_host(&ticket, None, guest_name),
     }

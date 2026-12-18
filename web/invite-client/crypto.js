@@ -361,11 +361,11 @@
 
   function buildInviteLinks(payload, redirectBase) {
     const code = encodeInvite(payload);
-    const cleanBase = redirectBase.split("#")[0].split("?")[0];
+    const cleanBase = (redirectBase || "https://linkpoint.world/join").split("#")[0].split("?")[0];
     return {
       code,
-      deepLink: `linkpoint://join?t=${code}`,
-      httpsFragmentUrl: `${cleanBase}#t=${code}`,
+      deepLink: `linkpoint://join#${code}`,
+      httpsFragmentUrl: `${cleanBase}#${code}`,
     };
   }
 
@@ -382,8 +382,15 @@
 
     let token = trimmed;
     if (trimmed.startsWith("linkpoint://")) {
+      const hashIdx = trimmed.indexOf("#");
       const qIdx = trimmed.indexOf("?");
-      if (qIdx === -1) {
+      if (hashIdx !== -1) {
+        const frag = trimmed.slice(hashIdx + 1);
+        token = frag.replace(/^(invite|p|t)=/, "").split("&")[0];
+      } else if (qIdx !== -1) {
+        const params = new URLSearchParams(trimmed.slice(qIdx + 1));
+        token = params.get("t") || params.get("p") || params.get("invite") || "";
+      } else {
         return {
           ok: false,
           errorCode: "invalid_link",
@@ -391,8 +398,6 @@
           action: "paste",
         };
       }
-      const params = new URLSearchParams(trimmed.slice(qIdx + 1));
-      token = params.get("t") || "";
     } else if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
       const hashIdx = trimmed.indexOf("#");
       if (hashIdx === -1) {
@@ -404,7 +409,7 @@
         };
       }
       const frag = trimmed.slice(hashIdx + 1);
-      token = frag.startsWith("t=") ? frag.slice(2).split("&")[0] : frag;
+      token = frag.replace(/^(invite|p|t)=/, "").split("&")[0];
     }
 
     try {

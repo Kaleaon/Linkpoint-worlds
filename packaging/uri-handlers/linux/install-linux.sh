@@ -5,7 +5,7 @@ BIN_PATH="${1:-$(command -v worlds-lobby || echo "$PWD/target/release/worlds-lob
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 mkdir -p "$DESKTOP_DIR"
 
-sed "s|Exec=worlds-lobby %u|Exec=\"$BIN_PATH\" %u|" \
+sed "s|Exec=worlds-lobby --deep-link %u|Exec=\"$BIN_PATH\" --deep-link %u|" \
   "$(dirname "$0")/linkpoint-worlds.desktop" \
   > "$DESKTOP_DIR/linkpoint-worlds.desktop"
 
