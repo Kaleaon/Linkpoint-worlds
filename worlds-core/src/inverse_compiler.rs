@@ -70,7 +70,7 @@ impl InputMesh {
         {
             return Err(InverseCompileError::MeshTooLarge);
         }
-        if self.indices.len() % 3 != 0 {
+        if !self.indices.len().is_multiple_of(3) {
             return Err(InverseCompileError::BadIndexCount);
         }
         if self
@@ -242,7 +242,7 @@ const RAY_DIR: [f32; 3] = [0.934_172_4, 0.346_871_2, 0.180_720_9];
 
 fn prepare_triangles(mesh: &InputMesh) -> Vec<PreparedTri> {
     let mut out = Vec::with_capacity(mesh.indices.len() / 3);
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let a = mesh.positions[tri[0] as usize];
         let b = mesh.positions[tri[1] as usize];
         let c = mesh.positions[tri[2] as usize];
@@ -933,8 +933,10 @@ mod tests {
             box_mesh([1.0, 1.0, 1.0], [2.0, 2.0, 2.0]),
         );
         let with_neg = compile(&hollow);
-        let mut opts = InverseCompileOptions::default();
-        opts.allow_negative = false;
+        let opts = InverseCompileOptions {
+            allow_negative: false,
+            ..Default::default()
+        };
         let pos_only = compile_mesh(&hollow, &opts).unwrap();
         eprintln!("pos-only iou {:.4}", pos_only.report.occupancy_iou);
         assert!(
@@ -998,8 +1000,10 @@ f 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 3 7 8 4\nf 1 4 8 5\nf 2 6 7 3\n";
             compile_mesh(&oob, &InverseCompileOptions::default()),
             Err(InverseCompileError::IndexOutOfBounds)
         );
-        let mut opts = InverseCompileOptions::default();
-        opts.grid_resolution = 128;
+        let opts = InverseCompileOptions {
+            grid_resolution: 128,
+            ..Default::default()
+        };
         assert_eq!(
             compile_mesh(&box_mesh([0.0; 3], [1.0; 3]), &opts),
             Err(InverseCompileError::BadOptions)

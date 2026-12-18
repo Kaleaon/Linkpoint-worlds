@@ -597,8 +597,8 @@
               <strong style="font-size:14px;">Checkpoints &amp; Rollback</strong>
               <div style="font-size:12px; color:var(--muted);">Save named snapshots and roll back destructive edits without restarting.</div>
             </div>
-            <div style="display:flex; gap:8px; align-items:center;">
-              <input type="text" id="checkpoint-name-input" aria-label="Checkpoint name (optional)" placeholder="Checkpoint name (optional)" style="width:210px; padding:7px 10px; font-size:13px;" />
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; max-width:100%;">
+              <input type="text" id="checkpoint-name-input" aria-label="Checkpoint name (optional)" placeholder="Checkpoint name (optional)" style="flex:1 1 160px; min-width:0; max-width:100%; padding:7px 10px; font-size:13px;" />
               <button type="button" class="btn-primary" onclick="saveCheckpoint()">Save Checkpoint</button>
             </div>
           </div>
@@ -1568,7 +1568,7 @@
           } else {
             cpList.innerHTML = cps.slice().reverse().map(cp => `
               <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
-                <div>
+                <div style="min-width:0; overflow-wrap:anywhere;">
                   <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
                   <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
                   <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
