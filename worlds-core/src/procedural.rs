@@ -1253,12 +1253,14 @@ fn assemble_world(
     total_vertices: usize,
     total_instances: usize,
 ) -> Result<GeneratedWorld, ProceduralError> {
-    let terrain_heightmap = spec.outputs.terrain_heightmap.as_ref().and_then(|id| {
-        match values.remove(id) {
-            Some(NodeValue::Terrain(h)) => Some(h),
-            _ => None,
-        }
-    });
+    let terrain_heightmap =
+        spec.outputs
+            .terrain_heightmap
+            .as_ref()
+            .and_then(|id| match values.remove(id) {
+                Some(NodeValue::Terrain(h)) => Some(h),
+                _ => None,
+            });
 
     let mut architecture_meshes = Vec::with_capacity(spec.outputs.architecture_meshes.len());
     for id in &spec.outputs.architecture_meshes {
@@ -2536,7 +2538,12 @@ mod tests {
                 .map(|i| [0.0, if i % 2 == 0 { 1.0 } else { -1.0 }, -0.0])
                 .collect(),
             uvs: (0..n_verts)
-                .map(|i| [if i % 3 == 0 { -0.0 } else { 0.5 }, i as f32 / n_verts as f32])
+                .map(|i| {
+                    [
+                        if i % 3 == 0 { -0.0 } else { 0.5 },
+                        i as f32 / n_verts as f32,
+                    ]
+                })
                 .collect(),
             indices: (0..3007u32).collect(),
             material_slot: Some("slot_stone".to_string()),
