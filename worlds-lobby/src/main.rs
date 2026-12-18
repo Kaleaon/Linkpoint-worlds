@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use worlds_core::crypto::Keypair;
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
+use worlds_core::identity::{default_state_dir, PersistentDeviceIdentity};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::json::{self, obj, JsonValue};
 use worlds_core::signed_invite::{
@@ -39,6 +40,8 @@ struct PendingDeepLink {
 
 struct LobbyState {
     keypair: Keypair,
+    root_did: String,
+    endpoint_id: String,
     https_fallback_base: String,
     session: Option<ActiveSession>,
     pending_deep_link: Option<PendingDeepLink>,
@@ -46,9 +49,13 @@ struct LobbyState {
 }
 
 impl LobbyState {
-    fn new(history_path: PathBuf, https_fallback_base: String) -> Self {
+    fn new(state_dir: PathBuf, history_path: PathBuf, https_fallback_base: String) -> Self {
+        let persistent = PersistentDeviceIdentity::load_or_create(&state_dir, "worlds-lobby")
+            .expect("load or create persistent federated device identity");
         Self {
-            keypair: Keypair::generate(),
+            keypair: persistent.device_keypair(),
+            root_did: persistent.root_did().to_string(),
+            endpoint_id: persistent.endpoint_id(),
             https_fallback_base,
             session: None,
             pending_deep_link: None,
@@ -151,6 +158,8 @@ impl LobbyState {
                 "identity_fingerprint",
                 JsonValue::String(self.keypair.fingerprint()),
             ),
+            ("root_did", JsonValue::String(self.root_did.clone())),
+            ("endpoint_id", JsonValue::String(self.endpoint_id.clone())),
             ("session", session_val),
             ("invite", invite_val),
             ("pending_deep_link", pending_val),
@@ -161,6 +170,7 @@ impl LobbyState {
 
 struct CliOptions {
     port: u16,
+    state_dir: PathBuf,
     ipc_socket: PathBuf,
     history_file: PathBuf,
     fallback_base: String,
@@ -170,6 +180,9 @@ struct CliOptions {
 
 fn parse_cli() -> CliOptions {
     let mut port: u16 = 7878;
+    let mut state_dir = env::var_os("LINKPOINT_WORLDS_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_state_dir);
     let mut ipc_socket = default_ipc_socket_path();
     let mut history_file = env::temp_dir().join("linkpoint-worlds-history.json");
     let mut fallback_base = DEFAULT_HTTPS_FALLBACK_BASE.to_string();
@@ -183,6 +196,11 @@ fn parse_cli() -> CliOptions {
             "--port" => {
                 if let Some(p) = args.next().and_then(|s| s.parse::<u16>().ok()) {
                     port = p;
+                }
+            }
+            "--state-dir" => {
+                if let Some(p) = args.next() {
+                    state_dir = PathBuf::from(p);
                 }
             }
             "--ipc-socket" => {
@@ -214,6 +232,7 @@ fn parse_cli() -> CliOptions {
 
     CliOptions {
         port,
+        state_dir,
         ipc_socket,
         history_file,
         fallback_base,
@@ -266,6 +285,7 @@ fn main() {
     };
 
     let state = Arc::new(Mutex::new(LobbyState::new(
+        opts.state_dir,
         opts.history_file,
         opts.fallback_base,
     )));
@@ -642,4 +662,43 @@ fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lobby_state_preserves_device_endpoint_and_root_did_across_restarts() {
+        let state_dir = env::temp_dir().join(format!(
+            "linkpoint-worlds-lobby-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let history_path = state_dir.join("history.json");
+
+        let first = LobbyState::new(
+            state_dir.clone(),
+            history_path.clone(),
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+        );
+        let first_root_did = first.root_did.clone();
+        let first_endpoint = first.endpoint_id.clone();
+        let first_fp = first.keypair.fingerprint();
+        let first_pub = first.keypair.public;
+        assert!(first_root_did.starts_with("did:key:z6Mk"));
+        drop(first);
+
+        let second = LobbyState::new(
+            state_dir.clone(),
+            history_path,
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+        );
+        assert_eq!(second.root_did, first_root_did);
+        assert_eq!(second.endpoint_id, first_endpoint);
+        assert_eq!(second.keypair.fingerprint(), first_fp);
+        assert_eq!(second.keypair.public, first_pub);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
 }

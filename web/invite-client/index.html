@@ -239,8 +239,8 @@
 
       <div class="tabs">
         <button id="tab-backup-passkey" class="tab-btn active" type="button">OS Passkey Backup</button>
-        <button id="tab-backup-phrase" class="tab-btn" type="button">12-Word Phrase</button>
-        <button id="tab-backup-file" class="tab-btn" type="button">Encrypted File</button>
+        <button id="tab-backup-phrase" class="tab-btn" type="button">24-Word Phrase</button>
+        <button id="tab-backup-file" class="tab-btn" type="button">Encrypted Vault</button>
       </div>
 
       <!-- Tab 1: Passkey PRF Backup -->
@@ -256,29 +256,29 @@
         <p id="passkey-backup-status" class="muted" style="margin-top: 12px;"></p>
       </div>
 
-      <!-- Tab 2: 12-Word Recovery Phrase -->
+      <!-- Tab 2: 24-Word BIP-39 Recovery Phrase -->
       <div id="panel-backup-phrase" class="hidden">
         <p class="muted">
-          Write down these 12 words in order and keep them offline. Anyone with these words can restore your identity.
+          Write down these 24 BIP-39 words in order and keep them offline. Anyone with these words can restore your Root DID across desktop, mobile, and web.
         </p>
         <div id="recovery-phrase-grid" class="phrase-grid mono"></div>
         <div class="btn-row">
-          <button id="btn-copy-phrase" class="btn btn-primary" type="button">Copy 12 Words</button>
+          <button id="btn-copy-phrase" class="btn btn-primary" type="button">Copy 24 Words</button>
           <button id="btn-confirm-phrase-saved" class="btn btn-secondary" type="button">I've Saved My Words</button>
         </div>
       </div>
 
-      <!-- Tab 3: Passphrase-Encrypted Recovery File -->
+      <!-- Tab 3: Passphrase-Encrypted lpvault/v1 Vault -->
       <div id="panel-backup-file" class="hidden">
         <p class="muted">
-          Export a passphrase-protected recovery file (<span class="mono">.lpkey.json</span>) to store on a USB drive or offline backup.
+          Export an Argon2id + XChaCha20-Poly1305 encrypted vault (<span class="mono">.lpvault</span>, <span class="mono">lpvault/v1</span>) to store on a USB drive or offline backup.
         </p>
         <div class="field" style="margin-top: 12px;">
-          <label for="input-kit-passphrase">Choose a Recovery Passphrase</label>
+          <label for="input-kit-passphrase">Choose a Vault Passphrase</label>
           <input id="input-kit-passphrase" type="password" placeholder="Enter a memorable passphrase" />
         </div>
         <button id="btn-download-kit" class="btn btn-primary" type="button">
-          Export Recovery Kit File
+          Export Encrypted Vault (.lpvault)
         </button>
         <p id="kit-export-status" class="muted" style="margin-top: 10px;"></p>
       </div>
@@ -298,8 +298,8 @@
 
       <div class="tabs">
         <button id="tab-restore-passkey" class="tab-btn active" type="button">OS Passkey</button>
-        <button id="tab-restore-phrase" class="tab-btn" type="button">12-Word Phrase</button>
-        <button id="tab-restore-file" class="tab-btn" type="button">Recovery File</button>
+        <button id="tab-restore-phrase" class="tab-btn" type="button">24-Word Phrase</button>
+        <button id="tab-restore-file" class="tab-btn" type="button">Encrypted Vault</button>
       </div>
 
       <!-- Restore via Passkey -->
@@ -312,30 +312,30 @@
         </button>
       </div>
 
-      <!-- Restore via 12-Word Phrase -->
+      <!-- Restore via 24-Word BIP-39 Phrase -->
       <div id="panel-restore-phrase" class="hidden">
         <div class="field">
-          <label for="input-restore-phrase">Enter your 12 recovery words</label>
-          <textarea id="input-restore-phrase" rows="3" placeholder="word1 word2 word3 ... word12"></textarea>
+          <label for="input-restore-phrase">Enter your 24 BIP-39 recovery words</label>
+          <textarea id="input-restore-phrase" rows="3" placeholder="word1 word2 word3 ... word24"></textarea>
         </div>
         <button id="btn-restore-phrase" class="btn btn-primary" type="button">
           Verify &amp; Restore Identity
         </button>
       </div>
 
-      <!-- Restore via Recovery Kit File -->
+      <!-- Restore via lpvault/v1 Vault (or legacy .lpkey.json migration) -->
       <div id="panel-restore-file" class="hidden">
         <div class="field">
-          <label for="input-restore-file">Select your .lpkey.json file (or paste JSON)</label>
-          <input id="input-restore-file" type="file" accept=".json,.lpkey.json" />
+          <label for="input-restore-file">Select your .lpvault file (or deprecated .lpkey.json for migration)</label>
+          <input id="input-restore-file" type="file" accept=".lpvault,.json,.lpkey.json" />
         </div>
         <div class="field">
-          <label for="input-restore-file-json">Recovery Kit Contents</label>
-          <textarea id="input-restore-file-json" rows="3" placeholder='{"format":"linkpoint-recovery-kit-v1",...}'></textarea>
+          <label for="input-restore-file-json">Vault Contents (Base64URL .lpvault or legacy JSON)</label>
+          <textarea id="input-restore-file-json" rows="3" placeholder="Paste base64url .lpvault bytes or upload a file above"></textarea>
         </div>
         <div class="field">
-          <label for="input-restore-passphrase">Recovery Passphrase</label>
-          <input id="input-restore-passphrase" type="password" placeholder="Enter your recovery passphrase" />
+          <label for="input-restore-passphrase">Vault Passphrase</label>
+          <input id="input-restore-passphrase" type="password" placeholder="Enter your vault passphrase" />
         </div>
         <button id="btn-restore-file" class="btn btn-primary" type="button">
           Decrypt &amp; Restore Identity

@@ -3,10 +3,12 @@
 //! Ed25519 `did:key` signing/verification for host-gated signed intents, and
 //! Ed25519/X25519 DID/receipt primitives for the encrypted asset pipeline.
 //!
-//! Each player DID identity starts from a 128-bit CSPRNG `MasterSeed`. The Ed25519
-//! signing key is derived deterministically via HKDF-SHA256 so that a 12-word
-//! BIP-39 recovery phrase or passkey-encrypted seed backup always reconstructs
-//! the exact same `did:key:z6Mk...` identifier and keypair.
+//! Each player DID identity starts from a 256-bit CSPRNG `MasterSeed` backed by
+//! `worlds-identity` (Decision D19). The Ed25519 Root DID signing key is derived
+//! deterministically via 24-word BIP-39 (`PBKDF2-HMAC-SHA512` + `HKDF-SHA256` with
+//! info `linkpoint-worlds/root-did/ed25519/v1`) so a 24-word phrase or `lpvault/v1`
+//! encrypted vault always reconstructs the exact same `did:key:z6Mk...` identifier
+//! and keypair across native Rust and browser WASM clients.
 //!
 //! The B2 persistent iroh identity is an iroh keypair that belongs to Linkpoint
 //! Worlds only: it is never derived from, linked to, or presented as a Second
@@ -38,6 +40,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use thiserror::Error;
+use tracing as _;
+use worlds_identity::crypto::ed25519::Ed25519Keypair as IdentityEd25519Keypair;
+use worlds_identity::key_log::{DeviceGrant, DevicePlatform, KeyStateLog};
+use worlds_identity::mnemonic::{RecoveryPhrase, Wordlist};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -49,8 +55,19 @@ use crate::world_doc::WorldDoc;
 const ED25519_MULTICODEC_PREFIX: [u8; 2] = [0xed, 0x01];
 const DID_KEY_PREFIX: &str = "did:key:z";
 const RECEIPT_DOMAIN: &[u8] = b"linkpoint-worlds:buyer-receipt:v1";
-const DID_HKDF_SALT: &[u8] = b"linkpoint-worlds:did:v1";
-const DID_HKDF_INFO: &[u8] = b"ed25519-root-key";
+/// Legacy HKDF salt/info retained strictly for read-only migration of pre-D19
+/// 128-bit `.lpkey.json` recovery kits and legacy local keychains.
+pub(crate) const LEGACY_DID_HKDF_SALT: &[u8] = b"linkpoint-worlds:did:v1";
+pub(crate) const LEGACY_DID_HKDF_INFO: &[u8] = b"ed25519-root-key";
+
+/// Derives the legacy 32-byte Ed25519 secret seed from a pre-D19 16-byte seed.
+pub(crate) fn derive_legacy_ed25519_root_seed(legacy_seed_16: &[u8; 16]) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(LEGACY_DID_HKDF_SALT), legacy_seed_16);
+    let mut secret_bytes = [0u8; 32];
+    hk.expand(LEGACY_DID_HKDF_INFO, &mut secret_bytes)
+        .expect("32-byte HKDF expansion never fails");
+    secret_bytes
+}
 
 /// Encodes an Ed25519 public key into a `did:key:z...` identifier.
 pub fn encode_did_key(public_key: &[u8; 32]) -> String {
@@ -391,64 +408,150 @@ pub fn verify_domain(
 /// Segregated keychain namespace for federated Worlds identities (TPV isolation).
 pub const FEDERATED_KEYCHAIN_NAMESPACE: &str = "linkpoint.worlds.federated.did.v1";
 
-/// 128-bit master seed from which the player's Ed25519 DID root key is derived.
+/// Keychain seed representation for a player's federated Root DID.
+///
+/// - `Bip39Entropy([u8; 32])`: Canonical D19 256-bit BIP-39 entropy (supports
+///   both 24-word recovery phrase export and `lpvault/v1` sealing).
+/// - `RootSeed([u8; 32])`: Direct 32-byte Ed25519 Root DID seed (used when
+///   restoring from an `lpvault/v1` vault or migrating a legacy `.lpkey.json`).
 #[derive(Clone, PartialEq, Eq)]
-pub struct MasterSeed([u8; 16]);
+pub enum MasterSeed {
+    Bip39Entropy([u8; 32]),
+    RootSeed([u8; 32]),
+}
+
+const KEYCHAIN_TAG_BIP39_ENTROPY: u8 = 0x00;
+const KEYCHAIN_TAG_ROOT_SEED: u8 = 0x01;
 
 impl MasterSeed {
+    /// Generates fresh 256-bit CSPRNG entropy for a canonical D19 24-word BIP-39 Root DID.
     pub fn generate() -> Self {
-        let mut bytes = [0u8; 16];
+        let mut bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut bytes);
-        Self(bytes)
+        Self::Bip39Entropy(bytes)
     }
 
-    pub fn from_bytes(bytes: [u8; 16]) -> Self {
-        Self(bytes)
+    /// Constructs a `MasterSeed` from 256-bit BIP-39 entropy bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self::Bip39Entropy(bytes)
     }
 
-    pub fn as_bytes(&self) -> &[u8; 16] {
-        &self.0
+    /// Constructs a `MasterSeed` directly from a 32-byte Ed25519 Root DID seed.
+    pub fn from_root_seed(root_seed: [u8; 32]) -> Self {
+        Self::RootSeed(root_seed)
+    }
+
+    /// Returns the raw 32-byte payload (either BIP-39 entropy or Ed25519 root seed).
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        match self {
+            Self::Bip39Entropy(b) | Self::RootSeed(b) => b,
+        }
+    }
+
+    /// Encodes this seed with a 1-byte kind tag for keychain persistence.
+    pub(crate) fn to_keychain_bytes(&self) -> [u8; 33] {
+        let mut out = [0u8; 33];
+        match self {
+            Self::Bip39Entropy(b) => {
+                out[0] = KEYCHAIN_TAG_BIP39_ENTROPY;
+                out[1..33].copy_from_slice(b);
+            }
+            Self::RootSeed(b) => {
+                out[0] = KEYCHAIN_TAG_ROOT_SEED;
+                out[1..33].copy_from_slice(b);
+            }
+        }
+        out
+    }
+
+    /// Decodes a keychain seed blob, supporting D19 tagged 33-byte blobs,
+    /// raw 32-byte BIP-39 entropy, and read-only migration of legacy 16-byte seeds.
+    pub(crate) fn from_keychain_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes.len() {
+            33 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes[1..33]);
+                match bytes[0] {
+                    KEYCHAIN_TAG_BIP39_ENTROPY => Some(Self::Bip39Entropy(arr)),
+                    KEYCHAIN_TAG_ROOT_SEED => Some(Self::RootSeed(arr)),
+                    _ => None,
+                }
+            }
+            32 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(bytes);
+                Some(Self::Bip39Entropy(arr))
+            }
+            16 => {
+                let mut legacy = [0u8; 16];
+                legacy.copy_from_slice(bytes);
+                let root_seed = derive_legacy_ed25519_root_seed(&legacy);
+                legacy.zeroize();
+                Some(Self::RootSeed(root_seed))
+            }
+            _ => None,
+        }
     }
 }
 
 impl Drop for MasterSeed {
     fn drop(&mut self) {
-        self.0.zeroize();
+        match self {
+            Self::Bip39Entropy(b) | Self::RootSeed(b) => b.zeroize(),
+        }
     }
 }
 
-/// A player's federated decentralized identity (`did:key:z6Mk...`).
+/// A player's federated decentralized identity (`did:key:z6Mk...`), backed by
+/// canonical D19 `worlds-identity` derivation.
 #[derive(Clone)]
 pub struct DidIdentity {
     seed: MasterSeed,
+    root_seed: [u8; 32],
     signing_key: SigningKey,
     did: String,
 }
 
+impl Drop for DidIdentity {
+    fn drop(&mut self) {
+        self.root_seed.zeroize();
+    }
+}
+
 impl DidIdentity {
-    /// Generates a brand-new random DID identity.
+    /// Generates a brand-new random D19 Root DID identity.
     pub fn generate() -> Self {
         Self::from_seed(MasterSeed::generate())
     }
 
-    /// Deterministically derives the Ed25519 keypair and `did:key` from a 128-bit master seed.
+    /// Deterministically derives the canonical D19 Ed25519 Root DID keypair from a `MasterSeed`.
     pub fn from_seed(seed: MasterSeed) -> Self {
-        let hk = Hkdf::<Sha256>::new(Some(DID_HKDF_SALT), seed.as_bytes());
-        let mut secret_bytes = [0u8; 32];
-        hk.expand(DID_HKDF_INFO, &mut secret_bytes)
-            .expect("32-byte HKDF expansion never fails");
+        let root_seed = match &seed {
+            MasterSeed::Bip39Entropy(entropy) => {
+                let wl = Wordlist::official_bip39_english();
+                let phrase = RecoveryPhrase::from_entropy(*entropy, &wl);
+                let kp = phrase.derive_root_keypair("");
+                *kp.seed_bytes()
+            }
+            MasterSeed::RootSeed(rs) => *rs,
+        };
 
-        let signing_key = SigningKey::from_bytes(&secret_bytes);
-        secret_bytes.zeroize();
-
+        let signing_key = SigningKey::from_bytes(&root_seed);
         let verifying_key = signing_key.verifying_key();
         let did = encode_did_verifying_key(&verifying_key);
 
         Self {
             seed,
+            root_seed,
             signing_key,
             did,
         }
+    }
+
+    /// Constructs a `DidIdentity` directly from a 32-byte Ed25519 Root DID seed
+    /// (for example, unlocked from an `lpvault/v1` vault or migrated from a legacy kit).
+    pub fn from_root_seed(root_seed: [u8; 32]) -> Self {
+        Self::from_seed(MasterSeed::from_root_seed(root_seed))
     }
 
     pub fn did(&self) -> &str {
@@ -461,6 +564,25 @@ impl DidIdentity {
 
     pub(crate) fn master_seed(&self) -> &MasterSeed {
         &self.seed
+    }
+
+    /// Returns the 32-byte Ed25519 Root DID seed.
+    pub fn root_seed(&self) -> &[u8; 32] {
+        &self.root_seed
+    }
+
+    /// Returns the 256-bit BIP-39 entropy if this identity was created from or
+    /// restored via a 24-word recovery phrase.
+    pub fn bip39_entropy(&self) -> Option<&[u8; 32]> {
+        match &self.seed {
+            MasterSeed::Bip39Entropy(e) => Some(e),
+            MasterSeed::RootSeed(_) => None,
+        }
+    }
+
+    /// Converts this identity's Root DID keypair into a `worlds-identity` `Ed25519Keypair`.
+    pub fn to_worlds_identity_keypair(&self) -> IdentityEd25519Keypair {
+        IdentityEd25519Keypair::from_seed(self.root_seed)
     }
 
     /// Signs a message with the DID private key.
@@ -535,7 +657,7 @@ pub trait KeychainStore: Send + Sync {
 /// In-memory keychain implementation for deterministic unit/integration testing.
 #[derive(Default)]
 pub struct MemoryKeychain {
-    entries: Mutex<HashMap<String, [u8; 16]>>,
+    entries: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl MemoryKeychain {
@@ -554,7 +676,7 @@ impl KeychainStore for MemoryKeychain {
             .entries
             .lock()
             .map_err(|_| IdentityError::KeychainIo("lock poisoned".into()))?;
-        guard.insert(namespace.to_string(), *seed.as_bytes());
+        guard.insert(namespace.to_string(), seed.to_keychain_bytes().to_vec());
         Ok(())
     }
 
@@ -563,7 +685,12 @@ impl KeychainStore for MemoryKeychain {
             .entries
             .lock()
             .map_err(|_| IdentityError::KeychainIo("lock poisoned".into()))?;
-        Ok(guard.get(namespace).copied().map(MasterSeed::from_bytes))
+        match guard.get(namespace) {
+            Some(bytes) => MasterSeed::from_keychain_bytes(bytes)
+                .map(Some)
+                .ok_or(IdentityError::CorruptedVault),
+            None => Ok(None),
+        }
     }
 
     fn delete_federated_seed(&self, namespace: &str) -> Result<(), IdentityError> {
@@ -611,15 +738,17 @@ impl KeychainStore for EncryptedFileKeychain {
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
+        let mut encoded = seed.to_keychain_bytes();
         let ciphertext = cipher
             .encrypt(
                 nonce,
                 aes_gcm::aead::Payload {
-                    msg: seed.as_bytes(),
+                    msg: &encoded,
                     aad: namespace.as_bytes(),
                 },
             )
             .map_err(|_| IdentityError::CorruptedVault)?;
+        encoded.zeroize();
 
         let mut blob = Vec::with_capacity(12 + ciphertext.len());
         blob.extend_from_slice(&nonce_bytes);
@@ -647,7 +776,7 @@ impl KeychainStore for EncryptedFileKeychain {
         let (nonce_bytes, ciphertext) = blob.split_at(12);
         let cipher = Aes256Gcm::new_from_slice(&self.device_wrapping_key)
             .map_err(|_| IdentityError::CorruptedVault)?;
-        let plaintext = cipher
+        let mut plaintext = cipher
             .decrypt(
                 Nonce::from_slice(nonce_bytes),
                 aes_gcm::aead::Payload {
@@ -656,10 +785,10 @@ impl KeychainStore for EncryptedFileKeychain {
                 },
             )
             .map_err(|_| IdentityError::CorruptedVault)?;
-        let seed_bytes: [u8; 16] = plaintext
-            .try_into()
-            .map_err(|_| IdentityError::CorruptedVault)?;
-        Ok(Some(MasterSeed::from_bytes(seed_bytes)))
+        let seed =
+            MasterSeed::from_keychain_bytes(&plaintext).ok_or(IdentityError::CorruptedVault)?;
+        plaintext.zeroize();
+        Ok(Some(seed))
     }
 
     fn delete_federated_seed(&self, _namespace: &str) -> Result<(), IdentityError> {
@@ -688,10 +817,105 @@ pub fn ensure_first_launch_identity(
 }
 
 pub const IDENTITY_FILE: &str = "identity.key";
+pub const ROOT_IDENTITY_FILE: &str = "federated/root.key";
 pub const PROFILE_FILE: &str = "profile.name";
 pub const WORLD_FILE: &str = "world.loro";
 pub const EDITORS_FILE: &str = "world.editors";
 pub const GUEST_WORLD_FILE: &str = "guest-world.loro";
+
+/// Persistent D19 Root DID paired with a segregated delegated device subkey
+/// (`iroh::SecretKey` / `EndpointId`) and a Root-signed [`KeyStateLog`].
+///
+/// Stored strictly inside the Linkpoint Worlds state directory (`state_dir`),
+/// never touching Second Life credential storage (`cache/sl/`).
+pub struct PersistentDeviceIdentity {
+    root: DidIdentity,
+    device_secret: SecretKey,
+    key_state_log: KeyStateLog,
+}
+
+impl PersistentDeviceIdentity {
+    /// Loads the persisted Root DID and delegated device subkey from `state_dir`,
+    /// creating and persisting them with owner-only (`0600`) permissions on first use.
+    pub fn load_or_create(state_dir: &Path, device_label: &str) -> Result<Self, BoxError> {
+        std::fs::create_dir_all(state_dir)?;
+        let root_path = state_dir.join(ROOT_IDENTITY_FILE);
+        if let Some(parent) = root_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let root_seed = if root_path.exists() {
+            let mut bytes = std::fs::read(&root_path)?;
+            set_owner_only(&root_path)?;
+            let seed = MasterSeed::from_keychain_bytes(&bytes).ok_or_else(|| {
+                format!(
+                    "{}: invalid root identity seed length {}",
+                    root_path.display(),
+                    bytes.len()
+                )
+            })?;
+            bytes.zeroize();
+            seed
+        } else {
+            let seed = MasterSeed::generate();
+            let mut encoded = seed.to_keychain_bytes();
+            write_owner_only(&root_path, &encoded)?;
+            encoded.zeroize();
+            seed
+        };
+        let root = DidIdentity::from_seed(root_seed);
+
+        let device_identity = Identity::load_or_create(state_dir, None)?;
+        let device_secret = device_identity.secret_key();
+        let device_pubkey: [u8; 32] = *device_secret.public().as_bytes();
+        let root_kp = root.to_worlds_identity_keypair();
+        let key_state_log = KeyStateLog::create_genesis(
+            &root_kp,
+            DeviceGrant {
+                endpoint_id: device_pubkey,
+                label: device_label.to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            0,
+        );
+
+        Ok(Self {
+            root,
+            device_secret,
+            key_state_log,
+        })
+    }
+
+    /// Returns the persistent Root DID (`did:key:z6Mk...`).
+    pub fn root_did(&self) -> &str {
+        self.root.did()
+    }
+
+    /// Returns the persistent Root `DidIdentity`.
+    pub fn root_identity(&self) -> &DidIdentity {
+        &self.root
+    }
+
+    /// Returns the delegated device `iroh::SecretKey` for binding persistent endpoints.
+    pub fn device_secret_key(&self) -> SecretKey {
+        self.device_secret.clone()
+    }
+
+    /// Returns the delegated device keypair in `worlds_core::crypto::Keypair` format.
+    pub fn device_keypair(&self) -> crate::crypto::Keypair {
+        crate::crypto::Keypair::from_secret(self.device_secret.to_bytes())
+    }
+
+    /// Returns the public delegated device `EndpointId` string.
+    pub fn endpoint_id(&self) -> String {
+        self.device_secret.public().to_string()
+    }
+
+    /// Returns the Root-signed `KeyStateLog` authorizing this device `EndpointId`.
+    pub fn key_state_log(&self) -> &KeyStateLog {
+        &self.key_state_log
+    }
+}
 
 /// Default state dir: `~/.linkpoint-worlds`.
 pub fn default_state_dir() -> PathBuf {

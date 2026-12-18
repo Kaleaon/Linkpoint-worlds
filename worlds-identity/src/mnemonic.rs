@@ -68,6 +68,13 @@ impl Wordlist {
         Ok(wl)
     }
 
+    /// Load the canonical 2048-word BIP-39 English wordlist embedded in this crate,
+    /// verified against [`OFFICIAL_BIP39_ENGLISH_SHA256`].
+    pub fn official_bip39_english() -> Self {
+        Self::from_official_bip39_english(include_str!("bip39_english.txt"))
+            .expect("embedded BIP-39 English wordlist must match OFFICIAL_BIP39_ENGLISH_SHA256")
+    }
+
     /// Deterministic, zero-dependency 2048-word offline wordlist used when
     /// `bip39-english.txt` is not bundled on disk. Uses 64 distinct roots x 32
     /// distinct suffixes = 2048 unique, lowercase, pronounceable ASCII words.
@@ -263,6 +270,11 @@ impl RecoveryPhrase {
         })
     }
 
+    /// Access the 256-bit raw entropy backing this recovery phrase.
+    pub fn entropy(&self) -> &[u8; 32] {
+        &self.entropy
+    }
+
     /// Access the 24 words (for initial user backup display or verification challenge).
     pub fn words(&self) -> &[String] {
         &self.words
@@ -368,5 +380,27 @@ mod tests {
         for w in &bad_cs {
             assert!(!msg.contains(w));
         }
+    }
+
+    #[test]
+    fn official_bip39_english_wordlist_verified_and_roundtrips() {
+        let wl = Wordlist::official_bip39_english();
+        assert!(wl.is_official_english());
+        assert_eq!(wl.word(0), Some("abandon"));
+        assert_eq!(wl.word(2047), Some("zoo"));
+
+        let entropy = [0u8; 32];
+        let phrase = RecoveryPhrase::from_entropy(entropy, &wl);
+        assert_eq!(
+            phrase.to_phrase_string(),
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+        );
+        assert_eq!(phrase.entropy(), &entropy);
+        let parsed = RecoveryPhrase::parse(&phrase.to_phrase_string(), &wl).unwrap();
+        assert_eq!(parsed.entropy(), &entropy);
+        assert_eq!(
+            phrase.derive_root_keypair("").to_did_key(),
+            parsed.derive_root_keypair("").to_did_key()
+        );
     }
 }

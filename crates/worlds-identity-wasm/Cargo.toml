@@ -1,0 +1,14 @@
+[package]
+name = "worlds-identity-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin wasm-bindgen wrapper around worlds-identity for canonical D19 24-word BIP-39, lpvault/v1, and Ed25519 in browsers."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+worlds-identity = { path = "../../worlds-identity" }

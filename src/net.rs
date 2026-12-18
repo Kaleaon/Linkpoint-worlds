@@ -6,6 +6,7 @@
 //!   datagrams at 20 Hz and are never written into `LoroDoc`.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,13 +14,186 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::Endpoint;
+use iroh::{Endpoint, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
+use worlds_identity::crypto::rng::random_bytes;
+use worlds_identity::crypto::zeroize_bytes;
+use worlds_identity::key_log::{DeviceGrant, DevicePlatform, KeyStateLog};
+use worlds_identity::mnemonic::{RecoveryPhrase, Wordlist};
 
 use crate::crdt::WorldCrdt;
 use crate::protocol::{AvatarDatagram, AvatarPacket, ALPN, MAX_PEERS};
+
+const ROOT_KEY_REL_PATH: &str = "federated/root.key";
+const DEVICE_KEY_FILE: &str = "identity.key";
+
+/// Persistent D19 Root DID paired with a segregated delegated device
+/// `iroh::SecretKey` (`EndpointId`) and Root-signed `KeyStateLog`.
+///
+/// Stored strictly under `<state_dir>` (default `~/.linkpoint-worlds`), never
+/// touching Second Life credential storage (`cache/sl/`).
+#[derive(Clone)]
+pub struct PersistentNetIdentity {
+    root_did: String,
+    device_secret: SecretKey,
+    endpoint_id: String,
+    key_state_log: KeyStateLog,
+}
+
+impl PersistentNetIdentity {
+    /// Loads the persisted Root DID and delegated device `SecretKey` from
+    /// `state_dir`, creating and persisting them with owner-only (`0600`)
+    /// permissions on first launch.
+    pub fn load_or_create(state_dir: &Path, device_label: &str) -> Result<Self> {
+        std::fs::create_dir_all(state_dir).context("create identity state directory")?;
+
+        let root_path = state_dir.join(ROOT_KEY_REL_PATH);
+        if let Some(parent) = root_path.parent() {
+            std::fs::create_dir_all(parent).context("create federated identity directory")?;
+        }
+        let mut root_entropy = if root_path.exists() {
+            let mut raw = std::fs::read(&root_path).context("read persisted root key")?;
+            set_owner_only(&root_path)?;
+            let arr = decode_root_entropy(&raw).context("parse persisted root key")?;
+            zeroize_bytes(&mut raw);
+            arr
+        } else {
+            let entropy = random_bytes::<32>()
+                .map_err(|e| anyhow::anyhow!("OS CSPRNG unavailable for root key: {e}"))?;
+            let mut tagged = [0u8; 33];
+            tagged[0] = 0x00;
+            tagged[1..33].copy_from_slice(&entropy);
+            write_owner_only(&root_path, &tagged)?;
+            zeroize_bytes(&mut tagged);
+            entropy
+        };
+
+        let wl = Wordlist::official_bip39_english();
+        let phrase = RecoveryPhrase::from_entropy(root_entropy, &wl);
+        zeroize_bytes(&mut root_entropy);
+        let root_kp = phrase.derive_root_keypair("");
+        let root_did = root_kp.to_did_key();
+
+        let device_key_path = state_dir.join(DEVICE_KEY_FILE);
+        let device_secret = if device_key_path.exists() {
+            let mut raw = std::fs::read(&device_key_path).context("read persisted device key")?;
+            set_owner_only(&device_key_path)?;
+            let mut arr: [u8; 32] = raw
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("persisted device key must be 32 bytes"))?;
+            zeroize_bytes(&mut raw);
+            let secret = SecretKey::from_bytes(&arr);
+            zeroize_bytes(&mut arr);
+            secret
+        } else {
+            let secret = SecretKey::generate();
+            let mut secret_bytes = secret.to_bytes();
+            write_owner_only(&device_key_path, &secret_bytes)?;
+            zeroize_bytes(&mut secret_bytes);
+            secret
+        };
+
+        let endpoint_id = device_secret.public().to_string();
+        let device_pubkey: [u8; 32] = *device_secret.public().as_bytes();
+        let key_state_log = KeyStateLog::create_genesis(
+            &root_kp,
+            DeviceGrant {
+                endpoint_id: device_pubkey,
+                label: device_label.to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            0,
+        );
+
+        Ok(Self {
+            root_did,
+            device_secret,
+            endpoint_id,
+            key_state_log,
+        })
+    }
+
+    pub fn root_did(&self) -> &str {
+        &self.root_did
+    }
+
+    pub fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
+    }
+
+    pub fn device_secret_key(&self) -> SecretKey {
+        self.device_secret.clone()
+    }
+
+    pub fn key_state_log(&self) -> &KeyStateLog {
+        &self.key_state_log
+    }
+}
+
+fn decode_root_entropy(raw: &[u8]) -> Result<[u8; 32]> {
+    match raw.len() {
+        33 if raw[0] == 0x00 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw[1..33]);
+            Ok(arr)
+        }
+        32 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(raw);
+            Ok(arr)
+        }
+        other => anyhow::bail!("expected 32 or 33 bytes for root identity key, got {other}"),
+    }
+}
+
+fn default_net_state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LINKPOINT_WORLDS_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".linkpoint-worlds")
+}
+
+fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        set_owner_only(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+    }
+    Ok(())
+}
+
+fn set_owner_only(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
 
 /// Startup mode for the networking layer.
 #[derive(Debug, Clone)]
@@ -44,14 +218,31 @@ pub enum NetEvent {
 /// Handle held by Bevy (or tests) to interact with the background `iroh` session.
 pub struct NetHandle {
     pub crdt: WorldCrdt,
+    local_root_did: String,
+    local_endpoint_id: String,
     event_rx: Mutex<std::sync::mpsc::Receiver<NetEvent>>,
     avatar_tx: watch::Sender<Option<AvatarPacket>>,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl NetHandle {
-    /// Spawns the networking session on a dedicated Tokio runtime thread.
+    /// Spawns the networking session on a dedicated Tokio runtime thread using
+    /// the default segregated state directory (`~/.linkpoint-worlds` or
+    /// `LINKPOINT_WORLDS_STATE_DIR`).
     pub fn start(mode: NetMode) -> Self {
+        Self::start_with_state_dir(mode, default_net_state_dir())
+    }
+
+    /// Spawns the networking session on a dedicated Tokio runtime thread,
+    /// loading or creating the persistent Root DID and delegated device
+    /// `iroh::SecretKey` inside `state_dir`.
+    pub fn start_with_state_dir(mode: NetMode, state_dir: PathBuf) -> Self {
+        let persistent_identity =
+            PersistentNetIdentity::load_or_create(&state_dir, "linkpoint-worlds-bevy")
+                .expect("load or create persistent federated device identity");
+        let local_root_did = persistent_identity.root_did().to_string();
+        let local_endpoint_id = persistent_identity.endpoint_id().to_string();
+
         let crdt = match &mode {
             NetMode::Host { seed, radius } | NetMode::Offline { seed, radius } => {
                 WorldCrdt::new(*seed, *radius)
@@ -65,6 +256,7 @@ impl NetHandle {
 
         if !matches!(mode, NetMode::Offline { .. }) {
             let thread_crdt = crdt.clone();
+            let thread_identity = persistent_identity.clone();
             std::thread::Builder::new()
                 .name("iroh-net-runtime".into())
                 .spawn(move || {
@@ -75,11 +267,18 @@ impl NetHandle {
                     rt.block_on(async move {
                         let res = match mode {
                             NetMode::Host { .. } => {
-                                run_host(thread_crdt, event_tx.clone(), avatar_rx, shutdown_rx)
-                                    .await
+                                run_host(
+                                    thread_identity,
+                                    thread_crdt,
+                                    event_tx.clone(),
+                                    avatar_rx,
+                                    shutdown_rx,
+                                )
+                                .await
                             }
                             NetMode::Join { ticket } => {
                                 run_join(
+                                    thread_identity,
                                     &ticket,
                                     thread_crdt,
                                     event_tx.clone(),
@@ -100,10 +299,22 @@ impl NetHandle {
 
         Self {
             crdt,
+            local_root_did,
+            local_endpoint_id,
             event_rx: Mutex::new(event_rx),
             avatar_tx,
             shutdown_tx: Some(shutdown_tx),
         }
+    }
+
+    /// Returns the persistent D19 Root DID (`did:key:z6Mk...`) loaded from local storage.
+    pub fn local_root_did(&self) -> &str {
+        &self.local_root_did
+    }
+
+    /// Returns the persistent delegated device `EndpointId` loaded from local storage.
+    pub fn local_endpoint_id(&self) -> &str {
+        &self.local_endpoint_id
     }
 
     /// Publishes the latest local 32-byte `AvatarPacket` for unreliable datagram streaming.
@@ -160,12 +371,14 @@ async fn read_framed(recv: &mut RecvStream) -> Result<Vec<u8>> {
 }
 
 async fn run_host(
+    identity: PersistentNetIdentity,
     crdt: WorldCrdt,
     event_tx: std::sync::mpsc::Sender<NetEvent>,
     avatar_rx: watch::Receiver<Option<AvatarPacket>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(identity.device_secret_key())
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await
@@ -377,6 +590,7 @@ async fn handle_host_peer(
 }
 
 async fn run_join(
+    identity: PersistentNetIdentity,
     ticket_str: &str,
     crdt: WorldCrdt,
     event_tx: std::sync::mpsc::Sender<NetEvent>,
@@ -384,7 +598,21 @@ async fn run_join(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let ticket = EndpointTicket::from_str(ticket_str.trim()).context("parse EndpointTicket")?;
-    let endpoint = Endpoint::bind(presets::N0)
+    let join_secret = if ticket.endpoint_addr().id == identity.device_secret_key().public() {
+        // Joining a host running with the same local state_dir on the same machine:
+        // derive a deterministic persistent loopback device subkey so iroh does not
+        // reject a self-EndpointId dial.
+        let mut derived = identity.device_secret_key().to_bytes();
+        for (i, b) in derived.iter_mut().enumerate() {
+            *b ^= 0xA5u8.wrapping_add(i as u8);
+        }
+        SecretKey::from_bytes(&derived)
+    } else {
+        identity.device_secret_key()
+    };
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(join_secret)
+        .bind()
         .await
         .context("bind iroh join endpoint")?;
 
@@ -484,4 +712,54 @@ async fn run_join(
     avatar_recv_task.abort();
     endpoint.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn persistent_net_identity_preserves_did_and_endpoint_id_across_restarts() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "linkpoint-worlds-net-identity-test-{}-{unique}",
+            std::process::id()
+        ));
+
+        let first = PersistentNetIdentity::load_or_create(&dir, "test-desktop")
+            .expect("first load_or_create should succeed");
+        let second = PersistentNetIdentity::load_or_create(&dir, "test-desktop")
+            .expect("second load_or_create should reload persisted identity");
+
+        assert_eq!(first.root_did, second.root_did);
+        assert!(first.root_did.starts_with("did:key:z6Mk"));
+        assert_eq!(
+            first.device_secret_key().public(),
+            second.device_secret_key().public()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root_mode = fs::metadata(dir.join("federated").join("root.key"))
+                .expect("root.key metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            let device_mode = fs::metadata(dir.join("identity.key"))
+                .expect("identity.key metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(root_mode, 0o600, "federated/root.key must be 0600");
+            assert_eq!(device_mode, 0o600, "identity.key must be 0600");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
