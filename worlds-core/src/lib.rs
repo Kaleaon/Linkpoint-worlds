@@ -92,6 +92,7 @@ pub mod session;
 pub mod session_keys;
 pub mod signed_invite;
 pub mod sim;
+pub mod social;
 pub mod swarm;
 pub mod terrain;
 pub mod transport;
@@ -181,6 +182,13 @@ pub use session::{
     read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
     DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionStats, SwarmMessage,
     VoiceFrame, WorldSession,
+};
+pub use social::{
+    did_to_endpoint_id, endpoint_id_to_did, FriendCode, FriendRecord, FriendView, FriendsStore,
+    Joinability, PeerPresence, PendingFriendRequest, PendingInviteRequest, PresenceStatus,
+    ReceivedInvite, SignedSocialEnvelope, SocialError, SocialMessage, SocialNode, SocialSnapshot,
+    DEFAULT_PRESENCE_TTL_SECS, FRIEND_CODE_PREFIX, MAX_SOCIAL_FRAME_BYTES, SOCIAL_ALPN,
+    SOCIAL_PROTOCOL_VERSION,
 };
 pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
