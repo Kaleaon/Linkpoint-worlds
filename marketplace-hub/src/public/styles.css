@@ -3,6 +3,7 @@
   --surface: #111827;
   --surface-2: #1e293b;
   --border: #273549;
+  --control-border: #64748b;
   --text: #f1f5f9;
   --muted: #94a3b8;
   --primary: #38bdf8;
@@ -125,10 +126,15 @@ code {
 input, select, textarea {
   background: var(--surface-2);
   color: var(--text);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: 8px;
   padding: 9px 12px;
   font-size: 0.9rem;
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 0.86rem; color: var(--muted); cursor: pointer; }
 
@@ -151,7 +157,7 @@ input, select, textarea {
 .card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 
 .btn {
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   background: var(--surface-2);
   color: var(--text);
   padding: 8px 14px;
@@ -171,7 +177,7 @@ input, select, textarea {
   background: var(--accent-surface-hover);
   filter: none;
 }
-.btn.danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); }
+.btn.danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: var(--danger); }
 .btn.ghost { background: transparent; }
 .btn.full { width: 100%; padding: 11px; }
 
