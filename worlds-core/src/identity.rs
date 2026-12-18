@@ -22,6 +22,8 @@
 //!   side; admission state is host-local, never taken from the CRDT).
 //! - `guest-world.loro` — last joined world's document (joiner side), so
 //!   a rejoin syncs by version-vector delta instead of full snapshot.
+//! - `friends.json` — mutual DID-signed friends roster & sequence state.
+//! - `safety.json` — local `PeerSafetyStore` blocklist, mute, and trust sets.
 
 use std::collections::HashMap;
 use std::fs;
@@ -692,6 +694,8 @@ pub const PROFILE_FILE: &str = "profile.name";
 pub const WORLD_FILE: &str = "world.loro";
 pub const EDITORS_FILE: &str = "world.editors";
 pub const GUEST_WORLD_FILE: &str = "guest-world.loro";
+pub const FRIENDS_FILE: &str = "friends.json";
+pub const SAFETY_FILE: &str = "safety.json";
 
 /// Default state dir: `~/.linkpoint-worlds`.
 pub fn default_state_dir() -> PathBuf {
@@ -716,6 +720,23 @@ impl Identity {
     /// Public endpoint id string — the admission/profile key everywhere.
     pub fn id(&self) -> String {
         self.secret.public().to_string()
+    }
+
+    /// Public `iroh::EndpointId` derived from the persistent Ed25519 key.
+    pub fn endpoint_id(&self) -> iroh::EndpointId {
+        self.secret.public()
+    }
+
+    /// Canonical W3C `did:key:z...` identifier for this persistent Ed25519 identity.
+    pub fn did_key(&self) -> String {
+        encode_did_key(self.secret.public().as_bytes())
+    }
+
+    /// Convert into a `worlds_core::crypto::Keypair` backed by the exact same
+    /// 32-byte Ed25519 secret seed so `WorldHost` invites and `iroh` social
+    /// connections share one persistent keypair.
+    pub fn to_crypto_keypair(&self) -> crate::crypto::Keypair {
+        crate::crypto::Keypair::from_secret(self.secret.to_bytes())
     }
 
     /// Load the identity from `state_dir`, creating (and persisting) a
