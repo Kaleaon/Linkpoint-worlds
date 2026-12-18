@@ -111,6 +111,26 @@ private fun http(
     return status to data
 }
 
+private fun llsdString(xml: String, key: String): String? =
+    Regex("<key>${Regex.escape(key)}</key>\\s*<string>(.*?)</string>")
+        .find(xml)?.groupValues?.get(1)
+
+private fun parseObjectUpdateHeader(body: ByteArray): Triple<Long, UUID, Int> {
+    val r = WireReader(body)
+    r.bytes(8); r.u16(); r.u8()
+    val localId = r.u32(); r.u8(); val fullId = r.uuid(); r.u32(); val pcode = r.u8()
+    return Triple(localId, fullId, pcode)
+}
+
+private fun parseCoarseAgentIds(body: ByteArray): List<UUID> {
+    val r = WireReader(body)
+    val posCount = r.u8()
+    r.bytes(posCount * 3)
+    r.u16(); r.u16()
+    val idCount = r.u8()
+    return List(idCount) { r.uuid() }
+}
+
 private fun loginXml(first: String, last: String, passwd: String): ByteArray =
     """<?xml version="1.0"?><methodCall><methodName>login_to_simulator</methodName><params><param><value><struct>
     <member><name>first</name><value><string>$first</string></value></member>
@@ -165,27 +185,66 @@ fun main() {
         val agentId = WorldHost.xmlMember(login, "agent_id")
         val sessionId = WorldHost.xmlMember(login, "session_id")
         val circuit = WorldHost.xmlMember(login, "circuit_code")?.toIntOrNull()
+        val seedCapUrl = WorldHost.xmlMember(login, "seed_capability")
         check("login with invite (viewer MD5 form) succeeds",
             loginStatus == 200 && login.contains("<string>true</string>") &&
                 agentId != null && sessionId != null && circuit != null &&
                 WorldHost.xmlMember(login, "sim_port") == "18805" &&
-                WorldHost.xmlMember(login, "seed_capability") == "$base/seed",
+                seedCapUrl != null && seedCapUrl.startsWith("$base/seed/") && seedCapUrl.length > "$base/seed/".length,
             login.take(300))
 
-        // Seed caps + asset serving + event queue first poll.
-        val (_, seedBody) = http("POST", "$base/seed", "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml")
-        val seed = seedBody.decodeToString()
-        check("seed capability lists caps",
-            listOf("EventQueueGet", "GetTexture", "GetMesh2", "ViewerAsset", "ExtEnvironment")
-                .all { seed.contains(it) }, seed.take(200))
+        // Unauthenticated requests to capability and asset routes must return HTTP 403.
         val texId = "c0c0c0c0-0000-4000-8000-000000000001"
-        val (texStatus, texBody) = http("GET", "$base/tex?texture_id=$texId")
+        val meshId = "d0d0d0d0-0000-4000-8000-000000000001"
+        val soundId = "e0e0e0e0-0000-4000-8000-000000000001"
+        val unauthChecks = listOf(
+            "POST /seed" to http("POST", "$base/seed", "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml").first,
+            "POST /seed/bogus" to http("POST", "$base/seed/bogus", "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml").first,
+            "POST /eq" to http("POST", "$base/eq", "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml").first,
+            "GET /env" to http("GET", "$base/env").first,
+            "POST /inv" to http("POST", "$base/inv", "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml").first,
+            "GET /tex" to http("GET", "$base/tex?texture_id=$texId").first,
+            "GET /mesh" to http("GET", "$base/mesh?mesh_id=$meshId").first,
+            "GET /asset" to http("GET", "$base/asset?sound_id=$soundId").first,
+        )
+        check("unauthenticated capability and asset routes return 403",
+            unauthChecks.all { it.second == 403 }, unauthChecks.toString())
+
+        // Pre-login discovery routes remain accessible without a capability token.
+        val (dirStatus, _) = http("GET", "$base/directory.json")
+        val (welcomeStatus, _) = http("GET", "$base/welcome")
+        check("pre-login discovery routes remain accessible", dirStatus == 200 && welcomeStatus == 200,
+            "dir=$dirStatus welcome=$welcomeStatus")
+
+        // Seed caps + asset serving + event queue first poll via session-bound capability URLs.
+        val (seedStatus, seedBody) = http("POST", seedCapUrl!!, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml")
+        val seed = seedBody.decodeToString()
+        val eqCapUrl = llsdString(seed, "EventQueueGet")
+        val texCapUrl = llsdString(seed, "GetTexture")
+        val meshCapUrl = llsdString(seed, "GetMesh2")
+        val assetCapUrl = llsdString(seed, "ViewerAsset")
+        val envCapUrl = llsdString(seed, "ExtEnvironment")
+        val invCapUrl = llsdString(seed, "FetchInventoryDescendents2")
+        check("seed capability lists session-scoped caps",
+            seedStatus == 200 &&
+                listOf(eqCapUrl, texCapUrl, meshCapUrl, assetCapUrl, envCapUrl, invCapUrl).all { it != null },
+            seed.take(300))
+        val (texStatus, texBody) = http("GET", "$texCapUrl?texture_id=$texId")
         check("GetTexture serves package asset", texStatus == 200 && texBody.contentEquals(byteArrayOf(1, 2, 3, 4)))
-        val (missingStatus, _) = http("GET", "$base/tex?texture_id=${UUID(0, 0)}")
+        val (missingStatus, _) = http("GET", "$texCapUrl?texture_id=${UUID(0, 0)}")
         check("GetTexture unknown asset 404s", missingStatus == 404)
-        val (_, eqBody) = http("POST", "$base/eq", "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml")
+        val (meshStatus, meshBody) = http("GET", "$meshCapUrl?mesh_id=$meshId")
+        val (assetStatus, assetBody) = http("GET", "$assetCapUrl?sound_id=$soundId")
+        val (envStatus, _) = http("GET", envCapUrl!!)
+        val (invStatus, _) = http("POST", invCapUrl!!, "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml")
+        check("all session-scoped capability endpoints return 200",
+            meshStatus == 200 && meshBody.contentEquals(byteArrayOf(5, 6, 7, 8)) &&
+                assetStatus == 200 && assetBody.contentEquals(byteArrayOf(9, 10, 11, 12)) &&
+                envStatus == 200 && invStatus == 200,
+            "mesh=$meshStatus asset=$assetStatus env=$envStatus inv=$invStatus")
+        val (eqStatus, eqBody) = http("POST", eqCapUrl!!, "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml")
         check("event queue first poll carries ParcelProperties",
-            eqBody.decodeToString().contains("ParcelProperties"))
+            eqStatus == 200 && eqBody.decodeToString().contains("ParcelProperties"))
 
         // UDP circuit, viewer-style. Driven in-process through
         // handlePacketBytes + sentPackets capture: UDP loopback egress is
@@ -342,8 +401,14 @@ fun main() {
                 sentBodies(Msg.ChatFromSimulator).any { it.decodeToString().contains("hello world") })
         sendUdp(Msg.LogoutRequest, WireWriter().uuid(agent).uuid(session).toByteArray())
         check("logout reply sent", Msg.LogoutReply in sentIds())
+        val (revokedSeedStatus, _) = http("POST", seedCapUrl, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml")
+        val (revokedTexStatus, _) = http("GET", "$texCapUrl?texture_id=$texId")
+        val (revokedEqStatus, _) = http("POST", eqCapUrl, "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml")
+        check("capability URLs return 403 after LogoutRequest",
+            revokedSeedStatus == 403 && revokedTexStatus == 403 && revokedEqStatus == 403,
+            "seed=$revokedSeedStatus tex=$revokedTexStatus eq=$revokedEqStatus")
 
-        // Re-login with same display name invalidates stale circuitCode.
+        // Re-login with same display name invalidates stale circuitCode and stale cap token.
         val (_, relogin1Body) = http(
             "POST", "$base/login",
             loginXml("Alice", "Resident", "\$1\$" + WorldHost.md5Hex("open-sesame")),
@@ -352,6 +417,7 @@ fun main() {
         val aliceAgent = UUID.fromString(WorldHost.xmlMember(relogin1, "agent_id"))
         val aliceSession1 = UUID.fromString(WorldHost.xmlMember(relogin1, "session_id"))
         val aliceCircuit1 = WorldHost.xmlMember(relogin1, "circuit_code")!!.toInt()
+        val aliceSeed1 = WorldHost.xmlMember(relogin1, "seed_capability")!!
 
         val (_, relogin2Body) = http(
             "POST", "$base/login",
@@ -360,6 +426,13 @@ fun main() {
         val relogin2 = relogin2Body.decodeToString()
         val aliceSession2 = UUID.fromString(WorldHost.xmlMember(relogin2, "session_id"))
         val aliceCircuit2 = WorldHost.xmlMember(relogin2, "circuit_code")!!.toInt()
+        val aliceSeed2 = WorldHost.xmlMember(relogin2, "seed_capability")!!
+
+        val (staleSeedStatus, _) = http("POST", aliceSeed1, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml")
+        val (freshSeedStatus, _) = http("POST", aliceSeed2, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml")
+        check("stale capability token returns 403 after re-login while new token works",
+            aliceSeed1 != aliceSeed2 && staleSeedStatus == 403 && freshSeedStatus == 200,
+            "stale=$staleSeedStatus fresh=$freshSeedStatus")
 
         val aliceAddr1 = InetSocketAddress(InetAddress.getByName("127.0.0.4"), 18805)
         val aliceAddr2 = InetSocketAddress(InetAddress.getByName("127.0.0.5"), 18805)
@@ -377,8 +450,204 @@ fun main() {
         )
         check("new circuitCode accepted after re-login",
             host.sentPackets.size > sentBeforeStale && host.sentPackets.last().first == Msg.PacketAck)
+
+        // Two simultaneous clients + reconnecting client: per-client ParcelProperties,
+        // newcomer avatar ObjectUpdate broadcast, and KillObject + CoarseLocationUpdate on logout.
+        val (_, bobLoginBody) = http("POST", "$base/login", loginXml("Bob", "Visitor", "\$1\$" + WorldHost.md5Hex("open-sesame")))
+        val bobLogin = bobLoginBody.decodeToString()
+        val bobAgent = UUID.fromString(WorldHost.xmlMember(bobLogin, "agent_id"))
+        val bobSession = UUID.fromString(WorldHost.xmlMember(bobLogin, "session_id"))
+        val bobCircuit = WorldHost.xmlMember(bobLogin, "circuit_code")!!.toInt()
+        val bobSeed = WorldHost.xmlMember(bobLogin, "seed_capability")!!
+        val bobEq = llsdString(http("POST", bobSeed, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml").second.decodeToString(), "EventQueueGet")!!
+
+        val (_, carolLoginBody) = http("POST", "$base/login", loginXml("Carol", "Visitor", "\$1\$" + WorldHost.md5Hex("open-sesame")))
+        val carolLogin = carolLoginBody.decodeToString()
+        val carolAgent = UUID.fromString(WorldHost.xmlMember(carolLogin, "agent_id"))
+        val carolSession = UUID.fromString(WorldHost.xmlMember(carolLogin, "session_id"))
+        val carolCircuit = WorldHost.xmlMember(carolLogin, "circuit_code")!!.toInt()
+        val carolSeed = WorldHost.xmlMember(carolLogin, "seed_capability")!!
+        val carolEq = llsdString(http("POST", carolSeed, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml").second.decodeToString(), "EventQueueGet")!!
+
+        val (_, bobEq1) = http("POST", bobEq, "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml")
+        val (_, carolEq1) = http("POST", carolEq, "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml")
+        check("two simultaneous clients each receive ParcelProperties on first /eq poll",
+            bobEq1.decodeToString().contains("ParcelProperties") &&
+                carolEq1.decodeToString().contains("ParcelProperties"))
+
+        val bobAddr = InetSocketAddress(InetAddress.getByName("127.0.0.6"), 18805)
+        val carolAddr = InetSocketAddress(InetAddress.getByName("127.0.0.7"), 18805)
+        fun waitWelcomeFor(target: UUID) {
+            val end = System.currentTimeMillis() + 10000
+            while (System.currentTimeMillis() < end &&
+                host.sentPacketsTo.none { it.first == target && it.second == Msg.ChatFromSimulator && it.third.decodeToString().contains("Welcome to") }
+            ) Thread.sleep(30)
+        }
+        sendFrom(bobAddr, Msg.UseCircuitCode, WireWriter().u32(bobCircuit.toLong()).uuid(bobSession).uuid(bobAgent).toByteArray())
+        sendFrom(bobAddr, Msg.CompleteAgentMovement, WireWriter().uuid(bobAgent).uuid(bobSession).u32(bobCircuit.toLong()).toByteArray())
+        waitWelcomeFor(bobAgent)
+
+        val bobPacketsBeforeCarol = host.sentPacketsTo.count { it.first == bobAgent }
+        sendFrom(carolAddr, Msg.UseCircuitCode, WireWriter().u32(carolCircuit.toLong()).uuid(carolSession).uuid(carolAgent).toByteArray())
+        sendFrom(carolAddr, Msg.CompleteAgentMovement, WireWriter().uuid(carolAgent).uuid(carolSession).u32(carolCircuit.toLong()).toByteArray())
+        waitWelcomeFor(carolAgent)
+
+        val bobNewPackets = host.sentPacketsTo.filter { it.first == bobAgent }.drop(bobPacketsBeforeCarol)
+        val bobGotCarolAvatar = bobNewPackets.any { (_, id, body) ->
+            id == Msg.ObjectUpdate && parseObjectUpdateHeader(body).let { (_, fullId, pcode) ->
+                fullId == carolAgent && pcode == ObjectUpdateEncoder.PCODE_AVATAR
+            }
+        }
+        val carolGotBobAvatar = host.sentPacketsTo.any { (to, id, body) ->
+            to == carolAgent && id == Msg.ObjectUpdate && parseObjectUpdateHeader(body).let { (_, fullId, pcode) ->
+                fullId == bobAgent && pcode == ObjectUpdateEncoder.PCODE_AVATAR
+            }
+        }
+        val bobCoarseWithCarol = bobNewPackets.lastOrNull { it.second == Msg.CoarseLocationUpdate }
+            ?.let { parseCoarseAgentIds(it.third) }.orEmpty()
+        check("newcomer avatar ObjectUpdate and CoarseLocationUpdate broadcast to peers",
+            bobGotCarolAvatar && carolGotBobAvatar && bobAgent in bobCoarseWithCarol && carolAgent in bobCoarseWithCarol,
+            "bobGotCarol=$bobGotCarolAvatar carolGotBob=$carolGotBobAvatar coarse=$bobCoarseWithCarol")
+
+        val bobPacketsBeforeLogout = host.sentPacketsTo.count { it.first == bobAgent }
+        sendFrom(carolAddr, Msg.LogoutRequest, WireWriter().uuid(carolAgent).uuid(carolSession).toByteArray())
+        val bobAfterLogout = host.sentPacketsTo.filter { it.first == bobAgent }.drop(bobPacketsBeforeLogout)
+        val expectedCarolLocalId = 1_000_000L + (carolAgent.leastSignificantBits and 0xFFFFF)
+        val bobGotKill = bobAfterLogout.any { (_, id, body) ->
+            if (id != Msg.KillObject) false
+            else {
+                val r = WireReader(body)
+                val count = r.u8()
+                count == 1 && r.u32() == expectedCarolLocalId
+            }
+        }
+        val bobCoarseAfterLogout = bobAfterLogout.lastOrNull { it.second == Msg.CoarseLocationUpdate }
+            ?.let { parseCoarseAgentIds(it.third) }.orEmpty()
+        check("peer logout broadcasts KillObject and updated CoarseLocationUpdate",
+            bobGotKill && bobAgent in bobCoarseAfterLogout && carolAgent !in bobCoarseAfterLogout,
+            "kill=$bobGotKill coarse=$bobCoarseAfterLogout")
+
+        // Reconnecting client receives ParcelProperties on first /eq poll of the new session.
+        val (_, bobReloginBody) = http("POST", "$base/login", loginXml("Bob", "Visitor", "\$1\$" + WorldHost.md5Hex("open-sesame")))
+        val bobSeed2 = WorldHost.xmlMember(bobReloginBody.decodeToString(), "seed_capability")!!
+        val bobEq2 = llsdString(http("POST", bobSeed2, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml").second.decodeToString(), "EventQueueGet")!!
+        val (_, bobReloginEq1) = http("POST", bobEq2, "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml")
+        check("reconnecting client receives ParcelProperties on first /eq poll",
+            bobReloginEq1.decodeToString().contains("ParcelProperties"))
     } finally {
         host.close()
+    }
+
+    // Shutdown lifecycle: close() wakes long-polling /eq promptly and leaves zero world-host-http threads.
+    val shutdownHost = WorldHost(pkg, HostConfig(port = 18805, eventQueueTimeoutMs = 25_000)).start()
+    try {
+        val base = "http://127.0.0.1:18805"
+        val (_, loginBody) = http("POST", "$base/login", loginXml("Long", "Poller", ""))
+        val seedUrl = WorldHost.xmlMember(loginBody.decodeToString(), "seed_capability")!!
+        val eqUrl = llsdString(http("POST", seedUrl, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml").second.decodeToString(), "EventQueueGet")!!
+        // First poll completes immediately; second poll blocks on shutdownLatch.
+        http("POST", eqUrl, "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml")
+        val pollThread = Thread {
+            runCatching { http("POST", eqUrl, "<llsd><map /></llsd>".toByteArray(), "application/llsd+xml") }
+        }.apply { isDaemon = true; start() }
+        Thread.sleep(150)
+        val t0 = System.currentTimeMillis()
+        shutdownHost.close()
+        val elapsed = System.currentTimeMillis() - t0
+        pollThread.join(1000)
+        val lingeringHttpThreads = Thread.getAllStackTraces().keys.count { it.name == "world-host-http" && it.isAlive }
+        check("close() wakes sleeping /eq within 1s and stops all world-host-http threads",
+            elapsed < 1000 && lingeringHttpThreads == 0,
+            "elapsed=${elapsed}ms lingering=$lingeringHttpThreads")
+    } finally {
+        shutdownHost.close()
+    }
+
+    // Varregion terrain cropping: 512x512 preserves exact (x, y) in [0, 256); 64x64 edge-clamps.
+    val varHeights = FloatArray(512 * 512) { i -> (i % 512) * 1000f + (i / 512) }
+    val varTerrain = HostTerrain.fromR32(OarImporter.heightmapBytes(varHeights), 20f)
+    check("512x512 varregion heightmap crops to [0, 256) without downsampling",
+        varTerrain != null &&
+            varTerrain.heightAt(0f, 0f) == 0f &&
+            varTerrain.heightAt(128f, 64f) == 128064f &&
+            varTerrain.heightAt(255f, 255f) == 255255f,
+        "at(128,64)=${varTerrain?.heightAt(128f, 64f)} at(255,255)=${varTerrain?.heightAt(255f, 255f)}")
+    val smallHeights = FloatArray(64 * 64) { i -> (i % 64) * 100f + (i / 64) }
+    val smallTerrain = HostTerrain.fromR32(OarImporter.heightmapBytes(smallHeights), 20f)
+    check("smaller heightmap edge-clamps to [0, side - 1]",
+        smallTerrain != null &&
+            smallTerrain.heightAt(30f, 40f) == 3040f &&
+            smallTerrain.heightAt(200f, 200f) == 6363f,
+        "at(30,40)=${smallTerrain?.heightAt(30f, 40f)} at(200,200)=${smallTerrain?.heightAt(200f, 200f)}")
+
+    // WireWriter truncation + rich world (>255-byte regionName, text, extraParams, plus malformed object).
+    val utf8BoundaryInput = "a".repeat(253) + "\u00E9" + "z"
+    val truncatedWire = WireWriter().str1(utf8BoundaryInput).toByteArray()
+    val decodedStr = WireReader(truncatedWire).str1()
+    check("WireWriter.str1 truncates on UTF-8 byte boundaries to <=254 bytes + null",
+        truncatedWire.size <= 256 && (truncatedWire[0].toInt() and 0xFF) == 254 &&
+            decodedStr == "a".repeat(253) && '\uFFFD' !in decodedStr,
+        "len=${decodedStr.length} wireLen=${truncatedWire.size}")
+    val clampedBin = WireWriter().bin1(ByteArray(300) { 0x5A }).toByteArray()
+    check("WireWriter.bin1 clamps >255-byte blobs to 255 bytes",
+        clampedBin.size == 256 && (clampedBin[0].toInt() and 0xFF) == 255,
+        "size=${clampedBin.size}")
+
+    val richPkg = LpWorldPackage(
+        manifest = WorldManifest(
+            id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            kind = WorldKind.CLASSIC,
+            title = "R".repeat(300),
+            description = "rich wire-limit test world",
+            author = Author("Kaleaon", ""),
+            spawn = Spawn(listOf(128.0, 128.0, 30.0), listOf(129.0, 128.0, 30.0)),
+            classic = ClassicSpec(regionSize = listOf(256, 256), waterHeight = 20.0),
+        ),
+        scene = WorldScene(
+            objects = listOf(
+                WorldObject(
+                    id = "55555555-5555-4555-8555-555555555555",
+                    name = "Long Hover Text Object",
+                    position = listOf(130.0, 128.0, 28.0),
+                    scale = listOf(1.0, 1.0, 1.0),
+                    text = "T".repeat(400),
+                    extraParams = Base64.getEncoder().encodeToString(ByteArray(300) { 0x2A }),
+                ),
+                WorldObject(
+                    id = "66666666-6666-4666-8666-666666666666",
+                    name = "Malformed Object",
+                    position = emptyList(),
+                    scale = listOf(1.0, 1.0, 1.0),
+                ),
+            ),
+        ),
+    )
+    val richHost = WorldHost(richPkg, HostConfig(port = 18805, eventQueueTimeoutMs = 100)).start()
+    try {
+        val base = "http://127.0.0.1:18805"
+        val (_, richLoginBody) = http("POST", "$base/login", loginXml("Rich", "Tester", ""))
+        val richLogin = richLoginBody.decodeToString()
+        val richAgent = UUID.fromString(WorldHost.xmlMember(richLogin, "agent_id"))
+        val richSession = UUID.fromString(WorldHost.xmlMember(richLogin, "session_id"))
+        val richCircuit = WorldHost.xmlMember(richLogin, "circuit_code")!!.toInt()
+        val richFrom = InetSocketAddress(InetAddress.getByName("127.0.0.8"), 18805)
+        var rSeq = 0
+        fun sendRich(id: Int, body: ByteArray) {
+            richHost.handlePacketBytes(PacketCodec.encode(++rSeq, PacketFlags.RELIABLE, id, body), richFrom)
+        }
+        sendRich(Msg.UseCircuitCode, WireWriter().u32(richCircuit.toLong()).uuid(richSession).uuid(richAgent).toByteArray())
+        sendRich(Msg.CompleteAgentMovement, WireWriter().uuid(richAgent).uuid(richSession).u32(richCircuit.toLong()).toByteArray())
+        val deadline = System.currentTimeMillis() + 10000
+        while (System.currentTimeMillis() < deadline &&
+            richHost.sentPackets.none { it.first == Msg.ChatFromSimulator && it.second.decodeToString().contains("Welcome to") }
+        ) Thread.sleep(30)
+        check("rich world (>255-byte regionName/text/extraParams + malformed obj) streams welcome chat",
+            richHost.sentPackets.any { it.first == Msg.RegionHandshake } &&
+                richHost.sentPackets.any { it.first == Msg.ObjectUpdate } &&
+                richHost.sentPackets.any { it.first == Msg.ChatFromSimulator && it.second.decodeToString().contains("Welcome to") },
+            "sent=${richHost.sentPackets.map { it.first }}")
+    } finally {
+        richHost.close()
     }
 
     // Open local mode: any name, password ignored, clearly labeled.
