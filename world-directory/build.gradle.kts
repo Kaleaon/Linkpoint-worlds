@@ -4,22 +4,10 @@
 // The dependency-free gate is verify.sh (kotlinc + harness on fixed
 // port 18805).
 plugins {
-    kotlin("jvm") version "2.4.0"
+    kotlin("jvm")
 }
 
-kotlin {
-    jvmToolchain(21)
-    sourceSets {
-        main {
-            kotlin.srcDirs(
-                "src/commonMain/kotlin",
-                "src/jvmMain/kotlin",
-                "../world-format/src/commonMain/kotlin",
-                "../world-format/src/jvmMain/kotlin",
-            )
-        }
-        test {
-            kotlin.srcDirs("src/jvmTest/kotlin")
-        }
-    }
+dependencies {
+    implementation(project(":world-format"))
+    testImplementation(project(":world-host"))
 }
