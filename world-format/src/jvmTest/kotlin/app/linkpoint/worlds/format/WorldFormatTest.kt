@@ -3137,6 +3137,48 @@ fun main() {
             )
         }
     }
+
+    // XmlEscape round-trip and LlsdXml.encodeGltfMaterial entity escaping.
+    run {
+        val raw = """A & B <tag attr="val"> "quoted""""
+        val escaped = XmlEscape.escape(raw)
+        check(
+            "XmlEscape.escape encodes &, <, >, and \"",
+            escaped == "A &amp; B &lt;tag attr=&quot;val&quot;&gt; &quot;quoted&quot;",
+            escaped,
+        )
+        check("XmlEscape round-trip restores &, <, >, and \"", XmlEscape.unescape(escaped) == raw, XmlEscape.unescape(escaped))
+
+        val preEscaped = "&lt;div&gt; &quot;a &amp; b&quot; &amp;lt;"
+        val doubleEscaped = XmlEscape.escape(preEscaped)
+        check(
+            "XmlEscape.escape escapes pre-escaped entities without mangling",
+            doubleEscaped == "&amp;lt;div&amp;gt; &amp;quot;a &amp;amp; b&amp;quot; &amp;amp;lt;",
+            doubleEscaped,
+        )
+        check(
+            "XmlEscape.unescape preserves pre-escaped entities on round-trip",
+            XmlEscape.unescape(doubleEscaped) == preEscaped,
+            XmlEscape.unescape(doubleEscaped),
+        )
+        check("XmlEscape.unescape decodes &amp;lt; to &lt;", XmlEscape.unescape("&amp;lt;") == "&lt;", XmlEscape.unescape("&amp;lt;"))
+        check("XmlEscape.unescape decodes &amp;quot; to &quot;", XmlEscape.unescape("&amp;quot;") == "&quot;", XmlEscape.unescape("&amp;quot;"))
+        check("XmlEscape empty and plain strings unchanged", XmlEscape.escape("") == "" && XmlEscape.unescape("plain") == "plain")
+
+        val gltfJson = """{"name":"A & B <mesh> \"1\""}"""
+        val llsdXml = LlsdXml.encodeGltfMaterial(gltfJson).decodeToString()
+        check(
+            "LlsdXml.encodeGltfMaterial escapes quotes and XML entities",
+            llsdXml.contains("&quot;name&quot;:&quot;A &amp; B &lt;mesh&gt; \\&quot;1\\&quot;&quot;"),
+            llsdXml,
+        )
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse(ByteArrayInputStream(llsdXml.encodeToByteArray()))
+        val strings = doc.getElementsByTagName("string")
+        val decodedData = strings.item(strings.length - 1).textContent
+        check("LlsdXml.encodeGltfMaterial XML parses back to original JSON", decodedData == gltfJson, decodedData)
+    }
+
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }

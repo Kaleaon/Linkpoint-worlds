@@ -1,4 +1,5 @@
 import { blake3Hex } from '/crypto/blake3.mjs';
+import { announceStatus, announceAlert } from '/announcer.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
@@ -130,6 +131,8 @@ const state = {
   },
   devInspectorOpen: false,
   listings: [],
+  lastCatalogCount: null,
+  catalogRequestSeq: 0,
   cart: { items: [], totalCents: 0, itemCount: 0 },
   inventory: [],
   demoAnimId: null,
@@ -207,13 +210,20 @@ async function authenticateBrowserSession() {
   state.authRole = session.role;
 }
 
-function showToast(msg, isError = false) {
+function showToast(msg, isError = false, { announce = true } = {}) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.borderColor = isError ? '#ef4444' : '#38bdf8';
   el.classList.remove('hidden');
   clearTimeout(el._timer);
   el._timer = setTimeout(() => el.classList.add('hidden'), 4200);
+  if (announce) {
+    if (isError) {
+      announceAlert(msg);
+    } else {
+      announceStatus(msg);
+    }
+  }
 }
 
 function switchRole(role) {
@@ -321,8 +331,10 @@ async function init() {
     'filterTransfer',
     'filterDemo',
   ].forEach((id) => {
-    document.getElementById(id).addEventListener('input', loadCatalog);
-    document.getElementById(id).addEventListener('change', loadCatalog);
+    const el = document.getElementById(id);
+    const onFilterChange = () => loadCatalog({ announce: true });
+    el.addEventListener('input', onFilterChange);
+    el.addEventListener('change', onFilterChange);
   });
 
   // Buyer Checkout & Modals
@@ -339,7 +351,6 @@ async function init() {
       switchTab('cart');
     }
   });
-
   // Gift Modal
   document.getElementById('closeGiftBtn').addEventListener('click', closeGiftModal);
   document.getElementById('cancelGiftBtn').addEventListener('click', closeGiftModal);
@@ -356,7 +367,7 @@ async function init() {
   });
 
   // Creator Studio
-  document.getElementById('pubPrice').addEventListener('input', updateLiveFeePreview);
+  document.getElementById('pubPrice').addEventListener('input', () => updateLiveFeePreview({ announce: true }));
   document.getElementById('publishForm').addEventListener('submit', handlePublishListing);
   document.getElementById('ledgerCreatorSelect').addEventListener('change', loadCreatorPayouts);
 
@@ -381,7 +392,8 @@ async function init() {
   }
 }
 
-async function loadCatalog() {
+async function loadCatalog({ announce = false } = {}) {
+  const requestSeq = ++state.catalogRequestSeq;
   const params = new URLSearchParams();
   const q = document.getElementById('searchQuery').value.trim();
   if (q) params.set('q', q);
@@ -395,7 +407,21 @@ async function loadCatalog() {
   if (document.getElementById('filterDemo').checked) params.set('demoOnly', 'true');
 
   const data = await api(`/api/listings?${params.toString()}`);
+  if (requestSeq !== state.catalogRequestSeq) return;
+
+  const prevCount = state.lastCatalogCount;
   state.listings = data.listings;
+  state.lastCatalogCount = state.listings.length;
+
+  if (announce && prevCount !== null && state.listings.length !== prevCount) {
+    const count = state.listings.length;
+    const summary =
+      count === 0
+        ? 'No listings match your filters.'
+        : `Showing ${count} ${count === 1 ? 'listing' : 'listings'}.`;
+    announceStatus(summary, { debounceMs: 350 });
+  }
+
   const grid = document.getElementById('catalogGrid');
   if (!state.listings.length) {
     grid.innerHTML = `<div class="card muted">No listings match your filters.</div>`;
@@ -627,12 +653,23 @@ function renderCart() {
 
   listEl.querySelectorAll('[data-remove-cart]').forEach((b) =>
     b.addEventListener('click', async () => {
-      const { cart } = await api(
-        `/api/cart/items/${b.dataset.removeCart}`,
-        { method: 'DELETE' },
-      );
-      state.cart = cart;
-      renderCart();
+      try {
+        const removed = state.cart.items.find((i) => i.cartItemId === b.dataset.removeCart);
+        const { cart } = await api(
+          `/api/cart/items/${b.dataset.removeCart}`,
+          { method: 'DELETE' },
+        );
+        state.cart = cart;
+        renderCart();
+        const remaining = cart.itemCount || 0;
+        const remainingText =
+          remaining === 0
+            ? 'Cart is now empty.'
+            : `${remaining} ${remaining === 1 ? 'item' : 'items'} remaining in cart.`;
+        announceStatus(`Removed ${removed ? removed.title : 'item'} from cart. ${remainingText}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
     }),
   );
 
@@ -665,7 +702,10 @@ async function executeCheckout(paymentMethodToken, targetResultBox) {
         <pre class="code-block">${escapeHtml(JSON.stringify(data.licenses[0].receipt, null, 2))}</pre>
       </details>
     `;
-    showToast(`Order confirmed! ${itemCount} ${itemWord} been added to your inventory.`);
+    showToast(`Order confirmed! ${itemCount} ${itemWord} been added to your inventory.`, false, { announce: false });
+    announceStatus(
+      `Order ${data.order.orderId} confirmed. ${itemCount} ${itemWord} been delivered to your inventory.`,
+    );
     await Promise.all([
       loadCart(),
       loadOrders(),
@@ -677,7 +717,8 @@ async function executeCheckout(paymentMethodToken, targetResultBox) {
       <div class="badge red">Payment Declined</div>
       <p class="muted" style="margin-top:8px;">${escapeHtml(err.message)}. Your cart was not charged and no items were issued.</p>
     `;
-    showToast(err.message, true);
+    showToast(err.message, true, { announce: false });
+    announceAlert(`Payment declined: ${err.message}. Your cart was not charged and no items were issued.`);
   }
 }
 
@@ -751,12 +792,16 @@ async function handleRedelivery(licenseId) {
       <h3 style="margin:8px 0 4px;">${escapeHtml(res.listingTitle)} (Delivery #${res.redeliveryCount})</h3>
       <p class="muted">Your item has been redelivered and is ready to use in your inventory.</p>
     `;
-    showToast(`Redelivered "${res.listingTitle}" to your inventory.`);
+    showToast(`Redelivered "${res.listingTitle}" to your inventory.`, false, { announce: false });
+    announceStatus(
+      `Redelivered ${res.listingTitle} to your inventory (delivery #${res.redeliveryCount}).`,
+    );
     await loadOrders();
   } catch (err) {
     out.classList.remove('hidden');
     out.innerHTML = `<div class="badge red">Redelivery Unavailable</div><p class="muted">${escapeHtml(err.message)}</p>`;
-    showToast(err.message, true);
+    showToast(err.message, true, { announce: false });
+    announceAlert(`Redelivery unavailable: ${err.message}`);
   }
 }
 
@@ -780,9 +825,9 @@ async function handleRefund(licenseId) {
   }
 }
 
-function updateLiveFeePreview() {
+function updateLiveFeePreview({ announce = false } = {}) {
   const rawPrice = Number(document.getElementById('pubPrice').value || 0);
-  const cents = rawPrice > 0 ? Math.round(rawPrice * 100) : 0;
+  const cents = Number.isFinite(rawPrice) && rawPrice > 0 ? Math.round(rawPrice * 100) : 0;
   const platformFee = cents > 0 ? Math.round(cents * 0.1) : 0;
   const procFee = cents > 0 ? Math.round(cents * 0.029) + 30 : 0;
   const net = Math.max(0, cents - platformFee - procFee);
@@ -791,6 +836,12 @@ function updateLiveFeePreview() {
     List Price ${fmtUsd(cents)} → Marketplace Fee (10%): ${fmtUsd(platformFee)} • Processing Fee: ${fmtUsd(procFee)} •
     <strong>Your Estimated Earnings: ${fmtUsd(net)}</strong>
   `;
+  if (announce) {
+    announceStatus(
+      `Fee preview updated: Gross ${fmtUsd(cents)}, Hub Fee ${fmtUsd(platformFee)}, Processor ${fmtUsd(procFee)}, Creator Net ${fmtUsd(net)}.`,
+      { debounceMs: 350 },
+    );
+  }
 }
 
 async function handlePublishListing(e) {
@@ -1015,6 +1066,14 @@ async function handleWorldVerify() {
         <p class="muted">${escapeHtml(w.executed ? w.output.effect : w.reason)}</p>
       </div>
     `;
+
+    const keySummary = k.allowed
+      ? `Decryption key allowed (${k.code})`
+      : `Decryption key blocked (${k.code})`;
+    const wasmSummary = w.executed
+      ? `Remote WASM executed (${w.code})`
+      : `Remote WASM blocked (${w.code})`;
+    announceStatus(`Verification for ${data.worldName}: ${keySummary}. ${wasmSummary}.`);
   } catch (err) {
     document.getElementById('verifierResults').innerHTML = `
       <div class="status-card blocked">
