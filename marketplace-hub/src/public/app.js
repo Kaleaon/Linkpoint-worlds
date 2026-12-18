@@ -116,6 +116,20 @@ const state = {
 const fmtUsd = (cents) => `$${(cents / 100).toFixed(2)}`;
 const shortDid = (did) => (did ? `${did.slice(0, 16)}…${did.slice(-8)}` : '—');
 
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderCodeBlock(data, ariaLabel) {
+  const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+  return `<pre class="code-block" tabindex="0" role="region" aria-label="${escapeHtml(ariaLabel)}">${escapeHtml(text)}</pre>`;
+}
+
 async function api(path, options = {}) {
   const headers = {
     'Content-Type': 'application/json',
@@ -482,7 +496,7 @@ async function handleCheckout() {
     resultBox.innerHTML = `
       <div class="badge green">Payment Settled (${data.settlement.settlementRef})</div>
       <p class="muted" style="margin-top:8px;">Atomically minted <strong>${data.licenses.length}</strong> Ed25519-signed DID License Receipt(s):</p>
-      <pre class="code-block">${JSON.stringify(data.licenses[0].receipt, null, 2)}</pre>
+      ${renderCodeBlock(data.licenses[0].receipt, 'Signed DID license receipt JSON')}
     `;
     const licCount = data.licenses.length;
     showToast(`Order ${data.order.orderId} settled and DID licenses minted!`, false, { announce: false });
@@ -561,7 +575,7 @@ async function loadOrders() {
         </div>
         <details style="margin-top:10px;">
           <summary>View Signed DID License Receipt (<code>linkpoint.worlds/license/v1</code>)</summary>
-          <pre class="code-block">${JSON.stringify(lic.receipt, null, 2)}</pre>
+          ${renderCodeBlock(lic.receipt, `Signed DID license receipt JSON for ${lic.listingTitle}`)}
         </details>
       </div>
     `,
