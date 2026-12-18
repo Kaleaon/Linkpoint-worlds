@@ -79,9 +79,29 @@
             <option value="">All Creators</option>
           </select>
         </label>
+        <label class="field field-compact" for="filterSort">
+          <span>Sort by</span>
+          <select id="filterSort">
+            <option value="relevance">Relevance</option>
+            <option value="price_asc">Price: Low to High</option>
+            <option value="price_desc">Price: High to Low</option>
+            <option value="newest">Newest First</option>
+            <option value="rating">Highest Rated</option>
+            <option value="best_selling">Best Selling</option>
+          </select>
+        </label>
+        <label class="field field-compact" for="filterMinPrice">
+          <span>Min price (USD)</span>
+          <input type="number" id="filterMinPrice" class="price-input" min="0" step="0.01" placeholder="0.00" />
+        </label>
+        <label class="field field-compact" for="filterMaxPrice">
+          <span>Max price (USD)</span>
+          <input type="number" id="filterMaxPrice" class="price-input" min="0" step="0.01" placeholder="Any" />
+        </label>
         <fieldset class="filter-group">
-          <legend>Permissions</legend>
+          <legend>Filters &amp; permissions</legend>
           <div class="filter-group-options">
+            <label class="chk" for="filterFreeOnly"><input type="checkbox" id="filterFreeOnly" /> Free Only</label>
             <label class="chk" for="filterCopy"><input type="checkbox" id="filterCopy" /> Copy</label>
             <label class="chk" for="filterModify"><input type="checkbox" id="filterModify" /> Modify</label>
             <label class="chk" for="filterTransfer"><input type="checkbox" id="filterTransfer" /> Transfer</label>
@@ -106,7 +126,7 @@
           <div class="security-banner">
             <strong>Secure Payments:</strong> Payments are processed by our certified payment partner. Card numbers are never stored by Linkpoint Worlds.
           </div>
-          <label class="field">
+          <label class="field" id="paymentMethodField">
             <span>Payment Method</span>
             <select id="paymentMethodSelect">
               <option value="visa_4242">Visa ending in 4242</option>
@@ -169,7 +189,7 @@
             </label>
             <label class="field">
               <span>Price (USD)</span>
-              <input type="number" id="pubPrice" step="0.01" min="0.50" value="" placeholder="19.99" required />
+              <input type="number" id="pubPrice" step="0.01" min="0" value="" placeholder="19.99" required />
             </label>
           </div>
           <div class="perm-row">
@@ -231,7 +251,7 @@
           </div>
           <h4 class="dev-subhead">Creator Node Status (<code>iroh-blobs</code> Mirror Failover)</h4>
           <div id="creatorNodeToggles" class="node-toggles"></div>
-          <div id="devNodeResult" class="muted" style="margin-top:8px;"></div>
+          <div id="devNodeResult" class="muted mt-8"></div>
         </section>
 
         <!-- Test Payment Tokens & Escrow Fast-Forward -->
@@ -277,7 +297,7 @@
           </div>
           <p class="muted">Hub DID: <code id="crlHubDid">...</code></p>
           <div id="crlEntriesList" class="stack-sm"></div>
-          <details style="margin-top: 12px;">
+          <details class="mt-12">
             <summary>View Raw Signed CRL JSON (<code>linkpoint.worlds/revocation-list/v1</code>)</summary>
             <pre id="crlRawJson" class="code-block" tabindex="0" role="region" aria-label="Raw signed cryptographic revocation list JSON"></pre>
           </details>
@@ -311,7 +331,7 @@
         <div class="demo-preview-badge">Try-On Preview</div>
       </div>
       <div class="demo-details" id="demoItemDetails"></div>
-      <div class="row-between" style="margin-top: 14px;">
+      <div class="row-between mt-14">
         <span class="muted">Like how it looks? Add it to your cart to keep it in your inventory.</span>
         <button id="demoBuyNowBtn" type="button" class="btn primary">Add to Cart</button>
       </div>
@@ -328,12 +348,12 @@
         </div>
         <button id="closeGiftBtn" class="btn ghost">Close</button>
       </div>
-      <form id="giftForm" class="form-stack" style="margin-top: 14px;">
+      <form id="giftForm" class="form-stack mt-14">
         <label class="field">
           <span>Recipient</span>
           <select id="giftRecipientSelect" required></select>
         </label>
-        <div class="row-between" style="margin-top: 8px;">
+        <div class="row-between mt-8">
           <button type="button" id="cancelGiftBtn" class="btn ghost">Cancel</button>
           <button type="submit" class="btn primary">Add Gift to Cart</button>
         </div>

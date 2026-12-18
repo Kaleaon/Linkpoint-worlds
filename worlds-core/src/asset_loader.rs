@@ -13,7 +13,8 @@
 use loro::TreeID;
 use zeroize::Zeroize;
 
-use crate::blake3::Hash;
+use blake3::Hash;
+
 use crate::blob::{AssetHash, EncryptedAssetBlob};
 use crate::crdt::WorldCrdt;
 use crate::encrypted_cache::{
@@ -268,7 +269,7 @@ impl EncryptedAssetLoader {
             viewer_did: None,
             session_keypair: None,
             disk_cache: None,
-            asset_hash: AssetHash(asset_hash.0),
+            asset_hash: AssetHash(*asset_hash.as_bytes()),
             placeholder,
             expected_ciphertext_len: expected_ciphertext_len.max(1),
             received_ciphertext: Vec::with_capacity(expected_ciphertext_len),
@@ -295,7 +296,7 @@ impl EncryptedAssetLoader {
     }
 
     pub fn asset_hash(&self) -> Hash {
-        Hash(*self.asset_hash.as_bytes())
+        Hash::from_bytes(*self.asset_hash.as_bytes())
     }
 
     pub fn content_hash(&self) -> AssetHash {
@@ -444,7 +445,7 @@ impl EncryptedAssetLoader {
         keys: &SessionKeyManager,
         now_ms: u64,
     ) -> Result<bool, CacheError> {
-        let hash = Hash(*self.asset_hash.as_bytes());
+        let hash = Hash::from_bytes(*self.asset_hash.as_bytes());
         let cached = match cache.get_ciphertext(&hash) {
             Ok(opt) => opt,
             Err(err) => {
@@ -567,7 +568,7 @@ impl EncryptedAssetLoader {
             decrypting: true,
         };
         let ciphertext = std::mem::take(&mut self.received_ciphertext);
-        let hash = Hash(*self.asset_hash.as_bytes());
+        let hash = Hash::from_bytes(*self.asset_hash.as_bytes());
         if let Err(err) = cache.put_ciphertext(hash, &ciphertext) {
             self.enter_failed_cache_error(&err);
             return Err(err);
@@ -762,7 +763,7 @@ impl EncryptedAssetLoader {
             };
             return Ok(());
         };
-        let hash = Hash(*self.asset_hash.as_bytes());
+        let hash = Hash::from_bytes(*self.asset_hash.as_bytes());
         let mesh = decrypt_verified_in_ram(hash, ciphertext, key)?;
         self.ram_mesh = Some(mesh);
         self.blend_elapsed_ms = 0;
@@ -795,7 +796,6 @@ impl EncryptedAssetLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blake3;
     use crate::encrypted_cache::encrypt_asset_for_streaming;
     use crate::session_keys::{KeyRetryPolicy, SessionKey};
     use std::fs;

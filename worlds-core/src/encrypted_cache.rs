@@ -14,8 +14,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::blake3::{self, Hash};
 use crate::session_keys::SessionKey;
+use blake3::Hash;
 
 /// Magic header for binary glTF (`.glb`): `b"glTF"`.
 const GLB_MAGIC: &[u8] = b"glTF";
@@ -106,7 +106,7 @@ pub fn encrypt_asset_for_streaming(
     key_material[..32].copy_from_slice(&session_key.secret);
     key_material[32..].copy_from_slice(&nonce);
 
-    blake3::xor_keystream_append(CIPHER_CONTEXT, &key_material, plaintext_mesh, &mut envelope);
+    xor_keystream_append(CIPHER_CONTEXT, &key_material, plaintext_mesh, &mut envelope);
 
     // Authenticate magic + nonce + ciphertext using streaming keyed BLAKE3 MAC.
     let mut mac_hasher = blake3::Hasher::new_keyed(&session_key.secret);
@@ -125,7 +125,7 @@ pub fn decrypt_asset_in_ram(
     session_key: &SessionKey,
 ) -> Result<RamMeshBuffer, CacheError> {
     let actual_hash = blake3::hash(envelope);
-    if !actual_hash.ct_eq(&expected_ciphertext_hash) {
+    if actual_hash != expected_ciphertext_hash {
         return Err(CacheError::HashMismatch {
             expected: expected_ciphertext_hash,
             actual: actual_hash,
@@ -149,7 +149,7 @@ pub(crate) fn decrypt_verified_in_ram(
     let nonce = &envelope[8..24];
     let mut tag_bytes = [0u8; 32];
     tag_bytes.copy_from_slice(&envelope[24..56]);
-    let expected_mac = Hash(tag_bytes);
+    let expected_mac = Hash::from_bytes(tag_bytes);
     let ciphertext = &envelope[ENVELOPE_HEADER_LEN..];
 
     let mut mac_hasher = blake3::Hasher::new_keyed(&session_key.secret);
@@ -157,7 +157,7 @@ pub(crate) fn decrypt_verified_in_ram(
     mac_hasher.update(nonce);
     mac_hasher.update(ciphertext);
     let computed_mac = mac_hasher.finalize();
-    if !computed_mac.ct_eq(&expected_mac) {
+    if computed_mac != expected_mac {
         return Err(CacheError::AuthenticationFailed);
     }
 
@@ -166,7 +166,7 @@ pub(crate) fn decrypt_verified_in_ram(
     key_material[32..].copy_from_slice(nonce);
 
     let mut plaintext = Vec::with_capacity(ciphertext.len());
-    blake3::xor_keystream_append(CIPHER_CONTEXT, &key_material, ciphertext, &mut plaintext);
+    xor_keystream_append(CIPHER_CONTEXT, &key_material, ciphertext, &mut plaintext);
 
     Ok(RamMeshBuffer {
         asset_hash: expected_ciphertext_hash,
@@ -212,7 +212,7 @@ impl EncryptedBlobCache {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("enc") {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    if let Some(hash) = Hash::from_hex(stem) {
+                    if let Ok(hash) = Hash::from_hex(stem) {
                         let size = entry.metadata()?.len() as usize;
                         cache.access_clock += 1;
                         cache.current_bytes += size;
@@ -272,7 +272,7 @@ impl EncryptedBlobCache {
             return Err(CacheError::InvalidEnvelope);
         }
         let actual_hash = blake3::hash(ciphertext);
-        if !actual_hash.ct_eq(&expected_hash) {
+        if actual_hash != expected_hash {
             return Err(CacheError::HashMismatch {
                 expected: expected_hash,
                 actual: actual_hash,
@@ -327,7 +327,7 @@ impl EncryptedBlobCache {
         };
 
         let actual = blake3::hash(&bytes);
-        if !actual.ct_eq(hash) {
+        if actual != *hash {
             return Err(CacheError::HashMismatch {
                 expected: *hash,
                 actual,
@@ -369,6 +369,27 @@ impl EncryptedBlobCache {
         }
         Ok(evicted)
     }
+}
+
+const XOF_XOR_CHUNK_LEN: usize = 8192;
+
+/// Streams a BLAKE3 derive-key XOF keystream, XORs `src` with it, and appends
+/// the result to `dst` using a small L1-resident stack buffer instead of
+/// allocating a full-size keystream vector.
+fn xor_keystream_append(context: &str, key_material: &[u8], src: &[u8], dst: &mut Vec<u8>) {
+    let mut hasher = blake3::Hasher::new_derive_key(context);
+    hasher.update(key_material);
+    let mut reader = hasher.finalize_xof();
+    let mut buf = [0u8; XOF_XOR_CHUNK_LEN];
+    for src_chunk in src.chunks(XOF_XOR_CHUNK_LEN) {
+        let ks = &mut buf[..src_chunk.len()];
+        reader.fill(ks);
+        for (k, &s) in ks.iter_mut().zip(src_chunk.iter()) {
+            *k ^= s;
+        }
+        dst.extend_from_slice(ks);
+    }
+    buf.fill(0);
 }
 
 fn looks_like_raw_mesh(bytes: &[u8]) -> bool {
@@ -579,5 +600,26 @@ mod tests {
             decrypt_verified_in_ram(hash, &bad_ct, &key),
             Err(CacheError::AuthenticationFailed)
         ));
+    }
+
+    #[test]
+    fn streaming_xof_xor_matches_oneshot_keystream() {
+        let key_material = [0x42u8; 48];
+        for len in [0usize, 1, 63, 64, 8191, 8192, 8193, 20_000] {
+            let src: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut keystream = vec![0u8; len];
+            let mut hasher = blake3::Hasher::new_derive_key(CIPHER_CONTEXT);
+            hasher.update(&key_material);
+            hasher.finalize_xof().fill(&mut keystream);
+            let expected: Vec<u8> = src
+                .iter()
+                .zip(keystream.iter())
+                .map(|(&s, &k)| s ^ k)
+                .collect();
+
+            let mut actual = Vec::with_capacity(len);
+            xor_keystream_append(CIPHER_CONTEXT, &key_material, &src, &mut actual);
+            assert_eq!(actual, expected, "mismatch at len={len}");
+        }
     }
 }
