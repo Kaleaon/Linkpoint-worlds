@@ -83,7 +83,8 @@ class HostTerrain(
 
         /**
          * From package `terrain/heightmap.r32` bytes (little-endian float32,
-         * row-major, square). Resamples nearest-neighbour to 256x256.
+         * row-major, square). Crops heightmaps larger than 256x256 to
+         * `[0, 256) x [0, 256)` and edge-clamps smaller ones.
          * Returns null when the entry is absent or malformed.
          */
         fun fromR32(
@@ -99,8 +100,8 @@ class HostTerrain(
                 x: Int,
                 y: Int,
             ): Float {
-                val sx = (x * side / SIZE).coerceIn(0, side - 1)
-                val sy = (y * side / SIZE).coerceIn(0, side - 1)
+                val sx = x.coerceIn(0, side - 1)
+                val sy = y.coerceIn(0, side - 1)
                 val off = (sy * side + sx) * 4
                 val bits =
                     (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8) or

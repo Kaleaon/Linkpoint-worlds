@@ -1,6 +1,7 @@
 package app.linkpoint.worlds.host
 
 import app.linkpoint.worlds.format.WorldObject
+import app.linkpoint.worlds.format.XmlEscape
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -9,7 +10,6 @@ import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.roundToInt
 
 /**
  * The Linden/OpenSim wire layer world-host speaks: packet framing, the
@@ -29,7 +29,6 @@ import kotlin.math.roundToInt
 object PacketFlags {
     const val ZEROCODE = 0x80
     const val RELIABLE = 0x40
-    const val RESENT = 0x20
     const val ACK = 0x10
 }
 
@@ -48,7 +47,7 @@ object Msg {
     val AgentUpdate = high(4)
     val LayerData = high(11)
     val ObjectUpdate = high(12)
-    val ObjectUpdateCompressed = high(13)
+    val KillObject = high(16)
     val CoarseLocationUpdate = medium(6)
     val ObjectProperties = medium(9)
     val ObjectPropertiesFamily = medium(10)
@@ -57,7 +56,6 @@ object Msg {
     val ChatFromViewer = low(80)
     val AgentThrottle = low(81)
     val ObjectSelect = low(110)
-    val ObjectDeselect = low(111)
     val ChatFromSimulator = low(139)
     val RegionHandshake = low(148)
     val RegionHandshakeReply = low(149)
@@ -245,25 +243,25 @@ class WireWriter {
 
     fun str1(s: String) =
         apply {
-            val b = s.toByteArray(Charsets.UTF_8) + 0
-            require(b.size <= 255) { "Text too long" }
-            u8(b.size)
+            val b = truncateUtf8(s, 254)
+            u8(b.size + 1)
             out.write(b)
+            out.write(0)
         }
 
     fun str2(s: String) =
         apply {
-            val b = s.toByteArray(Charsets.UTF_8) + 0
-            require(b.size <= 65535) { "Text too long" }
-            u16(b.size)
+            val b = truncateUtf8(s, 65534)
+            u16(b.size + 1)
             out.write(b)
+            out.write(0)
         }
 
     fun bin1(b: ByteArray) =
         apply {
-            require(b.size <= 255)
-            u8(b.size)
-            out.write(b)
+            val len = b.size.coerceAtMost(255)
+            u8(len)
+            out.write(b, 0, len)
         }
 
     fun bin2(b: ByteArray) =
@@ -274,6 +272,21 @@ class WireWriter {
         }
 
     fun toByteArray(): ByteArray = out.toByteArray()
+
+    companion object {
+        fun truncateUtf8(
+            s: String,
+            maxBytes: Int,
+        ): ByteArray {
+            val raw = s.toByteArray(Charsets.UTF_8)
+            if (raw.size <= maxBytes) return raw
+            var end = maxBytes
+            while (end > 0 && (raw[end].toInt() and 0xC0) == 0x80) {
+                end--
+            }
+            return raw.copyOf(end)
+        }
+    }
 }
 
 class WireReader(
@@ -296,10 +309,6 @@ class WireReader(
 
     fun u32() = guard(4) { buf.int.toLong() and 0xFFFFFFFFL }
 
-    fun s32() = guard(4) { buf.int }
-
-    fun f32() = guard(4) { buf.float }
-
     fun uuid(): UUID =
         guard(16) {
             var msb = 0L
@@ -308,8 +317,6 @@ class WireReader(
             repeat(8) { lsb = (lsb shl 8) or (buf.get().toLong() and 0xFF) }
             UUID(msb, lsb)
         }
-
-    fun vec3(): FloatArray = floatArrayOf(f32(), f32(), f32())
 
     fun bytes(n: Int): ByteArray = guard(n) { ByteArray(n).also { buf.get(it) } }
 
@@ -840,10 +847,5 @@ object LlsdXml {
         }
     }
 
-    fun escape(s: String): String =
-        s
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", "&quot;")
+    fun escape(s: String): String = XmlEscape.escape(s)
 }

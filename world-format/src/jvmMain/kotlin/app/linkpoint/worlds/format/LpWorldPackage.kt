@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Path
@@ -13,6 +14,7 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 internal const val STREAM_COPY_BUFFER_BYTES = 65_536
+private const val DEFAULT_CHUNK_BYTES = 8192
 
 internal fun validateEntryPath(rawPath: String): String = LpWorldPackage.validateEntryPath(rawPath)
 
@@ -83,6 +85,7 @@ class LpWorldPackage(
                     .filterKeys { it.startsWith("assets/") }
                     .mapNotNull { (path, data) -> TextureHeaderReader.readDimensions(data)?.let { path to it } }
                     .toMap(),
+            textureHeadersInspected = true,
         )
 
     fun validate(): ValidationReport = WorldValidator.validate(contents())
@@ -160,7 +163,16 @@ class LpWorldArchive private constructor(
     /** Non-manifest/scene entry byte sizes by normalized package path. */
     val entrySizes: Map<String, Long>,
     private val entriesByPath: Map<String, ZipEntry>,
+    private val limits: ArchiveLimits,
+    private val archiveFileBytes: Long,
 ) : Closeable {
+    private data class TextureInspection(
+        val dimensions: Map<String, Pair<Int, Int>>,
+        val allInspected: Boolean,
+    )
+
+    private val textureInspection: TextureInspection by lazy { inspectTextureHeaders() }
+
     val hasMapTile: Boolean get() = entrySizes.containsKey("map.png")
 
     val terrainSamples: Int? get() = entrySizes["terrain/heightmap.r32"]?.let { (it / 4L).toInt() }
@@ -171,15 +183,19 @@ class LpWorldArchive private constructor(
             .map { it.removePrefix("assets/").substringBefore('.').substringBefore('/') }
             .toSet()
 
-    fun contents(): PackageContents =
-        PackageContents(
+    fun contents(): PackageContents {
+        val inspection = textureInspection
+        return PackageContents(
             manifest = manifest,
             scene = scene,
             assetIds = assetIds(),
             entrySizes = entrySizes,
             hasMapTile = hasMapTile,
             terrainSamples = terrainSamples,
+            textureDimensions = inspection.dimensions,
+            textureHeadersInspected = inspection.allInspected,
         )
+    }
 
     fun validate(): ValidationReport = WorldValidator.validate(contents())
 
@@ -193,12 +209,63 @@ class LpWorldArchive private constructor(
         zipFile.close()
     }
 
-    companion object {
-        fun open(path: Path): LpWorldArchive = open(path.toFile())
+    private fun inspectTextureHeaders(): TextureInspection {
+        val dimensions = LinkedHashMap<String, Pair<Int, Int>>()
+        var allInspected = true
+        val headerBudget = ArchiveBudget(limits) { archiveFileBytes }
+        val maxPrefixBytes = minOf(MAX_TEXTURE_HEADER_BYTES.toLong(), limits.maxEntryBytes).toInt()
+        for ((path, entry) in entriesByPath) {
+            if (!path.startsWith("assets/")) continue
+            try {
+                val prefix = readTextureHeaderPrefix(entry, headerBudget, maxPrefixBytes) ?: continue
+                TextureHeaderReader.readDimensions(prefix)?.let { dimensions[path] = it }
+            } catch (_: IOException) {
+                allInspected = false
+            }
+        }
+        return TextureInspection(dimensions, allInspected)
+    }
 
-        fun open(file: File): LpWorldArchive {
+    private fun readTextureHeaderPrefix(
+        entry: ZipEntry,
+        budget: ArchiveBudget,
+        maxPrefixBytes: Int,
+    ): ByteArray? {
+        if (maxPrefixBytes <= 0) return null
+        zipFile.getInputStream(entry).use { stream ->
+            val peekLimit = minOf(TextureHeaderReader.MAGIC_PEEK_BYTES, maxPrefixBytes)
+            val peekBuf = ByteArray(peekLimit)
+            val peeked = readUpToBounded(stream, peekBuf, 0, peekLimit, budget)
+            if (peeked == 0) return null
+            val needed = TextureHeaderReader.headerBytesNeeded(peekBuf, peeked, maxPrefixBytes)
+            if (needed <= 0) return null
+            if (needed <= peeked) return peekBuf.copyOf(peeked)
+            val fullBuf = ByteArray(needed)
+            peekBuf.copyInto(fullBuf, 0, 0, peeked)
+            val extra = readUpToBounded(stream, fullBuf, peeked, needed - peeked, budget)
+            val total = peeked + extra
+            return if (total == fullBuf.size) fullBuf else fullBuf.copyOf(total)
+        }
+    }
+
+    companion object {
+        internal const val MAX_TEXTURE_HEADER_BYTES: Int = 64 * 1024
+
+        @JvmOverloads
+        fun open(
+            path: Path,
+            limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+        ): LpWorldArchive = open(path.toFile(), limits)
+
+        @JvmOverloads
+        fun open(
+            file: File,
+            limits: ArchiveLimits = ArchiveLimits.DEFAULT,
+        ): LpWorldArchive {
             val zipFile = ZipFile(file)
             try {
+                val archiveFileBytes = maxOf(1L, file.length())
+                val budget = ArchiveBudget(limits) { archiveFileBytes }
                 val entriesByPath = LinkedHashMap<String, ZipEntry>()
                 val entrySizes = LinkedHashMap<String, Long>()
                 var scratchBuf: ByteArray? = null
@@ -206,16 +273,26 @@ class LpWorldArchive private constructor(
                 val enumEntries = zipFile.entries()
                 while (enumEntries.hasMoreElements()) {
                     val entry = enumEntries.nextElement()
+                    budget.recordEntry(entry.name)
                     if (!entry.isDirectory) {
                         val name = validateEntryPath(entry.name)
+                        if (entriesByPath.containsKey(name)) {
+                            throw IllegalArgumentException("duplicate archive entry path: $name")
+                        }
                         entriesByPath[name] = entry
                         if (name != "world.json" && name != "scene.json") {
                             val size =
                                 if (entry.size >= 0L) {
+                                    if (entry.size > limits.maxEntryBytes) {
+                                        throw IllegalArgumentException(
+                                            "archive entry '$name' exceeds max entry size (${limits.maxEntryBytes} bytes)",
+                                        )
+                                    }
+                                    budget.addDecompressedBytes(entry.size)
                                     entry.size
                                 } else {
-                                    val buf = scratchBuf ?: ByteArray(STREAM_COPY_BUFFER_BYTES).also { scratchBuf = it }
-                                    measureEntrySize(zipFile, entry, buf)
+                                    val buf = scratchBuf ?: ByteArray(DEFAULT_CHUNK_BYTES).also { scratchBuf = it }
+                                    measureEntrySizeBounded(zipFile, entry, name, budget, buf)
                                 }
                             entrySizes[name] = size
                         }
@@ -225,15 +302,18 @@ class LpWorldArchive private constructor(
                 val manifestEntry =
                     entriesByPath["world.json"]
                         ?: throw IllegalArgumentException(".lpworld has no world.json")
-                val manifest =
+                val manifestBytes =
                     zipFile.getInputStream(manifestEntry).use { stream ->
-                        WorldManifest.fromJson(Json.parse(stream.readBytes().decodeToString()))
+                        readStreamBounded(stream, budget, "world.json")
                     }
+                val manifest = WorldManifest.fromJson(Json.parse(manifestBytes.decodeToString()))
                 val scene =
                     entriesByPath["scene.json"]?.let { sceneEntry ->
-                        zipFile.getInputStream(sceneEntry).use { stream ->
-                            WorldScene.fromJson(Json.parse(stream.readBytes().decodeToString()))
-                        }
+                        val sceneBytes =
+                            zipFile.getInputStream(sceneEntry).use { stream ->
+                                readStreamBounded(stream, budget, "scene.json")
+                            }
+                        WorldScene.fromJson(Json.parse(sceneBytes.decodeToString()))
                     } ?: WorldScene()
 
                 return LpWorldArchive(
@@ -242,6 +322,8 @@ class LpWorldArchive private constructor(
                     scene = scene,
                     entrySizes = entrySizes,
                     entriesByPath = entriesByPath,
+                    limits = limits,
+                    archiveFileBytes = archiveFileBytes,
                 )
             } catch (t: Throwable) {
                 try {
@@ -253,9 +335,29 @@ class LpWorldArchive private constructor(
             }
         }
 
-        private fun measureEntrySize(
+        private fun readUpToBounded(
+            stream: InputStream,
+            dest: ByteArray,
+            offset: Int,
+            length: Int,
+            budget: ArchiveBudget,
+        ): Int {
+            var total = 0
+            while (total < length) {
+                val n = stream.read(dest, offset + total, length - total)
+                if (n < 0) break
+                if (n == 0) continue
+                budget.addDecompressedBytes(n.toLong())
+                total += n
+            }
+            return total
+        }
+
+        internal fun measureEntrySizeBounded(
             zipFile: ZipFile,
             entry: ZipEntry,
+            entryName: String,
+            budget: ArchiveBudget,
             buf: ByteArray,
         ): Long {
             var total = 0L
@@ -263,7 +365,14 @@ class LpWorldArchive private constructor(
                 while (true) {
                     val n = stream.read(buf)
                     if (n < 0) break
+                    if (n == 0) continue
                     total += n.toLong()
+                    if (total > budget.limits.maxEntryBytes) {
+                        throw IllegalArgumentException(
+                            "archive entry '$entryName' exceeds max entry size (${budget.limits.maxEntryBytes} bytes)",
+                        )
+                    }
+                    budget.addDecompressedBytes(n.toLong())
                 }
             }
             return total
