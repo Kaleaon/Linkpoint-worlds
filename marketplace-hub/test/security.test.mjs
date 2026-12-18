@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createHubServer } from '../src/server.mjs';
 import { blake3Hex } from '../src/crypto/blake3.mjs';
+import { createTabsController } from '../src/public/components/tabs.js';
 import { escapeHtml } from '../src/public/app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -128,6 +129,14 @@ function createMockDom() {
 
     getAttribute(name) {
       return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    }
+
+    removeAttribute(name) {
+      delete this.attrs[String(name)];
+    }
+
+    querySelectorAll() {
+      return [];
     }
 
     focus() {}
@@ -350,8 +359,10 @@ test('Inert HTML canaries submitted via POST /api/listings render safely across 
       HTMLElement: class HTMLElement {},
       fetch: (url, opts) => fetch(url.startsWith('http') ? url : `${base}${url}`, opts),
       blake3Hex,
+      createTabsController,
       announceStatus: () => {},
       announceAlert: () => {},
+      AbortController,
       crypto: globalThis.crypto,
       btoa: globalThis.btoa,
       TextEncoder,
