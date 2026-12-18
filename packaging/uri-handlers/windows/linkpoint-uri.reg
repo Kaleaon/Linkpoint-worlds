@@ -12,4 +12,4 @@ Windows Registry Editor Version 5.00
 [HKEY_CURRENT_USER\Software\Classes\linkpoint\shell\open]
 
 [HKEY_CURRENT_USER\Software\Classes\linkpoint\shell\open\command]
-@="\"C:\\Program Files\\Linkpoint Worlds\\worlds-lobby.exe\" \"%1\""
+@="\"C:\\Program Files\\Linkpoint Worlds\\worlds-lobby.exe\" --deep-link \"%1\""
