@@ -47,10 +47,11 @@ internal fun readBounded(
         if (firstChunk == null) {
             firstChunk = copy
         } else {
-            val list = chunks ?: ArrayList<ByteArray>().also {
-                it.add(firstChunk)
-                chunks = it
-            }
+            val list =
+                chunks ?: ArrayList<ByteArray>().also {
+                    it.add(firstChunk)
+                    chunks = it
+                }
             list.add(copy)
         }
     }
@@ -73,7 +74,10 @@ internal fun readBounded(
  * Reads up to [target].size bytes from [input], looping across partial reads
  * until [target] is full or EOF is reached.
  */
-internal fun readUpTo(input: InputStream, target: ByteArray): Int {
+internal fun readUpTo(
+    input: InputStream,
+    target: ByteArray,
+): Int {
     var offset = 0
     while (offset < target.size) {
         val n = input.read(target, offset, target.size - offset)

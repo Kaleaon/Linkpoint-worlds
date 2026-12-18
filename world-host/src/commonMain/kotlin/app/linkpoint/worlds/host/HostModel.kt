@@ -27,10 +27,15 @@ data class HostConfig(
     val eventQueueTimeoutMs: Long = 25_000,
 ) {
     val authModeLabel: String
-        get() = if (inviteCode == null) "open local mode (any name; password ignored)"
-        else "invite code required (enter it as the password)"
+        get() =
+            if (inviteCode == null) {
+                "open local mode (any name; password ignored)"
+            } else {
+                "invite code required (enter it as the password)"
+            }
 
     fun loginUrl(): String = "http://$advertisedHost:$port/login"
+
     fun baseUrl(): String = "http://$advertisedHost:$port"
 }
 
@@ -40,10 +45,18 @@ data class HostConfig(
  * varregion package larger than that is served cropped to its first
  * 256x256 m in v1 (documented gap), a smaller one is edge-clamped.
  */
-class HostTerrain(private val heights: FloatArray, val waterHeight: Float) {
-    init { require(heights.size == SIZE * SIZE) }
+class HostTerrain(
+    private val heights: FloatArray,
+    val waterHeight: Float,
+) {
+    init {
+        require(heights.size == SIZE * SIZE)
+    }
 
-    fun heightAt(x: Float, y: Float): Float {
+    fun heightAt(
+        x: Float,
+        y: Float,
+    ): Float {
         val ix = x.toInt().coerceIn(0, SIZE - 1)
         val iy = y.toInt().coerceIn(0, SIZE - 1)
         return heights[iy * SIZE + ix]
@@ -52,8 +65,10 @@ class HostTerrain(private val heights: FloatArray, val waterHeight: Float) {
     /** All 256 patches, three to a LayerData packet as MockGrid streams them. */
     fun patchChunks(): List<List<Triple<Int, Int, FloatArray>>> {
         val patches = ArrayList<Triple<Int, Int, FloatArray>>()
-        for (py in 0 until 16) for (px in 0 until 16) {
-            patches += Triple(px, py, FloatArray(256) { i -> heights[(py * 16 + i / 16) * SIZE + (px * 16 + i % 16)] })
+        for (py in 0 until 16) {
+            for (px in 0 until 16) {
+                patches += Triple(px, py, FloatArray(256) { i -> heights[(py * 16 + i / 16) * SIZE + (px * 16 + i % 16)] })
+            }
         }
         return patches.chunked(3)
     }
@@ -61,25 +76,35 @@ class HostTerrain(private val heights: FloatArray, val waterHeight: Float) {
     companion object {
         const val SIZE = 256
 
-        fun flat(height: Float, waterHeight: Float): HostTerrain =
-            HostTerrain(FloatArray(SIZE * SIZE) { height }, waterHeight)
+        fun flat(
+            height: Float,
+            waterHeight: Float,
+        ): HostTerrain = HostTerrain(FloatArray(SIZE * SIZE) { height }, waterHeight)
 
         /**
          * From package `terrain/heightmap.r32` bytes (little-endian float32,
          * row-major, square). Resamples nearest-neighbour to 256x256.
          * Returns null when the entry is absent or malformed.
          */
-        fun fromR32(bytes: ByteArray?, waterHeight: Float): HostTerrain? {
+        fun fromR32(
+            bytes: ByteArray?,
+            waterHeight: Float,
+        ): HostTerrain? {
             if (bytes == null || bytes.size < 4 || bytes.size % 4 != 0) return null
             val samples = bytes.size / 4
             val side = kotlin.math.sqrt(samples.toDouble()).toInt()
             if (side * side != samples || side == 0) return null
-            fun sample(x: Int, y: Int): Float {
+
+            fun sample(
+                x: Int,
+                y: Int,
+            ): Float {
                 val sx = (x * side / SIZE).coerceIn(0, side - 1)
                 val sy = (y * side / SIZE).coerceIn(0, side - 1)
                 val off = (sy * side + sx) * 4
-                val bits = (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8) or
-                    ((bytes[off + 2].toInt() and 0xFF) shl 16) or ((bytes[off + 3].toInt() and 0xFF) shl 24)
+                val bits =
+                    (bytes[off].toInt() and 0xFF) or ((bytes[off + 1].toInt() and 0xFF) shl 8) or
+                        ((bytes[off + 2].toInt() and 0xFF) shl 16) or ((bytes[off + 3].toInt() and 0xFF) shl 24)
                 return Float.fromBits(bits)
             }
             return HostTerrain(FloatArray(SIZE * SIZE) { i -> sample(i % SIZE, i / SIZE) }, waterHeight)

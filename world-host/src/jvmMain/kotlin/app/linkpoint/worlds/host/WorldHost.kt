@@ -46,7 +46,6 @@ class WorldHost(
     val pkg: LpWorldPackage,
     val config: HostConfig = HostConfig(),
 ) : AutoCloseable {
-
     init {
         require(pkg.manifest.kind == WorldKind.CLASSIC) {
             "world-host serves classic worlds; '${pkg.manifest.title}' is ${pkg.manifest.kind} (Track B)"
@@ -56,17 +55,27 @@ class WorldHost(
     val regionName: String = pkg.manifest.title.ifBlank { "Linkpoint World" }
     private val classic = pkg.manifest.classic
     val waterHeight: Float = (classic?.waterHeight ?: 20.0).toFloat()
-    val terrain: HostTerrain = HostTerrain.fromR32(pkg.entries["terrain/heightmap.r32"], waterHeight)
-        ?: HostTerrain.flat(waterHeight + 2f, waterHeight)
-    val spawn: FloatArray = floatArrayOf(
-        pkg.manifest.spawn.position.getOrElse(0) { 128.0 }.toFloat(),
-        pkg.manifest.spawn.position.getOrElse(1) { 128.0 }.toFloat(),
-        pkg.manifest.spawn.position.getOrElse(2) { 25.0 }.toFloat(),
-    )
+    val terrain: HostTerrain =
+        HostTerrain.fromR32(pkg.entries["terrain/heightmap.r32"], waterHeight)
+            ?: HostTerrain.flat(waterHeight + 2f, waterHeight)
+    val spawn: FloatArray =
+        floatArrayOf(
+            pkg.manifest.spawn.position
+                .getOrElse(0) { 128.0 }
+                .toFloat(),
+            pkg.manifest.spawn.position
+                .getOrElse(1) { 128.0 }
+                .toFloat(),
+            pkg.manifest.spawn.position
+                .getOrElse(2) { 25.0 }
+                .toFloat(),
+        )
 
     // Scene local ids: objects 1..n in scene order, avatars from 1_000_000.
     private val localIdByObjectId: Map<String, Long> =
-        pkg.scene.objects.mapIndexed { i, o -> o.id to (i + 1L) }.toMap()
+        pkg.scene.objects
+            .mapIndexed { i, o -> o.id to (i + 1L) }
+            .toMap()
 
     class Client(
         val agentId: UUID,
@@ -77,9 +86,12 @@ class WorldHost(
         val avatarLocalId: Long,
     ) {
         @Volatile var address: SocketAddress? = null
+
         @Volatile var scenarioSent: Boolean = false
+
         /** Blueprint quirk guard: culling (none in v1) must not start before this. */
         @Volatile var sawPostSpawnAgentUpdate: Boolean = false
+
         @Volatile var eqPolls: Int = 0
         val name: String get() = "$firstName $lastName"
     }
@@ -88,6 +100,7 @@ class WorldHost(
     private val clientsByAgent = ConcurrentHashMap<UUID, Client>()
     private val seq = AtomicInteger(0)
     private val random = SecureRandom()
+
     @Volatile private var running = true
 
     private lateinit var http: HttpServer
@@ -99,6 +112,7 @@ class WorldHost(
     /** Observable for tests/diagnostics: packets received, by message id. */
     val packetsReceived = java.util.concurrent.CopyOnWriteArrayList<Int>()
     val chatReceived = java.util.concurrent.CopyOnWriteArrayList<String>()
+
     /**
      * Every packet the host tried to send (message id to body), bounded.
      * Also the test seam on machines where UDP loopback egress is blocked:
@@ -124,14 +138,15 @@ class WorldHost(
         http.createContext("/seed") { ex ->
             ex.requestBody.readBytes()
             val base = config.baseUrl()
-            val caps = linkedMapOf(
-                "EventQueueGet" to "$base/eq",
-                "GetTexture" to "$base/tex",
-                "GetMesh2" to "$base/mesh",
-                "ViewerAsset" to "$base/asset",
-                "ExtEnvironment" to "$base/env",
-                "FetchInventoryDescendents2" to "$base/inv",
-            )
+            val caps =
+                linkedMapOf(
+                    "EventQueueGet" to "$base/eq",
+                    "GetTexture" to "$base/tex",
+                    "GetMesh2" to "$base/mesh",
+                    "ViewerAsset" to "$base/asset",
+                    "ExtEnvironment" to "$base/env",
+                    "FetchInventoryDescendents2" to "$base/inv",
+                )
             reply(ex, 200, "application/llsd+xml", LlsdXml.render(caps).toByteArray())
         }
         http.createContext("/eq") { ex -> handleEventQueue(ex) }
@@ -143,8 +158,9 @@ class WorldHost(
         http.createContext("/tex") { ex -> serveAsset(ex, queryParam(ex, "texture_id"), "image/x-j2c") }
         http.createContext("/mesh") { ex -> serveAsset(ex, queryParam(ex, "mesh_id"), "application/vnd.ll.mesh") }
         http.createContext("/asset") { ex ->
-            val id = queryParam(ex, "sound_id") ?: queryParam(ex, "notecard_id")
-                ?: queryParam(ex, "texture_id") ?: queryParam(ex, "mesh_id")
+            val id =
+                queryParam(ex, "sound_id") ?: queryParam(ex, "notecard_id")
+                    ?: queryParam(ex, "texture_id") ?: queryParam(ex, "mesh_id")
             serveAsset(ex, id, "application/octet-stream")
         }
         http.createContext("/") { ex ->
@@ -157,7 +173,10 @@ class WorldHost(
         http.start()
 
         udp = DatagramSocket(config.port, bind).apply { soTimeout = 200 }
-        Thread(::udpLoop, "world-host-udp").apply { isDaemon = true; start() }
+        Thread(::udpLoop, "world-host-udp").apply {
+            isDaemon = true
+            start()
+        }
         return this
     }
 
@@ -169,21 +188,27 @@ class WorldHost(
         val last = xmlMember(body, "last")?.trim().orEmpty().ifBlank { "Resident" }
         val passwd = xmlMember(body, "passwd").orEmpty()
         if (!inviteAccepted(passwd)) {
-            reply(ex, 200, "text/xml", loginFailureXml(
-                "This world requires an invite code. Enter it as the password. " +
-                    "(World-host invite codes are not Second Life credentials.)",
-            ).toByteArray())
+            reply(
+                ex,
+                200,
+                "text/xml",
+                loginFailureXml(
+                    "This world requires an invite code. Enter it as the password. " +
+                        "(World-host invite codes are not Second Life credentials.)",
+                ).toByteArray(),
+            )
             return
         }
         val agentId = UUID.nameUUIDFromBytes("linkpoint-worlds-agent:$first $last".toByteArray())
-        val client = Client(
-            agentId = agentId,
-            sessionId = UUID.randomUUID(),
-            circuitCode = (random.nextInt() and 0x7FFFFFFF).coerceAtLeast(1),
-            firstName = first,
-            lastName = last,
-            avatarLocalId = 1_000_000L + (agentId.leastSignificantBits and 0xFFFFF),
-        )
+        val client =
+            Client(
+                agentId = agentId,
+                sessionId = UUID.randomUUID(),
+                circuitCode = (random.nextInt() and 0x7FFFFFFF).coerceAtLeast(1),
+                firstName = first,
+                lastName = last,
+                avatarLocalId = 1_000_000L + (agentId.leastSignificantBits and 0xFFFFF),
+            )
         clientsByAgent.compute(agentId) { _, prior ->
             if (prior != null) clientsByCircuit.remove(prior.circuitCode, prior)
             clientsByCircuit[client.circuitCode] = client
@@ -204,47 +229,63 @@ class WorldHost(
     /** This hosted world as a world-directory entry (WORLD-FORMAT §8). */
     fun directoryEntryJson(): Json.Obj {
         val m = pkg.manifest
-        val nick = regionName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
-            .ifBlank { "linkpoint-world" }
+        val nick =
+            regionName
+                .lowercase()
+                .replace(Regex("[^a-z0-9]+"), "-")
+                .trim('-')
+                .ifBlank { "linkpoint-world" }
         return jsonObj(
             "entryId" to "lan:${m.id}".json(),
             "entryKind" to "lan_invite".json(),
             "title" to regionName.json(),
             "description" to m.description.takeIf { it.isNotEmpty() }.json(),
-            "owner" to m.author.name.takeIf { it.isNotEmpty() }.json(),
+            "owner" to
+                m.author.name
+                    .takeIf { it.isNotEmpty() }
+                    .json(),
             "tags" to m.tags.takeIf { it.isNotEmpty() }?.jsonArr(),
             "inviteRequired" to (config.inviteCode != null).takeIf { it }?.json(),
             "version" to 1.json(),
-            "grid" to jsonObj(
-                "gridKey" to nick.json(),
-                "gridName" to "$regionName (Linkpoint World)".json(),
-                "loginUri" to loginUrl.json(),
-                "gridInfoUri" to (config.baseUrl() + "/get_grid_info").json(),
-                "regionName" to regionName.json(),
-                "spawn" to m.spawn.position.jsonVec(),
-            ),
-            "package" to jsonObj(
-                "worldId" to m.id.json(),
-                "kind" to "classic".json(),
-                "hasMapTile" to pkg.entries.containsKey("map.png").takeIf { it }?.json(),
-            ),
-            "verification" to jsonObj(
-                "signed" to false.json(),
-                "authorKey" to m.author.key.json(),
-                "validationStatus" to "unchecked".json(),
-            ),
-            "platformSupport" to jsonObj(
-                "classicViewer" to true.json(),
-                "manifoldViewer" to false.json(),
-                "textClient" to true.json(),
-            ),
+            "grid" to
+                jsonObj(
+                    "gridKey" to nick.json(),
+                    "gridName" to "$regionName (Linkpoint World)".json(),
+                    "loginUri" to loginUrl.json(),
+                    "gridInfoUri" to (config.baseUrl() + "/get_grid_info").json(),
+                    "regionName" to regionName.json(),
+                    "spawn" to m.spawn.position.jsonVec(),
+                ),
+            "package" to
+                jsonObj(
+                    "worldId" to m.id.json(),
+                    "kind" to "classic".json(),
+                    "hasMapTile" to
+                        pkg.entries
+                            .containsKey("map.png")
+                            .takeIf { it }
+                            ?.json(),
+                ),
+            "verification" to
+                jsonObj(
+                    "signed" to false.json(),
+                    "authorKey" to m.author.key.json(),
+                    "validationStatus" to "unchecked".json(),
+                ),
+            "platformSupport" to
+                jsonObj(
+                    "classicViewer" to true.json(),
+                    "manifoldViewer" to false.json(),
+                    "textClient" to true.json(),
+                ),
         )
     }
 
-    fun directoryDocumentJson(): Json.Obj = jsonObj(
-        "schemaVersion" to 1.json(),
-        "entries" to Json.Arr(listOf(directoryEntryJson())),
-    )
+    fun directoryDocumentJson(): Json.Obj =
+        jsonObj(
+            "schemaVersion" to 1.json(),
+            "entries" to Json.Arr(listOf(directoryEntryJson())),
+        )
 
     /**
      * Invite-code join check for the explorer/directory client: same code
@@ -256,16 +297,23 @@ class WorldHost(
         val code = runCatching { (Json.parse(body) as? Json.Obj)?.str("code") }.getOrNull() ?: ""
         if (!inviteAccepted(code)) {
             reply(
-                ex, 403, "application/json",
+                ex,
+                403,
+                "application/json",
                 jsonObj(
-                    "error" to ("invite code refused — this world requires the host's invite code " +
-                        "(not a Second Life credential)").json(),
+                    "error" to
+                        (
+                            "invite code refused — this world requires the host's invite code " +
+                                "(not a Second Life credential)"
+                        ).json(),
                 ).render().toByteArray(),
             )
             return
         }
         reply(
-            ex, 200, "application/json",
+            ex,
+            200,
+            "application/json",
             jsonObj(
                 "entry" to directoryEntryJson(),
                 "loginUri" to loginUrl.json(),
@@ -276,10 +324,16 @@ class WorldHost(
 
     private fun loginSuccessXml(c: Client): String {
         val invRoot = UUID.nameUUIDFromBytes("linkpoint-worlds-inventory:${c.agentId}".toByteArray())
-        fun member(name: String, value: String) =
-            "<member><name>$name</name><value><string>${LlsdXml.escape(value)}</string></value></member>"
-        fun memberInt(name: String, value: Int) =
-            "<member><name>$name</name><value><i4>$value</i4></value></member>"
+
+        fun member(
+            name: String,
+            value: String,
+        ) = "<member><name>$name</name><value><string>${LlsdXml.escape(value)}</string></value></member>"
+
+        fun memberInt(
+            name: String,
+            value: Int,
+        ) = "<member><name>$name</name><value><i4>$value</i4></value></member>"
         return """<?xml version="1.0"?><methodResponse><params><param><value><struct>
             ${member("login", "true")}
             ${member("agent_id", c.agentId.toString())}
@@ -317,7 +371,12 @@ class WorldHost(
             </struct></value></param></params></methodResponse>"""
 
     private fun gridInfoXml(): String {
-        val nick = regionName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "linkpoint-world" }
+        val nick =
+            regionName
+                .lowercase()
+                .replace(Regex("[^a-z0-9]+"), "-")
+                .trim('-')
+                .ifBlank { "linkpoint-world" }
         return """<?xml version="1.0"?><gridinfo>
             <gridnick>${LlsdXml.escape(nick)}</gridnick>
             <gridname>${LlsdXml.escape(regionName)} (Linkpoint World)</gridname>
@@ -343,97 +402,147 @@ class WorldHost(
         val first = synchronized(eqLock) { eqFirstPoll.also { eqFirstPoll = false } }
         if (first) {
             val parcel = pkg.scene.parcels.firstOrNull()
-            val events = listOf(
-                mapOf(
-                    "message" to "ParcelProperties",
-                    "body" to mapOf(
-                        "ParcelData" to listOf(
+            val events =
+                listOf(
+                    mapOf(
+                        "message" to "ParcelProperties",
+                        "body" to
                             mapOf(
-                                "LocalID" to 1,
-                                "Name" to (parcel?.name ?: regionName),
-                                "Desc" to (parcel?.description ?: pkg.manifest.description),
-                                "Area" to 65536,
-                                "OwnerID" to UUID(0, 0),
-                                "MaxPrims" to 15000,
-                                "TotalPrims" to pkg.scene.objects.size,
+                                "ParcelData" to
+                                    listOf(
+                                        mapOf(
+                                            "LocalID" to 1,
+                                            "Name" to (parcel?.name ?: regionName),
+                                            "Desc" to (parcel?.description ?: pkg.manifest.description),
+                                            "Area" to 65536,
+                                            "OwnerID" to UUID(0, 0),
+                                            "MaxPrims" to 15000,
+                                            "TotalPrims" to pkg.scene.objects.size,
+                                        ),
+                                    ),
                             ),
-                        ),
                     ),
-                ),
-            )
+                )
             reply(ex, 200, "application/llsd+xml", LlsdXml.render(mapOf("id" to 1, "events" to events)).toByteArray())
         } else {
-            try { Thread.sleep(config.eventQueueTimeoutMs) } catch (_: InterruptedException) { }
+            try {
+                Thread.sleep(config.eventQueueTimeoutMs)
+            } catch (_: InterruptedException) {
+            }
             reply(
-                ex, 200, "application/llsd+xml",
+                ex,
+                200,
+                "application/llsd+xml",
                 LlsdXml.render(mapOf("id" to 2, "events" to emptyList<Any>())).toByteArray(),
             )
         }
     }
+
     private val eqLock = Any()
+
     @Volatile private var eqFirstPoll = true
 
-    private fun environmentBody(): Map<String, Any> = mapOf(
-        "environment" to mapOf(
-            "day_length" to 14400, "day_offset" to 0,
-            "day_cycle" to mapOf(
-                "tracks" to listOf(
-                    listOf(mapOf("key_keyframe" to 0.0, "key_name" to "w")),
-                    listOf(mapOf("key_keyframe" to 0.0, "key_name" to "s")),
-                ),
-                "frames" to mapOf(
-                    "w" to mapOf(
-                        "type" to "water",
-                        "water_fog_color" to listOf(0.05, 0.2, 0.3),
-                        "water_fog_density" to 2.0,
-                    ),
-                    "s" to mapOf(
-                        "type" to "sky",
-                        "sunlight_color" to listOf(0.73, 0.78, 0.9),
-                        "sun_rotation" to listOf(0.0, -0.5, 0.0, 0.8660254),
-                        "legacy_haze" to mapOf(
-                            "ambient_color" to listOf(0.25, 0.25, 0.25),
-                            "blue_horizon" to listOf(0.5, 0.5, 0.64),
-                            "blue_density" to listOf(0.24, 0.45, 0.76),
-                            "haze_density" to 0.7, "haze_horizon" to 0.19,
-                            "density_multiplier" to 0.0001,
+    private fun environmentBody(): Map<String, Any> =
+        mapOf(
+            "environment" to
+                mapOf(
+                    "day_length" to 14400,
+                    "day_offset" to 0,
+                    "day_cycle" to
+                        mapOf(
+                            "tracks" to
+                                listOf(
+                                    listOf(mapOf("key_keyframe" to 0.0, "key_name" to "w")),
+                                    listOf(mapOf("key_keyframe" to 0.0, "key_name" to "s")),
+                                ),
+                            "frames" to
+                                mapOf(
+                                    "w" to
+                                        mapOf(
+                                            "type" to "water",
+                                            "water_fog_color" to listOf(0.05, 0.2, 0.3),
+                                            "water_fog_density" to 2.0,
+                                        ),
+                                    "s" to
+                                        mapOf(
+                                            "type" to "sky",
+                                            "sunlight_color" to listOf(0.73, 0.78, 0.9),
+                                            "sun_rotation" to listOf(0.0, -0.5, 0.0, 0.8660254),
+                                            "legacy_haze" to
+                                                mapOf(
+                                                    "ambient_color" to listOf(0.25, 0.25, 0.25),
+                                                    "blue_horizon" to listOf(0.5, 0.5, 0.64),
+                                                    "blue_density" to listOf(0.24, 0.45, 0.76),
+                                                    "haze_density" to 0.7,
+                                                    "haze_horizon" to 0.19,
+                                                    "density_multiplier" to 0.0001,
+                                                ),
+                                        ),
+                                ),
                         ),
-                    ),
                 ),
-            ),
-        ),
-    )
+        )
 
-    private fun serveAsset(ex: HttpExchange, id: String?, contentType: String) {
+    private fun serveAsset(
+        ex: HttpExchange,
+        id: String?,
+        contentType: String,
+    ) {
         val data = id?.let { pkg.entries["assets/$it"] }
-        if (data == null) reply(ex, 404, "text/plain", ByteArray(0))
-        else reply(ex, 200, contentType, data)
+        if (data == null) {
+            reply(ex, 404, "text/plain", ByteArray(0))
+        } else {
+            reply(ex, 200, contentType, data)
+        }
     }
 
-    private fun queryParam(ex: HttpExchange, name: String): String? =
-        ex.requestURI.query?.split('&')?.firstOrNull { it.startsWith("$name=") }
-            ?.substringAfter('=')?.takeIf { it.isNotEmpty() }
+    private fun queryParam(
+        ex: HttpExchange,
+        name: String,
+    ): String? =
+        ex.requestURI.query
+            ?.split('&')
+            ?.firstOrNull { it.startsWith("$name=") }
+            ?.substringAfter('=')
+            ?.takeIf { it.isNotEmpty() }
 
-    private fun reply(ex: HttpExchange, status: Int, type: String, body: ByteArray) {
+    private fun reply(
+        ex: HttpExchange,
+        status: Int,
+        type: String,
+        body: ByteArray,
+    ) {
         try {
             ex.responseHeaders.add("Content-Type", type)
             ex.sendResponseHeaders(status, if (body.isEmpty()) -1 else body.size.toLong())
             if (body.isNotEmpty()) ex.responseBody.use { it.write(body) }
             ex.close()
-        } catch (_: java.io.IOException) { /* client went away */ }
+        } catch (_: java.io.IOException) {
+            // client went away
+        }
     }
 
     // ---- UDP simulator ------------------------------------------------------
 
-    private fun send(client: Client, messageId: Int, body: ByteArray, reliable: Boolean = false) {
+    private fun send(
+        client: Client,
+        messageId: Int,
+        body: ByteArray,
+        reliable: Boolean = false,
+    ) {
         if (sentPackets.size < 10000) sentPackets += messageId to body
         val addr = client.address ?: return
-        val bytes = PacketCodec.encode(
-            seq.incrementAndGet(),
-            if (reliable) PacketFlags.RELIABLE else 0,
-            messageId, body,
-        )
-        try { udp.send(DatagramPacket(bytes, bytes.size, addr)) } catch (_: java.io.IOException) { }
+        val bytes =
+            PacketCodec.encode(
+                seq.incrementAndGet(),
+                if (reliable) PacketFlags.RELIABLE else 0,
+                messageId,
+                body,
+            )
+        try {
+            udp.send(DatagramPacket(bytes, bytes.size, addr))
+        } catch (_: java.io.IOException) {
+        }
     }
 
     private fun udpLoop() {
@@ -455,7 +564,10 @@ class WorldHost(
      * One inbound UDP datagram, decoded and dispatched. The socket loop
      * calls this; tests may call it directly where UDP egress is blocked.
      */
-    fun handlePacketBytes(bytes: ByteArray, from: SocketAddress) {
+    fun handlePacketBytes(
+        bytes: ByteArray,
+        from: SocketAddress,
+    ) {
         val packet = runCatching { PacketCodec.decode(bytes, bytes.size) }.getOrNull() ?: return
         packetsReceived += packet.messageId
         val client = identify(packet, from) ?: return
@@ -474,7 +586,10 @@ class WorldHost(
      * whose address is unbound or already matches [from]. All other messages
      * require an already-bound source address.
      */
-    private fun identify(packet: Packet, from: SocketAddress): Client? {
+    private fun identify(
+        packet: Packet,
+        from: SocketAddress,
+    ): Client? {
         val r = WireReader(packet.body)
         return when (packet.messageId) {
             Msg.UseCircuitCode -> {
@@ -485,6 +600,7 @@ class WorldHost(
                 if (client.sessionId != session || client.agentId != agent) return null
                 bindHandshake(client, from)
             }
+
             Msg.CompleteAgentMovement -> {
                 val agent = runCatching { r.uuid() }.getOrNull() ?: return null
                 val session = runCatching { r.uuid() }.getOrNull() ?: return null
@@ -493,11 +609,17 @@ class WorldHost(
                 if (client.agentId != agent || client.sessionId != session || client.circuitCode != code) return null
                 bindHandshake(client, from)
             }
-            else -> clientsByCircuit.values.firstOrNull { it.address == from }
+
+            else -> {
+                clientsByCircuit.values.firstOrNull { it.address == from }
+            }
         }
     }
 
-    private fun bindHandshake(client: Client, from: SocketAddress): Client? {
+    private fun bindHandshake(
+        client: Client,
+        from: SocketAddress,
+    ): Client? {
         if (clientsByCircuit.values.any { it !== client && it.address == from }) return null
         synchronized(client) {
             val current = client.address
@@ -507,21 +629,43 @@ class WorldHost(
         return client
     }
 
-    private fun matchesAgentData(r: WireReader, client: Client): Boolean {
+    private fun matchesAgentData(
+        r: WireReader,
+        client: Client,
+    ): Boolean {
         val agent = runCatching { r.uuid() }.getOrNull() ?: return false
         val session = runCatching { r.uuid() }.getOrNull() ?: return false
         return agent == client.agentId && session == client.sessionId
     }
 
-    private fun handleUdp(client: Client, packet: Packet) {
+    private fun handleUdp(
+        client: Client,
+        packet: Packet,
+    ) {
         when (packet.messageId) {
-            Msg.UseCircuitCode -> Unit // circuit accepted; movement completes next
-            Msg.CompleteAgentMovement -> if (!client.scenarioSent) {
-                client.scenarioSent = true
-                Thread({ sendScenario(client) }, "world-host-scenario").apply { isDaemon = true; start() }
+            Msg.UseCircuitCode -> {
+                Unit
             }
-            Msg.RegionHandshakeReply -> Unit
-            Msg.AgentThrottle -> Unit
+
+            // circuit accepted; movement completes next
+            Msg.CompleteAgentMovement -> {
+                if (!client.scenarioSent) {
+                    client.scenarioSent = true
+                    Thread({ sendScenario(client) }, "world-host-scenario").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }
+
+            Msg.RegionHandshakeReply -> {
+                Unit
+            }
+
+            Msg.AgentThrottle -> {
+                Unit
+            }
+
             Msg.AgentUpdate -> {
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
@@ -530,15 +674,26 @@ class WorldHost(
                 // after it — the blueprint's empty-world trap cannot occur.
                 if (client.scenarioSent) client.sawPostSpawnAgentUpdate = true
             }
+
             Msg.ChatFromViewer -> {
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
                 val text = r.str2()
                 chatReceived += text
-                val body = WireWriter().str1(client.name).uuid(client.agentId).uuid(client.agentId)
-                    .u8(1).u8(1).u8(1).vec3(spawn[0], spawn[1], spawn[2]).str2(text).toByteArray()
+                val body =
+                    WireWriter()
+                        .str1(client.name)
+                        .uuid(client.agentId)
+                        .uuid(client.agentId)
+                        .u8(1)
+                        .u8(1)
+                        .u8(1)
+                        .vec3(spawn[0], spawn[1], spawn[2])
+                        .str2(text)
+                        .toByteArray()
                 for (other in clientsByCircuit.values) send(other, Msg.ChatFromSimulator, body)
             }
+
             Msg.UUIDNameRequest -> {
                 val r = WireReader(packet.body)
                 val n = r.u8()
@@ -546,17 +701,38 @@ class WorldHost(
                 val w = WireWriter().u8(n)
                 for (id in ids) {
                     val known = clientsByAgent[id]
-                    if (known != null) w.uuid(id).str1(known.firstName).str1(known.lastName)
-                    else w.uuid(id).str1("Unknown").str1("Resident")
+                    if (known != null) {
+                        w.uuid(id).str1(known.firstName).str1(known.lastName)
+                    } else {
+                        w.uuid(id).str1("Unknown").str1("Resident")
+                    }
                 }
                 send(client, Msg.UUIDNameReply, w.toByteArray())
             }
-            Msg.MoneyBalanceRequest -> send(
-                client, Msg.MoneyBalanceReply,
-                WireWriter().uuid(client.agentId).uuid(UUID(0, 0)).bool(true).s32(0).s32(0).s32(0)
-                    .str1("").s32(0).uuid(UUID(0, 0)).bool(false).uuid(UUID(0, 0)).bool(false)
-                    .s32(0).str1("").toByteArray(),
-            )
+
+            Msg.MoneyBalanceRequest -> {
+                send(
+                    client,
+                    Msg.MoneyBalanceReply,
+                    WireWriter()
+                        .uuid(client.agentId)
+                        .uuid(UUID(0, 0))
+                        .bool(true)
+                        .s32(0)
+                        .s32(0)
+                        .s32(0)
+                        .str1("")
+                        .s32(0)
+                        .uuid(UUID(0, 0))
+                        .bool(false)
+                        .uuid(UUID(0, 0))
+                        .bool(false)
+                        .s32(0)
+                        .str1("")
+                        .toByteArray(),
+                )
+            }
+
             Msg.ObjectSelect -> {
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
@@ -564,28 +740,48 @@ class WorldHost(
                 val localIds = List(n) { r.u32() }
                 sendObjectProperties(client, localIds)
             }
+
             Msg.RequestObjectPropertiesFamily -> {
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
                 val flags = r.u32()
                 val objectId = r.uuid()
                 val obj = pkg.scene.objects.firstOrNull { it.id == objectId.toString() }
-                val w = WireWriter().u32(flags).uuid(objectId).uuid(UUID(0, 0)).uuid(UUID(0, 0))
+                val w =
+                    WireWriter()
+                        .u32(flags)
+                        .uuid(objectId)
+                        .uuid(UUID(0, 0))
+                        .uuid(UUID(0, 0))
                 repeat(5) { w.u32(0x7FFFFFFFL) }
-                w.s32(0).u8(0).s32(0).u32(0).uuid(UUID(0, 0))
-                    .str1(obj?.name ?: "").str1(obj?.text ?: "")
+                w
+                    .s32(0)
+                    .u8(0)
+                    .s32(0)
+                    .u32(0)
+                    .uuid(UUID(0, 0))
+                    .str1(obj?.name ?: "")
+                    .str1(obj?.text ?: "")
                 send(client, Msg.ObjectPropertiesFamily, w.toByteArray())
             }
+
             Msg.StartPingCheck -> {
                 val pingId = if (packet.body.isNotEmpty()) packet.body[0].toInt() and 0xFF else 0
                 send(client, Msg.CompletePingCheck, WireWriter().u8(pingId).toByteArray())
             }
+
             Msg.LogoutRequest -> {
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
                 send(
-                    client, Msg.LogoutReply,
-                    WireWriter().uuid(client.agentId).uuid(client.sessionId).u8(1).uuid(UUID(0, 0)).toByteArray(),
+                    client,
+                    Msg.LogoutReply,
+                    WireWriter()
+                        .uuid(client.agentId)
+                        .uuid(client.sessionId)
+                        .u8(1)
+                        .uuid(UUID(0, 0))
+                        .toByteArray(),
                 )
                 clientsByCircuit.remove(client.circuitCode, client)
                 clientsByAgent.remove(client.agentId, client)
@@ -597,17 +793,32 @@ class WorldHost(
         val groundZ = terrain.heightAt(spawn[0], spawn[1])
         val spawnZ = maxOf(spawn[2], groundZ + 1f)
         send(
-            client, Msg.AgentMovementComplete,
-            WireWriter().uuid(client.agentId).uuid(client.sessionId)
-                .vec3(spawn[0], spawn[1], spawnZ).vec3(1f, 0f, 0f)
-                .u64((1000L * 256 shl 32) or (1001L * 256)).u32(0).u16(0).toByteArray(),
+            client,
+            Msg.AgentMovementComplete,
+            WireWriter()
+                .uuid(client.agentId)
+                .uuid(client.sessionId)
+                .vec3(spawn[0], spawn[1], spawnZ)
+                .vec3(1f, 0f, 0f)
+                .u64((1000L * 256 shl 32) or (1001L * 256))
+                .u32(0)
+                .u16(0)
+                .toByteArray(),
             reliable = true,
         )
         // RegionHandshake: flags, sim access, name, sim owner, is estate
         // manager, water height, billable factor, cache id, terrain texture
         // ids (4 base + 4 detail), terrain start heights, height ranges.
-        val w = WireWriter().u32(0).u8(13).str1(regionName).uuid(UUID(0, 0)).bool(false)
-            .f32(waterHeight).f32(1f).uuid(UUID.nameUUIDFromBytes("world-host-cache:${pkg.manifest.id}".toByteArray()))
+        val w =
+            WireWriter()
+                .u32(0)
+                .u8(13)
+                .str1(regionName)
+                .uuid(UUID(0, 0))
+                .bool(false)
+                .f32(waterHeight)
+                .f32(1f)
+                .uuid(UUID.nameUUIDFromBytes("world-host-cache:${pkg.manifest.id}".toByteArray()))
         repeat(4) { w.uuid(UUID(0, 0)) }
         repeat(4) { w.uuid(UUID(0, 0)) } // detail textures: none in package v1
         listOf(16f, 16f, 18f, 18f).forEach { w.f32(it) }
@@ -617,8 +828,11 @@ class WorldHost(
         sleep(30)
 
         for (chunk in terrain.patchChunks()) {
-            val body = WireWriter().u8(TerrainCodec.LAYER_LAND)
-                .bin2(TerrainCodec.encodeLayer(chunk)).toByteArray()
+            val body =
+                WireWriter()
+                    .u8(TerrainCodec.LAYER_LAND)
+                    .bin2(TerrainCodec.encodeLayer(chunk))
+                    .toByteArray()
             send(client, Msg.LayerData, body)
             sleep(2)
         }
@@ -637,23 +851,38 @@ class WorldHost(
         val agents = clientsByCircuit.values.filter { it.address != null }
         val coarse = WireWriter().u8(agents.size.coerceAtMost(255))
         for (a in agents.take(255)) {
-            coarse.u8(spawn[0].toInt().coerceIn(0, 255)).u8(spawn[1].toInt().coerceIn(0, 255))
+            coarse
+                .u8(spawn[0].toInt().coerceIn(0, 255))
+                .u8(spawn[1].toInt().coerceIn(0, 255))
                 .u8((spawnZ / 4).toInt().coerceIn(0, 255))
         }
         coarse.u16(0).u16(0xFFFF).u8(agents.size.coerceAtMost(255))
         for (a in agents.take(255)) coarse.uuid(a.agentId)
         send(client, Msg.CoarseLocationUpdate, coarse.toByteArray())
         send(
-            client, Msg.ChatFromSimulator,
-            WireWriter().str1(regionName).uuid(UUID(0, 0)).uuid(UUID(0, 0)).u8(1).u8(1).u8(1)
+            client,
+            Msg.ChatFromSimulator,
+            WireWriter()
+                .str1(regionName)
+                .uuid(UUID(0, 0))
+                .uuid(UUID(0, 0))
+                .u8(1)
+                .u8(1)
+                .u8(1)
                 .vec3(spawn[0], spawn[1], spawnZ)
-                .str2("Welcome to $regionName (${pkg.scene.objects.size} objects).").toByteArray(),
+                .str2("Welcome to $regionName (${pkg.scene.objects.size} objects).")
+                .toByteArray(),
         )
     }
 
-    private fun sendAvatar(to: Client, who: Client, spawnZ: Float) {
+    private fun sendAvatar(
+        to: Client,
+        who: Client,
+        spawnZ: Float,
+    ) {
         send(
-            to, Msg.ObjectUpdate,
+            to,
+            Msg.ObjectUpdate,
             ObjectUpdateEncoder.full(
                 localId = who.avatarLocalId,
                 fullId = who.agentId,
@@ -666,25 +895,54 @@ class WorldHost(
         )
     }
 
-    private fun sendObjectProperties(client: Client, localIds: List<Long>) {
+    private fun sendObjectProperties(
+        client: Client,
+        localIds: List<Long>,
+    ) {
         if (localIds.isEmpty()) return
         val byLocal = pkg.scene.objects.associateBy { localIdByObjectId[it.id] }
         val w = WireWriter().u8(localIds.size.coerceAtMost(255))
         for (localId in localIds.take(255)) {
             val obj = byLocal[localId]
             val objectId = obj?.let { runCatching { UUID.fromString(it.id) }.getOrNull() } ?: UUID(0, localId)
-            w.uuid(objectId).uuid(UUID(0, 0)).uuid(UUID(0, 0)).uuid(UUID(0, 0))
+            w
+                .uuid(objectId)
+                .uuid(UUID(0, 0))
+                .uuid(UUID(0, 0))
+                .uuid(UUID(0, 0))
                 .u64(1_700_000_000_000_000L)
-                .u32(0x7FFFFFFFL).u32(0x7FFFFFFFL).u32(0L).u32(0L).u32(0x0008E000L)
-                .s32(0).u8(0).s32(0).u8(0).u8(0).u8(0).u32(0L).u16(0)
-                .uuid(UUID(0, 0)).uuid(UUID(0, 0)).uuid(UUID(0, 0)).uuid(UUID(0, 0))
-                .str1(obj?.name ?: "").str1(obj?.text ?: "").str1("Touch").str1("Sit")
+                .u32(0x7FFFFFFFL)
+                .u32(0x7FFFFFFFL)
+                .u32(0L)
+                .u32(0L)
+                .u32(0x0008E000L)
+                .s32(0)
+                .u8(0)
+                .s32(0)
+                .u8(0)
+                .u8(0)
+                .u8(0)
+                .u32(0L)
+                .u16(0)
+                .uuid(UUID(0, 0))
+                .uuid(UUID(0, 0))
+                .uuid(UUID(0, 0))
+                .uuid(UUID(0, 0))
+                .str1(obj?.name ?: "")
+                .str1(obj?.text ?: "")
+                .str1("Touch")
+                .str1("Sit")
                 .bin1(ByteArray(0))
         }
         send(client, Msg.ObjectProperties, w.toByteArray())
     }
 
-    private fun sleep(ms: Long) { try { Thread.sleep(ms) } catch (_: InterruptedException) { } }
+    private fun sleep(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+        }
+    }
 
     override fun close() {
         running = false
@@ -694,18 +952,27 @@ class WorldHost(
 
     companion object {
         fun md5Hex(s: String): String =
-            MessageDigest.getInstance("MD5").digest(s.toByteArray())
+            MessageDigest
+                .getInstance("MD5")
+                .digest(s.toByteArray())
                 .joinToString("") { "%02x".format(it) }
 
         /** Extract an XML-RPC struct member's string value (machine-generated input). */
-        fun xmlMember(xml: String, name: String): String? {
-            val m = Regex(
-                "<name>${Regex.escape(name)}</name>\\s*<value>\\s*(?:<string>)?(.*?)(?:</string>)?\\s*</value>",
-                RegexOption.DOT_MATCHES_ALL,
-            ).find(xml) ?: return null
+        fun xmlMember(
+            xml: String,
+            name: String,
+        ): String? {
+            val m =
+                Regex(
+                    "<name>${Regex.escape(name)}</name>\\s*<value>\\s*(?:<string>)?(.*?)(?:</string>)?\\s*</value>",
+                    RegexOption.DOT_MATCHES_ALL,
+                ).find(xml) ?: return null
             return m.groupValues[1]
                 .replace(Regex("<[^>]+>"), "")
-                .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&amp;", "&")
                 .trim()
         }
     }
@@ -717,11 +984,13 @@ class WorldHost(
  * Prints the login URI to add as a grid destination in Linkpoint.
  */
 fun main(args: Array<String>) {
-    val file = args.firstOrNull { !it.startsWith("--") }
-        ?: run {
-            System.err.println("usage: world-host <file.lpworld> [--port N] [--host ADDR] [--bind ADDR] [--invite CODE]")
-            return
-        }
+    val file =
+        args.firstOrNull { !it.startsWith("--") }
+            ?: run {
+                System.err.println("usage: world-host <file.lpworld> [--port N] [--host ADDR] [--bind ADDR] [--invite CODE]")
+                return
+            }
+
     fun opt(name: String): String? {
         val i = args.indexOf(name)
         return if (i >= 0 && i + 1 < args.size) args[i + 1] else null
@@ -732,12 +1001,13 @@ fun main(args: Array<String>) {
         System.err.println("warning: package validation problems:")
         System.err.println(report.render())
     }
-    val config = HostConfig(
-        port = opt("--port")?.toIntOrNull() ?: 18805,
-        advertisedHost = opt("--host") ?: "127.0.0.1",
-        bindAddress = opt("--bind") ?: "127.0.0.1",
-        inviteCode = opt("--invite"),
-    )
+    val config =
+        HostConfig(
+            port = opt("--port")?.toIntOrNull() ?: 18805,
+            advertisedHost = opt("--host") ?: "127.0.0.1",
+            bindAddress = opt("--bind") ?: "127.0.0.1",
+            inviteCode = opt("--invite"),
+        )
     val host = WorldHost(pkg, config).start()
     println("Serving '${host.regionName}' (${pkg.scene.objects.size} objects)")
     println("  login URI : ${host.loginUrl}")

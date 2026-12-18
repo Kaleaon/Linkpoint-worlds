@@ -22,7 +22,11 @@ import java.nio.file.Files
 private var passed = 0
 private var failed = 0
 
-private fun check(name: String, cond: Boolean, detail: String = "") {
+private fun check(
+    name: String,
+    cond: Boolean,
+    detail: String = "",
+) {
     if (cond) {
         passed++
         println("  [ok] $name")
@@ -32,23 +36,27 @@ private fun check(name: String, cond: Boolean, detail: String = "") {
     }
 }
 
-private fun syntheticWorld(): LpWorldPackage = LpWorldPackage(
-    manifest = WorldManifest(
-        id = "explorer-test-world",
-        kind = WorldKind.CLASSIC,
-        title = "Explorer Test World",
-        description = "Synthetic world for the A4 explorer harness",
-        tags = listOf("test"),
-        author = Author(name = "Tester"),
-        spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
-        classic = ClassicSpec(),
-    ),
-    scene = WorldScene(
-        objects = listOf(
-            WorldObject(id = "obj-1", name = "Cube", position = listOf(128.0, 128.0, 24.0)),
-        ),
-    ),
-)
+private fun syntheticWorld(): LpWorldPackage =
+    LpWorldPackage(
+        manifest =
+            WorldManifest(
+                id = "explorer-test-world",
+                kind = WorldKind.CLASSIC,
+                title = "Explorer Test World",
+                description = "Synthetic world for the A4 explorer harness",
+                tags = listOf("test"),
+                author = Author(name = "Tester"),
+                spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
+                classic = ClassicSpec(),
+            ),
+        scene =
+            WorldScene(
+                objects =
+                    listOf(
+                        WorldObject(id = "obj-1", name = "Cube", position = listOf(128.0, 128.0, 24.0)),
+                    ),
+            ),
+    )
 
 fun main() {
     println("explorer harness")
@@ -71,8 +79,10 @@ fun main() {
         val (oarEntry, oarNote) = homeA.add(oarFile)
         check("add .oar converts and catalogs", oarEntry.entryKind == EntryKind.LPWORLD_PACKAGE)
         check(".oar import reports losses explicitly", "loss report" in oarNote)
-        check("bad extension refused",
-            runCatching { homeA.add(File(tmp, "nope.txt").apply { writeText("x") }) }.isFailure)
+        check(
+            "bad extension refused",
+            runCatching { homeA.add(File(tmp, "nope.txt").apply { writeText("x") }) }.isFailure,
+        )
 
         // -- grid bookmark beside local worlds ---------------------------------
         val grid = homeA.addGrid("OSgrid", "http://login.osgrid.org/", "Wright Plaza")
@@ -84,14 +94,18 @@ fun main() {
         check("rename sticks", homeA.load().find(oarEntry.entryId)?.title == "Imported Renamed")
         check("rename bumps version", renamed.version == oarEntry.version + 1)
         homeA.remove(oarEntry.entryId)
-        check("remove drops entry and package file",
-            homeA.load().find(oarEntry.entryId) == null && !homeA.packageFile(oarEntry).exists())
+        check(
+            "remove drops entry and package file",
+            homeA.load().find(oarEntry.entryId) == null && !homeA.packageFile(oarEntry).exists(),
+        )
 
         // -- host on A, join from B by invite link (the A4 done-when, loopback) --
         val (host, link) = homeA.host(added.entryId, inviteCode = "guest-code")
         try {
-            check("invite link carries host/port/code",
-                link.host == "127.0.0.1" && link.port == 18805 && link.code == "guest-code")
+            check(
+                "invite link carries host/port/code",
+                link.host == "127.0.0.1" && link.port == 18805 && link.code == "guest-code",
+            )
             val wrong = homeB.join(InviteLink.parse(link.copy(code = "nope").render()))
             check("join with wrong code refused", wrong is JoinResult.Refused, "got $wrong")
             check("refused join catalogs nothing", homeB.load().entries.isEmpty())
@@ -99,10 +113,14 @@ fun main() {
             val joined = homeB.join(InviteLink.parse(link.render()))
             check("join with invite link accepted", joined is JoinResult.Accepted, "got $joined")
             if (joined is JoinResult.Accepted) {
-                check("join yields viewer grid destination",
-                    joined.loginUri == "http://127.0.0.1:18805/login" && joined.gridName.isNotEmpty())
-                check("joined world recorded in guest catalog",
-                    homeB.load().find(joined.entry.entryId)?.entryKind == EntryKind.LAN_INVITE)
+                check(
+                    "join yields viewer grid destination",
+                    joined.loginUri == "http://127.0.0.1:18805/login" && joined.gridName.isNotEmpty(),
+                )
+                check(
+                    "joined world recorded in guest catalog",
+                    homeB.load().find(joined.entry.entryId)?.entryKind == EntryKind.LAN_INVITE,
+                )
             }
             val catalogText = File(homeB.root, "directory.json").readText()
             check("invite code never persisted in catalog", "guest-code" !in catalogText)
@@ -121,7 +139,8 @@ fun main() {
             val port = maliciousJoinServer.address.port
             maliciousJoinServer.createContext("/directory/join") { ex ->
                 ex.requestBody.readBytes()
-                val body = """
+                val body =
+                    """
                     {
                       "loginUri": "http://127.0.0.1:$port/login",
                       "gridName": "Evil Host",
@@ -136,7 +155,7 @@ fun main() {
                         }
                       }
                     }
-                """.trimIndent().toByteArray()
+                    """.trimIndent().toByteArray()
                 ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(200, body.size.toLong())
                 ex.responseBody.use { it.write(body) }
@@ -149,8 +168,10 @@ fun main() {
             val savedEntry = traversalHome.load().find("lan:traversal-test")
             check("saved joined entry has pkg stripped", savedEntry != null && savedEntry.pkg == null)
             if (savedEntry != null) {
-                check("packageFile rejects stripped joined entry",
-                    runCatching { traversalHome.packageFile(savedEntry) }.isFailure)
+                check(
+                    "packageFile rejects stripped joined entry",
+                    runCatching { traversalHome.packageFile(savedEntry) }.isFailure,
+                )
                 traversalHome.remove("lan:traversal-test")
             }
             check("joined entry removed from catalog", traversalHome.load().find("lan:traversal-test") == null)
@@ -165,7 +186,8 @@ fun main() {
             val port = wrongKindServer.address.port
             wrongKindServer.createContext("/directory/join") { ex ->
                 ex.requestBody.readBytes()
-                val body = """
+                val body =
+                    """
                     {
                       "loginUri": "http://127.0.0.1:$port/login",
                       "gridName": "Spoofed Package",
@@ -180,7 +202,7 @@ fun main() {
                         }
                       }
                     }
-                """.trimIndent().toByteArray()
+                    """.trimIndent().toByteArray()
                 ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(200, body.size.toLong())
                 ex.responseBody.use { it.write(body) }
@@ -196,25 +218,27 @@ fun main() {
 
         // 3. Direct containment checks on packageFile and remove (including non-existent worldsDir)
         val freshHome = ExplorerHome(File(tmp, "fresh-home"))
-        val badPaths = listOf(
-            "worlds/../../outside/canary.txt",
-            canaryFile.absolutePath,
-            "worlds\\..\\outside\\canary.txt",
-            "worlds",
-            "worlds/",
-            "worlds/.",
-            "worlds2/canary.txt",
-            "directory.json",
-            "",
-        )
+        val badPaths =
+            listOf(
+                "worlds/../../outside/canary.txt",
+                canaryFile.absolutePath,
+                "worlds\\..\\outside\\canary.txt",
+                "worlds",
+                "worlds/",
+                "worlds/.",
+                "worlds2/canary.txt",
+                "directory.json",
+                "",
+            )
         for ((idx, badPath) in badPaths.withIndex()) {
             val id = "legacy:bad-$idx"
-            val badEntry = DirectoryEntry(
-                entryId = id,
-                entryKind = EntryKind.LPWORLD_PACKAGE,
-                title = "Bad Path $idx",
-                pkg = PackageRef(path = badPath),
-            )
+            val badEntry =
+                DirectoryEntry(
+                    entryId = id,
+                    entryKind = EntryKind.LPWORLD_PACKAGE,
+                    title = "Bad Path $idx",
+                    pkg = PackageRef(path = badPath),
+                )
             freshHome.save(freshHome.load().upsert(badEntry))
             check("packageFile rejects '$badPath'", runCatching { freshHome.packageFile(badEntry) }.isFailure)
             freshHome.remove(id)
@@ -226,12 +250,13 @@ fun main() {
         freshHome.worldsDir.mkdirs()
         val symlinkFile = File(freshHome.worldsDir, "escape.lpworld")
         Files.createSymbolicLink(symlinkFile.toPath(), canaryFile.toPath())
-        val symlinkEntry = DirectoryEntry(
-            entryId = "legacy:symlink-escape",
-            entryKind = EntryKind.LPWORLD_PACKAGE,
-            title = "Symlink Escape",
-            pkg = PackageRef(path = "worlds/escape.lpworld"),
-        )
+        val symlinkEntry =
+            DirectoryEntry(
+                entryId = "legacy:symlink-escape",
+                entryKind = EntryKind.LPWORLD_PACKAGE,
+                title = "Symlink Escape",
+                pkg = PackageRef(path = "worlds/escape.lpworld"),
+            )
         freshHome.save(freshHome.load().upsert(symlinkEntry))
         check("packageFile rejects escaping symlink", runCatching { freshHome.packageFile(symlinkEntry) }.isFailure)
         freshHome.remove(symlinkEntry.entryId)

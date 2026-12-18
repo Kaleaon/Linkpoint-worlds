@@ -33,9 +33,12 @@ pre-commit run --all-files
 
 This runs:
 
-- Whitespace, final newline, LF line ending, merge-conflict marker, large-file, YAML, and TOML checks (`pre-commit-hooks`)
+- Whitespace, final newline, LF line ending, merge-conflict marker, large-file, YAML, TOML, and JSON checks (`pre-commit-hooks`, including `check-json`)
 - Secret scanning (`gitleaks`)
 - Markdown style linting (`markdownlint-cli2` using `.markdownlint.json`)
+- Shell script linting (`shellcheck` via `shellcheck-py` across all `*.sh` files)
+- Kotlin formatting checks (`pretty-format-kotlin` in check-only mode via `ktlint`, honoring `.editorconfig` across all `*.kt` and `*.kts` files)
+- Node.js syntax checks (`node --check` across all tracked `*.mjs` and `*.js` files, including `marketplace-hub/` and `web/invite-client/`)
 - Rust formatting (`cargo fmt --all -- --check` using `rustfmt.toml`) when any `Cargo.toml` exists
 - Rust linting (`cargo clippy --workspace --all-targets -- -D warnings` using `clippy.toml`) when any `Cargo.toml` exists
 
@@ -49,18 +52,36 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## Kotlin `world-format` verification
+## Module verification scripts
 
-Run the `world-format` verification harness before committing changes to `world-format/` (resolves `java` and `kotlinc` from `PATH`, or honors explicit `JAVA_HOME` / `KOTLINC` overrides):
+Run the verification script for every touched module before committing or opening a pull request:
 
 ```sh
+# Track A Kotlin modules (resolve java/kotlinc from PATH or JAVA_HOME / KOTLINC)
 bash world-format/verify.sh
+bash world-host/verify.sh
+bash world-directory/verify.sh
+bash explorer/verify.sh
+
+# Track B Rust crates
+bash worlds-core/verify.sh
+bash worlds-identity/verify.sh
+
+# Node.js marketplace hub (zero external dependencies)
+bash marketplace-hub/verify.sh
 ```
 
-Or run the self-contained Gradle build and `verifyFormat` task (JDK 21):
+For `world-format/`, you can also run the self-contained Gradle build and `verifyFormat` task (JDK 21):
 
 ```sh
 (cd world-format && ./gradlew check)
+```
+
+For `marketplace-hub/`, you can also run the Node.js test suite directly:
+
+```sh
+(cd marketplace-hub && npm test)
+(cd marketplace-hub && node --test test/*.test.mjs)
 ```
 
 ## CI Parity Checks

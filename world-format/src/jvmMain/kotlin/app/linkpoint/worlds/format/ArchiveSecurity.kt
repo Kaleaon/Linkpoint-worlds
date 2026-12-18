@@ -34,7 +34,9 @@ fun sanitizeArchivePath(rawPath: String): String {
     return segments.joinToString("/")
 }
 
-internal class CountingInputStream(input: InputStream) : FilterInputStream(input) {
+internal class CountingInputStream(
+    input: InputStream,
+) : FilterInputStream(input) {
     var bytesRead: Long = 0L
         private set
 
@@ -44,7 +46,11 @@ internal class CountingInputStream(input: InputStream) : FilterInputStream(input
         return b
     }
 
-    override fun read(b: ByteArray, off: Int, len: Int): Int {
+    override fun read(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ): Int {
         val n = super.read(b, off, len)
         if (n > 0) bytesRead += n.toLong()
         return n
@@ -84,7 +90,11 @@ internal class RatioCheckingInputStream(
         return b
     }
 
-    override fun read(b: ByteArray, off: Int, len: Int): Int {
+    override fun read(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ): Int {
         val n = super.read(b, off, len)
         if (n > 0) account(n.toLong())
         return n
@@ -96,6 +106,7 @@ internal class RatioCheckingInputStream(
         return skipped
     }
 }
+
 internal class ArchiveBudget(
     val limits: ArchiveLimits,
     private val compressedBytesRead: () -> Long,
@@ -129,6 +140,7 @@ internal class ArchiveBudget(
             }
         }
     }
+
     fun addDecompressedBytes(delta: Long) {
         if (delta <= 0L) return
         totalDecompressedBytes += delta

@@ -18,9 +18,21 @@ object Ed25519ReportSigner {
     private val b64Dec = Base64.getUrlDecoder()
 
     // ASN.1 SubjectPublicKeyInfo prefix for a 32-byte Ed25519 public key (RFC 8410).
-    private val ED25519_SPKI_PREFIX = byteArrayOf(
-        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-    )
+    private val ED25519_SPKI_PREFIX =
+        byteArrayOf(
+            0x30,
+            0x2a,
+            0x30,
+            0x05,
+            0x06,
+            0x03,
+            0x2b,
+            0x65,
+            0x70,
+            0x03,
+            0x21,
+            0x00,
+        )
 
     fun generateKeyPair(): KeyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
 
@@ -50,15 +62,16 @@ object Ed25519ReportSigner {
         notes: String,
         timestampMs: Long,
     ): SignedAbuseReport {
-        val payload = AbuseReportPayload(
-            version = 1,
-            reporterKey = formatPublicKey(publicKey),
-            targetType = targetType,
-            targetId = targetId,
-            category = category,
-            notes = notes,
-            timestampMs = timestampMs,
-        )
+        val payload =
+            AbuseReportPayload(
+                version = 1,
+                reporterKey = formatPublicKey(publicKey),
+                targetType = targetType,
+                targetId = targetId,
+                category = category,
+                notes = notes,
+                timestampMs = timestampMs,
+            )
         val sig = Signature.getInstance("Ed25519")
         sig.initSign(privateKey)
         sig.update(payload.canonicalSigningMessage().toByteArray(Charsets.UTF_8))
@@ -66,8 +79,8 @@ object Ed25519ReportSigner {
         return SignedAbuseReport(payload, b64Enc.encodeToString(sigBytes))
     }
 
-    fun verify(report: SignedAbuseReport): Boolean {
-        return try {
+    fun verify(report: SignedAbuseReport): Boolean =
+        try {
             val pub = parsePublicKey(report.payload.reporterKey)
             val sigBytes = b64Dec.decode(report.signature)
             val sig = Signature.getInstance("Ed25519")
@@ -77,5 +90,4 @@ object Ed25519ReportSigner {
         } catch (_: Exception) {
             false
         }
-    }
 }

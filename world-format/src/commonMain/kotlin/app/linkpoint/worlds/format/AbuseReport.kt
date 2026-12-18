@@ -1,36 +1,44 @@
 package app.linkpoint.worlds.format
 
 /** Whether an abuse report targets a listed world or an individual peer key. */
-enum class ReportTargetType(val wireName: String) {
+enum class ReportTargetType(
+    val wireName: String,
+) {
     WORLD("world"),
-    PEER("peer");
+    PEER("peer"),
+    ;
 
     companion object {
-        fun parse(raw: String?): ReportTargetType = when (raw?.trim()?.lowercase()) {
-            "world" -> WORLD
-            "peer" -> PEER
-            else -> throw IllegalArgumentException("invalid report targetType '$raw' (expected world|peer)")
-        }
+        fun parse(raw: String?): ReportTargetType =
+            when (raw?.trim()?.lowercase()) {
+                "world" -> WORLD
+                "peer" -> PEER
+                else -> throw IllegalArgumentException("invalid report targetType '$raw' (expected world|peer)")
+            }
     }
 }
 
 /** Structured abuse report categories for directory operators and world hosts. */
-enum class ReportCategory(val wireName: String) {
+enum class ReportCategory(
+    val wireName: String,
+) {
     HARASSMENT("harassment"),
     MISRATED_CONTENT("misrated_content"),
     MALICIOUS_ASSET("malicious_asset"),
     SPAM("spam"),
-    OTHER("other");
+    OTHER("other"),
+    ;
 
     companion object {
-        fun parse(raw: String?): ReportCategory = when (raw?.trim()?.lowercase()) {
-            "harassment" -> HARASSMENT
-            "misrated_content" -> MISRATED_CONTENT
-            "malicious_asset" -> MALICIOUS_ASSET
-            "spam" -> SPAM
-            "other" -> OTHER
-            else -> throw IllegalArgumentException("invalid report category '$raw'")
-        }
+        fun parse(raw: String?): ReportCategory =
+            when (raw?.trim()?.lowercase()) {
+                "harassment" -> HARASSMENT
+                "misrated_content" -> MISRATED_CONTENT
+                "malicious_asset" -> MALICIOUS_ASSET
+                "spam" -> SPAM
+                "other" -> OTHER
+                else -> throw IllegalArgumentException("invalid report category '$raw'")
+            }
     }
 }
 
@@ -71,29 +79,31 @@ data class SignedAbuseReport(
     /** Base64url (unpadded) 64-byte Ed25519 signature over payload.canonicalSigningMessage(). */
     val signature: String,
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "version" to payload.version.json(),
-        "reporterKey" to payload.reporterKey.json(),
-        "targetType" to payload.targetType.wireName.json(),
-        "targetId" to payload.targetId.json(),
-        "category" to payload.category.wireName.json(),
-        "notes" to payload.notes.json(),
-        "timestampMs" to payload.timestampMs.toDouble().json(),
-        "signature" to signature.json(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "version" to payload.version.json(),
+            "reporterKey" to payload.reporterKey.json(),
+            "targetType" to payload.targetType.wireName.json(),
+            "targetId" to payload.targetId.json(),
+            "category" to payload.category.wireName.json(),
+            "notes" to payload.notes.json(),
+            "timestampMs" to payload.timestampMs.toDouble().json(),
+            "signature" to signature.json(),
+        )
 
     companion object {
         fun fromJson(root: Json): SignedAbuseReport {
             val o = root as? Json.Obj ?: throw IllegalArgumentException("signed report must be an object")
-            val payload = AbuseReportPayload(
-                version = o.num("version")?.toInt() ?: 1,
-                reporterKey = o.str("reporterKey") ?: "",
-                targetType = ReportTargetType.parse(o.str("targetType")),
-                targetId = o.str("targetId") ?: "",
-                category = ReportCategory.parse(o.str("category")),
-                notes = o.str("notes") ?: "",
-                timestampMs = o.num("timestampMs")?.toLong() ?: 0L,
-            )
+            val payload =
+                AbuseReportPayload(
+                    version = o.num("version")?.toInt() ?: 1,
+                    reporterKey = o.str("reporterKey") ?: "",
+                    targetType = ReportTargetType.parse(o.str("targetType")),
+                    targetId = o.str("targetId") ?: "",
+                    category = ReportCategory.parse(o.str("category")),
+                    notes = o.str("notes") ?: "",
+                    timestampMs = o.num("timestampMs")?.toLong() ?: 0L,
+                )
             val signature = o.str("signature") ?: ""
             return SignedAbuseReport(payload, signature)
         }
@@ -122,15 +132,17 @@ class CuratedDirectoryModerationQueue(
         require(errors.isEmpty()) { "invalid abuse report: ${errors.joinToString("; ")}" }
         require(report.signature.isNotBlank()) { "abuse report signature is blank" }
         require(verifier(report)) { "abuse report Ed25519 signature verification failed" }
-        val case = ModerationCase(
-            caseId = "case-${cases.size + 1}",
-            report = report,
-            status = ModerationStatus.PENDING_OPERATOR_REVIEW,
-        )
+        val case =
+            ModerationCase(
+                caseId = "case-${cases.size + 1}",
+                report = report,
+                status = ModerationStatus.PENDING_OPERATOR_REVIEW,
+            )
         cases += case
         return case
     }
 
     fun pendingCases(): List<ModerationCase> = cases.filter { it.status == ModerationStatus.PENDING_OPERATOR_REVIEW }
+
     fun allCases(): List<ModerationCase> = cases.toList()
 }

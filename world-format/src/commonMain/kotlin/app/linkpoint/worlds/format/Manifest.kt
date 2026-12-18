@@ -9,24 +9,34 @@ enum class ManifoldShape { SPHERE, RING, FLAT }
  * Content maturity rating for worlds, matching Second Life / federated directory conventions.
  * Ordered from least restrictive (G) to most restrictive (A) so ceiling comparisons use ordinal.
  */
-enum class MaturityRating(val label: String) {
+enum class MaturityRating(
+    val label: String,
+) {
     G("General"),
     M("Moderate"),
-    A("Adult");
+    A("Adult"),
+    ;
 
     companion object {
-        fun parseOrNull(raw: String?): MaturityRating? = when (raw?.trim()?.uppercase()) {
-            "G" -> G
-            "M" -> M
-            "A" -> A
-            else -> null
-        }
+        fun parseOrNull(raw: String?): MaturityRating? =
+            when (raw?.trim()?.uppercase()) {
+                "G" -> G
+                "M" -> M
+                "A" -> A
+                else -> null
+            }
     }
 }
 
-data class Author(val name: String = "", val key: String = "")
+data class Author(
+    val name: String = "",
+    val key: String = "",
+)
 
-data class Spawn(val position: List<Double>, val lookAt: List<Double>)
+data class Spawn(
+    val position: List<Double>,
+    val lookAt: List<Double>,
+)
 
 data class TerrainTextures(
     /** Up to 4 terrain detail texture UUIDs (OpenSim Texture1..Texture4). */
@@ -36,18 +46,20 @@ data class TerrainTextures(
     /** High elevation thresholds for SW, NW, SE, NE corners. */
     val elevationHigh: List<Double> = emptyList(),
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "textures" to textures.takeIf { it.isNotEmpty() }?.jsonArr(),
-        "elevationLow" to elevationLow.takeIf { it.isNotEmpty() }?.jsonVec(),
-        "elevationHigh" to elevationHigh.takeIf { it.isNotEmpty() }?.jsonVec(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "textures" to textures.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "elevationLow" to elevationLow.takeIf { it.isNotEmpty() }?.jsonVec(),
+            "elevationHigh" to elevationHigh.takeIf { it.isNotEmpty() }?.jsonVec(),
+        )
 
     companion object {
-        fun fromJson(o: Json.Obj): TerrainTextures = TerrainTextures(
-            textures = o.arr("textures").mapNotNull { (it as? Json.Str)?.value },
-            elevationLow = o.arr("elevationLow").mapNotNull { (it as? Json.Num)?.value },
-            elevationHigh = o.arr("elevationHigh").mapNotNull { (it as? Json.Num)?.value },
-        )
+        fun fromJson(o: Json.Obj): TerrainTextures =
+            TerrainTextures(
+                textures = o.arr("textures").mapNotNull { (it as? Json.Str)?.value },
+                elevationLow = o.arr("elevationLow").mapNotNull { (it as? Json.Num)?.value },
+                elevationHigh = o.arr("elevationHigh").mapNotNull { (it as? Json.Num)?.value },
+            )
     }
 }
 
@@ -71,48 +83,50 @@ data class RegionSettings(
     val fixedSun: Boolean = false,
     val sunPosition: Double = 0.0,
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "allowDamage" to allowDamage.json(),
-        "allowLandResell" to allowLandResell.json(),
-        "allowLandJoinDivide" to allowLandJoinDivide.json(),
-        "blockFly" to blockFly.json(),
-        "blockLandShowInSearch" to blockLandShowInSearch.json(),
-        "blockTerraform" to blockTerraform.json(),
-        "disableCollisions" to disableCollisions.json(),
-        "disablePhysics" to disablePhysics.json(),
-        "disableScripts" to disableScripts.json(),
-        "maturityRating" to maturityRating.json(),
-        "restrictPushing" to restrictPushing.json(),
-        "agentLimit" to agentLimit.json(),
-        "objectBonus" to objectBonus.json(),
-        "terrainRaiseLimit" to terrainRaiseLimit.json(),
-        "terrainLowerLimit" to terrainLowerLimit.json(),
-        "useEstateSun" to useEstateSun.json(),
-        "fixedSun" to fixedSun.json(),
-        "sunPosition" to sunPosition.json(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "allowDamage" to allowDamage.json(),
+            "allowLandResell" to allowLandResell.json(),
+            "allowLandJoinDivide" to allowLandJoinDivide.json(),
+            "blockFly" to blockFly.json(),
+            "blockLandShowInSearch" to blockLandShowInSearch.json(),
+            "blockTerraform" to blockTerraform.json(),
+            "disableCollisions" to disableCollisions.json(),
+            "disablePhysics" to disablePhysics.json(),
+            "disableScripts" to disableScripts.json(),
+            "maturityRating" to maturityRating.json(),
+            "restrictPushing" to restrictPushing.json(),
+            "agentLimit" to agentLimit.json(),
+            "objectBonus" to objectBonus.json(),
+            "terrainRaiseLimit" to terrainRaiseLimit.json(),
+            "terrainLowerLimit" to terrainLowerLimit.json(),
+            "useEstateSun" to useEstateSun.json(),
+            "fixedSun" to fixedSun.json(),
+            "sunPosition" to sunPosition.json(),
+        )
 
     companion object {
-        fun fromJson(o: Json.Obj): RegionSettings = RegionSettings(
-            allowDamage = o.bool("allowDamage") ?: false,
-            allowLandResell = o.bool("allowLandResell") ?: true,
-            allowLandJoinDivide = o.bool("allowLandJoinDivide") ?: true,
-            blockFly = o.bool("blockFly") ?: false,
-            blockLandShowInSearch = o.bool("blockLandShowInSearch") ?: false,
-            blockTerraform = o.bool("blockTerraform") ?: false,
-            disableCollisions = o.bool("disableCollisions") ?: false,
-            disablePhysics = o.bool("disablePhysics") ?: false,
-            disableScripts = o.bool("disableScripts") ?: false,
-            maturityRating = o.num("maturityRating")?.toInt() ?: 0,
-            restrictPushing = o.bool("restrictPushing") ?: false,
-            agentLimit = o.num("agentLimit")?.toInt() ?: 100,
-            objectBonus = o.num("objectBonus") ?: 1.0,
-            terrainRaiseLimit = o.num("terrainRaiseLimit") ?: 100.0,
-            terrainLowerLimit = o.num("terrainLowerLimit") ?: -100.0,
-            useEstateSun = o.bool("useEstateSun") ?: true,
-            fixedSun = o.bool("fixedSun") ?: false,
-            sunPosition = o.num("sunPosition") ?: 0.0,
-        )
+        fun fromJson(o: Json.Obj): RegionSettings =
+            RegionSettings(
+                allowDamage = o.bool("allowDamage") ?: false,
+                allowLandResell = o.bool("allowLandResell") ?: true,
+                allowLandJoinDivide = o.bool("allowLandJoinDivide") ?: true,
+                blockFly = o.bool("blockFly") ?: false,
+                blockLandShowInSearch = o.bool("blockLandShowInSearch") ?: false,
+                blockTerraform = o.bool("blockTerraform") ?: false,
+                disableCollisions = o.bool("disableCollisions") ?: false,
+                disablePhysics = o.bool("disablePhysics") ?: false,
+                disableScripts = o.bool("disableScripts") ?: false,
+                maturityRating = o.num("maturityRating")?.toInt() ?: 0,
+                restrictPushing = o.bool("restrictPushing") ?: false,
+                agentLimit = o.num("agentLimit")?.toInt() ?: 100,
+                objectBonus = o.num("objectBonus") ?: 1.0,
+                terrainRaiseLimit = o.num("terrainRaiseLimit") ?: 100.0,
+                terrainLowerLimit = o.num("terrainLowerLimit") ?: -100.0,
+                useEstateSun = o.bool("useEstateSun") ?: true,
+                fixedSun = o.bool("fixedSun") ?: false,
+                sunPosition = o.num("sunPosition") ?: 0.0,
+            )
     }
 }
 
@@ -140,56 +154,58 @@ data class EstateSettings(
     val resetHomeOnTeleport: Boolean = false,
     val estateManagers: List<String> = emptyList(),
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "estateName" to estateName.takeIf { it.isNotEmpty() }.json(),
-        "estateOwner" to estateOwner.takeIf { it.isNotEmpty() }.json(),
-        "parentEstateId" to parentEstateId.json(),
-        "publicAccess" to publicAccess.json(),
-        "allowVoice" to allowVoice.json(),
-        "allowDirectTeleport" to allowDirectTeleport.json(),
-        "allowLandmark" to allowLandmark.json(),
-        "allowParcelChanges" to allowParcelChanges.json(),
-        "allowSetHome" to allowSetHome.json(),
-        "allowEnvironmentOverride" to allowEnvironmentOverride.json(),
-        "blockDwell" to blockDwell.json(),
-        "denyAnonymous" to denyAnonymous.json(),
-        "denyIdentified" to denyIdentified.json(),
-        "denyTransacted" to denyTransacted.json(),
-        "denyMinors" to denyMinors.json(),
-        "fixedSun" to fixedSun.json(),
-        "sunPosition" to sunPosition.json(),
-        "taxFree" to taxFree.json(),
-        "abuseEmailToEstateOwner" to abuseEmailToEstateOwner.json(),
-        "estateSkipScripts" to estateSkipScripts.json(),
-        "resetHomeOnTeleport" to resetHomeOnTeleport.json(),
-        "estateManagers" to estateManagers.takeIf { it.isNotEmpty() }?.jsonArr(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "estateName" to estateName.takeIf { it.isNotEmpty() }.json(),
+            "estateOwner" to estateOwner.takeIf { it.isNotEmpty() }.json(),
+            "parentEstateId" to parentEstateId.json(),
+            "publicAccess" to publicAccess.json(),
+            "allowVoice" to allowVoice.json(),
+            "allowDirectTeleport" to allowDirectTeleport.json(),
+            "allowLandmark" to allowLandmark.json(),
+            "allowParcelChanges" to allowParcelChanges.json(),
+            "allowSetHome" to allowSetHome.json(),
+            "allowEnvironmentOverride" to allowEnvironmentOverride.json(),
+            "blockDwell" to blockDwell.json(),
+            "denyAnonymous" to denyAnonymous.json(),
+            "denyIdentified" to denyIdentified.json(),
+            "denyTransacted" to denyTransacted.json(),
+            "denyMinors" to denyMinors.json(),
+            "fixedSun" to fixedSun.json(),
+            "sunPosition" to sunPosition.json(),
+            "taxFree" to taxFree.json(),
+            "abuseEmailToEstateOwner" to abuseEmailToEstateOwner.json(),
+            "estateSkipScripts" to estateSkipScripts.json(),
+            "resetHomeOnTeleport" to resetHomeOnTeleport.json(),
+            "estateManagers" to estateManagers.takeIf { it.isNotEmpty() }?.jsonArr(),
+        )
 
     companion object {
-        fun fromJson(o: Json.Obj): EstateSettings = EstateSettings(
-            estateName = o.str("estateName") ?: "",
-            estateOwner = o.str("estateOwner") ?: "",
-            parentEstateId = o.num("parentEstateId")?.toInt() ?: 1,
-            publicAccess = o.bool("publicAccess") ?: true,
-            allowVoice = o.bool("allowVoice") ?: true,
-            allowDirectTeleport = o.bool("allowDirectTeleport") ?: true,
-            allowLandmark = o.bool("allowLandmark") ?: true,
-            allowParcelChanges = o.bool("allowParcelChanges") ?: true,
-            allowSetHome = o.bool("allowSetHome") ?: true,
-            allowEnvironmentOverride = o.bool("allowEnvironmentOverride") ?: true,
-            blockDwell = o.bool("blockDwell") ?: false,
-            denyAnonymous = o.bool("denyAnonymous") ?: false,
-            denyIdentified = o.bool("denyIdentified") ?: false,
-            denyTransacted = o.bool("denyTransacted") ?: false,
-            denyMinors = o.bool("denyMinors") ?: false,
-            fixedSun = o.bool("fixedSun") ?: false,
-            sunPosition = o.num("sunPosition") ?: 0.0,
-            taxFree = o.bool("taxFree") ?: false,
-            abuseEmailToEstateOwner = o.bool("abuseEmailToEstateOwner") ?: false,
-            estateSkipScripts = o.bool("estateSkipScripts") ?: false,
-            resetHomeOnTeleport = o.bool("resetHomeOnTeleport") ?: false,
-            estateManagers = o.arr("estateManagers").mapNotNull { (it as? Json.Str)?.value },
-        )
+        fun fromJson(o: Json.Obj): EstateSettings =
+            EstateSettings(
+                estateName = o.str("estateName") ?: "",
+                estateOwner = o.str("estateOwner") ?: "",
+                parentEstateId = o.num("parentEstateId")?.toInt() ?: 1,
+                publicAccess = o.bool("publicAccess") ?: true,
+                allowVoice = o.bool("allowVoice") ?: true,
+                allowDirectTeleport = o.bool("allowDirectTeleport") ?: true,
+                allowLandmark = o.bool("allowLandmark") ?: true,
+                allowParcelChanges = o.bool("allowParcelChanges") ?: true,
+                allowSetHome = o.bool("allowSetHome") ?: true,
+                allowEnvironmentOverride = o.bool("allowEnvironmentOverride") ?: true,
+                blockDwell = o.bool("blockDwell") ?: false,
+                denyAnonymous = o.bool("denyAnonymous") ?: false,
+                denyIdentified = o.bool("denyIdentified") ?: false,
+                denyTransacted = o.bool("denyTransacted") ?: false,
+                denyMinors = o.bool("denyMinors") ?: false,
+                fixedSun = o.bool("fixedSun") ?: false,
+                sunPosition = o.num("sunPosition") ?: 0.0,
+                taxFree = o.bool("taxFree") ?: false,
+                abuseEmailToEstateOwner = o.bool("abuseEmailToEstateOwner") ?: false,
+                estateSkipScripts = o.bool("estateSkipScripts") ?: false,
+                resetHomeOnTeleport = o.bool("resetHomeOnTeleport") ?: false,
+                estateManagers = o.arr("estateManagers").mapNotNull { (it as? Json.Str)?.value },
+            )
     }
 }
 
@@ -222,18 +238,26 @@ data class ManifoldSpec(
  * Missing/null/blank -> (null, null); valid G/M/A -> (rating, null);
  * anything else -> (null, rawString) so WorldValidator can emit an error.
  */
-internal fun parseMaturityField(value: Json?): Pair<MaturityRating?, String?> = when (value) {
-    null, Json.Null -> null to null
-    is Json.Str -> {
-        val trimmed = value.value.trim()
-        if (trimmed.isEmpty()) null to null
-        else {
-            val parsed = MaturityRating.parseOrNull(trimmed)
-            if (parsed != null) parsed to null else null to trimmed
+internal fun parseMaturityField(value: Json?): Pair<MaturityRating?, String?> =
+    when (value) {
+        null, Json.Null -> {
+            null to null
+        }
+
+        is Json.Str -> {
+            val trimmed = value.value.trim()
+            if (trimmed.isEmpty()) {
+                null to null
+            } else {
+                val parsed = MaturityRating.parseOrNull(trimmed)
+                if (parsed != null) parsed to null else null to trimmed
+            }
+        }
+
+        else -> {
+            null to value.render()
         }
     }
-    else -> null to value.render()
-}
 
 /**
  * world.json. Unknown fields are ignored on read (forward compatibility);
@@ -264,81 +288,94 @@ data class WorldManifest(
     /** Optional deterministic procedural generation recipe (terrain, architecture, materials). */
     val procedural: ProceduralSpec? = null,
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "format" to format.json(),
-        "id" to id.json(),
-        "kind" to kind.name.lowercase().json(),
-        "title" to title.json(),
-        "description" to description.takeIf { it.isNotEmpty() }.json(),
-        "tags" to tags.takeIf { it.isNotEmpty() }?.jsonArr(),
-        "author" to jsonObj(
-            "name" to author.name.takeIf { it.isNotEmpty() }.json(),
-            "key" to author.key.takeIf { it.isNotEmpty() }.json(),
-        ).takeIf { it.fields.isNotEmpty() },
-        "license" to license.takeIf { it.isNotEmpty() }.json(),
-        "maturity" to (maturity?.name ?: rawMaturity).json(),
-        "contentWarnings" to contentWarnings.takeIf { it.isNotEmpty() }?.jsonArr(),
-        "spawn" to jsonObj(
-            "position" to spawn.position.jsonVec(),
-            "lookAt" to spawn.lookAt.jsonVec(),
-        ),
-        "classic" to classic?.let {
-            jsonObj(
-                "regionSize" to Json.Arr(it.regionSize.map { n -> n.json() }),
-                "waterHeight" to it.waterHeight.json(),
-                "environment" to it.environment.takeIf { e -> e.isNotEmpty() }.json(),
-                "remoteGrid" to it.remoteGrid.takeIf { e -> e.isNotEmpty() }.json(),
-                "terrainTextures" to it.terrainTextures?.toJson()?.takeIf { obj -> obj.fields.isNotEmpty() },
-                "regionSettings" to it.regionSettings?.toJson(),
-                "estateSettings" to it.estateSettings?.toJson(),
-            )
-        },
-        "manifold" to manifold?.let {
-            jsonObj(
-                "shape" to it.shape.name.lowercase().json(),
-                "seed" to it.seed.json(),
-                "genVersion" to it.genVersion.json(),
-                "radius" to it.radius.json(),
-                "ownerKey" to it.ownerKey.takeIf { e -> e.isNotEmpty() }.json(),
-            )
-        },
-        "externalAssets" to externalAssets.takeIf { it.isNotEmpty() }?.jsonArr(),
-        "assetSuffixes" to assetSuffixes.takeIf { it.isNotEmpty() }?.let { suffixes ->
-            val map = LinkedHashMap<String, Json>()
-            for (k in suffixes.keys.sorted()) {
-                val v = suffixes[k]
-                if (!v.isNullOrEmpty()) map[k] = Json.Str(v)
-            }
-            Json.Obj(map).takeIf { it.fields.isNotEmpty() }
-        },
-        "assetTypes" to assetTypes.takeIf { it.isNotEmpty() }?.let { map ->
-            val sorted = LinkedHashMap<String, Json>()
-            for (k in map.keys.sorted()) sorted[k] = Json.Str(map.getValue(k))
-            Json.Obj(sorted)
-        },
-        "procedural" to procedural?.toJson(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "format" to format.json(),
+            "id" to id.json(),
+            "kind" to kind.name.lowercase().json(),
+            "title" to title.json(),
+            "description" to description.takeIf { it.isNotEmpty() }.json(),
+            "tags" to tags.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "author" to
+                jsonObj(
+                    "name" to author.name.takeIf { it.isNotEmpty() }.json(),
+                    "key" to author.key.takeIf { it.isNotEmpty() }.json(),
+                ).takeIf { it.fields.isNotEmpty() },
+            "license" to license.takeIf { it.isNotEmpty() }.json(),
+            "maturity" to (maturity?.name ?: rawMaturity).json(),
+            "contentWarnings" to contentWarnings.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "spawn" to
+                jsonObj(
+                    "position" to spawn.position.jsonVec(),
+                    "lookAt" to spawn.lookAt.jsonVec(),
+                ),
+            "classic" to
+                classic?.let {
+                    jsonObj(
+                        "regionSize" to Json.Arr(it.regionSize.map { n -> n.json() }),
+                        "waterHeight" to it.waterHeight.json(),
+                        "environment" to it.environment.takeIf { e -> e.isNotEmpty() }.json(),
+                        "remoteGrid" to it.remoteGrid.takeIf { e -> e.isNotEmpty() }.json(),
+                        "terrainTextures" to it.terrainTextures?.toJson()?.takeIf { obj -> obj.fields.isNotEmpty() },
+                        "regionSettings" to it.regionSettings?.toJson(),
+                        "estateSettings" to it.estateSettings?.toJson(),
+                    )
+                },
+            "manifold" to
+                manifold?.let {
+                    jsonObj(
+                        "shape" to
+                            it.shape.name
+                                .lowercase()
+                                .json(),
+                        "seed" to it.seed.json(),
+                        "genVersion" to it.genVersion.json(),
+                        "radius" to it.radius.json(),
+                        "ownerKey" to it.ownerKey.takeIf { e -> e.isNotEmpty() }.json(),
+                    )
+                },
+            "externalAssets" to externalAssets.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "assetSuffixes" to
+                assetSuffixes.takeIf { it.isNotEmpty() }?.let { suffixes ->
+                    val map = LinkedHashMap<String, Json>()
+                    for (k in suffixes.keys.sorted()) {
+                        val v = suffixes[k]
+                        if (!v.isNullOrEmpty()) map[k] = Json.Str(v)
+                    }
+                    Json.Obj(map).takeIf { it.fields.isNotEmpty() }
+                },
+            "assetTypes" to
+                assetTypes.takeIf { it.isNotEmpty() }?.let { map ->
+                    val sorted = LinkedHashMap<String, Json>()
+                    for (k in map.keys.sorted()) sorted[k] = Json.Str(map.getValue(k))
+                    Json.Obj(sorted)
+                },
+            "procedural" to procedural?.toJson(),
+        )
 
     companion object {
         fun fromJson(root: Json): WorldManifest {
             val o = root as? Json.Obj ?: throw IllegalArgumentException("world.json root must be an object")
-            val kind = when (o.str("kind")?.lowercase()) {
-                "classic" -> WorldKind.CLASSIC
-                "manifold" -> WorldKind.MANIFOLD
-                else -> throw IllegalArgumentException("world.json kind must be classic|manifold, was '${o.str("kind")}'")
-            }
-            val spawnObj = when (val rawSpawn = o["spawn"]) {
-                null -> null
-                is Json.Obj -> rawSpawn
-                else -> throw IllegalArgumentException("world.json spawn must be an object, was $rawSpawn")
-            }
+            val kind =
+                when (o.str("kind")?.lowercase()) {
+                    "classic" -> WorldKind.CLASSIC
+                    "manifold" -> WorldKind.MANIFOLD
+                    else -> throw IllegalArgumentException("world.json kind must be classic|manifold, was '${o.str("kind")}'")
+                }
+            val spawnObj =
+                when (val rawSpawn = o["spawn"]) {
+                    null -> null
+                    is Json.Obj -> rawSpawn
+                    else -> throw IllegalArgumentException("world.json spawn must be an object, was $rawSpawn")
+                }
             val classicObj = o.obj("classic")
             val manifoldObj = o.obj("manifold")
-            val proceduralSpec = when (val rawProcedural = o["procedural"]) {
-                null, Json.Null -> null
-                is Json.Obj -> ProceduralSpec.fromJson(rawProcedural)
-                else -> throw IllegalArgumentException("world.json procedural must be an object, was $rawProcedural")
-            }
+            val proceduralSpec =
+                when (val rawProcedural = o["procedural"]) {
+                    null, Json.Null -> null
+                    is Json.Obj -> ProceduralSpec.fromJson(rawProcedural)
+                    else -> throw IllegalArgumentException("world.json procedural must be an object, was $rawProcedural")
+                }
             val (maturity, rawMaturity) = parseMaturityField(o["maturity"])
             return WorldManifest(
                 format = o.num("format")?.toInt() ?: 1,
@@ -352,54 +389,76 @@ data class WorldManifest(
                 maturity = maturity,
                 contentWarnings = o.arr("contentWarnings").mapNotNull { (it as? Json.Str)?.value },
                 rawMaturity = rawMaturity,
-                spawn = Spawn(
-                    spawnObj.strictVec("world.json spawn", "position", listOf(128.0, 128.0, 25.0)),
-                    spawnObj.strictVec("world.json spawn", "lookAt", listOf(129.0, 128.0, 25.0)),
-                ),
-                classic = classicObj?.let {
-                    val size = it.arr("regionSize").mapNotNull { n -> (n as? Json.Num)?.value?.toInt() }
-                    ClassicSpec(
-                        regionSize = if (size.size == 2) size else listOf(256, 256),
-                        waterHeight = it.num("waterHeight") ?: 20.0,
-                        environment = it.str("environment") ?: "",
-                        remoteGrid = it.str("remoteGrid") ?: "",
-                        terrainTextures = it.obj("terrainTextures")?.let(TerrainTextures::fromJson),
-                        regionSettings = it.obj("regionSettings")?.let(RegionSettings::fromJson),
-                        estateSettings = it.obj("estateSettings")?.let(EstateSettings::fromJson),
-                    )
-                },
-                manifold = manifoldObj?.let {
-                    val shape = when (val rawShape = it["shape"]) {
-                        null -> ManifoldShape.SPHERE
-                        is Json.Str -> when (rawShape.value.lowercase()) {
-                            "sphere" -> ManifoldShape.SPHERE
-                            "ring" -> ManifoldShape.RING
-                            "flat" -> ManifoldShape.FLAT
-                            else -> throw IllegalArgumentException(
-                                "world.json manifold.shape must be sphere|ring|flat, was '${rawShape.value}'"
-                            )
-                        }
-                        else -> throw IllegalArgumentException(
-                            "world.json manifold.shape must be sphere|ring|flat, was $rawShape"
+                spawn =
+                    Spawn(
+                        spawnObj.strictVec("world.json spawn", "position", listOf(128.0, 128.0, 25.0)),
+                        spawnObj.strictVec("world.json spawn", "lookAt", listOf(129.0, 128.0, 25.0)),
+                    ),
+                classic =
+                    classicObj?.let {
+                        val size = it.arr("regionSize").mapNotNull { n -> (n as? Json.Num)?.value?.toInt() }
+                        ClassicSpec(
+                            regionSize = if (size.size == 2) size else listOf(256, 256),
+                            waterHeight = it.num("waterHeight") ?: 20.0,
+                            environment = it.str("environment") ?: "",
+                            remoteGrid = it.str("remoteGrid") ?: "",
+                            terrainTextures = it.obj("terrainTextures")?.let(TerrainTextures::fromJson),
+                            regionSettings = it.obj("regionSettings")?.let(RegionSettings::fromJson),
+                            estateSettings = it.obj("estateSettings")?.let(EstateSettings::fromJson),
                         )
-                    }
-                    ManifoldSpec(
-                        shape = shape,
-                        // Accept a numeric seed from hand-written manifests too.
-                        seed = it.str("seed") ?: it.num("seed")?.toLong()?.toString() ?: "0",
-                        genVersion = it.num("genVersion")?.toInt() ?: 1,
-                        radius = it.num("radius") ?: 64.0,
-                        ownerKey = it.str("ownerKey") ?: "",
-                    )
-                },
+                    },
+                manifold =
+                    manifoldObj?.let {
+                        val shape =
+                            when (val rawShape = it["shape"]) {
+                                null -> {
+                                    ManifoldShape.SPHERE
+                                }
+
+                                is Json.Str -> {
+                                    when (rawShape.value.lowercase()) {
+                                        "sphere" -> ManifoldShape.SPHERE
+
+                                        "ring" -> ManifoldShape.RING
+
+                                        "flat" -> ManifoldShape.FLAT
+
+                                        else -> throw IllegalArgumentException(
+                                            "world.json manifold.shape must be sphere|ring|flat, was '${rawShape.value}'",
+                                        )
+                                    }
+                                }
+
+                                else -> {
+                                    throw IllegalArgumentException(
+                                        "world.json manifold.shape must be sphere|ring|flat, was $rawShape",
+                                    )
+                                }
+                            }
+                        ManifoldSpec(
+                            shape = shape,
+                            // Accept a numeric seed from hand-written manifests too.
+                            seed = it.str("seed") ?: it.num("seed")?.toLong()?.toString() ?: "0",
+                            genVersion = it.num("genVersion")?.toInt() ?: 1,
+                            radius = it.num("radius") ?: 64.0,
+                            ownerKey = it.str("ownerKey") ?: "",
+                        )
+                    },
                 externalAssets = o.strList("externalAssets"),
-                assetSuffixes = o.obj("assetSuffixes")?.fields
-                    ?.mapNotNull { (k, v) -> (v as? Json.Str)?.value?.let { s -> k to s } }
-                    ?.toMap()
-                    .orEmpty(),
-                assetTypes = o.obj("assetTypes")?.fields?.mapNotNull { (k, v) ->
-                    (v as? Json.Str)?.value?.let { k to it }
-                }?.toMap() ?: emptyMap(),
+                assetSuffixes =
+                    o
+                        .obj("assetSuffixes")
+                        ?.fields
+                        ?.mapNotNull { (k, v) -> (v as? Json.Str)?.value?.let { s -> k to s } }
+                        ?.toMap()
+                        .orEmpty(),
+                assetTypes =
+                    o
+                        .obj("assetTypes")
+                        ?.fields
+                        ?.mapNotNull { (k, v) ->
+                            (v as? Json.Str)?.value?.let { k to it }
+                        }?.toMap() ?: emptyMap(),
                 procedural = proceduralSpec,
             )
         }
@@ -424,42 +483,44 @@ data class TaskInventoryItem(
     val flags: Int = 0,
     val creationDate: Long = 0L,
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "itemId" to itemId.json(),
-        "assetId" to assetId.json(),
-        "name" to name.json(),
-        "description" to description.takeIf { it.isNotEmpty() }.json(),
-        "type" to type.json(),
-        "invType" to invType.json(),
-        "creatorId" to creatorId.takeIf { it.isNotEmpty() }.json(),
-        "ownerId" to ownerId.takeIf { it.isNotEmpty() }.json(),
-        "basePermissions" to basePermissions.takeIf { it != 0L }?.json(),
-        "currentPermissions" to currentPermissions.takeIf { it != 0L }?.json(),
-        "everyonePermissions" to everyonePermissions.takeIf { it != 0L }?.json(),
-        "groupPermissions" to groupPermissions.takeIf { it != 0L }?.json(),
-        "nextPermissions" to nextPermissions.takeIf { it != 0L }?.json(),
-        "flags" to flags.takeIf { it != 0 }?.json(),
-        "creationDate" to creationDate.takeIf { it != 0L }?.json(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "itemId" to itemId.json(),
+            "assetId" to assetId.json(),
+            "name" to name.json(),
+            "description" to description.takeIf { it.isNotEmpty() }.json(),
+            "type" to type.json(),
+            "invType" to invType.json(),
+            "creatorId" to creatorId.takeIf { it.isNotEmpty() }.json(),
+            "ownerId" to ownerId.takeIf { it.isNotEmpty() }.json(),
+            "basePermissions" to basePermissions.takeIf { it != 0L }?.json(),
+            "currentPermissions" to currentPermissions.takeIf { it != 0L }?.json(),
+            "everyonePermissions" to everyonePermissions.takeIf { it != 0L }?.json(),
+            "groupPermissions" to groupPermissions.takeIf { it != 0L }?.json(),
+            "nextPermissions" to nextPermissions.takeIf { it != 0L }?.json(),
+            "flags" to flags.takeIf { it != 0 }?.json(),
+            "creationDate" to creationDate.takeIf { it != 0L }?.json(),
+        )
 
     companion object {
-        fun fromJson(o: Json.Obj): TaskInventoryItem = TaskInventoryItem(
-            itemId = o.str("itemId") ?: "",
-            assetId = o.str("assetId") ?: "",
-            name = o.str("name") ?: "",
-            description = o.str("description") ?: "",
-            type = o.num("type")?.toInt() ?: 10,
-            invType = o.num("invType")?.toInt() ?: 10,
-            creatorId = o.str("creatorId") ?: "",
-            ownerId = o.str("ownerId") ?: "",
-            basePermissions = o.num("basePermissions")?.toLong() ?: 0L,
-            currentPermissions = o.num("currentPermissions")?.toLong() ?: 0L,
-            everyonePermissions = o.num("everyonePermissions")?.toLong() ?: 0L,
-            groupPermissions = o.num("groupPermissions")?.toLong() ?: 0L,
-            nextPermissions = o.num("nextPermissions")?.toLong() ?: 0L,
-            flags = o.num("flags")?.toInt() ?: 0,
-            creationDate = o.num("creationDate")?.toLong() ?: 0L,
-        )
+        fun fromJson(o: Json.Obj): TaskInventoryItem =
+            TaskInventoryItem(
+                itemId = o.str("itemId") ?: "",
+                assetId = o.str("assetId") ?: "",
+                name = o.str("name") ?: "",
+                description = o.str("description") ?: "",
+                type = o.num("type")?.toInt() ?: 10,
+                invType = o.num("invType")?.toInt() ?: 10,
+                creatorId = o.str("creatorId") ?: "",
+                ownerId = o.str("ownerId") ?: "",
+                basePermissions = o.num("basePermissions")?.toLong() ?: 0L,
+                currentPermissions = o.num("currentPermissions")?.toLong() ?: 0L,
+                everyonePermissions = o.num("everyonePermissions")?.toLong() ?: 0L,
+                groupPermissions = o.num("groupPermissions")?.toLong() ?: 0L,
+                nextPermissions = o.num("nextPermissions")?.toLong() ?: 0L,
+                flags = o.num("flags")?.toInt() ?: 0,
+                creationDate = o.num("creationDate")?.toLong() ?: 0L,
+            )
     }
 }
 
@@ -468,16 +529,18 @@ data class MaterialOverride(
     val face: Int,
     val gltfOverride: Json.Obj,
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "face" to face.json(),
-        "gltfOverride" to gltfOverride,
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "face" to face.json(),
+            "gltfOverride" to gltfOverride,
+        )
 
     companion object {
-        fun fromJson(o: Json.Obj): MaterialOverride = MaterialOverride(
-            face = o.num("face")?.toInt() ?: 0,
-            gltfOverride = o.obj("gltfOverride") ?: Json.Obj(LinkedHashMap()),
-        )
+        fun fromJson(o: Json.Obj): MaterialOverride =
+            MaterialOverride(
+                face = o.num("face")?.toInt() ?: 0,
+                gltfOverride = o.obj("gltfOverride") ?: Json.Obj(LinkedHashMap()),
+            )
     }
 }
 
@@ -529,54 +592,57 @@ data class WorldObject(
     /** Optional 0x4175 per-face glTF material overrides (e.g. KHR_texture_transform). */
     val materialOverrides: List<MaterialOverride> = emptyList(),
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "id" to id.json(),
-        "name" to name.json(),
-        "position" to position.jsonVec(),
-        "rotation" to rotation.jsonVec(),
-        "scale" to scale.jsonVec(),
-        "linkNum" to linkNum.json(),
-        "parentId" to parentId.takeIf { it.isNotEmpty() }.json(),
-        "profileCurve" to profileCurve.json(),
-        "pathCurve" to pathCurve.json(),
-        "pathBegin" to pathBegin.takeIf { it != 0 }?.json(),
-        "pathEnd" to pathEnd.takeIf { it != 0 }?.json(),
-        "pathScale" to pathScale.takeIf { it != listOf(100, 100) }?.let { Json.Arr(it.map { n -> n.json() }) },
-        "pathShear" to pathShear.takeIf { it != listOf(0, 0) }?.let { Json.Arr(it.map { n -> n.json() }) },
-        "pathTwist" to pathTwist.takeIf { it != 0 }?.json(),
-        "pathTwistBegin" to pathTwistBegin.takeIf { it != 0 }?.json(),
-        "pathTaper" to pathTaper.takeIf { it != listOf(0, 0) }?.let { Json.Arr(it.map { n -> n.json() }) },
-        "pathRevolutions" to pathRevolutions.takeIf { it != 0 }?.json(),
-        "pathRadiusOffset" to pathRadiusOffset.takeIf { it != 0 }?.json(),
-        "pathSkew" to pathSkew.takeIf { it != 0 }?.json(),
-        "profileBegin" to profileBegin.takeIf { it != 0 }?.json(),
-        "profileEnd" to profileEnd.takeIf { it != 0 }?.json(),
-        "profileHollow" to profileHollow.takeIf { it != 0 }?.json(),
-        "hollowShape" to hollowShape.takeIf { it.isNotEmpty() && it != "Same" }.json(),
-        "pCode" to pCode.takeIf { it != 9 }?.json(),
-        "flags" to flags.takeIf { it.isNotEmpty() }.json(),
-        "faces" to faces?.json(),
-        "materials" to materials?.json(),
-        "maxVerticesPerFace" to maxVerticesPerFace?.json(),
-        "maxJointWeightsPerVertex" to maxJointWeightsPerVertex?.json(),
-        "sculptTexture" to sculptTexture.takeIf { it.isNotEmpty() }.json(),
-        "sculptType" to sculptType.takeIf { it != 0 }?.json(),
-        "textureEntry" to textureEntry.takeIf { it.isNotEmpty() }.json(),
-        "extraParams" to extraParams.takeIf { it.isNotEmpty() }.json(),
-        "particleSystem" to particleSystem.takeIf { it.isNotEmpty() }.json(),
-        "text" to text.takeIf { it.isNotEmpty() }.json(),
-        "soundId" to soundId.takeIf { it.isNotEmpty() }.json(),
-        "assetRefs" to assetRefs.takeIf { it.isNotEmpty() }?.jsonArr(),
-        "taskInventory" to taskInventory.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { ti -> ti.toJson() }) },
-        "materialOverrides" to materialOverrides.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { mo -> mo.toJson() }) },
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "id" to id.json(),
+            "name" to name.json(),
+            "position" to position.jsonVec(),
+            "rotation" to rotation.jsonVec(),
+            "scale" to scale.jsonVec(),
+            "linkNum" to linkNum.json(),
+            "parentId" to parentId.takeIf { it.isNotEmpty() }.json(),
+            "profileCurve" to profileCurve.json(),
+            "pathCurve" to pathCurve.json(),
+            "pathBegin" to pathBegin.takeIf { it != 0 }?.json(),
+            "pathEnd" to pathEnd.takeIf { it != 0 }?.json(),
+            "pathScale" to pathScale.takeIf { it != listOf(100, 100) }?.let { Json.Arr(it.map { n -> n.json() }) },
+            "pathShear" to pathShear.takeIf { it != listOf(0, 0) }?.let { Json.Arr(it.map { n -> n.json() }) },
+            "pathTwist" to pathTwist.takeIf { it != 0 }?.json(),
+            "pathTwistBegin" to pathTwistBegin.takeIf { it != 0 }?.json(),
+            "pathTaper" to pathTaper.takeIf { it != listOf(0, 0) }?.let { Json.Arr(it.map { n -> n.json() }) },
+            "pathRevolutions" to pathRevolutions.takeIf { it != 0 }?.json(),
+            "pathRadiusOffset" to pathRadiusOffset.takeIf { it != 0 }?.json(),
+            "pathSkew" to pathSkew.takeIf { it != 0 }?.json(),
+            "profileBegin" to profileBegin.takeIf { it != 0 }?.json(),
+            "profileEnd" to profileEnd.takeIf { it != 0 }?.json(),
+            "profileHollow" to profileHollow.takeIf { it != 0 }?.json(),
+            "hollowShape" to hollowShape.takeIf { it.isNotEmpty() && it != "Same" }.json(),
+            "pCode" to pCode.takeIf { it != 9 }?.json(),
+            "flags" to flags.takeIf { it.isNotEmpty() }.json(),
+            "faces" to faces?.json(),
+            "materials" to materials?.json(),
+            "maxVerticesPerFace" to maxVerticesPerFace?.json(),
+            "maxJointWeightsPerVertex" to maxJointWeightsPerVertex?.json(),
+            "sculptTexture" to sculptTexture.takeIf { it.isNotEmpty() }.json(),
+            "sculptType" to sculptType.takeIf { it != 0 }?.json(),
+            "textureEntry" to textureEntry.takeIf { it.isNotEmpty() }.json(),
+            "extraParams" to extraParams.takeIf { it.isNotEmpty() }.json(),
+            "particleSystem" to particleSystem.takeIf { it.isNotEmpty() }.json(),
+            "text" to text.takeIf { it.isNotEmpty() }.json(),
+            "soundId" to soundId.takeIf { it.isNotEmpty() }.json(),
+            "assetRefs" to assetRefs.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "taskInventory" to taskInventory.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { ti -> ti.toJson() }) },
+            "materialOverrides" to materialOverrides.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { mo -> mo.toJson() }) },
+        )
 
     companion object {
-        internal fun extractFieldAssetRefs(sculptTexture: String, soundId: String): List<String> =
-            listOf(sculptTexture, soundId).filter { it.isNotEmpty() && it != WorldValidator.ZERO_UUID }
+        internal fun extractFieldAssetRefs(
+            sculptTexture: String,
+            soundId: String,
+        ): List<String> = listOf(sculptTexture, soundId).filter { it.isNotEmpty() && it != WorldValidator.ZERO_UUID }
 
-        fun fromJson(o: Json.Obj): WorldObject {
-            return WorldObject(
+        fun fromJson(o: Json.Obj): WorldObject =
+            WorldObject(
                 id = o.str("id") ?: "",
                 name = o.str("name") ?: "",
                 position = o.vec("position", listOf(0.0, 0.0, 0.0)),
@@ -617,7 +683,6 @@ data class WorldObject(
                 taskInventory = o.arr("taskInventory").mapNotNull { (it as? Json.Obj)?.let(TaskInventoryItem::fromJson) },
                 materialOverrides = o.arr("materialOverrides").mapNotNull { (it as? Json.Obj)?.let(MaterialOverride::fromJson) },
             )
-        }
     }
 }
 
@@ -626,10 +691,11 @@ data class WorldScene(
     val objects: List<WorldObject> = emptyList(),
     val parcels: List<Parcel> = emptyList(),
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "objects" to Json.Arr(objects.map { it.toJson() }),
-        "parcels" to parcels.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { p -> p.toJson() }) },
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "objects" to Json.Arr(objects.map { it.toJson() }),
+            "parcels" to parcels.takeIf { it.isNotEmpty() }?.let { Json.Arr(it.map { p -> p.toJson() }) },
+        )
 
     companion object {
         fun fromJson(root: Json): WorldScene {
@@ -651,48 +717,61 @@ data class Parcel(
     val musicUrl: String = "",
     val bitmap: String = "",
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "id" to id.json(),
-        "name" to name.json(),
-        "description" to description.takeIf { it.isNotEmpty() }.json(),
-        "ownerId" to ownerId.takeIf { it.isNotEmpty() }.json(),
-        "mediaUrl" to mediaUrl.takeIf { it.isNotEmpty() }.json(),
-        "musicUrl" to musicUrl.takeIf { it.isNotEmpty() }.json(),
-        "bitmap" to bitmap.takeIf { it.isNotEmpty() }.json(),
-    )
-    companion object {
-        fun fromJson(o: Json.Obj) = Parcel(
-            id = o.str("id") ?: "",
-            name = o.str("name") ?: "",
-            description = o.str("description") ?: "",
-            ownerId = o.str("ownerId") ?: "",
-            mediaUrl = o.str("mediaUrl") ?: "",
-            musicUrl = o.str("musicUrl") ?: "",
-            bitmap = o.str("bitmap") ?: "",
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "id" to id.json(),
+            "name" to name.json(),
+            "description" to description.takeIf { it.isNotEmpty() }.json(),
+            "ownerId" to ownerId.takeIf { it.isNotEmpty() }.json(),
+            "mediaUrl" to mediaUrl.takeIf { it.isNotEmpty() }.json(),
+            "musicUrl" to musicUrl.takeIf { it.isNotEmpty() }.json(),
+            "bitmap" to bitmap.takeIf { it.isNotEmpty() }.json(),
         )
+
+    companion object {
+        fun fromJson(o: Json.Obj) =
+            Parcel(
+                id = o.str("id") ?: "",
+                name = o.str("name") ?: "",
+                description = o.str("description") ?: "",
+                ownerId = o.str("ownerId") ?: "",
+                mediaUrl = o.str("mediaUrl") ?: "",
+                musicUrl = o.str("musicUrl") ?: "",
+                bitmap = o.str("bitmap") ?: "",
+            )
     }
 }
 
-private fun Json.Obj?.strictVec(fieldPrefix: String, key: String, fallback: List<Double>): List<Double> {
+private fun Json.Obj?.strictVec(
+    fieldPrefix: String,
+    key: String,
+    fallback: List<Double>,
+): List<Double> {
     if (this == null) return fallback
     val raw = this[key] ?: return fallback
-    val arr = raw as? Json.Arr
-        ?: throw IllegalArgumentException("$fieldPrefix.$key must be a ${fallback.size}-number array, was $raw")
+    val arr =
+        raw as? Json.Arr
+            ?: throw IllegalArgumentException("$fieldPrefix.$key must be a ${fallback.size}-number array, was $raw")
     if (arr.items.size != fallback.size || arr.items.any { it !is Json.Num || !it.value.isFinite() }) {
         throw IllegalArgumentException("$fieldPrefix.$key must be a ${fallback.size}-number array, was $raw")
     }
     return arr.items.map { (it as Json.Num).value }
 }
 
-private fun Json.Obj.vec(key: String, fallback: List<Double>): List<Double> {
+private fun Json.Obj.vec(
+    key: String,
+    fallback: List<Double>,
+): List<Double> {
     val nums = arr(key).mapNotNull { (it as? Json.Num)?.value }
     return if (nums.size == fallback.size) nums else fallback
 }
 
-private fun Json.Obj.intVec(key: String, fallback: List<Int>): List<Int> {
+private fun Json.Obj.intVec(
+    key: String,
+    fallback: List<Int>,
+): List<Int> {
     val nums = arr(key).mapNotNull { (it as? Json.Num)?.value?.toInt() }
     return if (nums.size == fallback.size) nums else fallback
 }
 
-private fun Json.Obj.strList(key: String): List<String> =
-    arr(key).mapNotNull { (it as? Json.Str)?.value }
+private fun Json.Obj.strList(key: String): List<String> = arr(key).mapNotNull { (it as? Json.Str)?.value }

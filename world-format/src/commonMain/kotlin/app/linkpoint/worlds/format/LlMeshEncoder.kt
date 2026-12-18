@@ -19,12 +19,25 @@ fun interface ZlibInflater {
 /** Right-handed Y-up (glTF 2.0) -> right-handed Z-up meters (classic .lpworld / SL) math. */
 object GltfCoords {
     /** (x, y, z)_Y-up -> (x, -z, y)_Z-up. Determinant +1 (preserves right-handedness & winding). */
-    fun yUpToZUp(x: Double, y: Double, z: Double): DoubleArray = doubleArrayOf(x, -z, y)
+    fun yUpToZUp(
+        x: Double,
+        y: Double,
+        z: Double,
+    ): DoubleArray = doubleArrayOf(x, -z, y)
 
-    fun yUpToZUp(x: Float, y: Float, z: Float): FloatArray = floatArrayOf(x, -z, y)
+    fun yUpToZUp(
+        x: Float,
+        y: Float,
+        z: Float,
+    ): FloatArray = floatArrayOf(x, -z, y)
 
     /** Conjugate quaternion by +90 deg X rotation: (qx, qy, qz, qw) -> (qx, -qz, qy, qw). */
-    fun yUpQuatToZUp(qx: Double, qy: Double, qz: Double, qw: Double): DoubleArray {
+    fun yUpQuatToZUp(
+        qx: Double,
+        qy: Double,
+        qz: Double,
+        qw: Double,
+    ): DoubleArray {
         val x = qx
         val y = -qz
         val z = qy
@@ -38,39 +51,85 @@ object GltfCoords {
     }
 
     /** Positive local scale extents under Y-up -> Z-up axis swap: (sx, sy, sz) -> (sx, sz, sy). */
-    fun yUpScaleToZUp(sx: Double, sy: Double, sz: Double): DoubleArray = doubleArrayOf(sx, sz, sy)
+    fun yUpScaleToZUp(
+        sx: Double,
+        sy: Double,
+        sz: Double,
+    ): DoubleArray = doubleArrayOf(sx, sz, sy)
 
     /** Conjugate a column-major 4x4 matrix M_zup = C * M_yup * C^-1. */
     fun yUpMatrixToZUp(m: DoubleArray): DoubleArray {
         require(m.size == 16) { "expected 4x4 matrix (16 elements), got ${m.size}" }
         // C maps (x, y, z, w) -> (x, -z, y, w); C^-1 maps (x, y, z, w) -> (x, z, -y, w)
-        val c = doubleArrayOf(
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, -1.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
-        )
-        val cInv = doubleArrayOf(
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, -1.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
-        )
+        val c =
+            doubleArrayOf(
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                -1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            )
+        val cInv =
+            doubleArrayOf(
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                -1.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+            )
         return mat4Mul(mat4Mul(c, m), cInv)
     }
 
     /** glTF V-axis (top-left origin) -> classic SL/LLMesh V-axis (bottom-left origin). */
     fun invertUvV(v: Float): Float = 1.0f - v
 
-    fun mat4Identity(): DoubleArray = doubleArrayOf(
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
-    )
+    fun mat4Identity(): DoubleArray =
+        doubleArrayOf(
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        )
 
     /** Column-major 4x4 matrix multiplication a * b. */
-    fun mat4Mul(a: DoubleArray, b: DoubleArray): DoubleArray {
+    fun mat4Mul(
+        a: DoubleArray,
+        b: DoubleArray,
+    ): DoubleArray {
         val out = DoubleArray(16)
         for (col in 0 until 4) {
             for (row in 0 until 4) {
@@ -85,31 +144,61 @@ object GltfCoords {
     }
 
     /** Build column-major 4x4 TRS matrix from translation (3), quaternion xyzw (4), scale (3). */
-    fun mat4FromTrs(t: DoubleArray, q: DoubleArray, s: DoubleArray): DoubleArray {
-        val x = q[0]; val y = q[1]; val z = q[2]; val w = q[3]
-        val x2 = x + x; val y2 = y + y; val z2 = z + z
-        val xx = x * x2; val xy = x * y2; val xz = x * z2
-        val yy = y * y2; val yz = y * z2; val zz = z * z2
-        val wx = w * x2; val wy = w * y2; val wz = w * z2
+    fun mat4FromTrs(
+        t: DoubleArray,
+        q: DoubleArray,
+        s: DoubleArray,
+    ): DoubleArray {
+        val x = q[0]
+        val y = q[1]
+        val z = q[2]
+        val w = q[3]
+        val x2 = x + x
+        val y2 = y + y
+        val z2 = z + z
+        val xx = x * x2
+        val xy = x * y2
+        val xz = x * z2
+        val yy = y * y2
+        val yz = y * z2
+        val zz = z * z2
+        val wx = w * x2
+        val wy = w * y2
+        val wz = w * z2
         return doubleArrayOf(
-            (1.0 - (yy + zz)) * s[0], (xy + wz) * s[0], (xz - wy) * s[0], 0.0,
-            (xy - wz) * s[1], (1.0 - (xx + zz)) * s[1], (yz + wx) * s[1], 0.0,
-            (xz + wy) * s[2], (yz - wx) * s[2], (1.0 - (xx + yy)) * s[2], 0.0,
-            t[0], t[1], t[2], 1.0,
+            (1.0 - (yy + zz)) * s[0],
+            (xy + wz) * s[0],
+            (xz - wy) * s[0],
+            0.0,
+            (xy - wz) * s[1],
+            (1.0 - (xx + zz)) * s[1],
+            (yz + wx) * s[1],
+            0.0,
+            (xz + wy) * s[2],
+            (yz - wx) * s[2],
+            (1.0 - (xx + yy)) * s[2],
+            0.0,
+            t[0],
+            t[1],
+            t[2],
+            1.0,
         )
     }
 
     /** Decompose column-major 4x4 TRS matrix into (translation, rotation xyzw, scale). */
     fun decomposeMat4(m: DoubleArray): Triple<DoubleArray, DoubleArray, DoubleArray> {
-        val tx = m[12]; val ty = m[13]; val tz = m[14]
+        val tx = m[12]
+        val ty = m[13]
+        val tz = m[14]
         var sx = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
         val sy = sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6])
         val sz = sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10])
 
         // Check determinant for reflection.
-        val det = m[0] * (m[5] * m[10] - m[6] * m[9]) -
-            m[4] * (m[1] * m[10] - m[2] * m[9]) +
-            m[8] * (m[1] * m[6] - m[2] * m[5])
+        val det =
+            m[0] * (m[5] * m[10] - m[6] * m[9]) -
+                m[4] * (m[1] * m[10] - m[2] * m[9]) +
+                m[8] * (m[1] * m[6] - m[2] * m[5])
         if (det < 0.0) sx = -sx
 
         val r00 = if (abs(sx) > 1e-12) m[0] / sx else 1.0
@@ -126,9 +215,17 @@ object GltfCoords {
         return Triple(doubleArrayOf(tx, ty, tz), q, doubleArrayOf(sx, sy, sz))
     }
 
-    fun rotateVec(q: DoubleArray, v: DoubleArray): DoubleArray {
-        val qx = q[0]; val qy = q[1]; val qz = q[2]; val qw = q[3]
-        val vx = v[0]; val vy = v[1]; val vz = v[2]
+    fun rotateVec(
+        q: DoubleArray,
+        v: DoubleArray,
+    ): DoubleArray {
+        val qx = q[0]
+        val qy = q[1]
+        val qz = q[2]
+        val qw = q[3]
+        val vx = v[0]
+        val vy = v[1]
+        val vz = v[2]
         val tx = 2.0 * (qy * vz - qz * vy)
         val ty = 2.0 * (qz * vx - qx * vz)
         val tz = 2.0 * (qx * vy - qy * vx)
@@ -142,12 +239,21 @@ object GltfCoords {
     fun quatConjugate(q: DoubleArray): DoubleArray = doubleArrayOf(-q[0], -q[1], -q[2], q[3])
 
     private fun rotMatToQuat(
-        m00: Double, m01: Double, m02: Double,
-        m10: Double, m11: Double, m12: Double,
-        m20: Double, m21: Double, m22: Double,
+        m00: Double,
+        m01: Double,
+        m02: Double,
+        m10: Double,
+        m11: Double,
+        m12: Double,
+        m20: Double,
+        m21: Double,
+        m22: Double,
     ): DoubleArray {
         val trace = m00 + m11 + m22
-        val qx: Double; val qy: Double; val qz: Double; val qw: Double
+        val qx: Double
+        val qy: Double
+        val qz: Double
+        val qw: Double
         if (trace > 0.0) {
             val s = 0.5 / sqrt(trace + 1.0)
             qw = 0.25 / s
@@ -183,7 +289,10 @@ object GltfCoords {
 }
 
 /** One vertex influence (joint index + normalized weight). */
-data class JointWeight(val joint: Int, val weight: Float)
+data class JointWeight(
+    val joint: Int,
+    val weight: Float,
+)
 
 /** One submesh face in normalized Z-up local space [-0.5, 0.5], ready for LLMesh encoding. */
 data class LlMeshFaceData(
@@ -238,14 +347,22 @@ data class DecodedLlMeshFace(
  * LLSD Binary LOD, physics_shape, and optional skin blocks.
  */
 object LlMeshEncoder {
-    fun quantizeU16(value: Float, minVal: Float, maxVal: Float): Int {
+    fun quantizeU16(
+        value: Float,
+        minVal: Float,
+        maxVal: Float,
+    ): Int {
         val span = maxVal - minVal
         if (span <= 1e-12f || !value.isFinite()) return 0
         val norm = ((value - minVal) / span).coerceIn(0.0f, 1.0f)
         return (norm * 65535.0f).roundToInt().coerceIn(0, 65535)
     }
 
-    fun dequantizeU16(q: Int, minVal: Float, maxVal: Float): Float {
+    fun dequantizeU16(
+        q: Int,
+        minVal: Float,
+        maxVal: Float,
+    ): Float {
         val norm = (q.coerceIn(0, 65535)) / 65535.0f
         return minVal + norm * (maxVal - minVal)
     }
@@ -275,10 +392,11 @@ object LlMeshEncoder {
         headerEntries["version"] = LlsdValue.IntVal(1)
         var offset = 0
         for ((name, compressed) in blocks) {
-            headerEntries[name] = llsdMap(
-                "offset" to LlsdValue.IntVal(offset),
-                "size" to LlsdValue.IntVal(compressed.size),
-            )
+            headerEntries[name] =
+                llsdMap(
+                    "offset" to LlsdValue.IntVal(offset),
+                    "size" to LlsdValue.IntVal(compressed.size),
+                )
             offset += compressed.size
         }
         val headerBytes = LlsdBinary.encode(LlsdValue.MapVal(headerEntries))
@@ -289,10 +407,14 @@ object LlMeshEncoder {
         return out.toByteArray()
     }
 
-    fun decode(bytes: ByteArray, inflater: ZlibInflater): DecodedLlMesh {
+    fun decode(
+        bytes: ByteArray,
+        inflater: ZlibInflater,
+    ): DecodedLlMesh {
         val (headerVal, dataStart) = LlsdBinary.decodeWithEnd(bytes, 0)
-        val header = headerVal as? LlsdValue.MapVal
-            ?: throw IllegalArgumentException("LLMesh header must be an LLSD map")
+        val header =
+            headerVal as? LlsdValue.MapVal
+                ?: throw IllegalArgumentException("LLMesh header must be an LLSD map")
 
         fun readBlock(key: String): LlsdValue? {
             val entry = header.map(key) ?: return null
@@ -318,10 +440,15 @@ object LlMeshEncoder {
         )
     }
 
-    private fun encodeFaceArray(faces: List<LlMeshFaceData>, includeNormalsAndUvs: Boolean = true): LlsdValue.Arr =
-        LlsdValue.Arr(faces.map { encodeFace(it, includeNormalsAndUvs) })
+    private fun encodeFaceArray(
+        faces: List<LlMeshFaceData>,
+        includeNormalsAndUvs: Boolean = true,
+    ): LlsdValue.Arr = LlsdValue.Arr(faces.map { encodeFace(it, includeNormalsAndUvs) })
 
-    private fun encodeFace(face: LlMeshFaceData, includeNormalsAndUvs: Boolean): LlsdValue.MapVal {
+    private fun encodeFace(
+        face: LlMeshFaceData,
+        includeNormalsAndUvs: Boolean,
+    ): LlsdValue.MapVal {
         val vCount = face.vertexCount
         val posMin = floatArrayOf(-0.5f, -0.5f, -0.5f)
         val posMax = floatArrayOf(0.5f, 0.5f, 0.5f)
@@ -337,10 +464,11 @@ object LlMeshEncoder {
 
         val map = LinkedHashMap<String, LlsdValue>()
         map["Position"] = LlsdValue.Binary(posBuf.toByteArray())
-        map["PositionDomain"] = llsdMap(
-            "Min" to LlsdValue.Arr(posMin.map { LlsdValue.Real(it.toDouble()) }),
-            "Max" to LlsdValue.Arr(posMax.map { LlsdValue.Real(it.toDouble()) }),
-        )
+        map["PositionDomain"] =
+            llsdMap(
+                "Min" to LlsdValue.Arr(posMin.map { LlsdValue.Real(it.toDouble()) }),
+                "Max" to LlsdValue.Arr(posMax.map { LlsdValue.Real(it.toDouble()) }),
+            )
         map["TriangleList"] = LlsdValue.Binary(idxBuf.toByteArray())
 
         if (includeNormalsAndUvs) {
@@ -359,11 +487,23 @@ object LlMeshEncoder {
             for (i in 0 until vCount) {
                 val u = face.texCoords[i * 2]
                 val v = face.texCoords[i * 2 + 1]
-                if (u.isFinite()) { uMin = min(uMin, u); uMax = max(uMax, u) }
-                if (v.isFinite()) { vMin = min(vMin, v); vMax = max(vMax, v) }
+                if (u.isFinite()) {
+                    uMin = min(uMin, u)
+                    uMax = max(uMax, u)
+                }
+                if (v.isFinite()) {
+                    vMin = min(vMin, v)
+                    vMax = max(vMax, v)
+                }
             }
-            if (!uMin.isFinite()) { uMin = 0.0f; uMax = 1.0f }
-            if (!vMin.isFinite()) { vMin = 0.0f; vMax = 1.0f }
+            if (!uMin.isFinite()) {
+                uMin = 0.0f
+                uMax = 1.0f
+            }
+            if (!vMin.isFinite()) {
+                vMin = 0.0f
+                vMax = 1.0f
+            }
             if (uMax - uMin < 1e-5f) uMax = uMin + 1.0f
             if (vMax - vMin < 1e-5f) vMax = vMin + 1.0f
 
@@ -373,10 +513,11 @@ object LlMeshEncoder {
                 uvBuf.putU16LE(quantizeU16(face.texCoords[i * 2 + 1], vMin, vMax))
             }
             map["TexCoord0"] = LlsdValue.Binary(uvBuf.toByteArray())
-            map["TexCoord0Domain"] = llsdMap(
-                "Min" to LlsdValue.Arr(listOf(LlsdValue.Real(uMin.toDouble()), LlsdValue.Real(vMin.toDouble()))),
-                "Max" to LlsdValue.Arr(listOf(LlsdValue.Real(uMax.toDouble()), LlsdValue.Real(vMax.toDouble()))),
-            )
+            map["TexCoord0Domain"] =
+                llsdMap(
+                    "Min" to LlsdValue.Arr(listOf(LlsdValue.Real(uMin.toDouble()), LlsdValue.Real(vMin.toDouble()))),
+                    "Max" to LlsdValue.Arr(listOf(LlsdValue.Real(uMax.toDouble()), LlsdValue.Real(vMax.toDouble()))),
+                )
         }
 
         face.weights?.let { allWeights ->
@@ -397,13 +538,15 @@ object LlMeshEncoder {
         return LlsdValue.MapVal(map)
     }
 
-    private fun encodeSkin(skin: LlMeshSkinData): LlsdValue.MapVal = llsdMap(
-        "bind_shape_matrix" to LlsdValue.Arr(skin.bindShapeMatrix.map { LlsdValue.Real(it) }),
-        "joint_names" to LlsdValue.Arr(skin.jointNames.map { LlsdValue.Str(it) }),
-        "inverse_bind_matrix" to LlsdValue.Arr(
-            skin.inverseBindMatrices.map { m -> LlsdValue.Arr(m.map { LlsdValue.Real(it) }) },
-        ),
-    )
+    private fun encodeSkin(skin: LlMeshSkinData): LlsdValue.MapVal =
+        llsdMap(
+            "bind_shape_matrix" to LlsdValue.Arr(skin.bindShapeMatrix.map { LlsdValue.Real(it) }),
+            "joint_names" to LlsdValue.Arr(skin.jointNames.map { LlsdValue.Str(it) }),
+            "inverse_bind_matrix" to
+                LlsdValue.Arr(
+                    skin.inverseBindMatrices.map { m -> LlsdValue.Arr(m.map { LlsdValue.Real(it) }) },
+                ),
+        )
 
     private fun decodeFaceMap(m: LlsdValue.MapVal): DecodedLlMeshFace {
         val posDomain = m.map("PositionDomain")
@@ -420,46 +563,56 @@ object LlMeshEncoder {
         }
 
         val normBin = m.bin("Normal")
-        val normals = if (normBin != null && normBin.size >= vCount * 6) {
-            val nr = ByteReader(normBin)
-            FloatArray(vCount * 3) { dequantizeU16(nr.u16LE(), -1.0f, 1.0f) }
-        } else FloatArray(0)
+        val normals =
+            if (normBin != null && normBin.size >= vCount * 6) {
+                val nr = ByteReader(normBin)
+                FloatArray(vCount * 3) { dequantizeU16(nr.u16LE(), -1.0f, 1.0f) }
+            } else {
+                FloatArray(0)
+            }
 
         val uvDomain = m.map("TexCoord0Domain")
         val uvMin = readRealVec(uvDomain?.arr("Min"), floatArrayOf(0.0f, 0.0f))
         val uvMax = readRealVec(uvDomain?.arr("Max"), floatArrayOf(1.0f, 1.0f))
         val uvBin = m.bin("TexCoord0")
-        val uvs = if (uvBin != null && uvBin.size >= vCount * 4) {
-            val ur = ByteReader(uvBin)
-            FloatArray(vCount * 2) { idx ->
-                val c = idx % 2
-                dequantizeU16(ur.u16LE(), uvMin[c], uvMax[c])
+        val uvs =
+            if (uvBin != null && uvBin.size >= vCount * 4) {
+                val ur = ByteReader(uvBin)
+                FloatArray(vCount * 2) { idx ->
+                    val c = idx % 2
+                    dequantizeU16(ur.u16LE(), uvMin[c], uvMax[c])
+                }
+            } else {
+                FloatArray(0)
             }
-        } else FloatArray(0)
 
         val triBin = m.bin("TriangleList") ?: ByteArray(0)
         val tr = ByteReader(triBin)
         val indices = IntArray(triBin.size / 2) { tr.u16LE() }
 
         val wBin = m.bin("Weights")
-        val weights = wBin?.let { wb ->
-            val wr = ByteReader(wb)
-            List(vCount) {
-                val list = mutableListOf<JointWeight>()
-                while (list.size < ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX && wr.remaining > 0) {
-                    val j = wr.u8()
-                    if (j == 0xFF) break
-                    val w = wr.u16LE() / 65535.0f
-                    list += JointWeight(j, w)
+        val weights =
+            wBin?.let { wb ->
+                val wr = ByteReader(wb)
+                List(vCount) {
+                    val list = mutableListOf<JointWeight>()
+                    while (list.size < ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX && wr.remaining > 0) {
+                        val j = wr.u8()
+                        if (j == 0xFF) break
+                        val w = wr.u16LE() / 65535.0f
+                        list += JointWeight(j, w)
+                    }
+                    list
                 }
-                list
             }
-        }
 
         return DecodedLlMeshFace(positions, pMin, pMax, normals, uvs, uvMin, uvMax, indices, weights)
     }
 
-    private fun readRealVec(items: List<LlsdValue>?, fallback: FloatArray): FloatArray {
+    private fun readRealVec(
+        items: List<LlsdValue>?,
+        fallback: FloatArray,
+    ): FloatArray {
         if (items == null || items.size != fallback.size) return fallback
         return FloatArray(fallback.size) { i ->
             (items[i] as? LlsdValue.Real)?.value?.toFloat() ?: fallback[i]
@@ -470,7 +623,10 @@ object LlMeshEncoder {
      * Deterministic spatial-grid vertex clustering decimation for lower LOD levels.
      * Falls back to the original face when decimation would collapse all triangles.
      */
-    private fun decimateFace(face: LlMeshFaceData, gridCells: Int): LlMeshFaceData {
+    private fun decimateFace(
+        face: LlMeshFaceData,
+        gridCells: Int,
+    ): LlMeshFaceData {
         if (face.triangleCount <= 12) return face
         val cellToNewIdx = LinkedHashMap<Long, Int>()
         val oldToNew = IntArray(face.vertexCount)
@@ -494,9 +650,14 @@ object LlMeshEncoder {
                 val idx = cellToNewIdx.size
                 cellToNewIdx[key] = idx
                 oldToNew[v] = idx
-                newPos += x; newPos += y; newPos += z
-                newNorm += face.normals[v * 3]; newNorm += face.normals[v * 3 + 1]; newNorm += face.normals[v * 3 + 2]
-                newUv += face.texCoords[v * 2]; newUv += face.texCoords[v * 2 + 1]
+                newPos += x
+                newPos += y
+                newPos += z
+                newNorm += face.normals[v * 3]
+                newNorm += face.normals[v * 3 + 1]
+                newNorm += face.normals[v * 3 + 2]
+                newUv += face.texCoords[v * 2]
+                newUv += face.texCoords[v * 2 + 1]
                 newWeights?.add(face.weights!![v])
             }
         }
@@ -507,7 +668,9 @@ object LlMeshEncoder {
             val b = oldToNew[face.indices[t * 3 + 1]]
             val c = oldToNew[face.indices[t * 3 + 2]]
             if (a != b && b != c && c != a) {
-                newIndices += a; newIndices += b; newIndices += c
+                newIndices += a
+                newIndices += b
+                newIndices += c
             }
         }
         if (newIndices.isEmpty()) return face
@@ -522,24 +685,72 @@ object LlMeshEncoder {
 
     /** Simplified unit bounding-box hull in [-0.5, 0.5] for physics_shape. */
     private fun boundingBoxPhysicsFace(): LlMeshFaceData {
-        val p = floatArrayOf(
-            -0.5f, -0.5f, -0.5f,
-            0.5f, -0.5f, -0.5f,
-            0.5f, 0.5f, -0.5f,
-            -0.5f, 0.5f, -0.5f,
-            -0.5f, -0.5f, 0.5f,
-            0.5f, -0.5f, 0.5f,
-            0.5f, 0.5f, 0.5f,
-            -0.5f, 0.5f, 0.5f,
-        )
-        val idx = intArrayOf(
-            0, 2, 1, 0, 3, 2, // -Z
-            4, 5, 6, 4, 6, 7, // +Z
-            0, 1, 5, 0, 5, 4, // -Y
-            2, 3, 7, 2, 7, 6, // +Y
-            0, 4, 7, 0, 7, 3, // -X
-            1, 2, 6, 1, 6, 5, // +X
-        )
+        val p =
+            floatArrayOf(
+                -0.5f,
+                -0.5f,
+                -0.5f,
+                0.5f,
+                -0.5f,
+                -0.5f,
+                0.5f,
+                0.5f,
+                -0.5f,
+                -0.5f,
+                0.5f,
+                -0.5f,
+                -0.5f,
+                -0.5f,
+                0.5f,
+                0.5f,
+                -0.5f,
+                0.5f,
+                0.5f,
+                0.5f,
+                0.5f,
+                -0.5f,
+                0.5f,
+                0.5f,
+            )
+        val idx =
+            intArrayOf(
+                0,
+                2,
+                1,
+                0,
+                3,
+                2, // -Z
+                4,
+                5,
+                6,
+                4,
+                6,
+                7, // +Z
+                0,
+                1,
+                5,
+                0,
+                5,
+                4, // -Y
+                2,
+                3,
+                7,
+                2,
+                7,
+                6, // +Y
+                0,
+                4,
+                7,
+                0,
+                7,
+                3, // -X
+                1,
+                2,
+                6,
+                1,
+                6,
+                5, // +X
+            )
         return LlMeshFaceData(
             positions = p,
             normals = FloatArray(24),

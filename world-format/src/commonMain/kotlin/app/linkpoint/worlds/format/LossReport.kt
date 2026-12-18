@@ -1,6 +1,8 @@
 package app.linkpoint.worlds.format
 
-enum class LossCategory(val label: String) {
+enum class LossCategory(
+    val label: String,
+) {
     PARCEL_FIELD("Parcel setting"),
     REGION_SETTINGS("Region or estate setting"),
     MISSING_TERRAIN("Missing terrain"),
@@ -28,30 +30,42 @@ data class LossEntry(
  * Explicit account of everything an import/export could not carry.
  * The rule from docs/WORLD-FORMAT.md: never silent drops.
  */
-data class LossReport(val items: List<LossEntry>) {
+data class LossReport(
+    val items: List<LossEntry>,
+) {
     /** Backwards-compatible diagnostic text entries for CI logs and scripts. */
     val entries: List<String> get() = items.map { it.technicalDetail }
 
     /** Plain-language single-item summaries for picker cards and import dialogs. */
-    fun userSummaries(): List<String> = items.map { item ->
-        if (item.guidance.isNotBlank()) "${item.userMessage} ${item.guidance}"
-        else item.userMessage
-    }
+    fun userSummaries(): List<String> =
+        items.map { item ->
+            if (item.guidance.isNotBlank()) {
+                "${item.userMessage} ${item.guidance}"
+            } else {
+                item.userMessage
+            }
+        }
 
     /** Machine/diagnostic rendering matching previous log output. */
     fun render(): String =
-        if (items.isEmpty()) "loss report: nothing dropped"
-        else items.joinToString("\n", prefix = "loss report (${items.size}):\n") { "  - ${it.technicalDetail}" }
+        if (items.isEmpty()) {
+            "loss report: nothing dropped"
+        } else {
+            items.joinToString("\n", prefix = "loss report (${items.size}):\n") { "  - ${it.technicalDetail}" }
+        }
 
     /** Plain-language rendering with next-step guidance for UI dialogs. */
     fun renderUserFacing(): String =
-        if (items.isEmpty()) "Everything in this archive carried over cleanly."
-        else buildString {
-            append("Import/export notes (${items.size} item(s) not carried verbatim):")
-            for (item in items) {
-                append("\n  - [${item.category.label}] ${item.userMessage}")
-                if (item.guidance.isNotBlank()) {
-                    append("\n    Next step: ${item.guidance}")
+        if (items.isEmpty()) {
+            "Everything in this archive carried over cleanly."
+        } else {
+            buildString {
+                append("Import/export notes (${items.size} item(s) not carried verbatim):")
+                for (item in items) {
+                    append("\n  - [${item.category.label}] ${item.userMessage}")
+                    if (item.guidance.isNotBlank()) {
+                        append("\n    Next step: ${item.guidance}")
+                    }
                 }
             }
         }
@@ -62,16 +76,17 @@ data class LossReport(val items: List<LossEntry>) {
             category: LossCategory = LossCategory.GLTF_TRANSCODE,
             subject: String = "glb",
             guidance: String = "Review the transcoded asset in Linkpoint Worlds or adjust the source glTF file before re-importing.",
-        ): LossReport = LossReport(
-            details.map { detail ->
-                LossEntry(
-                    category = category,
-                    subject = subject,
-                    userMessage = detail,
-                    guidance = guidance,
-                    technicalDetail = detail,
-                )
-            },
-        )
+        ): LossReport =
+            LossReport(
+                details.map { detail ->
+                    LossEntry(
+                        category = category,
+                        subject = subject,
+                        userMessage = detail,
+                        guidance = guidance,
+                        technicalDetail = detail,
+                    )
+                },
+            )
     }
 }
