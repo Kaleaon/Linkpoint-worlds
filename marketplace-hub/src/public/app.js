@@ -109,6 +109,11 @@ const state = {
   orders: [],
   crl: null,
   demoAnimId: null,
+  demoAnimPaused: false,
+  demoAnimAngle: 0,
+  demoAccentColor: '#38bdf8',
+  demoOpener: null,
+  demoSkipFocusRestore: false,
   activeDemoListingId: null,
 };
 
@@ -194,12 +199,20 @@ async function init() {
     document.getElementById(id).addEventListener('change', loadCatalog);
   });
 
+  const demoModal = document.getElementById('demoModal');
   document.getElementById('checkoutBtn').addEventListener('click', handleCheckout);
-  document.getElementById('closeDemoBtn').addEventListener('click', closeDemoModal);
+  document.getElementById('toggleDemoAnimBtn').addEventListener('click', toggleDemoAnimation);
+  document.getElementById('closeDemoBtn').addEventListener('click', () => closeDemoModal());
+  demoModal.addEventListener('close', handleDemoModalClose);
+  demoModal.addEventListener('click', (event) => {
+    if (event.target === demoModal) {
+      closeDemoModal();
+    }
+  });
   document.getElementById('demoBuyNowBtn').addEventListener('click', async () => {
     if (state.activeDemoListingId) {
       await addToCart(state.activeDemoListingId, null);
-      closeDemoModal();
+      closeDemoModal({ skipFocusRestore: true });
       switchTab('cart');
     }
   });
@@ -272,7 +285,7 @@ async function loadCatalog() {
     .join('');
 
   grid.querySelectorAll('[data-demo]').forEach((b) =>
-    b.addEventListener('click', () => openDemoModal(b.dataset.demo)),
+    b.addEventListener('click', (event) => openDemoModal(b.dataset.demo, event.currentTarget)),
   );
   grid.querySelectorAll('[data-add]').forEach((b) =>
     b.addEventListener('click', () => addToCart(b.dataset.add, null)),
@@ -282,7 +295,8 @@ async function loadCatalog() {
   );
 }
 
-async function openDemoModal(listingId) {
+async function openDemoModal(listingId, openerEl = document.activeElement) {
+  const opener = openerEl instanceof HTMLElement ? openerEl : document.activeElement;
   try {
     const { session, stream } = await api('/api/demos/session', {
       method: 'POST',
@@ -292,8 +306,11 @@ async function openDemoModal(listingId) {
       }),
     });
     const listing = state.listings.find((l) => l.listingId === listingId);
+    const listingTitle = listing?.title || listingId;
     state.activeDemoListingId = listingId;
-    document.getElementById('demoModalTitle').textContent = `RAM Try-On Demo — ${listing?.title || listingId}`;
+    state.demoOpener = opener instanceof HTMLElement ? opener : null;
+    state.demoSkipFocusRestore = false;
+    document.getElementById('demoModalTitle').textContent = `RAM Try-On Demo — ${listingTitle}`;
     document.getElementById('demoModalMeta').textContent = `Session ${session.sessionId} • Expires ${new Date(session.token.expiresAt).toLocaleTimeString()} • Cache-Control: no-store`;
     document.getElementById('demoWatermarkOverlay').textContent = stream.watermarkText;
     document.getElementById('demoTokenDetails').innerHTML = `
@@ -302,59 +319,134 @@ async function openDemoModal(listingId) {
       <div><strong>Cipher:</strong> <code>${stream.encryptedStream.algorithm}</code></div>
       <div><strong>Ephemeral Key:</strong> <code>${stream.encryptedStream.ephemeralRamKeyBase64Url.slice(0, 14)}…</code></div>
     `;
-    document.getElementById('demoModal').classList.remove('hidden');
+    const canvas = document.getElementById('demoCanvas');
+    const canvasDesc = `Interactive 3D wireframe preview of ${listingTitle} (${listing?.category || '3D asset'}) streamed in volatile RAM`;
+    canvas.setAttribute('aria-label', canvasDesc);
+    canvas.textContent = `${canvasDesc}.`;
+
+    const demoModal = document.getElementById('demoModal');
+    if (!demoModal.open) {
+      demoModal.showModal();
+    }
+    document.getElementById('closeDemoBtn').focus();
     startDemoCanvas(listing?.previewMeshSpec?.accentColor || '#38bdf8');
   } catch (err) {
     showToast(err.message, true);
   }
 }
 
+function stopDemoAnimation() {
+  if (state.demoAnimId !== null) {
+    cancelAnimationFrame(state.demoAnimId);
+    state.demoAnimId = null;
+  }
+}
+
+function updateToggleDemoAnimBtn() {
+  const btn = document.getElementById('toggleDemoAnimBtn');
+  if (!btn) return;
+  btn.setAttribute('aria-pressed', String(state.demoAnimPaused));
+  btn.textContent = state.demoAnimPaused ? 'Resume animation' : 'Pause animation';
+}
+
+function drawDemoCanvasFrame(canvas, ctx, accentColor, angle) {
+  ctx.fillStyle = '#020617';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Draw subtle manifold horizon grid
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+  ctx.lineWidth = 1;
+  for (let x = 0; x < canvas.width; x += 32) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
+  }
+  for (let y = 0; y < canvas.height; y += 32) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
+  }
+
+  // Draw rotating wireframe 3D wearable mesh preview
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  ctx.strokeStyle = accentColor;
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 6; i++) {
+    const a = angle + (i * Math.PI) / 3;
+    const rx = 95 * Math.cos(a);
+    const ry = 54;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, Math.abs(rx) + 18, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+function stepDemoCanvas() {
+  if (state.demoAnimPaused) {
+    state.demoAnimId = null;
+    return;
+  }
+  const canvas = document.getElementById('demoCanvas');
+  const ctx = canvas.getContext('2d');
+  state.demoAnimAngle += 0.015;
+  drawDemoCanvasFrame(canvas, ctx, state.demoAccentColor, state.demoAnimAngle);
+  state.demoAnimId = requestAnimationFrame(stepDemoCanvas);
+}
+
 function startDemoCanvas(accentColor) {
   const canvas = document.getElementById('demoCanvas');
   const ctx = canvas.getContext('2d');
-  let angle = 0;
-  cancelAnimationFrame(state.demoAnimId);
+  stopDemoAnimation();
+  state.demoAccentColor = accentColor;
+  state.demoAnimAngle = 0;
 
-  function frame() {
-    ctx.fillStyle = '#020617';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const prefersReducedMotion = Boolean(
+    window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  );
+  state.demoAnimPaused = prefersReducedMotion;
+  updateToggleDemoAnimBtn();
 
-    // Draw subtle manifold horizon grid
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
-    ctx.lineWidth = 1;
-    for (let x = 0; x < canvas.width; x += 32) {
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke();
-    }
-    for (let y = 0; y < canvas.height; y += 32) {
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke();
-    }
-
-    // Draw rotating wireframe 3D wearable mesh preview
-    const cx = canvas.width / 2;
-    const cy = canvas.height / 2;
-    ctx.strokeStyle = accentColor;
-    ctx.lineWidth = 2;
-    for (let i = 0; i < 6; i++) {
-      const a = angle + (i * Math.PI) / 3;
-      const rx = 95 * Math.cos(a);
-      const ry = 54;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, Math.abs(rx) + 18, ry, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.beginPath();
-    ctx.arc(cx, cy, 34, 0, Math.PI * 2);
-    ctx.stroke();
-
-    angle += 0.015;
-    state.demoAnimId = requestAnimationFrame(frame);
+  drawDemoCanvasFrame(canvas, ctx, state.demoAccentColor, state.demoAnimAngle);
+  if (!state.demoAnimPaused) {
+    state.demoAnimId = requestAnimationFrame(stepDemoCanvas);
   }
-  frame();
 }
 
-function closeDemoModal() {
-  cancelAnimationFrame(state.demoAnimId);
-  document.getElementById('demoModal').classList.add('hidden');
+function toggleDemoAnimation() {
+  if (state.demoAnimPaused) {
+    state.demoAnimPaused = false;
+    updateToggleDemoAnimBtn();
+    state.demoAnimId = requestAnimationFrame(stepDemoCanvas);
+  } else {
+    state.demoAnimPaused = true;
+    stopDemoAnimation();
+    updateToggleDemoAnimBtn();
+  }
+}
+
+function handleDemoModalClose() {
+  stopDemoAnimation();
+  const opener = state.demoOpener;
+  const skipRestore = state.demoSkipFocusRestore;
+  state.demoOpener = null;
+  state.demoSkipFocusRestore = false;
+  if (!skipRestore) {
+    if (opener?.isConnected) {
+      opener.focus();
+    } else {
+      document.getElementById('searchQuery')?.focus();
+    }
+  }
+}
+
+function closeDemoModal({ skipFocusRestore = false } = {}) {
+  state.demoSkipFocusRestore = skipFocusRestore;
+  const demoModal = document.getElementById('demoModal');
+  if (demoModal.open) {
+    demoModal.close();
+  } else {
+    stopDemoAnimation();
+  }
 }
 
 async function addToCart(listingId, giftToDid) {

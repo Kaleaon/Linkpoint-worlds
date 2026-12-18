@@ -236,10 +236,26 @@ input, select, textarea {
 .hidden { display: none !important; }
 
 /* Demo Modal */
-.modal {
-  position: fixed; inset: 0; z-index: 80;
+dialog.modal {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  border: 0;
+  padding: 20px;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  background: transparent;
+  color: inherit;
+  z-index: 80;
+}
+dialog.modal[open] {
+  display: grid;
+  place-items: center;
+}
+dialog.modal::backdrop {
   background: rgba(2, 6, 23, 0.8);
-  display: grid; place-items: center; padding: 20px;
 }
 .modal-card {
   width: min(740px, 100%);
@@ -247,6 +263,16 @@ input, select, textarea {
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 20px;
+}
+.modal-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+dialog.modal .btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 .demo-viewport {
   position: relative;

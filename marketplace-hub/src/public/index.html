@@ -205,27 +205,36 @@
   </main>
 
   <!-- RAM-ONLY DEMO MODAL -->
-  <div id="demoModal" class="modal hidden" role="dialog" aria-modal="true">
+  <dialog id="demoModal" class="modal" aria-labelledby="demoModalTitle" aria-describedby="demoModalMeta">
     <div class="modal-card">
       <div class="row-between">
         <div>
           <h2 id="demoModalTitle">RAM-Only Try-On Demo</h2>
           <p class="muted" id="demoModalMeta">Streaming encrypted asset into volatile RAM...</p>
         </div>
-        <button id="closeDemoBtn" class="btn ghost">Close</button>
+        <div class="modal-header-actions">
+          <button id="toggleDemoAnimBtn" type="button" class="btn ghost" aria-pressed="false">Pause animation</button>
+          <button id="closeDemoBtn" type="button" class="btn ghost">Close</button>
+        </div>
       </div>
       <div class="demo-viewport">
-        <canvas id="demoCanvas" width="640" height="300"></canvas>
+        <canvas
+          id="demoCanvas"
+          width="640"
+          height="300"
+          role="img"
+          aria-label="Interactive 3D wireframe preview for RAM-only try-on demo"
+        >Interactive 3D wireframe preview for RAM-only try-on demo.</canvas>
         <div class="demo-watermark-overlay" id="demoWatermarkOverlay">DEMO ONLY • VOLATILE RAM</div>
         <div class="demo-ram-badge">RAM-ONLY • NO DISK PERSISTENCE • EPHEMERAL KEY</div>
       </div>
       <div class="demo-details" id="demoTokenDetails"></div>
       <div class="row-between" style="margin-top: 14px;">
         <span class="muted">Satisfied with fit? Purchase to mint a portable DID license.</span>
-        <button id="demoBuyNowBtn" class="btn primary">Add to Cart</button>
+        <button id="demoBuyNowBtn" type="button" class="btn primary">Add to Cart</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <script type="module" src="/app.js"></script>
 </body>
