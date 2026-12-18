@@ -785,3 +785,47 @@ pub trait CreatorRpcTransport: Send + Sync {
         frame_bytes: Vec<u8>,
     ) -> Result<Vec<u8>, ProtocolError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    #[test]
+    fn avatar_frame_round_trip_and_rejects_non_finite_floats() {
+        let origin = SecretKey::from_bytes(&[0xAB; 32]).public();
+        let frame = AvatarFrame::new(
+            origin,
+            AvatarPacket::from_pose([1.5, -2.25, 42.0], [0.0, 0.70710677, 0.0, 0.70710677], 123),
+        );
+        let encoded = frame.encode();
+        assert_eq!(encoded.len(), 1 + AvatarFrame::PAYLOAD_LEN);
+        assert_eq!(encoded[0], MSG_AVATAR_POS);
+        assert_eq!(AvatarFrame::decode(&encoded[1..]), Some(frame));
+        assert!(AvatarFrame::decode(&encoded[1..80]).is_none());
+        assert!(AvatarFrame::decode(&[0u8; 81]).is_none());
+
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in 0..3 {
+                let mut bad = frame;
+                bad.packet.pos[i] = non_finite;
+                assert!(AvatarFrame::decode(&bad.encode()[1..]).is_none());
+            }
+            for i in 0..4 {
+                let mut bad = frame;
+                bad.packet.rot[i] = non_finite;
+                assert!(AvatarFrame::decode(&bad.encode()[1..]).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn reexported_avatar_packet_rejects_non_finite_floats() {
+        assert_eq!(AvatarPacket::SIZE, 48);
+
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let pkt = AvatarPacket::from_pose([non_finite, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 1);
+            assert!(AvatarPacket::decode(&pkt.encode()).is_none());
+        }
+    }
+}

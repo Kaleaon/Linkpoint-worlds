@@ -41,7 +41,6 @@ use worlds_identity::vault::{
     AvatarProfile, EncryptedVault, SocialContact, VaultPayload, VaultUnlockCredential,
 };
 
-use crate::crypto::{hex_encode, random_u64};
 use crate::identity::{decode_did_key, encode_did_key, Identity, FRIENDS_FILE, SAFETY_FILE};
 use crate::safety::PeerSafetyStore;
 use crate::signed_invite::{now_unix_secs, parse_join_input, InvitePayload, JoinInput};
@@ -1430,7 +1429,10 @@ impl SocialNode {
                 .clone()
                 .ok_or(SocialError::NoEndpointTicket)?
         };
-        let request_id = format!("invreq-{}", hex_encode(&random_u64().to_le_bytes()));
+        let request_id = format!(
+            "invreq-{}",
+            hex::encode(rand::random::<u64>().to_le_bytes())
+        );
         let clean_msg = message
             .map(|m| sanitize_short_text(&m, MAX_SOCIAL_NOTE_LEN))
             .filter(|m| !m.is_empty());

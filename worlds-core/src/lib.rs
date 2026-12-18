@@ -46,6 +46,7 @@
 //! - User-facing errors and prompts use plain language without protocol jargon.
 
 // Core canonical modules (always enabled, even with `default-features = false`).
+pub mod chat;
 pub mod controller;
 pub mod manifold;
 pub mod net;
@@ -59,13 +60,20 @@ pub use iroh;
 pub use iroh_tickets;
 pub use loro;
 
-// Canonical networking, packet, and world-doc re-exports.
+// Canonical networking, packet, chat, and world-doc re-exports.
+pub use chat::{
+    decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
+    sanitize_chat_body, within_chat_range, ChatChannel, ChatError, ChatMessage, ChatRateLimiter,
+    ChatRequest, CHAT_INBOX_CAPACITY, CHAT_PAYLOAD_VERSION, MAX_CHAT_BODY_BYTES, SAY_RANGE_METERS,
+    SHOUT_RANGE_METERS, STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED,
+    STATUS_CHAT_RECIPIENT_NOT_FOUND, TAG_CHAT, WHISPER_RANGE_METERS,
+};
 pub use net::ALPN;
 pub use packet::{AvatarPacket, AVATAR_PACKET_LEN};
 pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
-pub use world_doc::SceneProp;
+pub use world_doc::{PeerProfile, SceneProp};
 
 // Optional feature-gated subsystems.
 #[cfg(feature = "extras")]
@@ -87,8 +95,6 @@ pub mod avatar;
 #[cfg(feature = "backup")]
 pub mod backup;
 #[cfg(feature = "extras")]
-pub mod blake3;
-#[cfg(feature = "extras")]
 pub mod blob;
 #[cfg(feature = "extras")]
 pub mod checkpoint;
@@ -96,8 +102,6 @@ pub mod checkpoint;
 pub mod crdt;
 #[cfg(feature = "extras")]
 pub mod crdt_worker;
-#[cfg(feature = "extras")]
-pub mod crypto;
 #[cfg(feature = "extras")]
 pub mod datagram;
 #[cfg(feature = "extras")]
@@ -124,8 +128,6 @@ pub mod inverse_compiler;
 pub mod invite;
 #[cfg(feature = "extras")]
 pub mod ipc;
-#[cfg(feature = "extras")]
-pub mod json;
 #[cfg(feature = "extras")]
 pub mod loader;
 #[cfg(feature = "extras")]
@@ -211,7 +213,7 @@ pub use crdt_worker::{
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
 #[cfg(feature = "extras")]
-pub use datagram::{AvatarDatagram, AvatarFlags, AVATAR_DATAGRAM_BYTES};
+pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
 #[cfg(feature = "extras")]
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,

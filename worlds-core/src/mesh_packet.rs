@@ -28,6 +28,7 @@ pub const MSG_SYNC_REQ: u8 = 0x03;
 
 /// Gossip message tag carrying a targeted version-vector delta sync response.
 pub const MSG_SYNC_RESP: u8 = 0x04;
+
 /// Monotonic tick filter for a single remote peer's incoming `AvatarPacket` stream.
 ///
 /// Accepts strictly newer ticks using wraparound-safe 32-bit sequence comparison

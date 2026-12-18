@@ -17,7 +17,7 @@ use worlds_core::net::{
 };
 
 use crate::crdt::WorldCrdt;
-use crate::packet::AvatarPacket;
+use crate::packet::{AvatarPacket, EmotePacket, WorldDatagram};
 
 /// Canonical ALPN protocol identifier re-exported from `worlds-core`.
 pub use worlds_core::net::ALPN;
@@ -281,5 +281,24 @@ impl WorldPeerSession {
             .await
             .map_err(|e| NetError::Iroh(e.to_string()))?;
         Ok(AvatarPacket::decode(&bytes))
+    }
+
+    /// Sends an 8-byte length-tagged `EmotePacket` over an unreliable QUIC datagram
+    /// without writing anything to `LoroDoc`.
+    pub fn send_emote_packet(&self, packet: &EmotePacket) -> Result<(), NetError> {
+        self.conn
+            .send_datagram(Bytes::copy_from_slice(&packet.to_bytes()))
+            .map_err(|e| NetError::Iroh(e.to_string()))
+    }
+
+    /// Receives the next unreliable QUIC datagram and dispatches by length into
+    /// either a 32-byte `AvatarPacket` or an 8-byte `EmotePacket`.
+    pub async fn recv_datagram(&self) -> Result<Option<WorldDatagram>, NetError> {
+        let bytes = self
+            .conn
+            .read_datagram()
+            .await
+            .map_err(|e| NetError::Iroh(e.to_string()))?;
+        Ok(WorldDatagram::decode(&bytes))
     }
 }
