@@ -10,7 +10,9 @@ grid destination a viewer picker would use.
 ## Use
 
 ```sh
-explorer [--home DIR] list [query]
+explorer [--home DIR] [--no-seed] list [query]
+explorer init                           # seed or restore starter world + preset grids
+explorer create <title> [--template NAME] [--kind classic|manifold]
 explorer add <file.lpworld|.oar>        # .oar converts, loss report shown
 explorer add-grid <name> <loginUri> [region]
 explorer rename <entry> <new title>
@@ -21,8 +23,24 @@ explorer discover <host[:port]>         # fetch a host's announce
 ```
 
 Home (default `~/.linkpoint-worlds`): `directory.json` catalog
-(world-directory schema) + `worlds/` imported packages. Entries are
+(world-directory schema) + `worlds/` local `.lpworld` packages. Entries are
 addressed by entryId or exact title.
+
+On first run (when `directory.json` does not exist yet), `explorer`
+automatically seeds a validated Classic starter world (`Linkpoint Home`) into
+`worlds/` along with four public preset grid bookmarks (`Second Life (Agni)`,
+`Second Life Beta (Aditi)`, `OSgrid`, and `Kitely`). Pass `--no-seed` to keep
+a fresh home directory empty (useful for scripts and tests), or run
+`explorer init` at any time to idempotently restore missing starters without
+overwriting user-created or renamed entries.
+
+Built-in starter templates for `explorer create`:
+
+- `classic-home` (default for `--kind classic`): starter Classic plaza with
+  welcome arch and arrival beacon, ready for `explorer host`.
+- `classic-sandbox`: open Classic builder deck with corner beacons.
+- `my-world` (default for `--kind manifold`): offline Manifold sphere starter
+  world with a deterministic unsigned 64-bit seed.
 
 Hosting binds loopback by default; `--bind 0.0.0.0 --host <lan-addr>`
 opts into LAN. The printed invite link is what a guest pastes into

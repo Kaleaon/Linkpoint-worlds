@@ -10,12 +10,16 @@ import app.linkpoint.worlds.format.ClassicSpec
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.OarImporter
 import app.linkpoint.worlds.format.Spawn
+import app.linkpoint.worlds.format.TextureHeaderReader
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.format.WorldManifest
 import app.linkpoint.worlds.format.WorldObject
 import app.linkpoint.worlds.format.WorldScene
+import app.linkpoint.worlds.format.WorldSeeds
 import com.sun.net.httpserver.HttpServer
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.PrintStream
 import java.net.InetSocketAddress
 import java.nio.file.Files
 
@@ -237,6 +241,160 @@ fun main() {
         freshHome.remove(symlinkEntry.entryId)
         check("remove drops catalog entry for escaping symlink", freshHome.load().find(symlinkEntry.entryId) == null)
         check("canary file survives escaping symlink removal", canaryFile.exists())
+
+        // -- starter world generator (deterministic Classic + Manifold) --------
+        val genA = StarterWorldGenerator.generate(StarterTemplate.CLASSIC_HOME, "Linkpoint Home", "starter-classic-home")
+        val genB = StarterWorldGenerator.generate(StarterTemplate.CLASSIC_HOME, "Linkpoint Home", "starter-classic-home")
+        check("classic starter generation is deterministic",
+            genA.manifest == genB.manifest &&
+                genA.scene == genB.scene &&
+                genA.entries["map.png"]!!.contentEquals(genB.entries["map.png"]!!))
+        check("classic starter validates cleanly", genA.validate().ok)
+        check("classic starter has procedural spec", genA.manifest.procedural?.outputs?.hasAny() == true)
+        check("classic starter has starter scene objects", genA.scene.objects.size >= 3)
+        check("classic starter map.png has valid PNG header",
+            TextureHeaderReader.readDimensions(genA.entries["map.png"]!!) == (16 to 16))
+
+        val sandboxPkg = StarterWorldGenerator.generate(StarterTemplate.CLASSIC_SANDBOX, "My Deck")
+        check("classic-sandbox template validates cleanly", sandboxPkg.validate().ok)
+
+        val manifoldPkg = StarterWorldGenerator.generate(StarterTemplate.MY_WORLD, "My World")
+        check("manifold starter validates cleanly", manifoldPkg.validate().ok)
+        check("manifold starter has valid u64 seed",
+            manifoldPkg.manifest.manifold?.seed?.let(WorldSeeds::isValid) == true)
+        check("manifold starter has procedural spec", manifoldPkg.manifest.procedural != null)
+
+        // Helper to invoke runCli and capture stdout/stderr
+        fun execCli(vararg args: String): Triple<Int, String, String> {
+            val outBuf = ByteArrayOutputStream()
+            val errBuf = ByteArrayOutputStream()
+            val code = runCli(
+                args.toList().toTypedArray(),
+                out = PrintStream(outBuf, true, Charsets.UTF_8),
+                err = PrintStream(errBuf, true, Charsets.UTF_8),
+            )
+            return Triple(code, outBuf.toString(Charsets.UTF_8), errBuf.toString(Charsets.UTF_8))
+        }
+
+        // -- usage documents create, init, and --no-seed -----------------------
+        val (helpCode, helpOut, _) = execCli("--help")
+        check("help exits 0", helpCode == 0)
+        check("usage documents create, init, and --no-seed",
+            "create" in helpOut && "init" in helpOut && "--no-seed" in helpOut)
+
+        // -- auto-seed on fresh home via list ----------------------------------
+        val seededDir = File(tmp, "seeded-home")
+        val (listCode, listOut, listErr) = execCli("--home", seededDir.absolutePath, "list")
+        check("fresh list exits 0", listCode == 0, "err=$listErr")
+        check("fresh list creates directory.json and starter .lpworld",
+            File(seededDir, "directory.json").isFile &&
+                File(seededDir, "worlds/${StarterWorldGenerator.DEFAULT_STARTER_WORLD_ID}.lpworld").isFile)
+        val seededDoc = ExplorerHome(seededDir).load()
+        check("fresh list seeds starter world with validationStatus ok",
+            seededDoc.find(StarterWorldGenerator.DEFAULT_STARTER_ENTRY_ID)?.let {
+                it.entryKind == EntryKind.LPWORLD_PACKAGE && it.verification.validationStatus == "ok"
+            } == true)
+        val seededIds = seededDoc.entries.map { it.entryId }.toSet()
+        check("fresh list seeds Agni, Aditi, OSgrid, and Kitely presets",
+            setOf("grid:agni", "grid:aditi", "grid:osgrid", "grid:kitely").all { it in seededIds })
+        check("fresh list output includes starter and presets",
+            "Linkpoint Home" in listOut && "Agni" in listOut && "Aditi" in listOut &&
+                "OSgrid" in listOut && "Kitely" in listOut)
+        val seededJson = File(seededDir, "directory.json").readText()
+        check("seeded presets store no credentials",
+            "password" !in seededJson.lowercase() && "token" !in seededJson.lowercase())
+
+        // -- host seeded starter world cleanly ---------------------------------
+        val (hostCliCode, hostCliOut, hostCliErr) = execCli(
+            "--home", seededDir.absolutePath, "host", "Linkpoint Home", "--seconds", "0",
+        )
+        check("hosting seeded starter via CLI exits 0", hostCliCode == 0, "err=$hostCliErr")
+        check("hosting seeded starter prints invite link",
+            "hosting 'Linkpoint Home'" in hostCliOut && "linkpoint-world://join/127.0.0.1:18805" in hostCliOut)
+
+        val seededHome = ExplorerHome(seededDir)
+        val (starterHost, starterLink) = seededHome.host("Linkpoint Home", inviteCode = null)
+        try {
+            val guestHome = ExplorerHome(File(tmp, "starter-guest"))
+            val joinStarter = guestHome.join(InviteLink.parse(starterLink.render()))
+            check("guest can join hosted seeded starter world", joinStarter is JoinResult.Accepted)
+        } finally {
+            starterHost.close()
+        }
+
+        // -- explorer create (Classic + Manifold + collision + errors) ---------
+        val createDir = File(tmp, "create-home")
+        val (createCode, createOut, createErr) = execCli(
+            "--home", createDir.absolutePath, "create", "My Sandbox",
+        )
+        check("create classic world exits 0", createCode == 0, "err=$createErr")
+        val createHome = ExplorerHome(createDir)
+        val sandboxEntry = createHome.load().find("My Sandbox")
+        check("create writes lpworld_package with validationStatus ok",
+            sandboxEntry != null &&
+                sandboxEntry.entryKind == EntryKind.LPWORLD_PACKAGE &&
+                sandboxEntry.verification.validationStatus == "ok" &&
+                createHome.packageFile(sandboxEntry).isFile)
+        check("create output confirms validation ok", "validation: ok" in createOut)
+
+        val (dupCode, _, _) = execCli("--home", createDir.absolutePath, "create", "My Sandbox")
+        check("create duplicate title succeeds without clobbering",
+            dupCode == 0 && createHome.load().entries.count { it.title == "My Sandbox" } == 2)
+
+        val (manifoldCode, _, manifoldErr) = execCli(
+            "--home", createDir.absolutePath, "create", "Orbit Outpost", "--kind", "manifold",
+        )
+        check("create manifold world exits 0", manifoldCode == 0, "err=$manifoldErr")
+        val manifoldEntry = createHome.load().find("Orbit Outpost")
+        check("create manifold world catalogs valid u64 seed and package",
+            manifoldEntry != null &&
+                manifoldEntry.entryKind == EntryKind.MANIFOLD_TICKET &&
+                manifoldEntry.manifold?.seed?.let(WorldSeeds::isValid) == true &&
+                createHome.packageFile(manifoldEntry).isFile)
+
+        val (badTplCode, _, _) = execCli(
+            "--home", createDir.absolutePath, "create", "Bad", "--template", "does-not-exist",
+        )
+        check("create rejects unknown template", badTplCode != 0)
+
+        val (conflictCode, _, _) = execCli(
+            "--home", createDir.absolutePath, "create", "Mismatch", "--template", "my-world", "--kind", "classic",
+        )
+        check("create rejects conflicting template and kind", conflictCode != 0)
+
+        // -- explorer init idempotency & non-destructive restore ---------------
+        val initDir = File(tmp, "init-home")
+        val (init1Code, _, _) = execCli("--home", initDir.absolutePath, "init")
+        val initHome = ExplorerHome(initDir)
+        val countAfterFirstInit = initHome.load().entries.size
+        val (init2Code, init2Out, _) = execCli("--home", initDir.absolutePath, "init")
+        check("init twice exits 0 and does not duplicate entries",
+            init1Code == 0 && init2Code == 0 &&
+                initHome.load().entries.size == countAfterFirstInit &&
+                "already initialized" in init2Out)
+
+        initHome.rename(StarterWorldGenerator.DEFAULT_STARTER_ENTRY_ID, "Renamed Starter")
+        initHome.create("User Custom World")
+        initHome.remove("grid:kitely")
+        val (init3Code, _, _) = execCli("--home", initDir.absolutePath, "init")
+        val afterRestore = initHome.load()
+        check("init preserves renamed starter world",
+            init3Code == 0 &&
+                afterRestore.find(StarterWorldGenerator.DEFAULT_STARTER_ENTRY_ID)?.title == "Renamed Starter")
+        check("init preserves user-created world", afterRestore.find("User Custom World") != null)
+        check("init restores removed preset grid", afterRestore.find("grid:kitely") != null)
+
+        // -- --no-seed keeps fresh home empty and prints guidance --------------
+        val noSeedDir = File(tmp, "no-seed-home")
+        val (noSeedCode, noSeedOut, noSeedErr) = execCli("--home", noSeedDir.absolutePath, "--no-seed", "list")
+        check("--no-seed list exits 0", noSeedCode == 0, "err=$noSeedErr")
+        check("--no-seed list leaves directory.json absent and catalog empty",
+            !File(noSeedDir, "directory.json").exists() && ExplorerHome(noSeedDir).load().entries.isEmpty())
+        check("--no-seed list prints guidance for init, create, add, and add-grid",
+            "explorer init" in noSeedOut &&
+                "explorer create" in noSeedOut &&
+                "explorer add" in noSeedOut &&
+                "explorer add-grid" in noSeedOut)
     } finally {
         tmp.deleteRecursively()
     }
