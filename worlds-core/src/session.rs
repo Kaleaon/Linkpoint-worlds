@@ -7,7 +7,7 @@
 //! - `iroh` QUIC 1-to-1 sessions (`run_host`, `run_join`, `run_iroh_session`,
 //!   `run_datagram_loop`) offloading all `LoroDoc` work to [`CrdtWorker`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
@@ -25,30 +25,39 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tracing::{debug, warn};
 
+use crate::abi::{AsyncWasmResponse, LocalSimSnapshot, LocalTickInput};
 use crate::authority::{DiffVerifier, HostAuthority};
 use crate::backup::{
     commit_verified_restore, decrypt_with_passkey_prf, restore_from_recovery_kit_file,
     restore_from_recovery_phrase, BackupError, PasskeyBackupEnvelope, PlayerAssetState,
     RecoveryKitFile, VerifiedRestore,
 };
+use crate::chat::{ChatChannel, ChatMessage, CHAT_INBOX_CAPACITY};
 use crate::crdt_worker::{CrdtHandle, CrdtWorker};
+use crate::datagram::{ItemTransformDatagram, WorldHostReconciler};
+use crate::health::{BlockedActionNotice, ItemStatusBadge};
 use crate::identity::{ensure_first_launch_identity, DidIdentity, IdentityError, KeychainStore};
 use crate::invite::{
     parse_invite_input, InviteBundle, InviteError, InvitePayload, SessionMode,
     DEFAULT_HTTPS_REDIRECT_BASE,
 };
+use crate::manifold::{ManifoldSurface, Vec3d};
 use crate::packet::AvatarPacket as CanonicalAvatarPacket;
 pub use crate::protocol::AvatarPacket;
 use crate::protocol::{
-    AvatarFrame, IntentResult, ObjectReturnNotice, SignedIntentEnvelope, MSG_AVATAR_POS,
-    MSG_BUILD_INTENT, MSG_CRDT_DIFF, MSG_INTENT_RESULT, MSG_RETURN_NOTICE, MSG_SYNC_REQ,
+    AvatarFrame, CreatorRpcTransport, IntentResult, ObjectReturnNotice, ProtocolError,
+    ScriptRpcMessage, SignedIntentEnvelope, WireFrame, MSG_AVATAR_POS, MSG_BUILD_INTENT,
+    MSG_CRDT_DIFF, MSG_INTENT_RESULT, MSG_RETURN_NOTICE, MSG_SCRIPT_RPC, MSG_SYNC_REQ,
 };
+use crate::remote_wasm::RpcBatch;
 use crate::report::{
     deliver_report_https, deliver_report_https_with_root_certs, ReportCategory, ReportTargetType,
     SignedAbuseReport,
 };
+use crate::runtime::InteractiveItemRuntime;
 use crate::safety::{AvatarOverride, AvatarRenderMode, PeerSafetyStore};
 use crate::voice::VoiceSession;
+use crate::wasm_session::SafeDismount;
 use crate::world_doc::{SceneProp, WorldDoc};
 
 /// Active world session details.
@@ -385,17 +394,79 @@ struct PeerAvatarRecord {
 /// or [`WorldSession::set_report_endpoint_url`].
 pub const DEFAULT_REPORT_ENDPOINT_URL: &str = "https://directory.linkpoint.worlds/v1/reports";
 
+/// Framed `MSG_SCRIPT_RPC` transport backed by [`WorldSession`] stream channels.
+///
+/// Outbound [`RpcBatch`] values are encoded as `WireFrame::ScriptRpc` frames
+/// (prefixed with `MSG_SCRIPT_RPC`) and sent without blocking the 30–60 Hz tick
+/// loop. Inbound `MSG_SCRIPT_RPC` frames delivered to [`WorldSession::ingest_script_rpc_frame`]
+/// are drained non-blockingly on the next tick.
+#[derive(Clone)]
+pub struct SessionCreatorRpcTransport {
+    outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    inbox: Arc<std::sync::Mutex<VecDeque<AsyncWasmResponse>>>,
+}
+
+impl SessionCreatorRpcTransport {
+    pub fn new(
+        outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+        inbox: Arc<std::sync::Mutex<VecDeque<AsyncWasmResponse>>>,
+    ) -> Self {
+        Self { outbound_tx, inbox }
+    }
+}
+
+impl CreatorRpcTransport for SessionCreatorRpcTransport {
+    fn submit_batch(&mut self, _endpoint_id: &str, batch: RpcBatch) -> Result<(), ProtocolError> {
+        let frame = WireFrame::ScriptRpc(ScriptRpcMessage::AsyncBatchRequest {
+            batch_id: batch.batch_id,
+            item_id: batch.item_id,
+            sent_at_ms: batch.sent_at_ms,
+            envelopes: batch.envelopes,
+        })
+        .encode()?;
+        self.outbound_tx.send(frame).map_err(|_| {
+            ProtocolError::Transport("WorldSession MSG_SCRIPT_RPC channel closed".into())
+        })
+    }
+
+    fn drain_responses(&mut self, _now_ms: u64) -> Vec<AsyncWasmResponse> {
+        self.inbox
+            .lock()
+            .map(|mut guard| guard.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    async fn exchange_script_rpc(
+        &self,
+        _endpoint_id: &str,
+        frame_bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        if frame_bytes.first().copied() != Some(MSG_SCRIPT_RPC) {
+            return Err(ProtocolError::Transport(
+                "expected MSG_SCRIPT_RPC frame".into(),
+            ));
+        }
+        self.outbound_tx.send(frame_bytes).map_err(|_| {
+            ProtocolError::Transport("WorldSession MSG_SCRIPT_RPC channel closed".into())
+        })?;
+        Ok(Vec::new())
+    }
+}
+
 /// Client-side B2/B3 session coordinating local safety filtering, Avatar Safety Shield,
-/// CRDT prop visibility, optional voice session coupling, and HTTPS signed abuse report submission
-/// without requiring a central server.
+/// CRDT prop visibility, optional voice session coupling, interactive item runtimes over
+/// `MSG_SCRIPT_RPC`, and HTTPS signed abuse report submission without requiring a central server.
 pub struct WorldSession {
     pub safety: Arc<PeerSafetyStore>,
     pub world: Arc<WorldDoc>,
     voice: Option<Arc<VoiceSession>>,
     avatars: RwLock<HashMap<EndpointId, PeerAvatarRecord>>,
-    chat_inbox: RwLock<Vec<ChatFrame>>,
+    chat_inbox: RwLock<VecDeque<ChatMessage>>,
     voice_inbox: RwLock<Vec<VoiceFrame>>,
     report_endpoint: RwLock<Option<String>>,
+    interactive_items: RwLock<HashMap<u64, InteractiveItemRuntime>>,
+    item_host_reconciler: RwLock<WorldHostReconciler>,
+    script_rpc_inbox: Arc<std::sync::Mutex<VecDeque<AsyncWasmResponse>>>,
 }
 
 /// Input fields for signing and submitting an abuse report via [`WorldSession`].
@@ -419,10 +490,110 @@ impl WorldSession {
             world,
             voice: None,
             avatars: RwLock::new(HashMap::new()),
-            chat_inbox: RwLock::new(Vec::new()),
+            chat_inbox: RwLock::new(VecDeque::with_capacity(CHAT_INBOX_CAPACITY)),
             voice_inbox: RwLock::new(Vec::new()),
             report_endpoint: RwLock::new(Some(default_url)),
+            interactive_items: RwLock::new(HashMap::new()),
+            item_host_reconciler: RwLock::new(WorldHostReconciler::new()),
+            script_rpc_inbox: Arc::new(std::sync::Mutex::new(VecDeque::new())),
         }
+    }
+
+    /// Registers a unified [`InteractiveItemRuntime`] with this live [`WorldSession`].
+    pub fn register_interactive_item(&self, runtime: InteractiveItemRuntime) {
+        let item_id = runtime.manifest.item_id;
+        self.interactive_items
+            .write()
+            .unwrap()
+            .insert(item_id, runtime);
+    }
+
+    /// Removes a previously registered [`InteractiveItemRuntime`] from this session.
+    pub fn unregister_interactive_item(&self, item_id: u64) -> Option<InteractiveItemRuntime> {
+        self.interactive_items.write().unwrap().remove(&item_id)
+    }
+
+    /// Returns the number of active interactive items registered in this session.
+    pub fn interactive_item_count(&self) -> usize {
+        self.interactive_items.read().unwrap().len()
+    }
+
+    /// Creates a [`SessionCreatorRpcTransport`] wired to this session's inbound
+    /// `MSG_SCRIPT_RPC` queue and the provided outbound framed stream channel.
+    pub fn script_rpc_transport(
+        &self,
+        outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    ) -> SessionCreatorRpcTransport {
+        SessionCreatorRpcTransport::new(outbound_tx, Arc::clone(&self.script_rpc_inbox))
+    }
+
+    /// Ingests an inbound framed `MSG_SCRIPT_RPC` wire frame received from the
+    /// session stream, queuing any [`AsyncWasmResponse`] entries for non-blocking
+    /// consumption on the next 30–60 Hz tick.
+    pub fn ingest_script_rpc_frame(&self, frame_bytes: &[u8]) -> Result<usize, ProtocolError> {
+        match WireFrame::decode(frame_bytes)? {
+            WireFrame::ScriptRpc(ScriptRpcMessage::AsyncBatchResponse { responses, .. }) => {
+                let count = responses.len();
+                self.script_rpc_inbox.lock().unwrap().extend(responses);
+                Ok(count)
+            }
+            WireFrame::ScriptRpc(_) => Ok(0),
+            _ => Err(ProtocolError::Transport(
+                "expected MSG_SCRIPT_RPC wire frame".into(),
+            )),
+        }
+    }
+
+    /// Steps a registered [`InteractiveItemRuntime`] at 30–60 Hz over any
+    /// [`CreatorRpcTransport`] without blocking on remote RPC round trips.
+    pub fn tick_interactive_item<T: CreatorRpcTransport + ?Sized>(
+        &self,
+        item_id: u64,
+        input: LocalTickInput,
+        now_ms: u64,
+        transport: &mut T,
+    ) -> Option<(LocalSimSnapshot, ItemTransformDatagram)> {
+        let mut items = self.interactive_items.write().unwrap();
+        let runtime = items.get_mut(&item_id)?;
+        let mut host = self.item_host_reconciler.write().unwrap();
+        Some(runtime.tick(input, now_ms, &mut host, transport))
+    }
+
+    /// Returns the unified plain-language [`ItemStatusBadge`] for a registered item.
+    pub fn item_status_badge(&self, item_id: u64, now_ms: u64) -> Option<ItemStatusBadge> {
+        let items = self.interactive_items.read().unwrap();
+        items.get(&item_id).map(|rt| rt.status_badge(now_ms))
+    }
+
+    /// Drains any [`BlockedActionNotice`] events emitted by a registered item.
+    pub fn drain_item_blocked_actions(&self, item_id: u64) -> Vec<BlockedActionNotice> {
+        let mut items = self.interactive_items.write().unwrap();
+        items
+            .get_mut(&item_id)
+            .map(InteractiveItemRuntime::drain_blocked_actions)
+            .unwrap_or_default()
+    }
+
+    /// Triggers a manual retry on a registered offline item.
+    pub fn trigger_item_manual_retry(&self, item_id: u64, now_ms: u64) -> bool {
+        let mut items = self.interactive_items.write().unwrap();
+        items
+            .get_mut(&item_id)
+            .map(|rt| rt.trigger_manual_retry(now_ms))
+            .unwrap_or(false)
+    }
+
+    /// Safely dismounts a seated avatar from a registered interactive item.
+    pub fn safe_dismount_item(
+        &self,
+        item_id: u64,
+        vehicle_pos: Vec3d,
+        manifold: &ManifoldSurface,
+    ) -> Option<SafeDismount> {
+        let mut items = self.interactive_items.write().unwrap();
+        items
+            .get_mut(&item_id)
+            .map(|rt| rt.safe_dismount(vehicle_pos, manifold))
     }
 
     /// Attach a [`VoiceSession`] so local mute/unmute/block/unblock actions synchronize
@@ -548,11 +719,31 @@ impl WorldSession {
     }
 
     /// Ingress boundary for chat messages. Returns `false` if suppressed due to mute or block.
+    ///
+    /// Bounded to [`CHAT_INBOX_CAPACITY`] (256) entries with drop-oldest backpressure.
     pub fn ingest_chat(&self, msg: ChatFrame) -> bool {
+        self.ingest_chat_message(ChatMessage {
+            channel: ChatChannel::Say,
+            sender: msg.sender,
+            recipient: None,
+            timestamp_ms: msg.timestamp_ms,
+            text: msg.text,
+        })
+    }
+
+    /// Ingress boundary for full channel-scoped `TAG_CHAT` messages.
+    /// Returns `false` if suppressed due to mute or block.
+    ///
+    /// Bounded to [`CHAT_INBOX_CAPACITY`] (256) entries with drop-oldest backpressure.
+    pub fn ingest_chat_message(&self, msg: ChatMessage) -> bool {
         if self.safety.is_chat_or_voice_suppressed(msg.sender) {
             return false;
         }
-        self.chat_inbox.write().unwrap().push(msg);
+        let mut inbox = self.chat_inbox.write().unwrap();
+        if inbox.len() >= CHAT_INBOX_CAPACITY {
+            inbox.pop_front();
+        }
+        inbox.push_back(msg);
         true
     }
 
@@ -593,7 +784,21 @@ impl WorldSession {
     }
 
     pub fn drain_chat(&self) -> Vec<ChatFrame> {
-        std::mem::take(&mut *self.chat_inbox.write().unwrap())
+        self.chat_inbox
+            .write()
+            .unwrap()
+            .drain(..)
+            .map(|msg| ChatFrame {
+                sender: msg.sender,
+                timestamp_ms: msg.timestamp_ms,
+                text: msg.text,
+            })
+            .collect()
+    }
+
+    /// Drains all buffered `TAG_CHAT` messages (with channel and optional recipient) without blocking.
+    pub fn drain_chat_messages(&self) -> Vec<ChatMessage> {
+        self.chat_inbox.write().unwrap().drain(..).collect()
     }
 
     pub fn drain_voice(&self) -> Vec<VoiceFrame> {
@@ -835,6 +1040,11 @@ where
                     stats.lock().await.forged_diffs_dropped += 1;
                 }
             },
+            MSG_SCRIPT_RPC => {
+                // Validate framed MSG_SCRIPT_RPC payload; interactive item responses are
+                // routed via SessionCreatorRpcTransport / WorldSession::ingest_script_rpc_frame.
+                let _ = WireFrame::decode(&frame);
+            }
             MSG_BUILD_INTENT => {
                 if let PeerRole::Host { authority } = &role {
                     if let Ok(intent_env) = SignedIntentEnvelope::from_payload(payload) {

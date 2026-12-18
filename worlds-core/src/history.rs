@@ -1,9 +1,9 @@
 //! Local persistence for recently visited and bookmarked worlds so users can
 //! rejoin quickly without needing a new invite link.
 
-use crate::json::{self, obj, JsonValue};
 use crate::signed_invite::now_unix_secs;
 use crate::world::ManifoldKind;
+use serde_json::{json, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,29 +26,23 @@ pub struct SavedWorldEntry {
 }
 
 impl SavedWorldEntry {
-    pub fn to_json(&self) -> JsonValue {
-        obj(vec![
-            ("id", JsonValue::String(self.id.clone())),
-            ("world_name", JsonValue::String(self.world_name.clone())),
-            ("manifold", JsonValue::String(self.manifold.as_str().into())),
-            ("radius", JsonValue::Number(self.radius)),
-            ("world_seed", JsonValue::String(self.world_seed.to_string())),
-            (
-                "topic_fingerprint",
-                JsonValue::String(self.topic_fingerprint.clone()),
-            ),
-            (
-                "host_fingerprint",
-                JsonValue::String(self.host_fingerprint.clone()),
-            ),
-            ("invite_uri", JsonValue::String(self.invite_uri.clone())),
-            ("last_visited", JsonValue::Number(self.last_visited as f64)),
-            ("bookmarked", JsonValue::Bool(self.bookmarked)),
-            ("is_hosted_by_me", JsonValue::Bool(self.is_hosted_by_me)),
-        ])
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "world_name": self.world_name,
+            "manifold": self.manifold.as_str(),
+            "radius": self.radius,
+            "world_seed": self.world_seed.to_string(),
+            "topic_fingerprint": self.topic_fingerprint,
+            "host_fingerprint": self.host_fingerprint,
+            "invite_uri": self.invite_uri,
+            "last_visited": self.last_visited,
+            "bookmarked": self.bookmarked,
+            "is_hosted_by_me": self.is_hosted_by_me,
+        })
     }
 
-    pub fn from_json(v: &JsonValue) -> Option<Self> {
+    pub fn from_json(v: &Value) -> Option<Self> {
         Some(Self {
             id: v.get("id")?.as_str()?.to_string(),
             world_name: v.get("world_name")?.as_str()?.to_string(),
@@ -57,23 +51,23 @@ impl SavedWorldEntry {
             world_seed: v.get("world_seed")?.as_str()?.parse().ok()?,
             topic_fingerprint: v
                 .get("topic_fingerprint")
-                .and_then(JsonValue::as_str)
+                .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
             host_fingerprint: v
                 .get("host_fingerprint")
-                .and_then(JsonValue::as_str)
+                .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
             invite_uri: v.get("invite_uri")?.as_str()?.to_string(),
             last_visited: v.get("last_visited")?.as_u64()?,
             bookmarked: v
                 .get("bookmarked")
-                .and_then(JsonValue::as_bool)
+                .and_then(Value::as_bool)
                 .unwrap_or(false),
             is_hosted_by_me: v
                 .get("is_hosted_by_me")
-                .and_then(JsonValue::as_bool)
+                .and_then(Value::as_bool)
                 .unwrap_or(false),
         })
     }
@@ -90,9 +84,9 @@ impl WorldHistoryStore {
         let path = path.as_ref().to_path_buf();
         let entries = fs::read_to_string(&path)
             .ok()
-            .and_then(|s| json::parse(&s).ok())
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| {
-                v.as_arr()
+                v.as_array()
                     .map(|arr| arr.iter().filter_map(SavedWorldEntry::from_json).collect())
             })
             .unwrap_or_default();
@@ -137,8 +131,8 @@ impl WorldHistoryStore {
         }
     }
 
-    pub fn to_json(&self) -> JsonValue {
-        JsonValue::Array(self.entries.iter().map(SavedWorldEntry::to_json).collect())
+    pub fn to_json(&self) -> Value {
+        Value::Array(self.entries.iter().map(SavedWorldEntry::to_json).collect())
     }
 
     fn sort_and_trim(&mut self) {
@@ -165,7 +159,7 @@ impl WorldHistoryStore {
                 fs::create_dir_all(parent)?;
             }
         }
-        let body = self.to_json().to_json_string();
+        let body = self.to_json().to_string();
         fs::write(&self.path, body)
     }
 }
@@ -178,7 +172,7 @@ mod tests {
     fn persists_recent_and_bookmarked_worlds() {
         let path = std::env::temp_dir().join(format!(
             "lp_worlds_history_test_{}.json",
-            crate::crypto::random_u64()
+            rand::random::<u64>()
         ));
         let mut store = WorldHistoryStore::load_or_empty(&path);
         store

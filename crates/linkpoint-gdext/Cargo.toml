@@ -21,3 +21,6 @@ iroh.workspace = true
 linkpoint-core.workspace = true
 tokio.workspace = true
 worlds-core.workspace = true
+
+[dev-dependencies]
+iroh.workspace = true

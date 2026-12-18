@@ -4,20 +4,156 @@
 //! - Persistent `WorldCrdt` (`LoroDoc`) primitive prop building (spawn, select, move, delete)
 //! - Serverless `iroh` P2P session (`NetHandle`) with 32-byte `AvatarPacket` datagrams
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
+use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::MouseMotion;
+use bevy::input::ButtonState;
 use bevy::prelude::*;
 use bevy_rapier3d::prelude::*;
 use loro::TreeID;
 
 use crate::controller::{SphericalController, StepInput};
-use crate::crdt::{PropKind, SceneProp};
+use crate::crdt::{PeerProfile, PropKind, SceneProp};
 use crate::net::{NetEvent, NetHandle, NetMode};
 use crate::planet::{
     build_planet_mesh_and_collider, surface_radius_at, PlanetParams, DEFAULT_SUBDIVISIONS,
 };
-use crate::protocol::{AvatarPacket, MAX_PEERS};
+use crate::protocol::{
+    flags, AvatarPacket, ChatChannel, ChatMessage, EmoteKind, EmotePacket, CHAT_INBOX_CAPACITY,
+    EMOTE_FLAG_VOICE_ACTIVE, MAX_CHAT_BODY_BYTES, MAX_PEERS,
+};
+
+/// Default client LOD0 triangle budget before falling back to `capsule_fallback`.
+pub const DEFAULT_MAX_LOD0_TRIANGLES: u32 = 20_000;
+
+/// Duration (in seconds) that a triggered procedural emote animation plays.
+const EMOTE_DURATION_SECS: f32 = 2.5;
+
+/// Rig profile matching `AvatarRigProfile` in the Linkpoint Compatibility Contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvatarRigKind {
+    CapsuleFallback,
+    HumanoidGltf,
+    Vrm1,
+}
+
+/// Built-in avatar switcher preset backed by v1 `AvatarManifest` metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct AvatarPreset {
+    pub label: &'static str,
+    pub rig_kind: AvatarRigKind,
+    pub manifest_hash: Option<&'static str>,
+    pub lod0_triangles: u32,
+    pub capsule_color: [f32; 4],
+}
+
+const AVATAR_PRESETS: &[AvatarPreset] = &[
+    AvatarPreset {
+        label: "Capsule (Cyan)",
+        rig_kind: AvatarRigKind::CapsuleFallback,
+        manifest_hash: None,
+        lod0_triangles: 0,
+        capsule_color: [0.20, 0.75, 0.95, 1.0],
+    },
+    AvatarPreset {
+        label: "Explorer glTF (14.5k tris)",
+        rig_kind: AvatarRigKind::HumanoidGltf,
+        manifest_hash: Some(
+            "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+        ),
+        lod0_triangles: 14_500,
+        capsule_color: [0.25, 0.85, 0.55, 1.0],
+    },
+    AvatarPreset {
+        label: "Showcase VRM (65k tris)",
+        rig_kind: AvatarRigKind::Vrm1,
+        manifest_hash: Some(
+            "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+        ),
+        lod0_triangles: 65_000,
+        capsule_color: [0.92, 0.45, 0.78, 1.0],
+    },
+];
+
+/// Evaluates whether an [`AvatarPreset`] can render its custom rig or must fall back
+/// to `capsule_fallback` under the Avatar Safety Shield and `lod0_triangles` budget.
+pub fn preset_uses_custom_rig(
+    preset: &AvatarPreset,
+    max_lod0_triangles: u32,
+    safe_mode: bool,
+    trusted: bool,
+) -> bool {
+    if safe_mode || !trusted {
+        return false;
+    }
+    if preset.rig_kind == AvatarRigKind::CapsuleFallback {
+        return false;
+    }
+    if preset.manifest_hash.is_none() {
+        return false;
+    }
+    preset.lod0_triangles <= max_lod0_triangles
+}
+
+/// Computes a smooth distance-based opacity factor (`0.0..=1.0`) for floating nameplates.
+pub fn compute_nameplate_alpha(distance_meters: f32) -> f32 {
+    if distance_meters <= 15.0 {
+        1.0
+    } else if distance_meters >= 60.0 {
+        0.0
+    } else {
+        1.0 - (distance_meters - 15.0) / 45.0
+    }
+}
+
+/// Computes procedural `(translation_offset, rotation_offset, scale)` for a core emote
+/// gesture at elapsed time `t` seconds.
+pub fn compute_emote_transform(emote: EmoteKind, t: f32) -> (Vec3, Quat, Vec3) {
+    match emote {
+        EmoteKind::None => (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+        EmoteKind::Wave => {
+            let roll = (t * 8.0).sin() * 0.28;
+            let bob = (t * 4.0).sin().abs() * 0.08;
+            (
+                Vec3::new(0.0, bob, 0.0),
+                Quat::from_rotation_z(roll),
+                Vec3::ONE,
+            )
+        }
+        EmoteKind::Nod => {
+            let pitch = (t * 9.0).sin() * 0.25;
+            (Vec3::ZERO, Quat::from_rotation_x(pitch), Vec3::ONE)
+        }
+        EmoteKind::Cheer => {
+            let jump = (t * 7.5).sin().abs() * 0.35;
+            let stretch = 1.0 + (t * 7.5).sin().abs() * 0.12;
+            (
+                Vec3::new(0.0, jump, 0.0),
+                Quat::IDENTITY,
+                Vec3::new(1.0 / stretch.sqrt(), stretch, 1.0 / stretch.sqrt()),
+            )
+        }
+        EmoteKind::Clap => {
+            let pulse = 1.0 + (t * 14.0).sin() * 0.10;
+            (Vec3::ZERO, Quat::IDENTITY, Vec3::new(pulse, 1.0, pulse))
+        }
+        EmoteKind::Sit => (
+            Vec3::new(0.0, -0.32, 0.0),
+            Quat::from_rotation_x(-0.18),
+            Vec3::new(1.08, 0.72, 1.08),
+        ),
+        EmoteKind::Shrug => {
+            let lift = (t * 5.0).sin().abs() * 0.12;
+            let tilt = (t * 5.0).sin() * 0.16;
+            (
+                Vec3::new(0.0, lift, 0.0),
+                Quat::from_rotation_z(tilt),
+                Vec3::new(1.12, 0.94, 1.0),
+            )
+        }
+    }
+}
 
 /// Launches the playable Bevy 3D window for the given networking mode.
 pub fn run_app(mode: NetMode) {
@@ -53,12 +189,22 @@ pub fn run_app(mode: NetMode) {
             selected_kind: PropKind::Cube,
             selected_prop: None,
             avatar_tick: 1,
+            emote_tick: 1,
             avatar_send_timer: Timer::from_seconds(0.05, TimerMode::Repeating),
             crdt_dirty: true,
+            local_peer_id: None,
+            local_display_name: format!("Player ({mode_label})"),
+            avatar_preset_idx: 0,
+            max_lod0_triangles: DEFAULT_MAX_LOD0_TRIANGLES,
+            safe_mode: false,
+            local_voice_active: false,
+            local_emote: EmoteKind::None,
+            local_emote_timer: 0.0,
         })
         .insert_resource(NetResource(net_handle))
         .insert_resource(SyncedProps::default())
         .insert_resource(RemoteAvatars::default())
+        .insert_resource(ChatUiState::default())
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!("Linkpoint Worlds — Spherical Vertical Slice ({mode_label})"),
@@ -76,14 +222,20 @@ pub fn run_app(mode: NetMode) {
             Update,
             (
                 poll_network_events,
+                chat_input_system,
                 rebuild_planet_if_needed,
                 player_controller_system,
+                emote_and_avatar_input_system,
                 placement_reticle_system,
                 prop_editing_system,
                 sync_crdt_props_system,
                 sync_remote_avatars_system,
+                sync_remote_avatar_visuals_system,
+                animate_avatars_system,
+                update_remote_nameplates_system,
                 stream_local_avatar_system,
                 update_hud_system,
+                update_chat_hud_system,
             )
                 .chain(),
         )
@@ -104,8 +256,17 @@ struct WorldState {
     selected_kind: PropKind,
     selected_prop: Option<TreeID>,
     avatar_tick: u32,
+    emote_tick: u32,
     avatar_send_timer: Timer,
     crdt_dirty: bool,
+    local_peer_id: Option<String>,
+    local_display_name: String,
+    avatar_preset_idx: usize,
+    max_lod0_triangles: u32,
+    safe_mode: bool,
+    local_voice_active: bool,
+    local_emote: EmoteKind,
+    local_emote_timer: f32,
 }
 
 #[derive(Resource, Default)]
@@ -113,10 +274,52 @@ struct SyncedProps {
     entities: HashMap<TreeID, (Entity, PropKind)>,
 }
 
+#[derive(Default, Clone)]
+struct RemotePeerSocialState {
+    emote: EmoteKind,
+    emote_timer: f32,
+    voice_active: bool,
+}
+
 #[derive(Resource, Default)]
 struct RemoteAvatars {
     targets: HashMap<u8, (Vec3, Quat)>,
     entities: HashMap<u8, Entity>,
+    peer_ids: HashMap<u8, String>,
+    social: HashMap<u8, RemotePeerSocialState>,
+    nameplates: HashMap<u8, (Entity, Entity)>,
+}
+
+#[derive(Resource)]
+struct ChatUiState {
+    messages: VecDeque<ChatMessage>,
+    input_active: bool,
+    input_buffer: String,
+    channel: ChatChannel,
+    dm_target_slot: Option<u8>,
+    typing_peers: HashSet<u8>,
+}
+
+impl Default for ChatUiState {
+    fn default() -> Self {
+        Self {
+            messages: VecDeque::with_capacity(CHAT_INBOX_CAPACITY),
+            input_active: false,
+            input_buffer: String::new(),
+            channel: ChatChannel::Say,
+            dm_target_slot: None,
+            typing_peers: HashSet::new(),
+        }
+    }
+}
+
+impl ChatUiState {
+    fn push_message(&mut self, msg: ChatMessage) {
+        if self.messages.len() >= CHAT_INBOX_CAPACITY {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(msg);
+    }
 }
 
 #[derive(Component)]
@@ -128,6 +331,9 @@ struct LocalPlayer {
 }
 
 #[derive(Component)]
+struct LocalAvatarVisual;
+
+#[derive(Component)]
 struct OrbitCamera;
 
 #[derive(Component)]
@@ -137,7 +343,30 @@ struct PlacementReticle;
 struct HudText;
 
 #[derive(Component)]
+struct ChatHudText;
+
+#[derive(Component)]
 struct RemoteAvatarMarker {
+    peer_slot: u8,
+}
+
+#[derive(Component)]
+struct RemoteAvatarVisual {
+    peer_slot: u8,
+}
+
+#[derive(Component)]
+struct VoiceHaloMarker {
+    peer_slot: u8,
+}
+
+#[derive(Component)]
+struct RemoteNameplate {
+    peer_slot: u8,
+}
+
+#[derive(Component)]
+struct RemoteNameplateText {
     peer_slot: u8,
 }
 
@@ -204,8 +433,9 @@ fn setup_scene(
             Ccd::enabled(),
         ))
         .with_children(|parent| {
-            // Avatar torso
+            // Avatar torso (animated by local emote hotkeys and updated by avatar switcher)
             parent.spawn((
+                LocalAvatarVisual,
                 Mesh3d(meshes.add(Capsule3d::new(0.35, 1.1))),
                 MeshMaterial3d(materials.add(StandardMaterial {
                     base_color: Color::srgb(0.20, 0.75, 0.95),
@@ -271,15 +501,54 @@ fn setup_hud(mut commands: Commands) {
                 TextColor(Color::srgb(0.92, 0.96, 1.0)),
             ));
         });
+
+    // Compact bottom-left chat HUD and input bar.
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(12.0),
+                left: Val::Px(12.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                max_width: Val::Px(540.0),
+                min_width: Val::Px(360.0),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.04, 0.06, 0.12, 0.80)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                ChatHudText,
+                Text::new("Chat: Press [Enter] or [T] to type"),
+                TextFont {
+                    font_size: 13.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.90, 0.95, 1.0)),
+            ));
+        });
 }
 
 fn poll_network_events(
     net: Res<NetResource>,
     mut world_state: ResMut<WorldState>,
     mut remote_avatars: ResMut<RemoteAvatars>,
+    mut chat_ui: ResMut<ChatUiState>,
 ) {
     for event in net.0.drain_events() {
         match event {
+            NetEvent::LocalIdentity { peer_id } => {
+                world_state.local_peer_id = Some(peer_id.clone());
+                let preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
+                let _ = net.0.crdt.set_profile(
+                    &peer_id,
+                    &PeerProfile {
+                        display_name: world_state.local_display_name.clone(),
+                        avatar_manifest_hash: preset.manifest_hash.map(str::to_string),
+                        capsule_color: preset.capsule_color,
+                    },
+                );
+            }
             NetEvent::Hosting { ticket } => {
                 world_state.ticket = Some(ticket);
                 world_state.status_line =
@@ -287,21 +556,35 @@ fn poll_network_events(
             }
             NetEvent::ConnectedToHost { remote_id } => {
                 let short = &remote_id[..remote_id.len().min(10)];
+                remote_avatars.peer_ids.insert(0, remote_id.clone());
                 world_state.status_line = format!("Connected to host {short}...");
                 world_state.peer_count = world_state.peer_count.max(2);
                 world_state.crdt_dirty = true;
+                if chat_ui.dm_target_slot.is_none() {
+                    chat_ui.dm_target_slot = Some(0);
+                }
             }
             NetEvent::PeerJoined {
                 peer_slot,
                 remote_id,
             } => {
                 let short = &remote_id[..remote_id.len().min(10)];
+                remote_avatars.peer_ids.insert(peer_slot, remote_id.clone());
                 world_state.peer_count = (world_state.peer_count + 1).min(MAX_PEERS);
                 world_state.status_line = format!("Peer #{peer_slot} ({short}...) joined");
+                if chat_ui.dm_target_slot.is_none() {
+                    chat_ui.dm_target_slot = Some(peer_slot);
+                }
             }
             NetEvent::PeerLeft { peer_slot } => {
                 world_state.peer_count = world_state.peer_count.saturating_sub(1).max(1);
                 remote_avatars.targets.remove(&peer_slot);
+                remote_avatars.peer_ids.remove(&peer_slot);
+                remote_avatars.social.remove(&peer_slot);
+                chat_ui.typing_peers.remove(&peer_slot);
+                if chat_ui.dm_target_slot == Some(peer_slot) {
+                    chat_ui.dm_target_slot = remote_avatars.targets.keys().next().copied();
+                }
                 world_state.status_line = format!("Peer #{peer_slot} disconnected");
             }
             NetEvent::CrdtUpdated => {
@@ -310,16 +593,109 @@ fn poll_network_events(
                 }
                 world_state.crdt_dirty = true;
             }
-            NetEvent::RemoteAvatar { peer_slot, packet } => {
+            NetEvent::RemoteAvatar {
+                peer_slot,
+                packet,
+                flags: avatar_flags,
+            } => {
                 let pos = Vec3::from_array(packet.pos);
                 let rot = Quat::from_array(packet.rot).normalize();
                 if pos.is_finite() && rot.is_finite() {
                     remote_avatars.targets.insert(peer_slot, (pos, rot));
                 }
+                if (avatar_flags & flags::TYPING) != 0 {
+                    chat_ui.typing_peers.insert(peer_slot);
+                } else {
+                    chat_ui.typing_peers.remove(&peer_slot);
+                }
+            }
+            NetEvent::ChatReceived(msg) => {
+                chat_ui.push_message(msg);
+            }
+            NetEvent::RemoteEmote { peer_slot, packet } => {
+                let entry = remote_avatars.social.entry(peer_slot).or_default();
+                entry.voice_active = packet.is_voice_active();
+                let emote = packet.emote();
+                if emote != EmoteKind::None {
+                    entry.emote = emote;
+                    entry.emote_timer = EMOTE_DURATION_SECS;
+                }
             }
             NetEvent::Error(msg) => {
                 world_state.status_line = format!("Network error: {msg}");
             }
+        }
+    }
+}
+
+fn chat_input_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut key_events: EventReader<KeyboardInput>,
+    net: Res<NetResource>,
+    remote_avatars: Res<RemoteAvatars>,
+    mut chat_ui: ResMut<ChatUiState>,
+) {
+    if !chat_ui.input_active {
+        // Drain stale key events while chat is unfocused.
+        key_events.clear();
+        if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::KeyT) {
+            chat_ui.input_active = true;
+        }
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::Escape) {
+        chat_ui.input_buffer.clear();
+        chat_ui.input_active = false;
+        key_events.clear();
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::Tab) {
+        chat_ui.channel = chat_ui.channel.next();
+        if chat_ui.channel == ChatChannel::DirectMessage && chat_ui.dm_target_slot.is_none() {
+            chat_ui.dm_target_slot = remote_avatars.targets.keys().next().copied().or(Some(0));
+        }
+    }
+
+    if keys.just_pressed(KeyCode::Enter) {
+        let body = std::mem::take(&mut chat_ui.input_buffer);
+        if !body.trim().is_empty() {
+            let recipient = if chat_ui.channel == ChatChannel::DirectMessage {
+                chat_ui.dm_target_slot.or(Some(0))
+            } else {
+                None
+            };
+            net.0.send_chat(chat_ui.channel, recipient, body);
+        }
+        chat_ui.input_active = false;
+        key_events.clear();
+        return;
+    }
+
+    for ev in key_events.read() {
+        if ev.state != ButtonState::Pressed {
+            continue;
+        }
+        match &ev.logical_key {
+            Key::Backspace => {
+                chat_ui.input_buffer.pop();
+            }
+            Key::Space => {
+                if chat_ui.input_buffer.len() < MAX_CHAT_BODY_BYTES {
+                    chat_ui.input_buffer.push(' ');
+                }
+            }
+            Key::Character(s) => {
+                for ch in s.chars() {
+                    if !ch.is_control()
+                        && chat_ui.input_buffer.len() + ch.len_utf8() <= MAX_CHAT_BODY_BYTES
+                    {
+                        chat_ui.input_buffer.push(ch);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -381,7 +757,7 @@ fn player_controller_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut mouse_motion: EventReader<MouseMotion>,
-    world_state: Res<WorldState>,
+    (world_state, chat_ui): (Res<WorldState>, Res<ChatUiState>),
     mut player_q: Query<(&mut LocalPlayer, &mut Transform, &mut Velocity)>,
     mut camera_q: Query<&mut Transform, (With<OrbitCamera>, Without<LocalPlayer>)>,
 ) {
@@ -391,17 +767,19 @@ fn player_controller_system(
 
     let dt = time.delta_secs().min(0.05);
     let mut move_input = Vec2::ZERO;
-    if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
-        move_input.y += 1.0;
-    }
-    if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
-        move_input.y -= 1.0;
-    }
-    if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
-        move_input.x += 1.0;
-    }
-    if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
-        move_input.x -= 1.0;
+    if !chat_ui.input_active {
+        if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
+            move_input.y += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+            move_input.y -= 1.0;
+        }
+        if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
+            move_input.x += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
+            move_input.x -= 1.0;
+        }
     }
 
     let mut look_delta = Vec2::ZERO;
@@ -413,23 +791,25 @@ fn player_controller_system(
         look_delta = raw_mouse * 0.005;
     }
     // Keyboard camera orbit fallback for trackpads/testing.
-    if keys.pressed(KeyCode::KeyQ) {
-        look_delta.x -= 1.8 * dt;
-    }
-    if keys.pressed(KeyCode::KeyE) {
-        look_delta.x += 1.8 * dt;
-    }
-    if keys.pressed(KeyCode::KeyR) {
-        look_delta.y -= 1.2 * dt;
-    }
-    if keys.pressed(KeyCode::KeyF) {
-        look_delta.y += 1.2 * dt;
+    if !chat_ui.input_active {
+        if keys.pressed(KeyCode::KeyQ) {
+            look_delta.x -= 1.8 * dt;
+        }
+        if keys.pressed(KeyCode::KeyE) {
+            look_delta.x += 1.8 * dt;
+        }
+        if keys.pressed(KeyCode::KeyR) {
+            look_delta.y -= 1.2 * dt;
+        }
+        if keys.pressed(KeyCode::KeyF) {
+            look_delta.y += 1.2 * dt;
+        }
     }
 
     let dir = player_tf.translation.normalize_or(Vec3::Y);
     let ground_r = surface_radius_at(dir, world_state.params.seed, world_state.params.radius);
     let is_grounded = player_tf.translation.length() <= ground_r + 1.35;
-    let jump_pressed = keys.just_pressed(KeyCode::Space);
+    let jump_pressed = !chat_ui.input_active && keys.just_pressed(KeyCode::Space);
 
     let (new_vel, cam_pos, cam_rot) = player.controller.compute_step_velocity(StepInput {
         planet_center: Vec3::ZERO,
@@ -448,6 +828,125 @@ fn player_controller_system(
     if let Ok(mut cam_tf) = camera_q.get_single_mut() {
         cam_tf.translation = cam_pos;
         cam_tf.rotation = cam_rot;
+    }
+}
+
+/// Handles quick-action emote hotkeys (`4..9`), avatar preset switching (`C`),
+/// Safe Mode toggle (`V`), and `VOICE_ACTIVE` speaking indicator toggle (`P`).
+fn emote_and_avatar_input_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    net: Res<NetResource>,
+    chat_ui: Res<ChatUiState>,
+    mut world_state: ResMut<WorldState>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    local_visual_q: Query<&MeshMaterial3d<StandardMaterial>, With<LocalAvatarVisual>>,
+) {
+    if chat_ui.input_active {
+        return;
+    }
+    let triggered_emote = if keys.just_pressed(KeyCode::Digit4) {
+        Some(EmoteKind::Wave)
+    } else if keys.just_pressed(KeyCode::Digit5) {
+        Some(EmoteKind::Nod)
+    } else if keys.just_pressed(KeyCode::Digit6) {
+        Some(EmoteKind::Cheer)
+    } else if keys.just_pressed(KeyCode::Digit7) {
+        Some(EmoteKind::Clap)
+    } else if keys.just_pressed(KeyCode::Digit8) {
+        Some(EmoteKind::Sit)
+    } else if keys.just_pressed(KeyCode::Digit9) {
+        Some(EmoteKind::Shrug)
+    } else {
+        None
+    };
+
+    if let Some(emote) = triggered_emote {
+        world_state.local_emote = emote;
+        world_state.local_emote_timer = EMOTE_DURATION_SECS;
+        let flags = if world_state.local_voice_active {
+            EMOTE_FLAG_VOICE_ACTIVE
+        } else {
+            0
+        };
+        let tick = world_state.emote_tick;
+        world_state.emote_tick = world_state.emote_tick.wrapping_add(1);
+        net.0
+            .publish_local_emote(EmotePacket::new(emote, 1, flags, tick));
+        world_state.status_line = format!("Emote: {}", emote.label());
+    }
+
+    if keys.just_pressed(KeyCode::KeyP) {
+        world_state.local_voice_active = !world_state.local_voice_active;
+        let flags = if world_state.local_voice_active {
+            EMOTE_FLAG_VOICE_ACTIVE
+        } else {
+            0
+        };
+        let tick = world_state.emote_tick;
+        world_state.emote_tick = world_state.emote_tick.wrapping_add(1);
+        net.0.publish_local_emote(EmotePacket::new(
+            EmoteKind::None,
+            u8::from(world_state.local_voice_active) * 4,
+            flags,
+            tick,
+        ));
+        world_state.status_line = if world_state.local_voice_active {
+            "Voice active indicator: ON".to_string()
+        } else {
+            "Voice active indicator: OFF".to_string()
+        };
+    }
+
+    let mut avatar_changed = false;
+    if keys.just_pressed(KeyCode::KeyC) {
+        world_state.avatar_preset_idx = (world_state.avatar_preset_idx + 1) % AVATAR_PRESETS.len();
+        avatar_changed = true;
+    }
+    if keys.just_pressed(KeyCode::KeyV) {
+        world_state.safe_mode = !world_state.safe_mode;
+        avatar_changed = true;
+    }
+
+    if avatar_changed {
+        let preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
+        let custom_rig = preset_uses_custom_rig(
+            &preset,
+            world_state.max_lod0_triangles,
+            world_state.safe_mode,
+            true,
+        );
+        if let Some(peer_id) = world_state.local_peer_id.as_deref() {
+            let _ = net.0.crdt.set_profile(
+                peer_id,
+                &PeerProfile {
+                    display_name: world_state.local_display_name.clone(),
+                    avatar_manifest_hash: preset.manifest_hash.map(str::to_string),
+                    capsule_color: preset.capsule_color,
+                },
+            );
+        }
+        if let Ok(mat_handle) = local_visual_q.get_single() {
+            if let Some(mat) = materials.get_mut(&mat_handle.0) {
+                let c = preset.capsule_color;
+                mat.base_color = Color::srgba(c[0], c[1], c[2], c[3]);
+                mat.metallic = if custom_rig { 0.35 } else { 0.0 };
+            }
+        }
+        world_state.status_line = if custom_rig {
+            format!("Avatar: {} (custom rig active)", preset.label)
+        } else if world_state.safe_mode {
+            format!(
+                "Safe Mode ON — rendering capsule_fallback ({})",
+                preset.label
+            )
+        } else if preset.lod0_triangles > world_state.max_lod0_triangles {
+            format!(
+                "Avatar {} ({} tris > {} budget) -> capsule_fallback",
+                preset.label, preset.lod0_triangles, world_state.max_lod0_triangles
+            )
+        } else {
+            format!("Avatar: {} (capsule_fallback)", preset.label)
+        };
     }
 }
 
@@ -481,9 +980,13 @@ fn prop_editing_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     net: Res<NetResource>,
+    chat_ui: Res<ChatUiState>,
     mut world_state: ResMut<WorldState>,
     player_q: Query<&Transform, With<LocalPlayer>>,
 ) {
+    if chat_ui.input_active {
+        return;
+    }
     if keys.just_pressed(KeyCode::Digit1) {
         world_state.selected_kind = PropKind::Cube;
     }
@@ -647,6 +1150,7 @@ fn sync_crdt_props_system(
 
 fn sync_remote_avatars_system(
     time: Res<Time>,
+    net: Res<NetResource>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -656,7 +1160,7 @@ fn sync_remote_avatars_system(
     let dt = time.delta_secs().min(0.1);
     let lerp_factor = (dt * 12.0).clamp(0.0, 1.0);
 
-    // Despawn avatars for peers that disconnected.
+    // Despawn avatars and floating nameplates for peers that disconnected.
     let stale_slots: Vec<u8> = remote_avatars
         .entities
         .keys()
@@ -667,9 +1171,12 @@ fn sync_remote_avatars_system(
         if let Some(entity) = remote_avatars.entities.remove(&slot) {
             commands.entity(entity).despawn_recursive();
         }
+        if let Some((plate_entity, _)) = remote_avatars.nameplates.remove(&slot) {
+            commands.entity(plate_entity).despawn_recursive();
+        }
     }
 
-    // Spawn avatars for newly observed peers.
+    // Spawn avatars + floating nameplates for newly observed peers.
     let to_spawn: Vec<(u8, Vec3, Quat)> = remote_avatars
         .targets
         .iter()
@@ -678,21 +1185,89 @@ fn sync_remote_avatars_system(
         .collect();
 
     for (peer_slot, target_pos, target_rot) in to_spawn {
-        let hue = ((peer_slot as f32) * 53.0) % 360.0;
-        let color = Color::hsl(hue, 0.78, 0.58);
+        let profile = remote_avatars
+            .peer_ids
+            .get(&peer_slot)
+            .and_then(|id| net.0.crdt.get_profile(id));
+        let color = match &profile {
+            Some(p) => Color::srgba(
+                p.capsule_color[0],
+                p.capsule_color[1],
+                p.capsule_color[2],
+                p.capsule_color[3],
+            ),
+            None => {
+                let hue = ((peer_slot as f32) * 53.0) % 360.0;
+                Color::hsl(hue, 0.78, 0.58)
+            }
+        };
+        let display_name = profile
+            .as_ref()
+            .filter(|p| !p.display_name.trim().is_empty())
+            .map(|p| p.display_name.clone())
+            .unwrap_or_else(|| format!("Peer #{peer_slot}"));
+
         let entity = commands
             .spawn((
                 RemoteAvatarMarker { peer_slot },
-                Mesh3d(meshes.add(Capsule3d::new(0.35, 1.1))),
-                MeshMaterial3d(materials.add(StandardMaterial {
-                    base_color: color,
-                    perceptual_roughness: 0.4,
-                    ..default()
-                })),
                 Transform::from_translation(target_pos).with_rotation(target_rot),
+                Visibility::default(),
             ))
+            .with_children(|parent| {
+                parent.spawn((
+                    RemoteAvatarVisual { peer_slot },
+                    Mesh3d(meshes.add(Capsule3d::new(0.35, 1.1))),
+                    MeshMaterial3d(materials.add(StandardMaterial {
+                        base_color: color,
+                        perceptual_roughness: 0.4,
+                        ..default()
+                    })),
+                ));
+                parent.spawn((
+                    VoiceHaloMarker { peer_slot },
+                    Mesh3d(meshes.add(Torus::new(0.38, 0.45))),
+                    MeshMaterial3d(materials.add(StandardMaterial {
+                        base_color: Color::srgba(0.25, 1.0, 0.45, 0.9),
+                        emissive: LinearRgba::new(0.2, 1.4, 0.45, 1.0),
+                        ..default()
+                    })),
+                    Transform::from_xyz(0.0, 1.05, 0.0),
+                    Visibility::Hidden,
+                ));
+            })
             .id();
         remote_avatars.entities.insert(peer_slot, entity);
+
+        // Billboarded floating screen-space nameplate anchored to the peer's head.
+        let mut text_entity = Entity::PLACEHOLDER;
+        let plate_entity = commands
+            .spawn((
+                RemoteNameplate { peer_slot },
+                Node {
+                    position_type: PositionType::Absolute,
+                    padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.04, 0.06, 0.12, 0.80)),
+                Visibility::Hidden,
+            ))
+            .with_children(|parent| {
+                text_entity = parent
+                    .spawn((
+                        RemoteNameplateText { peer_slot },
+                        Text::new(display_name),
+                        TextFont {
+                            font_size: 13.0,
+                            ..default()
+                        },
+                        TextColor(Color::srgb(0.95, 0.97, 1.0)),
+                    ))
+                    .id();
+            })
+            .id();
+        remote_avatars
+            .nameplates
+            .insert(peer_slot, (plate_entity, text_entity));
     }
 
     // Smoothly interpolate existing remote avatars toward latest datagram transforms.
@@ -704,9 +1279,183 @@ fn sync_remote_avatars_system(
     }
 }
 
+/// Syncs CRDT `capsule_color` updates and `VOICE_ACTIVE` 3D halo visibility on remote avatars.
+fn sync_remote_avatar_visuals_system(
+    net: Res<NetResource>,
+    remote_avatars: Res<RemoteAvatars>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    visual_q: Query<(&RemoteAvatarVisual, &MeshMaterial3d<StandardMaterial>)>,
+    mut halo_q: Query<(&VoiceHaloMarker, &mut Visibility)>,
+) {
+    for (visual, mat_handle) in &visual_q {
+        if let Some(profile) = remote_avatars
+            .peer_ids
+            .get(&visual.peer_slot)
+            .and_then(|id| net.0.crdt.get_profile(id))
+        {
+            if let Some(mat) = materials.get_mut(&mat_handle.0) {
+                let c = profile.capsule_color;
+                mat.base_color = Color::srgba(c[0], c[1], c[2], c[3]);
+            }
+        }
+    }
+
+    for (halo, mut vis) in &mut halo_q {
+        let speaking = remote_avatars
+            .social
+            .get(&halo.peer_slot)
+            .is_some_and(|s| s.voice_active);
+        *vis = if speaking {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
+/// Steps procedural emote animations on local and remote avatar meshes.
+fn animate_avatars_system(
+    time: Res<Time>,
+    mut world_state: ResMut<WorldState>,
+    mut remote_avatars: ResMut<RemoteAvatars>,
+    mut local_q: Query<&mut Transform, With<LocalAvatarVisual>>,
+    mut remote_q: Query<(&RemoteAvatarVisual, &mut Transform), Without<LocalAvatarVisual>>,
+) {
+    let dt = time.delta_secs();
+    if world_state.local_emote_timer > 0.0 {
+        world_state.local_emote_timer = (world_state.local_emote_timer - dt).max(0.0);
+        if world_state.local_emote_timer == 0.0 {
+            world_state.local_emote = EmoteKind::None;
+        }
+    }
+    if let Ok(mut tf) = local_q.get_single_mut() {
+        let elapsed = EMOTE_DURATION_SECS - world_state.local_emote_timer;
+        let (pos, rot, scale) = compute_emote_transform(world_state.local_emote, elapsed);
+        tf.translation = pos;
+        tf.rotation = rot;
+        tf.scale = scale;
+    }
+
+    for state in remote_avatars.social.values_mut() {
+        if state.emote_timer > 0.0 {
+            state.emote_timer = (state.emote_timer - dt).max(0.0);
+            if state.emote_timer == 0.0 {
+                state.emote = EmoteKind::None;
+            }
+        }
+    }
+    for (visual, mut tf) in &mut remote_q {
+        let (emote, elapsed) = remote_avatars
+            .social
+            .get(&visual.peer_slot)
+            .map(|s| (s.emote, EMOTE_DURATION_SECS - s.emote_timer))
+            .unwrap_or((EmoteKind::None, 0.0));
+        let (pos, rot, scale) = compute_emote_transform(emote, elapsed);
+        tf.translation = pos;
+        tf.rotation = rot;
+        tf.scale = scale;
+    }
+}
+
+/// Projects each remote peer's head position into screen space to position billboarded
+/// floating nameplates, showing CRDT `display_name`, `VOICE_ACTIVE` highlights, active
+/// emote badges, and distance-based fade.
+fn update_remote_nameplates_system(
+    net: Res<NetResource>,
+    remote_avatars: Res<RemoteAvatars>,
+    camera_q: Query<(&Camera, &GlobalTransform), With<OrbitCamera>>,
+    avatar_q: Query<(&RemoteAvatarMarker, &Transform)>,
+    mut plate_q: Query<(
+        &RemoteNameplate,
+        &mut Node,
+        &mut BackgroundColor,
+        &mut Visibility,
+    )>,
+    mut text_q: Query<(&RemoteNameplateText, &mut Text, &mut TextColor)>,
+) {
+    let Ok((camera, camera_gtf)) = camera_q.get_single() else {
+        return;
+    };
+    let cam_pos = camera_gtf.translation();
+
+    let mut positions: HashMap<u8, (Vec3, Quat)> = HashMap::new();
+    for (marker, tf) in &avatar_q {
+        positions.insert(marker.peer_slot, (tf.translation, tf.rotation));
+    }
+
+    for (plate, mut node, mut bg, mut vis) in &mut plate_q {
+        let Some(&(avatar_pos, avatar_rot)) = positions.get(&plate.peer_slot) else {
+            *vis = Visibility::Hidden;
+            continue;
+        };
+        let up = avatar_rot * Vec3::Y;
+        let head_world = avatar_pos + up * 1.45;
+        let dist = cam_pos.distance(head_world);
+        let alpha = compute_nameplate_alpha(dist);
+        if alpha <= 0.02 {
+            *vis = Visibility::Hidden;
+            continue;
+        }
+        if let Ok(screen_pos) = camera.world_to_viewport(camera_gtf, head_world) {
+            node.left = Val::Px(screen_pos.x - 48.0);
+            node.top = Val::Px(screen_pos.y - 26.0);
+            let speaking = remote_avatars
+                .social
+                .get(&plate.peer_slot)
+                .is_some_and(|s| s.voice_active);
+            bg.0 = if speaking {
+                Color::srgba(0.08, 0.34, 0.16, 0.88 * alpha)
+            } else {
+                Color::srgba(0.04, 0.06, 0.12, 0.78 * alpha)
+            };
+            *vis = Visibility::Visible;
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+
+    for (plate_text, mut text, mut color) in &mut text_q {
+        let display_name = remote_avatars
+            .peer_ids
+            .get(&plate_text.peer_slot)
+            .and_then(|id| net.0.crdt.get_profile(id))
+            .filter(|p| !p.display_name.trim().is_empty())
+            .map(|p| p.display_name)
+            .unwrap_or_else(|| format!("Peer #{}", plate_text.peer_slot));
+
+        let (speaking, emote) = remote_avatars
+            .social
+            .get(&plate_text.peer_slot)
+            .map(|s| (s.voice_active, s.emote))
+            .unwrap_or((false, EmoteKind::None));
+
+        let mut label = display_name;
+        if speaking {
+            label.push_str(" [SPEAKING]");
+        }
+        if emote != EmoteKind::None {
+            label.push_str(&format!(" [{}]", emote.label()));
+        }
+        text.0 = label;
+
+        let alpha = positions
+            .get(&plate_text.peer_slot)
+            .map(|(pos, rot)| {
+                compute_nameplate_alpha(cam_pos.distance(*pos + (*rot * Vec3::Y) * 1.45))
+            })
+            .unwrap_or(1.0);
+        color.0 = if speaking {
+            Color::srgba(0.55, 1.0, 0.65, alpha)
+        } else {
+            Color::srgba(0.95, 0.97, 1.0, alpha)
+        };
+    }
+}
+
 fn stream_local_avatar_system(
     time: Res<Time>,
     net: Res<NetResource>,
+    chat_ui: Res<ChatUiState>,
     mut world_state: ResMut<WorldState>,
     player_q: Query<&Transform, With<LocalPlayer>>,
 ) {
@@ -723,7 +1472,62 @@ fn stream_local_avatar_system(
         tick: world_state.avatar_tick,
     };
     world_state.avatar_tick = world_state.avatar_tick.wrapping_add(1);
-    net.0.publish_local_avatar(pkt);
+    let mut avatar_flags = 0u32;
+    if chat_ui.input_active {
+        avatar_flags |= flags::TYPING;
+    }
+    if world_state.local_voice_active {
+        avatar_flags |= flags::VOICE_ACTIVE;
+    }
+    net.0.publish_local_avatar_with_flags(pkt, avatar_flags);
+}
+
+fn update_chat_hud_system(
+    chat_ui: Res<ChatUiState>,
+    mut chat_q: Query<&mut Text, With<ChatHudText>>,
+) {
+    let Ok(mut text) = chat_q.get_single_mut() else {
+        return;
+    };
+
+    let mut lines = Vec::new();
+    let start = chat_ui.messages.len().saturating_sub(6);
+    for msg in chat_ui.messages.iter().skip(start) {
+        let short_id = &msg.sender_id[..msg.sender_id.len().min(8)];
+        let ch = msg.channel.label();
+        lines.push(format!("[{ch}] {short_id}: {}", msg.body));
+    }
+
+    if !chat_ui.typing_peers.is_empty() {
+        let mut slots: Vec<u8> = chat_ui.typing_peers.iter().copied().collect();
+        slots.sort_unstable();
+        let labels: Vec<String> = slots
+            .into_iter()
+            .map(|s| {
+                if s == 0 {
+                    "Host".to_string()
+                } else {
+                    format!("Peer #{s}")
+                }
+            })
+            .collect();
+        lines.push(format!("... {} typing", labels.join(", ")));
+    }
+
+    if chat_ui.input_active {
+        let ch_label = match chat_ui.channel {
+            ChatChannel::DirectMessage => format!("DM->#{}", chat_ui.dm_target_slot.unwrap_or(0)),
+            other => other.label().to_string(),
+        };
+        lines.push(format!(
+            "[{ch_label}] (Tab: channel, Esc: cancel) > {}_",
+            chat_ui.input_buffer
+        ));
+    } else {
+        lines.push("Chat: Press [Enter] or [T] to type".to_string());
+    }
+
+    text.0 = lines.join("\n");
 }
 
 fn update_hud_system(
@@ -745,9 +1549,14 @@ fn update_hud_system(
         None => "n/a".to_string(),
     };
 
+    let preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
+    let safe_label = if world_state.safe_mode { "ON" } else { "OFF" };
+
     text.0 = format!(
         "Linkpoint Worlds [{}]  |  Seed: {}  Radius: {:.1}m  |  Peers: {}/{}  Props: {}\n\
          Shape: [1] Cube  [2] Sphere  [3] Pillar  (Active: {})\n\
+         Emotes: [4] Wave [5] Nod [6] Cheer [7] Clap [8] Sit [9] Shrug  |  [P] Voice\n\
+         Avatar: [C] {}  |  [V] Safe Mode: {}\n\
          Move: WASD + Space  |  Orbit: Right-Drag or Q/E/R/F\n\
          Build: Left-Click/B Place  |  Tab Select  |  M Move  |  X Delete\n\
          Ticket: {}\n\
@@ -759,7 +1568,77 @@ fn update_hud_system(
         MAX_PEERS,
         synced.entities.len(),
         world_state.selected_kind.label(),
+        preset.label,
+        safe_label,
         ticket_preview,
         world_state.status_line,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_switcher_enforces_lod0_budget_safe_mode_and_trust() {
+        let capsule = AVATAR_PRESETS[0];
+        let explorer = AVATAR_PRESETS[1];
+        let showcase = AVATAR_PRESETS[2];
+
+        assert!(!preset_uses_custom_rig(
+            &capsule,
+            DEFAULT_MAX_LOD0_TRIANGLES,
+            false,
+            true
+        ));
+        assert!(preset_uses_custom_rig(
+            &explorer,
+            DEFAULT_MAX_LOD0_TRIANGLES,
+            false,
+            true
+        ));
+        // Over-budget manifest falls back to capsule_fallback.
+        assert!(!preset_uses_custom_rig(
+            &showcase,
+            DEFAULT_MAX_LOD0_TRIANGLES,
+            false,
+            true
+        ));
+        // Safe Mode or untrusted peer falls back to capsule_fallback.
+        assert!(!preset_uses_custom_rig(
+            &explorer,
+            DEFAULT_MAX_LOD0_TRIANGLES,
+            true,
+            true
+        ));
+        assert!(!preset_uses_custom_rig(
+            &explorer,
+            DEFAULT_MAX_LOD0_TRIANGLES,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn emote_animations_and_nameplate_distance_fade_are_well_behaved() {
+        for emote in [
+            EmoteKind::Wave,
+            EmoteKind::Nod,
+            EmoteKind::Cheer,
+            EmoteKind::Clap,
+            EmoteKind::Sit,
+            EmoteKind::Shrug,
+        ] {
+            let (pos, rot, scale) = compute_emote_transform(emote, 0.25);
+            assert!(pos.is_finite() && rot.is_finite() && scale.is_finite());
+            assert!(
+                pos != Vec3::ZERO || rot != Quat::IDENTITY || scale != Vec3::ONE,
+                "emote {emote:?} should produce a visible procedural transform"
+            );
+        }
+
+        assert_eq!(compute_nameplate_alpha(5.0), 1.0);
+        assert!(compute_nameplate_alpha(30.0) > 0.0 && compute_nameplate_alpha(30.0) < 1.0);
+        assert_eq!(compute_nameplate_alpha(65.0), 0.0);
+    }
 }

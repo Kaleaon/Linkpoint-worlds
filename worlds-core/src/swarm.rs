@@ -34,46 +34,7 @@ pub const MSG_SYNC_RESP: u8 = 0x04;
 
 static SYNC_REPLY_NONCE: AtomicU64 = AtomicU64::new(1);
 
-/// 64-byte avatar frame: `[32B origin EndpointId][12B pos][16B rot][4B tick]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AvatarFrame {
-    pub origin: EndpointId,
-    pub pos: [f32; 3],
-    pub rot: [f32; 4],
-    pub tick: u32,
-}
-
-impl AvatarFrame {
-    pub fn encode(&self) -> Bytes {
-        let mut buf = Vec::with_capacity(1 + 64);
-        buf.push(MSG_AVATAR_POS);
-        buf.extend_from_slice(self.origin.as_bytes());
-        for v in self.pos {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in self.rot {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.extend_from_slice(&self.tick.to_le_bytes());
-        Bytes::from(buf)
-    }
-
-    pub fn decode(payload: &[u8]) -> Option<Self> {
-        if payload.len() != 64 {
-            return None;
-        }
-        let origin_bytes: [u8; 32] = payload[0..32].try_into().ok()?;
-        let origin = EndpointId::from_bytes(&origin_bytes).ok()?;
-        let f = |o: usize| f32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
-        let tick = u32::from_le_bytes(payload[60..64].try_into().unwrap());
-        Some(Self {
-            origin,
-            pos: [f(32), f(36), f(40)],
-            rot: [f(44), f(48), f(52), f(56)],
-            tick,
-        })
-    }
-}
+pub use crate::avatar::AvatarFrame;
 
 /// Wire payload for `MSG_SYNC_REQ`:
 /// `[32B requester EndpointId][4B attempt u32 LE][4B vv_len u32 LE][vv_len B VersionVector]`.

@@ -12,7 +12,10 @@ use glam::{Vec2, Vec3};
 use godot::prelude::*;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointId, SecretKey};
-use linkpoint_core::{AvatarPacket, ManifoldKind, SphericalController, WorldCrdt, WorldInviteLink};
+use linkpoint_core::{
+    AvatarManifest, AvatarPacket, AvatarSafetyPolicy, ChatChannel, ChatSessionState, EmotePacket,
+    ManifoldKind, SphericalController, WorldCrdt, WorldInviteLink, EMOTE_FLAG_VOICE_ACTIVE,
+};
 use worlds_core::manifold::Manifold;
 use worlds_core::terrain::PlanetParams;
 use worlds_core::world_doc::WorldDoc;
@@ -243,6 +246,8 @@ pub struct LinkpointWorldBridge {
     controller: SphericalController,
     world: WorldCrdt,
     session_state: GdSessionState,
+    avatar_safety: AvatarSafetyPolicy,
+    chat: ChatSessionState,
 }
 
 #[godot_api]
@@ -257,6 +262,8 @@ impl INode for LinkpointWorldBridge {
             controller,
             world,
             session_state,
+            avatar_safety: AvatarSafetyPolicy::default(),
+            chat: ChatSessionState::new(),
         }
     }
 }
@@ -369,23 +376,31 @@ impl LinkpointWorldBridge {
     // ---- WorldSession safety hooks -----------------------------------------
 
     #[func]
-    pub fn mute_peer(&self, peer_key: GString) -> bool {
-        self.session_state.mute_peer(&peer_key.to_string())
+    pub fn mute_peer(&mut self, peer_key: GString) -> bool {
+        let key = peer_key.to_string();
+        self.chat.set_peer_muted(&key, true);
+        self.session_state.mute_peer(&key)
     }
 
     #[func]
-    pub fn unmute_peer(&self, peer_key: GString) -> bool {
-        self.session_state.unmute_peer(&peer_key.to_string())
+    pub fn unmute_peer(&mut self, peer_key: GString) -> bool {
+        let key = peer_key.to_string();
+        self.chat.set_peer_muted(&key, false);
+        self.session_state.unmute_peer(&key)
     }
 
     #[func]
-    pub fn block_peer(&self, peer_key: GString) -> bool {
-        self.session_state.block_peer(&peer_key.to_string())
+    pub fn block_peer(&mut self, peer_key: GString) -> bool {
+        let key = peer_key.to_string();
+        self.chat.set_peer_muted(&key, true);
+        self.session_state.block_peer(&key)
     }
 
     #[func]
-    pub fn unblock_peer(&self, peer_key: GString) -> bool {
-        self.session_state.unblock_peer(&peer_key.to_string())
+    pub fn unblock_peer(&mut self, peer_key: GString) -> bool {
+        let key = peer_key.to_string();
+        self.chat.set_peer_muted(&key, false);
+        self.session_state.unblock_peer(&key)
     }
 
     #[func]
@@ -394,14 +409,17 @@ impl LinkpointWorldBridge {
             .set_avatar_override(&peer_key.to_string(), &mode.to_string())
     }
 
+    /// Enables or disables Avatar Safety Shield Safe Mode without restarting the session.
     #[func]
-    pub fn set_safe_mode(&self, enabled: bool) {
+    pub fn set_safe_mode(&mut self, enabled: bool) {
+        self.avatar_safety.safe_mode = enabled;
         self.session_state.set_safe_mode(enabled);
     }
 
+    /// Returns whether Avatar Safety Shield Safe Mode is currently active.
     #[func]
     pub fn is_safe_mode(&self) -> bool {
-        self.session_state.is_safe_mode()
+        self.avatar_safety.safe_mode || self.session_state.is_safe_mode()
     }
 
     #[func]
@@ -457,16 +475,246 @@ impl LinkpointWorldBridge {
             .set_peer_volume(&peer_key.to_string(), volume)
     }
 
+    /// Suppresses or restores incoming voice and chat from a peer locally.
     #[func]
-    pub fn set_peer_muted(&self, peer_key: GString, muted: bool) -> bool {
-        self.session_state
-            .set_peer_muted(&peer_key.to_string(), muted)
+    pub fn set_peer_muted(&mut self, peer_key: GString, muted: bool) -> bool {
+        let key = peer_key.to_string();
+        self.chat.set_peer_muted(&key, muted);
+        self.session_state.set_peer_muted(&key, muted)
+    }
+
+    /// Writes a peer's `display_name`, optional `avatar_manifest_hash`, and `capsule_color`
+    /// into the CRDT `profile` map keyed by the authenticated `peer_key`.
+    #[func]
+    pub fn set_peer_profile(
+        &self,
+        peer_key: GString,
+        display_name: GString,
+        avatar_manifest_hash: GString,
+        capsule_color: Color,
+    ) -> bool {
+        let key = peer_key.to_string();
+        let name = display_name.to_string();
+        let hash = avatar_manifest_hash.to_string();
+        let hash_opt = (!hash.trim().is_empty()).then_some(hash.as_str());
+        self.world
+            .set_profile(
+                &key,
+                Some(name.as_str()),
+                hash_opt,
+                Some([
+                    capsule_color.r,
+                    capsule_color.g,
+                    capsule_color.b,
+                    capsule_color.a,
+                ]),
+            )
+            .is_ok()
+    }
+
+    /// Reads a peer's CRDT `display_name` (or empty string if unset).
+    #[func]
+    pub fn get_peer_display_name(&self, peer_key: GString) -> GString {
+        match self.world.profile_name(&peer_key.to_string()) {
+            Some(name) => GString::from(name.as_str()),
+            None => GString::new(),
+        }
+    }
+
+    /// Reads a peer's CRDT `avatar_manifest_hash` (or empty string if unset).
+    #[func]
+    pub fn get_peer_avatar_manifest_hash(&self, peer_key: GString) -> GString {
+        match self
+            .world
+            .profile(&peer_key.to_string())
+            .and_then(|p| p.avatar_manifest_hash)
+        {
+            Some(hash) => GString::from(hash.as_str()),
+            None => GString::new(),
+        }
+    }
+
+    /// Reads a peer's CRDT `capsule_color` (defaults to neutral cyan if unset).
+    #[func]
+    pub fn get_peer_capsule_color(&self, peer_key: GString) -> Color {
+        match self
+            .world
+            .profile(&peer_key.to_string())
+            .and_then(|p| p.capsule_color)
+        {
+            Some([r, g, b, a]) => Color::from_rgba(r, g, b, a),
+            None => Color::from_rgba(0.20, 0.75, 0.95, 1.0),
+        }
+    }
+
+    /// Validates a JSON-encoded v1 `AvatarManifest` against schema rules.
+    #[func]
+    pub fn validate_avatar_manifest_json(&self, manifest_json: GString) -> bool {
+        AvatarManifest::from_json(&manifest_json.to_string()).is_ok()
+    }
+
+    /// Sets the local maximum `lod0_triangles` budget for custom avatars.
+    #[func]
+    pub fn set_max_lod0_triangles(&mut self, max_triangles: i64) {
+        self.avatar_safety.max_lod0_triangles = max_triangles.max(0) as u32;
+    }
+
+    /// Marks or unmarks a remote peer key as trusted for custom glTF/VRM avatar rendering.
+    #[func]
+    pub fn set_peer_trusted(&mut self, peer_key: GString, trusted: bool) {
+        self.avatar_safety
+            .set_trusted(&peer_key.to_string(), trusted);
+    }
+
+    /// Evaluates an `AvatarManifest` JSON payload against local `lod0_triangles` budget,
+    /// trust state, and Safe Mode, returning `"humanoid_gltf"`, `"vrm1"`, or `"capsule_fallback"`.
+    #[func]
+    pub fn resolve_avatar_rig_profile(
+        &self,
+        peer_key: GString,
+        manifest_json: GString,
+        is_local: bool,
+    ) -> GString {
+        let res = self.avatar_safety.resolve_manifest_json(
+            &peer_key.to_string(),
+            &manifest_json.to_string(),
+            is_local,
+        );
+        GString::from(res.rig_profile().as_str())
+    }
+
+    /// Encodes an ephemeral 8-byte length-tagged `EmotePacket` datagram (never written to CRDT).
+    #[func]
+    pub fn encode_emote_packet(
+        &self,
+        emote_id: i32,
+        expression_id: i32,
+        voice_active: bool,
+        tick: i64,
+    ) -> PackedByteArray {
+        let flags = if voice_active {
+            EMOTE_FLAG_VOICE_ACTIVE
+        } else {
+            0
+        };
+        let pkt = EmotePacket::new(
+            emote_id.clamp(0, 15) as u8,
+            expression_id.clamp(0, 15) as u8,
+            flags,
+            tick as u32,
+        );
+        PackedByteArray::from(pkt.to_bytes().as_slice())
+    }
+
+    /// Decodes an 8-byte length-tagged `EmotePacket` datagram into a Godot `Dictionary`
+    /// with keys `valid`, `emote_id`, `expression_id`, `voice_active`, and `tick`.
+    #[func]
+    pub fn decode_emote_packet(&self, bytes: PackedByteArray) -> VarDictionary {
+        let mut dict = VarDictionary::new();
+        match EmotePacket::from_bytes(bytes.as_slice()) {
+            Some(pkt) => {
+                dict.set("valid", true);
+                dict.set("emote_id", pkt.emote_id as i32);
+                dict.set("expression_id", pkt.expression_id as i32);
+                dict.set("voice_active", pkt.is_voice_active());
+                dict.set("tick", pkt.tick as i64);
+            }
+            None => {
+                dict.set("valid", false);
+            }
+        }
+        dict
+    }
+
+    /// Validates, sanitizes, and encodes an outbound `TAG_CHAT = 0x08` payload for
+    /// channel (`say`, `whisper`, `shout`, or `dm`) and optional `recipient_id`.
+    /// Returns an empty `PackedByteArray` if validation fails.
+    #[func]
+    pub fn send_chat(
+        &mut self,
+        channel: GString,
+        recipient_id: GString,
+        body: GString,
+    ) -> PackedByteArray {
+        let Some(ch) = ChatChannel::parse(&channel.to_string()) else {
+            return PackedByteArray::new();
+        };
+        let rcpt_str = recipient_id.to_string();
+        let rcpt = (!rcpt_str.trim().is_empty()).then_some(rcpt_str.as_str());
+        match self.chat.send_chat(ch, rcpt, &body.to_string()) {
+            Ok(bytes) => PackedByteArray::from(bytes.as_slice()),
+            Err(_) => PackedByteArray::new(),
+        }
+    }
+
+    /// Ingests a host-stamped `TAG_CHAT` delivery payload into the 256-entry bounded inbox.
+    /// Returns `true` if accepted, `false` if malformed or suppressed by mute/block.
+    #[func]
+    pub fn ingest_chat_frame(&mut self, bytes: PackedByteArray) -> bool {
+        self.chat
+            .ingest_chat_frame(bytes.as_slice())
+            .unwrap_or(false)
+    }
+
+    /// Non-blocking drain of all buffered inbound chat messages as Godot dictionaries
+    /// (`channel`, `sender_id`, `recipient_id`, `timestamp_ms`, `body`).
+    #[func]
+    pub fn drain_chat(&mut self) -> Array<VarDictionary> {
+        let mut out = Array::new();
+        for msg in self.chat.drain_chat() {
+            let mut dict = VarDictionary::new();
+            dict.set("channel", msg.channel.as_str());
+            dict.set("sender_id", msg.sender.to_string());
+            dict.set(
+                "recipient_id",
+                msg.recipient.map(|id| id.to_string()).unwrap_or_default(),
+            );
+            dict.set("timestamp_ms", msg.timestamp_ms as i64);
+            dict.set("body", msg.text);
+            out.push(&dict);
+        }
+        out
+    }
+
+    /// Sets whether the local player is currently typing in the chat input bar.
+    #[func]
+    pub fn set_typing(&mut self, typing: bool) {
+        self.chat.set_typing(typing);
+    }
+
+    /// Returns whether the local player is currently typing.
+    #[func]
+    pub fn is_typing(&self) -> bool {
+        self.chat.is_typing()
+    }
+
+    /// Returns the avatar flag bitmask (`1 << 2` when typing).
+    #[func]
+    pub fn get_avatar_flags(&self) -> i64 {
+        self.chat.avatar_flags() as i64
+    }
+
+    /// Updates typing indicator state for a remote peer.
+    #[func]
+    pub fn set_peer_typing(&mut self, peer_id: GString, typing: bool) {
+        self.chat.set_peer_typing(&peer_id.to_string(), typing);
+    }
+
+    /// Returns the sorted list of remote peer IDs currently typing.
+    #[func]
+    pub fn get_typing_peers(&self) -> PackedStringArray {
+        let mut arr = PackedStringArray::new();
+        for peer in self.chat.typing_peers() {
+            arr.push(peer.as_str());
+        }
+        arr
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use linkpoint_core::{encode_chat_delivery, ChatMessage, AVATAR_FLAG_TYPING};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use worlds_core::{format_ed25519_key, SignedAbuseReport};
@@ -529,5 +777,43 @@ mod tests {
         assert_eq!(status, 202);
         let received = rt.block_on(server_handle).unwrap();
         assert_eq!(received.notes, "GDExt abuse report test");
+    }
+
+    #[test]
+    fn gdext_chat_state_send_drain_and_typing() {
+        let sender = iroh::SecretKey::from_bytes(&[11u8; 32]).public();
+        let recipient = iroh::SecretKey::from_bytes(&[12u8; 32]).public();
+        let mut chat = ChatSessionState::new();
+
+        assert!(!chat.is_typing());
+        chat.set_typing(true);
+        assert!(chat.is_typing());
+        assert_eq!(chat.avatar_flags(), AVATAR_FLAG_TYPING);
+
+        let dm_bytes = chat
+            .send_chat(
+                ChatChannel::parse("dm").unwrap(),
+                Some(&recipient.to_string()),
+                "hello godot",
+            )
+            .expect("send dm");
+        assert!(!dm_bytes.is_empty());
+
+        let delivery = encode_chat_delivery(&ChatMessage {
+            channel: ChatChannel::Shout,
+            sender,
+            recipient: None,
+            timestamp_ms: 999,
+            text: "planet shout".into(),
+        })
+        .unwrap();
+        assert!(chat.ingest_chat_frame(&delivery).unwrap());
+        let drained = chat.drain_chat();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].channel, ChatChannel::Shout);
+        assert_eq!(drained[0].text, "planet shout");
+
+        chat.set_peer_typing("peer-godot", true);
+        assert_eq!(chat.typing_peers(), vec!["peer-godot".to_string()]);
     }
 }
