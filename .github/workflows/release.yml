@@ -539,11 +539,28 @@ jobs:
             fi
           done < <(jq -r '.artifacts[] | [.path, .sha256] | @tsv' "$MANIFEST_PATH")
 
+          CRATE_PREFIX="${CRATE_BASENAME%.crate}/"
           CRATE_ENTRIES="$(tar -tzf "${VERIFY_DIR}/${ARCHIVE_STEM}/${CRATE_REL_PATH}")"
-          if ! grep -q '/Cargo\.toml$' <<< "$CRATE_ENTRIES"; then
+          if ! grep -qxF "${CRATE_PREFIX}Cargo.toml" <<< "$CRATE_ENTRIES"; then
             echo "Packaged crate is missing Cargo.toml" >&2
             exit 1
           fi
+          while IFS= read -r crate_entry; do
+            [ -n "$crate_entry" ] || continue
+            if [[ "$crate_entry" != "${CRATE_PREFIX}"* ]]; then
+              echo "Unexpected crate archive prefix in ${CRATE_BASENAME}: ${crate_entry}" >&2
+              exit 1
+            fi
+            crate_rel="${crate_entry#"${CRATE_PREFIX}"}"
+            case "$crate_rel" in
+              Cargo.toml | Cargo.toml.orig | Cargo.lock | README.md | .cargo_vcs_info.json | src/* | tests/*)
+                ;;
+              *)
+                echo "Unexpected file in ${CRATE_BASENAME}: ${crate_rel}" >&2
+                exit 1
+                ;;
+            esac
+          done <<< "$CRATE_ENTRIES"
 
           ls -lh "$ARCHIVE_PATH"
 

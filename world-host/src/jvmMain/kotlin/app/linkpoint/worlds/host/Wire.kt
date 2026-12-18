@@ -44,6 +44,7 @@ object Msg {
     val AgentUpdate = high(4)
     val LayerData = high(11)
     val ObjectUpdate = high(12)
+    val KillObject = high(16)
     val CoarseLocationUpdate = medium(6)
     val ObjectProperties = medium(9)
     val ObjectPropertiesFamily = medium(10)
@@ -162,16 +163,36 @@ class WireWriter {
     fun vec3(x: Float, y: Float, z: Float) = apply { f32(x); f32(y); f32(z) }
     fun bytes(b: ByteArray) = apply { out.write(b) }
     fun str1(s: String) = apply {
-        val b = s.toByteArray(Charsets.UTF_8) + 0
-        require(b.size <= 255) { "Text too long" }; u8(b.size); out.write(b)
+        val b = truncateUtf8(s, 254)
+        u8(b.size + 1)
+        out.write(b)
+        out.write(0)
     }
     fun str2(s: String) = apply {
-        val b = s.toByteArray(Charsets.UTF_8) + 0
-        require(b.size <= 65535) { "Text too long" }; u16(b.size); out.write(b)
+        val b = truncateUtf8(s, 65534)
+        u16(b.size + 1)
+        out.write(b)
+        out.write(0)
     }
-    fun bin1(b: ByteArray) = apply { require(b.size <= 255); u8(b.size); out.write(b) }
+    fun bin1(b: ByteArray) = apply {
+        val len = b.size.coerceAtMost(255)
+        u8(len)
+        out.write(b, 0, len)
+    }
     fun bin2(b: ByteArray) = apply { require(b.size <= 65535); u16(b.size); out.write(b) }
     fun toByteArray(): ByteArray = out.toByteArray()
+
+    companion object {
+        fun truncateUtf8(s: String, maxBytes: Int): ByteArray {
+            val raw = s.toByteArray(Charsets.UTF_8)
+            if (raw.size <= maxBytes) return raw
+            var end = maxBytes
+            while (end > 0 && (raw[end].toInt() and 0xC0) == 0x80) {
+                end--
+            }
+            return raw.copyOf(end)
+        }
+    }
 }
 
 class WireReader(bytes: ByteArray) {
@@ -552,7 +573,7 @@ object ObjectUpdateEncoder {
         for (obj in objects) {
             val localId = localIdByObjectId[obj.id] ?: continue
             val parentLocalId = if (obj.parentId.isEmpty()) 0L else (localIdByObjectId[obj.parentId] ?: 0L)
-            val record = objectDataFromWorldObject(obj, localId, parentLocalId)
+            val record = runCatching { objectDataFromWorldObject(obj, localId, parentLocalId) }.getOrNull() ?: continue
             if (currentBatch.isNotEmpty() &&
                 (currentBatch.size >= MAX_OBJECTS_PER_PACKET || currentSize + record.size > maxPacketBytes)
             ) {
