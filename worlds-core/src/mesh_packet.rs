@@ -4,11 +4,13 @@
 //! - High-frequency avatar transforms (20–30 Hz close, 10 Hz mid) travel strictly
 //!   as 32-byte `AvatarPacket` frames over direct `iroh` QUIC unreliable datagrams.
 //! - `iroh-gossip` carries only persistent `LoroDoc` diffs (`MSG_CRDT_DIFF`),
-//!   snapshot sync requests (`MSG_SYNC_REQ`), and 1–2 Hz coarse presence
-//!   heartbeats (`MSG_PRESENCE`).
+//!   version-vector delta sync requests/responses (`MSG_SYNC_REQ`, `MSG_SYNC_RESP`),
+//!   and 1–2 Hz coarse presence heartbeats (`MSG_PRESENCE`).
 
 use bytes::Bytes;
 use iroh::EndpointId;
+
+pub use crate::swarm::{SyncRequest, SyncResponse};
 
 /// Dedicated ALPN for direct P2P unreliable avatar datagram links.
 pub const AVATAR_DATAGRAM_ALPN: &[u8] = b"linkpoint-worlds/avatar-dgram/1";
@@ -22,8 +24,11 @@ pub const MSG_CRDT_DIFF: u8 = 0x01;
 /// Gossip message tag for 1–2 Hz coarse presence heartbeats (peer position + EndpointId).
 pub const MSG_PRESENCE: u8 = 0x02;
 
-/// Gossip message tag requesting a full `LoroDoc` snapshot from existing swarm peers.
+/// Gossip message tag requesting a version-vector delta sync from the elected swarm responder.
 pub const MSG_SYNC_REQ: u8 = 0x03;
+
+/// Gossip message tag carrying a targeted version-vector delta sync response.
+pub const MSG_SYNC_RESP: u8 = 0x04;
 
 pub use crate::avatar::AvatarPacket;
 
@@ -125,7 +130,8 @@ impl PresenceHeartbeat {
 pub enum GossipMessage {
     CrdtDiff(Vec<u8>),
     Presence(PresenceHeartbeat),
-    SyncReq,
+    SyncReq(SyncRequest),
+    SyncResp(SyncResponse),
 }
 
 impl GossipMessage {
@@ -138,7 +144,8 @@ impl GossipMessage {
                 Bytes::from(buf)
             }
             GossipMessage::Presence(hb) => hb.encode(),
-            GossipMessage::SyncReq => Bytes::from_static(&[MSG_SYNC_REQ]),
+            GossipMessage::SyncReq(req) => req.encode(),
+            GossipMessage::SyncResp(resp) => resp.encode(),
         }
     }
 
@@ -147,7 +154,8 @@ impl GossipMessage {
         match tag {
             MSG_CRDT_DIFF => Some(GossipMessage::CrdtDiff(payload.to_vec())),
             MSG_PRESENCE => PresenceHeartbeat::decode_payload(payload).map(GossipMessage::Presence),
-            MSG_SYNC_REQ if payload.is_empty() => Some(GossipMessage::SyncReq),
+            MSG_SYNC_REQ => SyncRequest::decode(payload).map(GossipMessage::SyncReq),
+            MSG_SYNC_RESP => SyncResponse::decode(payload).map(GossipMessage::SyncResp),
             _ => None,
         }
     }
@@ -236,7 +244,30 @@ mod tests {
         let diff = GossipMessage::CrdtDiff(vec![1, 2, 3, 4]);
         assert_eq!(GossipMessage::decode(&diff.encode()), Some(diff));
 
-        let req = GossipMessage::SyncReq;
-        assert_eq!(GossipMessage::decode(&req.encode()), Some(req));
+        let doc = loro::LoroDoc::new();
+        doc.get_map("props").insert("k", 7_i64).unwrap();
+        doc.commit();
+        let req = GossipMessage::SyncReq(SyncRequest {
+            requester: id,
+            attempt: 2,
+            version_vector: doc.oplog_vv(),
+        });
+        let req_encoded = req.encode();
+        assert_eq!(req_encoded[0], MSG_SYNC_REQ);
+        assert_eq!(GossipMessage::decode(&req_encoded), Some(req));
+
+        let resp = GossipMessage::SyncResp(SyncResponse {
+            requester: id,
+            attempt: 2,
+            nonce: 42,
+            delta: vec![9, 8, 7, 6],
+        });
+        let resp_encoded = resp.encode();
+        assert_eq!(resp_encoded[0], MSG_SYNC_RESP);
+        assert_eq!(GossipMessage::decode(&resp_encoded), Some(resp));
+
+        // Legacy 1-byte SyncReq and truncated SyncResp must be rejected.
+        assert_eq!(GossipMessage::decode(&[MSG_SYNC_REQ]), None);
+        assert_eq!(GossipMessage::decode(&[MSG_SYNC_RESP, 1, 2, 3]), None);
     }
 }

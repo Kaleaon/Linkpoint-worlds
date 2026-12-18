@@ -1,17 +1,173 @@
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use iroh::endpoint::presets;
+use iroh::Endpoint;
 use worlds_core::abi::{
-    HudStateDescriptor, ItemDegradationMode, LocalTickInput, VehicleKinematicParams, FLAG_BOOSTING,
-    FLAG_OFFLINE_LOCAL, FLAG_ROLLBACK_CORRECTION, FLAG_ROLLBACK_SMOOTHING,
+    AsyncWasmResponse, HudStateDescriptor, ItemDegradationMode, LocalTickInput,
+    VehicleKinematicParams, WasmAuthDecision, WasmRpcKind, FLAG_BOOSTING, FLAG_OFFLINE_LOCAL,
+    FLAG_ROLLBACK_CORRECTION, FLAG_ROLLBACK_SMOOTHING,
 };
 use worlds_core::datagram::WorldHostReconciler;
+use worlds_core::health::{BadgeSeverity, BlockedActionKind, HealthStatus};
+use worlds_core::identity::IdentityKeypair;
 use worlds_core::manifest::{
     build_signed_manifest, LocalBehaviorDescriptor, LocalBehaviorKind, ManifestError,
     PhysicsModule, RemoteWasmEndpoint, Sha256KeyedVerifier,
 };
-use worlds_core::manifold::{SphereManifold, Vec3d};
-use worlds_core::remote_wasm::{CreatorNodePolicy, SimulatedCreatorNode};
-use worlds_core::InteractiveItemRuntime;
+use worlds_core::manifold::{ManifoldSurface, SphereManifold, Vec3d};
+use worlds_core::net::{
+    serve_script_rpc_once, ticket_for, IrohCreatorRpcTransport, SCRIPT_RPC_ALPN,
+};
+use worlds_core::protocol::{
+    CreatorRpcTransport, ProtocolError, ScriptRpcMessage, WireFrame, MSG_SCRIPT_RPC,
+};
+use worlds_core::remote_wasm::RpcBatch;
+use worlds_core::safety::PeerSafetyStore;
+use worlds_core::wasm_session::{
+    CollisionBounds, DefaultShellVerifier, LocalShellDescriptor, WasmSessionState,
+};
+use worlds_core::world_doc::WorldDoc;
+use worlds_core::{InteractiveItemRuntime, WorldSession};
+
+#[derive(Debug, Clone, Copy)]
+enum CreatorNodePolicy {
+    ApproveAll,
+    RejectBoost { authoritative_fuel: f32 },
+    RejectCurrencySpend { authoritative_balance: u32 },
+}
+
+/// Test-only deterministic simulated creator WASM node implementing
+/// [`CreatorRpcTransport`]. Production code in `worlds-core` never depends on this.
+#[derive(Debug)]
+struct SimulatedCreatorNode {
+    rtt_ms: u64,
+    reachable: bool,
+    policy: CreatorNodePolicy,
+    queue: VecDeque<(u64, AsyncWasmResponse)>,
+    total_requests_received: u64,
+    total_envelopes_processed: u64,
+}
+
+impl SimulatedCreatorNode {
+    fn new(rtt_ms: u64, policy: CreatorNodePolicy) -> Self {
+        Self {
+            rtt_ms,
+            reachable: true,
+            policy,
+            queue: VecDeque::new(),
+            total_requests_received: 0,
+            total_envelopes_processed: 0,
+        }
+    }
+}
+
+impl CreatorRpcTransport for SimulatedCreatorNode {
+    fn submit_batch(&mut self, _endpoint_id: &str, batch: RpcBatch) -> Result<(), ProtocolError> {
+        if !self.reachable {
+            return Ok(());
+        }
+        self.total_requests_received += 1;
+        let deliver_at_ms = batch.sent_at_ms + self.rtt_ms;
+
+        for env in batch.envelopes {
+            self.total_envelopes_processed += 1;
+            let kind = WasmRpcKind::from_u32(env.kind);
+            let (decision, override_flags, authoritative_f32, reason_code) =
+                match (self.policy, kind) {
+                    (
+                        CreatorNodePolicy::RejectBoost { authoritative_fuel },
+                        Some(WasmRpcKind::UnlockBoost),
+                    ) => (
+                        WasmAuthDecision::Rejected as u32,
+                        0,
+                        authoritative_fuel,
+                        403,
+                    ),
+                    (
+                        CreatorNodePolicy::RejectCurrencySpend {
+                            authoritative_balance,
+                        },
+                        Some(WasmRpcKind::SpendCurrency),
+                    ) => (
+                        WasmAuthDecision::Rejected as u32,
+                        authoritative_balance,
+                        env.payload_f32,
+                        402,
+                    ),
+                    _ => (WasmAuthDecision::Approved as u32, 0, 0.0, 0),
+                };
+
+            self.queue.push_back((
+                deliver_at_ms,
+                AsyncWasmResponse {
+                    request_id: env.request_id,
+                    item_id: env.item_id,
+                    origin_tick: env.origin_tick,
+                    decision,
+                    override_flags,
+                    authoritative_f32,
+                    reason_code,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn drain_responses(&mut self, now_ms: u64) -> Vec<AsyncWasmResponse> {
+        let mut ready = Vec::new();
+        let mut remaining = VecDeque::new();
+        while let Some((deliver_at, resp)) = self.queue.pop_front() {
+            if deliver_at <= now_ms {
+                ready.push(resp);
+            } else {
+                remaining.push_back((deliver_at, resp));
+            }
+        }
+        self.queue = remaining;
+        ready
+    }
+
+    async fn exchange_script_rpc(
+        &self,
+        _endpoint_id: &str,
+        frame_bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        if !self.reachable {
+            return Err(ProtocolError::Transport("simulated creator offline".into()));
+        }
+        let WireFrame::ScriptRpc(ScriptRpcMessage::AsyncBatchRequest {
+            batch_id,
+            item_id,
+            envelopes,
+            ..
+        }) = WireFrame::decode(&frame_bytes)?
+        else {
+            return Err(ProtocolError::Transport(
+                "expected AsyncBatchRequest frame".into(),
+            ));
+        };
+        let responses = envelopes
+            .into_iter()
+            .map(|env| AsyncWasmResponse {
+                request_id: env.request_id,
+                item_id: env.item_id,
+                origin_tick: env.origin_tick,
+                decision: WasmAuthDecision::Approved as u32,
+                override_flags: 0,
+                authoritative_f32: 0.0,
+                reason_code: 0,
+            })
+            .collect();
+        WireFrame::ScriptRpc(ScriptRpcMessage::AsyncBatchResponse {
+            batch_id,
+            item_id,
+            responses,
+        })
+        .encode()
+    }
+}
 
 fn make_key(seed: u8) -> [u8; 32] {
     let mut k = [0u8; 32];
@@ -496,4 +652,357 @@ fn ac5_unreachable_creator_node_degrades_safely_to_offline_local() {
     );
     assert_eq!(host.accepted_datagrams, 480);
     assert_eq!(host.crdt_writes, 0);
+}
+
+/// AC6: Timing out on a commerce or progression action transitions the item to
+/// offline mode, emits a structured `BlockedActionNotice` confirming no charge,
+/// exposes a plain-language `ItemStatusBadge` with retry support, and recovers
+/// cleanly upon manual retry when the creator returns.
+#[test]
+fn ac6_timeout_on_commerce_or_progression_emits_blocked_action_notice_and_plain_badge() {
+    let creator = make_key(41);
+    let buyer = make_key(42);
+    let verifier = Sha256KeyedVerifier;
+    let planet = SphereManifold::new(64.0);
+
+    let mut manifest = default_vehicle_manifest(5001, creator, buyer);
+    manifest.remote_wasm.rpc_timeout_ms = 500;
+    // Re-sign manifest after modifying rpc_timeout_ms.
+    let manifest = build_signed_manifest(
+        5001,
+        creator,
+        buyer,
+        manifest.local_behavior,
+        manifest.remote_wasm,
+    );
+    let mut rt =
+        InteractiveItemRuntime::load(manifest, &verifier, &buyer, 1_700_000_000_000, planet, 250)
+            .expect("valid manifest");
+    let mut host = WorldHostReconciler::new();
+    let mut creator_node = SimulatedCreatorNode::new(40, CreatorNodePolicy::ApproveAll);
+
+    // Creator node drops right as player triggers a currency spend on tick 1.
+    creator_node.reachable = false;
+    let mut notices = Vec::new();
+    for tick in 1..=50u64 {
+        let now_ms = (tick * 1000) / 60;
+        let input = LocalTickInput {
+            tick,
+            dt_secs: 1.0 / 60.0,
+            throttle: 0.7,
+            hud_slot_trigger: if tick == 1 || tick == 40 { 1 } else { 0 },
+            predicted_spend: if tick == 1 || tick == 40 { 25 } else { 0 },
+            boost_requested: u8::from(tick == 45),
+            ..LocalTickInput::default()
+        };
+        let _ = rt.tick(input, now_ms, &mut host, &mut creator_node);
+        notices.extend(rt.drain_blocked_actions());
+    }
+
+    assert_eq!(rt.predictor.mode, ItemDegradationMode::OfflineLocal);
+    assert_eq!(rt.resilience_state(), WasmSessionState::LocalShellFallback);
+
+    // Zero silent drops: both the timed-out/offline purchase and offline boost emitted notices.
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.action_kind == BlockedActionKind::SpendCurrency),
+        "expected BlockedActionNotice for timed-out/offline SpendCurrency"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.action_kind == BlockedActionKind::UnlockBoost),
+        "expected BlockedActionNotice for offline UnlockBoost"
+    );
+    for notice in &notices {
+        assert!(notice.message.to_lowercase().contains("not charged"));
+        assert!(notice.can_manual_retry);
+    }
+
+    // Unified plain-language ItemStatusBadge with retry countdown and manual retry.
+    let badge = rt.visible_status_badge(833).expect("badge visible offline");
+    assert_eq!(badge.status, HealthStatus::Degraded);
+    assert_eq!(badge.severity, BadgeSeverity::Recovery);
+    assert!(badge.can_manual_retry);
+    assert!(badge.next_retry_in_ms.is_some());
+    assert!(badge.reconnect_action.as_ref().is_some_and(|a| a.enabled));
+    let combined = format!("{} {}", badge.title, badge.detail).to_lowercase();
+    assert!(!combined.contains("rtt ceiling"));
+    assert!(!combined.contains("interactive budget"));
+    assert!(!combined.contains("archival escrow"));
+
+    // Creator recovers -> player clicks manual Retry -> item returns to Healthy/Online.
+    creator_node.reachable = true;
+    assert!(rt.trigger_manual_retry(850));
+    assert_eq!(rt.resilience_state(), WasmSessionState::Reconnecting);
+
+    for tick in 51..=120u64 {
+        let now_ms = (tick * 1000) / 60;
+        let _ = rt.tick(
+            LocalTickInput {
+                tick,
+                dt_secs: 1.0 / 60.0,
+                ..LocalTickInput::default()
+            },
+            now_ms,
+            &mut host,
+            &mut creator_node,
+        );
+    }
+    assert_eq!(rt.predictor.mode, ItemDegradationMode::Online);
+    assert_eq!(rt.resilience_state(), WasmSessionState::Healthy);
+    assert!(rt.visible_status_badge(2_000).is_none());
+}
+
+/// AC7: `WorldSession` registers `InteractiveItemRuntime` and wires interactive
+/// item RPCs over framed `MSG_SCRIPT_RPC` channels without blocking the hot loop.
+#[test]
+fn ac7_world_session_wires_interactive_item_over_msg_script_rpc() {
+    let creator_kp = IdentityKeypair::from_seed([51u8; 32]);
+    let buyer = make_key(52);
+    let verifier = Sha256KeyedVerifier;
+    let planet = SphereManifold::new(64.0);
+
+    let manifest = default_vehicle_manifest(6001, creator_kp.public_key_bytes(), buyer);
+    let mut rt =
+        InteractiveItemRuntime::load(manifest, &verifier, &buyer, 1_700_000_000_000, planet, 300)
+            .expect("valid manifest");
+
+    // Attach Ed25519-signed read-only local shell descriptor.
+    let shell = LocalShellDescriptor::sign(
+        "6001",
+        worlds_core::blake3::hash(b"shell-asset"),
+        CollisionBounds {
+            half_extents: Vec3d::new(1.0, 0.8, 2.0),
+        },
+        1.5,
+        &creator_kp,
+    );
+    rt.attach_local_shell(shell, &DefaultShellVerifier)
+        .expect("Ed25519 shell verified");
+    rt.set_avatar_seated(true);
+
+    let world = Arc::new(WorldDoc::new(
+        worlds_core::terrain::PlanetParams::default(),
+        worlds_core::manifold::Manifold::Sphere,
+        "test-world",
+        "host-did",
+    ));
+    let safety = Arc::new(PeerSafetyStore::new());
+    let session = WorldSession::new(world, safety);
+    session.register_interactive_item(rt);
+    assert_eq!(session.interactive_item_count(), 1);
+
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut transport = session.script_rpc_transport(out_tx);
+
+    // Tick 1 queues a heartbeat batch and emits a framed MSG_SCRIPT_RPC wire frame.
+    let (snap, _dgram) = session
+        .tick_interactive_item(
+            6001,
+            LocalTickInput {
+                tick: 1,
+                dt_secs: 1.0 / 60.0,
+                throttle: 1.0,
+                ..LocalTickInput::default()
+            },
+            16,
+            &mut transport,
+        )
+        .expect("item registered");
+    assert_eq!(snap.crdt_writes, 0);
+
+    let frame = out_rx.try_recv().expect("MSG_SCRIPT_RPC frame emitted");
+    assert_eq!(frame[0], MSG_SCRIPT_RPC);
+    let WireFrame::ScriptRpc(ScriptRpcMessage::AsyncBatchRequest {
+        batch_id,
+        item_id,
+        envelopes,
+        ..
+    }) = WireFrame::decode(&frame).expect("valid WireFrame")
+    else {
+        panic!("expected AsyncBatchRequest");
+    };
+    assert_eq!(item_id, 6001);
+    assert!(!envelopes.is_empty());
+
+    // Deliver framed MSG_SCRIPT_RPC response back into WorldSession.
+    let responses: Vec<AsyncWasmResponse> = envelopes
+        .into_iter()
+        .map(|env| AsyncWasmResponse {
+            request_id: env.request_id,
+            item_id: env.item_id,
+            origin_tick: env.origin_tick,
+            decision: WasmAuthDecision::Approved as u32,
+            override_flags: 0,
+            authoritative_f32: 0.0,
+            reason_code: 0,
+        })
+        .collect();
+    let resp_frame = WireFrame::ScriptRpc(ScriptRpcMessage::AsyncBatchResponse {
+        batch_id,
+        item_id,
+        responses,
+    })
+    .encode()
+    .unwrap();
+    assert_eq!(session.ingest_script_rpc_frame(&resp_frame).unwrap(), 1);
+
+    // Next tick drains the response non-blockingly and remains Healthy.
+    let _ = session.tick_interactive_item(
+        6001,
+        LocalTickInput {
+            tick: 2,
+            dt_secs: 1.0 / 60.0,
+            ..LocalTickInput::default()
+        },
+        40,
+        &mut transport,
+    );
+    let badge = session.item_status_badge(6001, 40).expect("badge exists");
+    assert_eq!(badge.status, HealthStatus::Healthy);
+    assert!(!badge.visible);
+
+    // Safe avatar dismount works directly through WorldSession.
+    let dismount = session
+        .safe_dismount_item(
+            6001,
+            Vec3d::new(0.0, 64.0, 0.0),
+            &ManifoldSurface::Sphere {
+                center: Vec3d::ZERO,
+                radius: 64.0,
+            },
+        )
+        .expect("dismount");
+    assert!((dismount.dismount_position.y - 65.5).abs() < 1e-6);
+}
+
+/// AC8: `IrohCreatorRpcTransport` exchanges framed `MSG_SCRIPT_RPC` batches over
+/// a real localhost `iroh` QUIC bi-stream without blocking `InteractiveItemRuntime::tick`.
+#[tokio::test]
+async fn ac8_iroh_creator_rpc_transport_exchanges_msg_script_rpc_over_quic() {
+    let server_ep = Endpoint::builder(presets::Minimal)
+        .alpns(vec![SCRIPT_RPC_ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let client_ep = Endpoint::builder(presets::Minimal)
+        .alpns(vec![SCRIPT_RPC_ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+
+    let server_ticket = ticket_for(&server_ep);
+    let server_task = tokio::spawn({
+        let ep = server_ep.clone();
+        async move {
+            serve_script_rpc_once(&ep, |req| match req {
+                ScriptRpcMessage::AsyncBatchRequest {
+                    batch_id,
+                    item_id,
+                    envelopes,
+                    ..
+                } => ScriptRpcMessage::AsyncBatchResponse {
+                    batch_id,
+                    item_id,
+                    responses: envelopes
+                        .into_iter()
+                        .map(|env| AsyncWasmResponse {
+                            request_id: env.request_id,
+                            item_id: env.item_id,
+                            origin_tick: env.origin_tick,
+                            decision: WasmAuthDecision::Approved as u32,
+                            override_flags: 0,
+                            authoritative_f32: 0.0,
+                            reason_code: 0,
+                        })
+                        .collect(),
+                },
+                other => other,
+            })
+            .await
+            .unwrap();
+        }
+    });
+
+    let creator = make_key(61);
+    let buyer = make_key(62);
+    let remote = RemoteWasmEndpoint::default_for(server_ticket, [0xCD; 32]);
+    let manifest = build_signed_manifest(
+        7001,
+        creator,
+        buyer,
+        LocalBehaviorDescriptor {
+            kind: LocalBehaviorKind::Vehicle,
+            tick_rate_hz: 60,
+            physics_module: PhysicsModule::AnalyticManifold,
+            vehicle: VehicleKinematicParams::default(),
+            hud: HudStateDescriptor::default(),
+        },
+        remote,
+    );
+    let mut rt = InteractiveItemRuntime::load(
+        manifest,
+        &Sha256KeyedVerifier,
+        &buyer,
+        1_700_000_000_000,
+        SphereManifold::new(64.0),
+        100,
+    )
+    .expect("valid manifest");
+
+    let mut host = WorldHostReconciler::new();
+    let mut transport = IrohCreatorRpcTransport::new(client_ep.clone(), Duration::from_secs(5));
+
+    // Tick 1 dispatches an async MSG_SCRIPT_RPC batch without blocking.
+    let t0 = Instant::now();
+    let (snap, _) = rt.tick(
+        LocalTickInput {
+            tick: 1,
+            dt_secs: 1.0 / 60.0,
+            throttle: 1.0,
+            ..LocalTickInput::default()
+        },
+        16,
+        &mut host,
+        &mut transport,
+    );
+    assert!(t0.elapsed() < Duration::from_millis(50));
+    assert_eq!(snap.crdt_writes, 0);
+
+    server_task.await.unwrap();
+
+    // Poll until the background task deposits the decoded response into the inbox.
+    let mut received = false;
+    for step in 2..=30u64 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = rt.tick(
+            LocalTickInput {
+                tick: step,
+                dt_secs: 1.0 / 60.0,
+                ..LocalTickInput::default()
+            },
+            step * 16,
+            &mut host,
+            &mut transport,
+        );
+        if rt.wasm_client.total_responses_received >= 1 {
+            received = true;
+            break;
+        }
+    }
+    assert!(
+        received,
+        "expected async MSG_SCRIPT_RPC response over localhost iroh QUIC stream"
+    );
+
+    client_ep.close().await;
+    server_ep.close().await;
 }
