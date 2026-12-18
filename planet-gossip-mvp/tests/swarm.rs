@@ -178,23 +178,40 @@ async fn eight_peer_swarm_joins_and_converges_via_unicast_sync() {
             "peer {idx} should have initiated unicast QUIC sync"
         );
     }
+    // Because `PlanetSyncHandler` caps concurrent inbound syncs at
+    // `MAX_CONCURRENT_INBOUND_SYNCS` (4), simultaneous joiners that hit
+    // `sync-busy` on the host legitimately fall back to syncing from an
+    // already-synced `NeighborUp` peer. Verify both that the host served
+    // initial sync(s) and that the swarm served at least 7 unicast syncs total.
+    let total_served = || -> u64 {
+        peers
+            .iter()
+            .map(|p| p.metrics.unicast_syncs_served.load(Ordering::Relaxed))
+            .sum()
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while peers[0]
+    while (peers[0]
         .metrics
         .unicast_syncs_served
         .load(Ordering::Relaxed)
-        < 7
+        == 0
+        || total_served() < 7)
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let host_served = peers[0]
+        .metrics
+        .unicast_syncs_served
+        .load(Ordering::Relaxed);
+    let swarm_served = total_served();
     assert!(
-        peers[0]
-            .metrics
-            .unicast_syncs_served
-            .load(Ordering::Relaxed)
-            >= 7,
-        "host should have served unicast syncs to all 7 joiners"
+        host_served >= 1,
+        "host should have served at least one unicast sync (served={host_served})"
+    );
+    assert!(
+        swarm_served >= 7,
+        "swarm should have served unicast syncs to all 7 joiners (total_served={swarm_served}, host_served={host_served})"
     );
 
     // Every peer makes a unique edit; all 8 peers should converge.
