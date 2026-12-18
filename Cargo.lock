@@ -9445,6 +9445,7 @@ dependencies = [
  "tracing-subscriber",
  "wasmi",
  "wat",
+ "worlds-identity",
  "x25519-dalek",
  "zeroize",
 ]
@@ -9457,6 +9458,8 @@ version = "0.1.0"
 name = "worlds-lobby"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+ "tokio",
  "worlds-core",
 ]
 

@@ -606,7 +606,7 @@ impl ObjectReturnNotice {
 }
 
 /// Top-level framed wire message multiplexed over an `iroh` connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WireFrame {
     /// Persistent LoroDoc CRDT diff payload (`MSG_CRDT_DIFF`).
     CrdtDiff(Vec<u8>),
@@ -682,7 +682,7 @@ impl WireFrame {
 /// Proprietary remote WASM bytecode never crosses this channel; only action
 /// inputs, outputs, safe state patches, heartbeats, and reconciliation messages
 /// are transmitted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScriptRpcMessage {
     InvokeRequest {
@@ -700,6 +700,17 @@ pub enum ScriptRpcMessage {
         state_patch: Vec<u8>,
         server_tick: u64,
         state_version: u64,
+    },
+    AsyncBatchRequest {
+        batch_id: u64,
+        item_id: u64,
+        sent_at_ms: u64,
+        envelopes: Vec<crate::abi::AsyncWasmRpcEnvelope>,
+    },
+    AsyncBatchResponse {
+        batch_id: u64,
+        item_id: u64,
+        responses: Vec<crate::abi::AsyncWasmResponse>,
     },
     HeartbeatPing {
         probe_id: u64,
@@ -740,6 +751,35 @@ pub trait ScriptRpcTransport: Send + Sync {
     /// Sends an encoded `MSG_SCRIPT_RPC` wire frame to `endpoint_id` and awaits
     /// the framed response.
     async fn exchange_frame(
+        &self,
+        endpoint_id: &str,
+        frame_bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, ProtocolError>;
+}
+
+/// Async transport trait for [`crate::InteractiveItemRuntime`] backed by framed
+/// `MSG_SCRIPT_RPC` streams (e.g. `iroh` bidirectional QUIC streams or
+/// [`crate::WorldSession`] channels).
+///
+/// The 30–60 Hz local prediction loop calls non-blocking [`Self::submit_batch`]
+/// and [`Self::drain_responses`], while async tasks drive
+/// [`Self::exchange_script_rpc`] over `MSG_SCRIPT_RPC`.
+#[allow(async_fn_in_trait)]
+pub trait CreatorRpcTransport: Send + Sync {
+    /// Enqueues an outbound `RpcBatch` for asynchronous delivery to `endpoint_id`
+    /// without blocking the 30–60 Hz local prediction loop.
+    fn submit_batch(
+        &mut self,
+        endpoint_id: &str,
+        batch: crate::remote_wasm::RpcBatch,
+    ) -> Result<(), ProtocolError>;
+
+    /// Non-blocking drain of arrived `AsyncWasmResponse` values ready by `now_ms`.
+    fn drain_responses(&mut self, now_ms: u64) -> Vec<crate::abi::AsyncWasmResponse>;
+
+    /// Sends an encoded `MSG_SCRIPT_RPC` wire frame to `endpoint_id` and awaits
+    /// the framed `MSG_SCRIPT_RPC` response.
+    async fn exchange_script_rpc(
         &self,
         endpoint_id: &str,
         frame_bytes: Vec<u8>,

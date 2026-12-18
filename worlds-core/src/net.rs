@@ -44,6 +44,10 @@ pub const TAG_PROFILE: u8 = 0x07;
 /// Default bound on concurrently hosted peers (B2 host loop).
 pub const MAX_PEERS: usize = 16;
 
+/// Upper bound for writing the initial snapshot/delta frame to a joining peer
+/// so a stalled reader cannot hang the join handshake indefinitely.
+const INITIAL_SYNC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Relayed avatar datagram: 32 B origin endpoint id (stamped by the host
 /// from the sender's authenticated connection, never trusted from the
 /// payload — D5) + the 48 B avatar packet.
@@ -189,13 +193,19 @@ async fn host_handshake(
         Ok(Ok((TAG_VV, bytes))) => Some(bytes),
         _ => None,
     };
-    {
+    let (tag, payload) = {
         let w = world.lock().await;
         match peer_vv.as_deref().and_then(|vv| w.export_updates_since(vv)) {
-            Some(delta) => write_frame(&mut send, TAG_DELTA, &delta).await?,
-            None => write_frame(&mut send, TAG_SNAPSHOT, &w.export_snapshot()).await?,
+            Some(delta) => (TAG_DELTA, delta),
+            None => (TAG_SNAPSHOT, w.export_snapshot()),
         }
-    }
+    };
+    tokio::time::timeout(
+        INITIAL_SYNC_WRITE_TIMEOUT,
+        write_frame(&mut send, tag, &payload),
+    )
+    .await
+    .map_err(|_| -> BoxError { "timed out writing initial sync frame".into() })??;
     Ok((send, recv))
 }
 
@@ -312,10 +322,12 @@ pub async fn host_once(
     };
     match tokio::time::timeout(window, read_frame(&mut recv)).await {
         Ok(Ok((TAG_DIFF, bytes))) => {
-            let w = world.lock().await;
-            report.diff_status = match w.import_diff(&peer, &bytes) {
-                Ok(()) => "accepted".to_string(),
-                Err(e) => e.to_string(),
+            report.diff_status = {
+                let w = world.lock().await;
+                match w.import_diff(&peer, &bytes) {
+                    Ok(()) => "accepted".to_string(),
+                    Err(e) => e.to_string(),
+                }
             };
             write_frame(&mut send, TAG_STATUS, report.diff_status.as_bytes()).await?;
         }
@@ -419,7 +431,9 @@ pub async fn join_with_endpoint(
 
 // ---- B2: multi-peer host loop + long-lived peer session ----
 
-type OnWorldChanged = Arc<dyn Fn(&WorldDoc) + Send + Sync>;
+/// Non-blocking notification invoked after an admitted mutation commits to the
+/// hosted `WorldDoc` and the world mutex has been released.
+pub type OnWorldChanged = Arc<dyn Fn() + Send + Sync>;
 
 struct PeerHandle {
     conn: Connection,
@@ -612,16 +626,16 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
                 let status = {
                     let w = state.world.lock().await;
                     match w.import_diff(&peer, &payload) {
-                        Ok(()) => {
-                            if let Some(on_change) = &state.on_change {
-                                on_change(&w);
-                            }
-                            "accepted".to_string()
-                        }
+                        Ok(()) => "accepted".to_string(),
                         Err(e) => e.to_string(),
                     }
                 };
                 let accepted = status == "accepted";
+                if accepted {
+                    if let Some(on_change) = &state.on_change {
+                        on_change();
+                    }
+                }
                 {
                     let mut s = send.lock().await;
                     let _ = write_frame(&mut s, TAG_STATUS, status.as_bytes()).await;
@@ -638,9 +652,9 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
                         {
                             let w = state.world.lock().await;
                             w.set_profile_name(&peer, name);
-                            if let Some(on_change) = &state.on_change {
-                                on_change(&w);
-                            }
+                        }
+                        if let Some(on_change) = &state.on_change {
+                            on_change();
                         }
                         let announcement = format!("{peer}\n{name}");
                         state
@@ -836,6 +850,216 @@ impl PeerSession {
             let _ = send.finish();
         }
         self.conn.close(0u32.into(), b"done");
+    }
+}
+
+// ---- Framed MSG_SCRIPT_RPC transport over iroh bi-streams ----
+
+/// ALPN protocol identifier for creator-hosted `MSG_SCRIPT_RPC` streams.
+#[cfg(feature = "extras")]
+pub const SCRIPT_RPC_ALPN: &[u8] = b"linkpoint-script-rpc/1";
+
+/// Writes a length-prefixed `WireFrame` (starting with `MSG_SCRIPT_RPC`) to an `iroh` stream.
+#[cfg(feature = "extras")]
+pub async fn write_script_rpc_frame(
+    send: &mut SendStream,
+    frame_bytes: &[u8],
+) -> Result<(), crate::protocol::ProtocolError> {
+    if frame_bytes.first().copied() != Some(crate::protocol::MSG_SCRIPT_RPC) {
+        return Err(crate::protocol::ProtocolError::Transport(
+            "expected MSG_SCRIPT_RPC wire frame".into(),
+        ));
+    }
+    if frame_bytes.len() > crate::protocol::MAX_FRAME_BYTES + 5 {
+        return Err(crate::protocol::ProtocolError::FrameTooLarge {
+            actual: frame_bytes.len(),
+            max: crate::protocol::MAX_FRAME_BYTES,
+        });
+    }
+    send.write_u32(frame_bytes.len() as u32)
+        .await
+        .map_err(|e| crate::protocol::ProtocolError::Transport(e.to_string()))?;
+    send.write_all(frame_bytes)
+        .await
+        .map_err(|e| crate::protocol::ProtocolError::Transport(e.to_string()))?;
+    let _ = send.finish();
+    Ok(())
+}
+
+/// Reads a length-prefixed `MSG_SCRIPT_RPC` `WireFrame` from an `iroh` receive stream.
+#[cfg(feature = "extras")]
+pub async fn read_script_rpc_frame(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<Vec<u8>, crate::protocol::ProtocolError> {
+    let len = recv
+        .read_u32()
+        .await
+        .map_err(|e| crate::protocol::ProtocolError::Transport(e.to_string()))?
+        as usize;
+    if len > crate::protocol::MAX_FRAME_BYTES + 5 {
+        return Err(crate::protocol::ProtocolError::FrameTooLarge {
+            actual: len,
+            max: crate::protocol::MAX_FRAME_BYTES,
+        });
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| crate::protocol::ProtocolError::Transport(e.to_string()))?;
+    if buf.first().copied() != Some(crate::protocol::MSG_SCRIPT_RPC) {
+        return Err(crate::protocol::ProtocolError::Transport(
+            "expected MSG_SCRIPT_RPC wire frame".into(),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Serves a single incoming `SCRIPT_RPC_ALPN` connection on a creator node endpoint,
+/// decoding the `WireFrame::ScriptRpc` request, invoking `handler`, and writing the
+/// framed `MSG_SCRIPT_RPC` response back over the bi-stream.
+#[cfg(feature = "extras")]
+pub async fn serve_script_rpc_once<F>(
+    endpoint: &Endpoint,
+    handler: F,
+) -> Result<(), crate::protocol::ProtocolError>
+where
+    F: FnOnce(crate::protocol::ScriptRpcMessage) -> crate::protocol::ScriptRpcMessage,
+{
+    let incoming = endpoint
+        .accept()
+        .await
+        .ok_or_else(|| crate::protocol::ProtocolError::Transport("endpoint closed".into()))?;
+    let conn = incoming
+        .await
+        .map_err(|e| crate::protocol::ProtocolError::Transport(e.to_string()))?;
+    let (mut send, mut recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| crate::protocol::ProtocolError::Transport(e.to_string()))?;
+    let req_bytes = read_script_rpc_frame(&mut recv).await?;
+    let crate::protocol::WireFrame::ScriptRpc(req_msg) =
+        crate::protocol::WireFrame::decode(&req_bytes)?
+    else {
+        return Err(crate::protocol::ProtocolError::Transport(
+            "expected ScriptRpc wire frame".into(),
+        ));
+    };
+    let resp_msg = handler(req_msg);
+    let resp_bytes = crate::protocol::WireFrame::ScriptRpc(resp_msg).encode()?;
+    write_script_rpc_frame(&mut send, &resp_bytes).await?;
+    // Allow the client to finish reading the framed response and close the connection
+    // before dropping `conn` on the server side.
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    Ok(())
+}
+
+/// Real `iroh` QUIC implementation of [`crate::protocol::CreatorRpcTransport`]
+/// sending framed `MSG_SCRIPT_RPC` messages over `SCRIPT_RPC_ALPN` bi-streams.
+///
+/// `submit_batch` spawns an asynchronous task onto the active Tokio runtime and
+/// deposits decoded [`crate::abi::AsyncWasmResponse`] values into a non-blocking
+/// inbox so the 30–60 Hz local prediction loop never blocks.
+#[cfg(feature = "extras")]
+#[derive(Clone)]
+pub struct IrohCreatorRpcTransport {
+    endpoint: Endpoint,
+    timeout: Duration,
+    inbox: Arc<std::sync::Mutex<std::collections::VecDeque<crate::abi::AsyncWasmResponse>>>,
+}
+
+#[cfg(feature = "extras")]
+impl IrohCreatorRpcTransport {
+    pub fn new(endpoint: Endpoint, timeout: Duration) -> Self {
+        Self {
+            endpoint,
+            timeout,
+            inbox: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        }
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+}
+
+#[cfg(feature = "extras")]
+impl crate::protocol::CreatorRpcTransport for IrohCreatorRpcTransport {
+    fn submit_batch(
+        &mut self,
+        endpoint_id: &str,
+        batch: crate::remote_wasm::RpcBatch,
+    ) -> Result<(), crate::protocol::ProtocolError> {
+        let frame_bytes = crate::protocol::WireFrame::ScriptRpc(
+            crate::protocol::ScriptRpcMessage::AsyncBatchRequest {
+                batch_id: batch.batch_id,
+                item_id: batch.item_id,
+                sent_at_ms: batch.sent_at_ms,
+                envelopes: batch.envelopes,
+            },
+        )
+        .encode()?;
+        let this = self.clone();
+        let target = endpoint_id.to_string();
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+            crate::protocol::ProtocolError::Transport(
+                "no active Tokio runtime for async MSG_SCRIPT_RPC dispatch".into(),
+            )
+        })?;
+        handle.spawn(async move {
+            if let Ok(resp_bytes) = this.exchange_script_rpc(&target, frame_bytes).await {
+                if let Ok(crate::protocol::WireFrame::ScriptRpc(
+                    crate::protocol::ScriptRpcMessage::AsyncBatchResponse { responses, .. },
+                )) = crate::protocol::WireFrame::decode(&resp_bytes)
+                {
+                    if let Ok(mut guard) = this.inbox.lock() {
+                        guard.extend(responses);
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn drain_responses(&mut self, _now_ms: u64) -> Vec<crate::abi::AsyncWasmResponse> {
+        self.inbox
+            .lock()
+            .map(|mut guard| guard.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    async fn exchange_script_rpc(
+        &self,
+        endpoint_id: &str,
+        frame_bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, crate::protocol::ProtocolError> {
+        let ticket = EndpointTicket::from_str(endpoint_id)
+            .map_err(|e| crate::protocol::ProtocolError::Transport(e.to_string()))?;
+        let conn = tokio::time::timeout(
+            self.timeout,
+            self.endpoint
+                .connect(ticket.endpoint_addr().clone(), SCRIPT_RPC_ALPN),
+        )
+        .await
+        .map_err(|_| crate::protocol::ProtocolError::Transport("iroh connect timed out".into()))?
+        .map_err(|e| crate::protocol::ProtocolError::Transport(e.to_string()))?;
+
+        let (mut send, mut recv) = tokio::time::timeout(self.timeout, conn.open_bi())
+            .await
+            .map_err(|_| {
+                crate::protocol::ProtocolError::Transport("iroh open_bi timed out".into())
+            })?
+            .map_err(|e| crate::protocol::ProtocolError::Transport(e.to_string()))?;
+
+        write_script_rpc_frame(&mut send, &frame_bytes).await?;
+        let resp = tokio::time::timeout(self.timeout, read_script_rpc_frame(&mut recv))
+            .await
+            .map_err(|_| {
+                crate::protocol::ProtocolError::Transport(
+                    "MSG_SCRIPT_RPC response timed out".into(),
+                )
+            })??;
+        conn.close(0u32.into(), b"rpc-done");
+        Ok(resp)
     }
 }
 

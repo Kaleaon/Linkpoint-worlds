@@ -24,6 +24,7 @@ extras = [
     "dep:rand",
     "dep:sha2",
     "dep:tokio-util",
+    "dep:worlds-identity",
     "dep:x25519-dalek",
     "dep:zeroize",
 ]
@@ -61,6 +62,7 @@ tokio.workspace = true
 tokio-util = { workspace = true, optional = true }
 tracing = "0.1"
 wasmi = { version = "0.40", optional = true }
+worlds-identity = { path = "../worlds-identity", optional = true }
 x25519-dalek = { version = "2.0", features = ["static_secrets"], optional = true }
 zeroize = { version = "1.8", features = ["derive"], optional = true }
 

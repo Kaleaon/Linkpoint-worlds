@@ -208,6 +208,18 @@
   no size claim ships without a measured encode. D7 still holds: no
   Second Life assets, creator-owned imports only.
 
+- **D23. Inverse compiler v0 is greedy occupancy fitting, no ML
+  (Dec 18, 2026).** Joe chose the inverse compiler next after slice 1.
+  `worlds-core/src/inverse_compiler.rs` samples a creator-owned mesh
+  (indexed input or OBJ `v`/`f`; glTF out of scope for v0) into a
+  bounded occupancy grid and greedily adds signed primitives —
+  residual/false-positive component candidates, negative carving,
+  coordinate-descent refinement — emitting a §12 program plus a
+  measured size/IoU/surface-error/loss report (lossless-or-explicit).
+  Deterministic: same input + options => identical bytes. Axis-aligned
+  rounded boxes only in v0; rotation/taper fitting, Kotlin mirror,
+  manifest wiring, and avatar chunks remain later slices. D7 holds.
+
 ## Open questions for Joe
 
 > Q1–Q3 remain open for Joe's final sign-off; each carries a **Recommended Default** used by [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) so implementation is unblocked until Joe confirms or overrides. Q4 and Q5 were answered on Dec 14, 2026 (D17 and D15).

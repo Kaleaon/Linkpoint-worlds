@@ -254,7 +254,7 @@ class LpWorldArchive private constructor(
                                 budget.addDecompressedBytes(entry.size)
                                 entry.size
                             } else {
-                                val buf = scratchBuf ?: ByteArray(DEFAULT_CHUNK_BYTES).also { scratchBuf = it }
+                                val buf = scratchBuf ?: ByteArray(8192).also { scratchBuf = it }
                                 measureEntrySizeBounded(zipFile, entry, name, budget, buf)
                             }
                             entrySizes[name] = size
