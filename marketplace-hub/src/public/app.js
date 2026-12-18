@@ -1,4 +1,5 @@
 import { blake3Hex } from '../crypto/blake3.mjs';
+import { createTabsController } from './components/tabs.js';
 import { announceStatus, announceAlert } from './announcer.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -126,7 +127,6 @@ const state = {
   editingListingId: null,
   versioningListingId: null,
   lastCatalogCount: null,
-  catalogRequestSeq: 0,
   cart: { items: [], totalCents: 0, itemCount: 0 },
   inventory: [],
   demoAnimId: null,
@@ -303,8 +303,55 @@ function showToast(msg, isError = false, { announce = true } = {}) {
   }
 }
 
-function switchRole(role) {
-  state.activeRole = role === 'creator' ? 'creator' : 'buyer';
+const panelLoadState = new Map();
+
+function beginPanelLoad(key) {
+  const prev = panelLoadState.get(key);
+  if (prev) {
+    prev.controller.abort();
+  }
+  const seq = (prev?.seq || 0) + 1;
+  const controller = new AbortController();
+  panelLoadState.set(key, { seq, controller });
+  return {
+    signal: controller.signal,
+    isStale: () => controller.signal.aborted || panelLoadState.get(key)?.seq !== seq,
+  };
+}
+
+const tabsControllers = {
+  buyer: null,
+  creator: null,
+};
+
+function hideRolePanels(role) {
+  const navId = role === 'creator' ? 'creatorTabs' : 'buyerTabs';
+  const nav = document.getElementById(navId);
+  if (!nav) return;
+  nav.querySelectorAll('[role="tab"]').forEach((tab) => {
+    const panelId = tab.getAttribute('aria-controls');
+    const panel = panelId ? document.getElementById(panelId) : null;
+    if (panel) {
+      panel.classList.remove('active');
+      panel.hidden = true;
+      panel.setAttribute('hidden', '');
+    }
+  });
+}
+
+function handleTabActivated(role, tabId) {
+  state.activeTabByRole[role] = tabId;
+  if (!state.authToken) return;
+  if (tabId === 'cart') loadCart();
+  if (tabId === 'orders') loadOrders();
+  if (tabId === 'creator-publish') loadCreatorListings();
+  if (tabId === 'creator-payouts') loadCreatorPayouts();
+}
+
+function switchRole(role, { tabId = null, focus = false } = {}) {
+  const nextRole = role === 'creator' ? 'creator' : 'buyer';
+  const prevRole = nextRole === 'creator' ? 'buyer' : 'creator';
+  state.activeRole = nextRole;
   const isBuyer = state.activeRole === 'buyer';
 
   const buyerBtn = document.getElementById('roleBuyerBtn');
@@ -317,25 +364,8 @@ function switchRole(role) {
   document.getElementById('buyerTabs').classList.toggle('hidden', !isBuyer);
   document.getElementById('creatorTabs').classList.toggle('hidden', isBuyer);
 
-  switchTab(state.activeTabByRole[state.activeRole]);
-}
-
-function switchTab(tabId) {
-  state.activeTabByRole[state.activeRole] = tabId;
-
-  document.querySelectorAll('.tab').forEach((t) => {
-    const isActive = t.dataset.tab === tabId;
-    t.classList.toggle('active', isActive);
-    t.setAttribute('aria-selected', String(isActive));
-  });
-  document.querySelectorAll('.panel').forEach((p) => {
-    p.classList.toggle('active', p.id === `tab-${tabId}`);
-  });
-
-  if (tabId === 'cart') loadCart();
-  if (tabId === 'orders') loadOrders();
-  if (tabId === 'creator-publish') loadCreatorListings();
-  if (tabId === 'creator-payouts') loadCreatorPayouts();
+  hideRolePanels(prevRole);
+  switchTab(tabId || state.activeTabByRole[state.activeRole], { focus });
 }
 
 async function setDevInspectorOpen(open) {
@@ -367,7 +397,33 @@ function renderDevInspectorStaticInfo() {
   }
 }
 
+function switchTab(tabId, options = {}) {
+  const activeController = tabsControllers[state.activeRole];
+  if (activeController?.activate(tabId, options)) {
+    return;
+  }
+  for (const [role, controller] of Object.entries(tabsControllers)) {
+    if (role !== state.activeRole && controller?.activate(tabId, options)) {
+      return;
+    }
+  }
+}
+
 async function init() {
+  const buyerTablist = document.getElementById('buyerTabs');
+  if (buyerTablist) {
+    tabsControllers.buyer = createTabsController(buyerTablist, {
+      onActivate: (tabId) => handleTabActivated('buyer', tabId),
+    });
+  }
+  const creatorTablist = document.getElementById('creatorTabs');
+  if (creatorTablist) {
+    tabsControllers.creator = createTabsController(creatorTablist, {
+      onActivate: (tabId) => handleTabActivated('creator', tabId),
+    });
+  }
+  hideRolePanels('creator');
+
   state.bootstrap = await api('/api/bootstrap');
   await authenticateBrowserSession();
 
@@ -389,16 +445,6 @@ async function init() {
   // Role switcher
   document.getElementById('roleBuyerBtn').addEventListener('click', () => switchRole('buyer'));
   document.getElementById('roleCreatorBtn').addEventListener('click', () => switchRole('creator'));
-
-  // Role-scoped tabs
-  document.querySelectorAll('.tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (btn.dataset.role && btn.dataset.role !== state.activeRole) {
-        switchRole(btn.dataset.role);
-      }
-      switchTab(btn.dataset.tab);
-    });
-  });
 
   // Catalog filters
   [
@@ -436,8 +482,7 @@ async function init() {
     if (state.activeDemoListingId) {
       await addToCart(state.activeDemoListingId, null);
       closeDemoModal({ skipFocusRestore: true });
-      switchRole('buyer');
-      switchTab('cart');
+      switchRole('buyer', { tabId: 'cart', focus: true });
     }
   });
   // Gift Modal
@@ -498,7 +543,7 @@ async function init() {
 }
 
 async function loadCatalog({ announce = false } = {}) {
-  const requestSeq = ++state.catalogRequestSeq;
+  const { signal, isStale } = beginPanelLoad('catalog');
   const params = new URLSearchParams();
   const q = document.getElementById('searchQuery').value.trim();
   if (q) params.set('q', q);
@@ -522,8 +567,14 @@ async function loadCatalog({ announce = false } = {}) {
   if (document.getElementById('filterTransfer').checked) params.set('transfer', 'true');
   if (document.getElementById('filterDemo').checked) params.set('demoOnly', 'true');
 
-  const data = await api(`/api/listings?${params.toString()}`);
-  if (requestSeq !== state.catalogRequestSeq) return;
+  let data;
+  try {
+    data = await api(`/api/listings?${params.toString()}`, { signal });
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
 
   const prevCount = state.lastCatalogCount;
   state.listings = data.listings;
@@ -843,7 +894,15 @@ async function addToCart(listingId, giftToDid, recipientName = null) {
 }
 
 async function loadCart() {
-  const { cart } = await api('/api/cart');
+  const { signal, isStale } = beginPanelLoad('cart');
+  let cart;
+  try {
+    ({ cart } = await api('/api/cart', { signal }));
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
   state.cart = cart;
   renderCart();
 }
@@ -1044,7 +1103,15 @@ async function handleDevTestCheckout() {
 }
 
 async function loadOrders() {
-  const data = await api('/api/orders');
+  const { signal, isStale } = beginPanelLoad('orders');
+  let data;
+  try {
+    data = await api('/api/orders', { signal });
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
   state.inventory = data.inventory;
 
   const listEl = document.getElementById('inventoryList');
@@ -1513,7 +1580,15 @@ async function handlePublishListingVersion(e) {
 }
 
 async function loadCreatorPayouts() {
-  const summary = await api('/api/creators/payouts');
+  const { signal, isStale } = beginPanelLoad('creator');
+  let summary;
+  try {
+    summary = await api('/api/creators/payouts', { signal });
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
   const feeScheduleBox = document.getElementById('feeScheduleBox');
   clearChildren(feeScheduleBox);
   appendChildren(feeScheduleBox, [
@@ -1651,10 +1726,19 @@ async function handleRunPayout() {
 }
 
 async function loadVerifierView() {
-  const [{ revocationList }, { inventory }] = await Promise.all([
-    api('/api/revocations'),
-    api('/api/orders'),
-  ]);
+  const { signal, isStale } = beginPanelLoad('verifier');
+  let revocationList;
+  let inventory;
+  try {
+    [{ revocationList }, { inventory }] = await Promise.all([
+      api('/api/revocations', { signal }),
+      api('/api/orders', { signal }),
+    ]);
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
   state.inventory = inventory;
 
   document.getElementById('crlVersionBadge').textContent = `CRL v${revocationList.version}`;

@@ -33,14 +33,64 @@
   </header>
 
   <nav class="tabs" id="buyerTabs" role="tablist" aria-label="Buyer Storefront sections">
-    <button class="tab active" data-role="buyer" data-tab="catalog" role="tab" aria-selected="true">Catalog</button>
-    <button class="tab" data-role="buyer" data-tab="cart" role="tab" aria-selected="false">Cart <span class="pill" id="cartCountBadge">0</span></button>
-    <button class="tab" data-role="buyer" data-tab="orders" role="tab" aria-selected="false">Inventory</button>
+    <button
+      type="button"
+      id="tab-btn-catalog"
+      class="tab active"
+      data-role="buyer"
+      data-tab="catalog"
+      role="tab"
+      aria-selected="true"
+      aria-controls="tab-catalog"
+      tabindex="0"
+    >Catalog</button>
+    <button
+      type="button"
+      id="tab-btn-cart"
+      class="tab"
+      data-role="buyer"
+      data-tab="cart"
+      role="tab"
+      aria-selected="false"
+      aria-controls="tab-cart"
+      tabindex="-1"
+    >Cart <span class="pill" id="cartCountBadge">0</span></button>
+    <button
+      type="button"
+      id="tab-btn-orders"
+      class="tab"
+      data-role="buyer"
+      data-tab="orders"
+      role="tab"
+      aria-selected="false"
+      aria-controls="tab-orders"
+      tabindex="-1"
+    >Inventory</button>
   </nav>
 
   <nav class="tabs hidden" id="creatorTabs" role="tablist" aria-label="Creator Studio sections">
-    <button class="tab active" data-role="creator" data-tab="creator-publish" role="tab" aria-selected="true">Publish</button>
-    <button class="tab" data-role="creator" data-tab="creator-payouts" role="tab" aria-selected="false">Payouts</button>
+    <button
+      type="button"
+      id="tab-btn-creator-publish"
+      class="tab active"
+      data-role="creator"
+      data-tab="creator-publish"
+      role="tab"
+      aria-selected="true"
+      aria-controls="tab-creator-publish"
+      tabindex="0"
+    >Publish</button>
+    <button
+      type="button"
+      id="tab-btn-creator-payouts"
+      class="tab"
+      data-role="creator"
+      data-tab="creator-payouts"
+      role="tab"
+      aria-selected="false"
+      aria-controls="tab-creator-payouts"
+      tabindex="-1"
+    >Payouts</button>
   </nav>
 
   <main class="container">
@@ -49,7 +99,8 @@
     <div id="toast" class="toast hidden"></div>
 
     <!-- BUYER TAB: CATALOG -->
-    <section id="tab-catalog" class="panel active">
+    <section id="tab-catalog" class="panel active" role="tabpanel" aria-labelledby="tab-btn-catalog" tabindex="0">
+      <h2 class="panel-heading">Marketplace Catalog</h2>
       <div class="filter-bar card">
         <label class="field field-compact field-grow" for="searchQuery">
           <span>Search catalog</span>
@@ -114,7 +165,7 @@
     </section>
 
     <!-- BUYER TAB: CART & CHECKOUT -->
-    <section id="tab-cart" class="panel">
+    <section id="tab-cart" class="panel" role="tabpanel" aria-labelledby="tab-btn-cart" tabindex="0" hidden>
       <div class="two-col">
         <div class="card">
           <h2>Shopping Cart</h2>
@@ -141,7 +192,7 @@
     </section>
 
     <!-- BUYER TAB: INVENTORY -->
-    <section id="tab-orders" class="panel">
+    <section id="tab-orders" class="panel" role="tabpanel" aria-labelledby="tab-btn-orders" tabindex="0" hidden>
       <div class="card">
         <div>
           <h2>Your Inventory</h2>
@@ -153,7 +204,7 @@
     </section>
 
     <!-- CREATOR TAB: PUBLISH -->
-    <section id="tab-creator-publish" class="panel">
+    <section id="tab-creator-publish" class="panel" role="tabpanel" aria-labelledby="tab-btn-creator-publish" tabindex="0" hidden>
       <div class="card narrow-card">
         <h2>Publish a New Listing</h2>
         <p class="muted">Add a new 3D item to the marketplace. Assets are automatically packaged and verified when you publish.</p>
@@ -215,7 +266,7 @@
     </section>
 
     <!-- CREATOR TAB: PAYOUTS -->
-    <section id="tab-creator-payouts" class="panel">
+    <section id="tab-creator-payouts" class="panel" role="tabpanel" aria-labelledby="tab-btn-creator-payouts" tabindex="0" hidden>
       <div class="card">
         <div class="row-between">
           <h2>Earnings &amp; Payouts</h2>

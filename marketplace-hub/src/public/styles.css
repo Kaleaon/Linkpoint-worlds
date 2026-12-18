@@ -161,6 +161,13 @@ code {
 }
 .panel { display: none; }
 .panel.active { display: block; }
+.panel[hidden] { display: none; }
+.panel-heading {
+  margin: 0 0 14px;
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: var(--text);
+}
 
 .card {
   background: var(--surface);
@@ -251,7 +258,8 @@ input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
 summary:focus-visible,
-[tabindex]:focus-visible {
+[tabindex]:focus-visible,
+[role="tabpanel"]:focus-visible {
   outline: 2px solid var(--focus-ring-outer);
   outline-offset: 2px;
   box-shadow: 0 0 0 2px var(--focus-ring-inner);
