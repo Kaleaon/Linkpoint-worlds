@@ -57,7 +57,6 @@ speaks viewer-style login/caps/asset/event-queue/UDP circuit checks.
   v1, so defaults are sent; TextureEntry/ExtraParams/ParticleSystem blobs
   are preserved verbatim. Terrain detail textures are not served yet.
 - Varregions are cropped to 256×256 m for LayerData.
-- Event-queue first-poll parcel event is global, not per-client.
 - Viewer rendering of a hosted world is **not yet proven** — the harness
   proves wire shapes against decoders mirroring the viewer's; a real
   viewer connection (and the embedded "Open world file…" hookup) is the
