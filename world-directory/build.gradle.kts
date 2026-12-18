@@ -6,30 +6,12 @@
 import org.gradle.language.base.plugins.LifecycleBasePlugin
 
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm")
 }
 
-repositories {
-    mavenCentral()
-}
-
-kotlin {
-    jvmToolchain(21)
-    sourceSets {
-        main {
-            kotlin.srcDirs(
-                "src/commonMain/kotlin",
-                "src/jvmMain/kotlin",
-                "../world-format/src/commonMain/kotlin",
-                "../world-format/src/jvmMain/kotlin",
-                "../world-host/src/commonMain/kotlin",
-                "../world-host/src/jvmMain/kotlin",
-            )
-        }
-        test {
-            kotlin.srcDirs("src/jvmTest/kotlin")
-        }
-    }
+dependencies {
+    implementation(project(":world-format"))
+    testImplementation(project(":world-host"))
 }
 
 val verifyDirectory by tasks.registering(JavaExec::class) {

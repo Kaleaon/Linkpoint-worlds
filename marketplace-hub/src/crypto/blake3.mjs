@@ -275,7 +275,3 @@ export class Blake3Hasher {
 export function blake3Hex(data, outLen = OUT_LEN) {
   return new Blake3Hasher().update(data).digestHex(outLen);
 }
-
-export function blake3Bytes(data, outLen = OUT_LEN) {
-  return new Blake3Hasher().update(data).digest(outLen);
-}

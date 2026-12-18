@@ -6,32 +6,14 @@
 import org.gradle.language.base.plugins.LifecycleBasePlugin
 
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm")
     application
 }
 
-repositories {
-    mavenCentral()
-}
-
-kotlin {
-    jvmToolchain(21)
-    sourceSets {
-        main {
-            kotlin.srcDirs(
-                "src/jvmMain/kotlin",
-                "../world-format/src/commonMain/kotlin",
-                "../world-format/src/jvmMain/kotlin",
-                "../world-host/src/commonMain/kotlin",
-                "../world-host/src/jvmMain/kotlin",
-                "../world-directory/src/commonMain/kotlin",
-                "../world-directory/src/jvmMain/kotlin",
-            )
-        }
-        test {
-            kotlin.srcDirs("src/jvmTest/kotlin")
-        }
-    }
+dependencies {
+    implementation(project(":world-format"))
+    implementation(project(":world-host"))
+    implementation(project(":world-directory"))
 }
 
 application {
