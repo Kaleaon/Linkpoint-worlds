@@ -140,6 +140,9 @@ impl TransportConnector for LocalSimulatedTransport {
             JoinInput::Invite(payload) => {
                 payload.decoded_ticket()?;
             }
+            JoinInput::LegacyInvite(legacy) => {
+                crate::signed_invite::EndpointTicket::decode(&legacy.ticket)?;
+            }
             JoinInput::RawTicket(ticket) => {
                 if ticket.addrs.is_empty() {
                     return Err(InviteError::MalformedTicket(
@@ -280,6 +283,18 @@ impl WorldClient {
                 hex::encode(&payload.host_pubkey[..8]),
                 SessionMode::GossipSwarm,
             ),
+            JoinInput::LegacyInvite(legacy) => {
+                let mode = if legacy.topic_id.is_some() {
+                    SessionMode::GossipSwarm
+                } else {
+                    SessionMode::Direct
+                };
+                (
+                    legacy.world_name,
+                    legacy.host_name.unwrap_or_else(|| "Host".to_string()),
+                    mode,
+                )
+            }
             JoinInput::RawTicket(ticket) => (
                 "Direct World".to_string(),
                 hex::encode(&ticket.node_id[..8]),

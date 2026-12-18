@@ -466,7 +466,7 @@
 
   function buildInviteLinks(payload, redirectBase) {
     const code = encodeInvite(payload);
-    const cleanBase = redirectBase.split("#")[0].split("?")[0];
+    const cleanBase = (redirectBase || "https://linkpoint.world/join").split("#")[0].split("?")[0];
     return {
       code,
       deepLink: `linkpoint://join#${code}`,
