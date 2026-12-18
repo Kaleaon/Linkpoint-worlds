@@ -18,6 +18,11 @@ use tokio::sync::{broadcast, mpsc, Mutex};
 use crate::packet::{flags, is_newer_tick, AvatarPacket};
 use crate::world_doc::WorldDoc;
 
+/// Hardened 1-to-1 P2P host/join lifecycle re-exported under canonical `net`.
+pub mod direct {
+    pub use crate::direct::*;
+}
+
 /// Bounded capacity of the remote avatar pose stream. Slow consumers drop older
 /// poses rather than blocking network receive or growing memory unboundedly.
 pub const AVATAR_CHANNEL_CAPACITY: usize = 256;
@@ -40,6 +45,54 @@ const TAG_HELLO: u8 = 0x06;
 /// map keyed by the connection's authenticated id and fans out
 /// `origin\nname` to the other peers; a name is never self-keyed.
 const TAG_PROFILE: u8 = 0x07;
+/// Ephemeral chat frame (`docs/SUBSYSTEM-SPECS.md` §1.4).
+/// Joiner -> host: raw UTF-8 body (`1..=2048` bytes).
+/// Host -> peers: `sender_id[32] || timestamp_ms[u64 LE] || body_len[u16 LE] || body`.
+pub const TAG_CHAT: u8 = 0x08;
+/// Maximum allowed UTF-8 chat body length in bytes.
+pub const MAX_CHAT_BODY_BYTES: usize = 2048;
+
+/// Sanitize and validate a chat body (`1..=2048` UTF-8 bytes after stripping control chars except `\n`).
+pub fn sanitize_chat_body(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| !c.is_control() || c == '\n')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CHAT_BODY_BYTES {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Encode a host-attributed chat fan-out frame (`sender_id[32] || timestamp_ms u64 LE || body_len u16 LE || body`).
+pub fn encode_chat_envelope(origin: &EndpointId, timestamp_ms: u64, body: &str) -> Option<Vec<u8>> {
+    if body.is_empty() || body.len() > MAX_CHAT_BODY_BYTES {
+        return None;
+    }
+    let body_bytes = body.as_bytes();
+    let mut out = Vec::with_capacity(32 + 8 + 2 + body_bytes.len());
+    out.extend_from_slice(origin.as_bytes());
+    out.extend_from_slice(&timestamp_ms.to_le_bytes());
+    out.extend_from_slice(&(body_bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(body_bytes);
+    Some(out)
+}
+
+/// Decode a host-attributed chat fan-out frame into `(sender_id, timestamp_ms, body)`.
+pub fn decode_chat_envelope(buf: &[u8]) -> Option<(String, u64, String)> {
+    if buf.len() < 42 {
+        return None;
+    }
+    let origin = EndpointId::from_bytes(buf[..32].try_into().ok()?).ok()?;
+    let timestamp_ms = u64::from_le_bytes(buf[32..40].try_into().ok()?);
+    let body_len = u16::from_le_bytes(buf[40..42].try_into().ok()?) as usize;
+    if body_len == 0 || body_len > MAX_CHAT_BODY_BYTES || buf.len() != 42 + body_len {
+        return None;
+    }
+    let body = std::str::from_utf8(&buf[42..]).ok()?.to_string();
+    Some((origin.to_string(), timestamp_ms, body))
+}
 
 /// Default bound on concurrently hosted peers (B2 host loop).
 pub const MAX_PEERS: usize = 16;
@@ -525,6 +578,9 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
     });
 
     // Frame loop until the peer leaves or the stream breaks.
+    // Chat rate limit: 5 messages / 5 s, burst 8 (docs/SUBSYSTEM-SPECS.md §1.4).
+    let mut chat_tokens: f64 = 8.0;
+    let mut chat_last_refill = std::time::Instant::now();
     while let Ok((tag, payload)) = read_frame(&mut recv).await {
         match tag {
             TAG_DIFF => {
@@ -567,6 +623,34 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
                     }
                 }
             }
+            TAG_CHAT => {
+                let now = std::time::Instant::now();
+                let elapsed = now.duration_since(chat_last_refill).as_secs_f64();
+                chat_last_refill = now;
+                chat_tokens = (chat_tokens + elapsed * 1.0).min(8.0);
+                if chat_tokens < 1.0 {
+                    let mut s = send.lock().await;
+                    let _ = write_frame(&mut s, TAG_STATUS, b"chat rate limited").await;
+                    continue;
+                }
+                let sanitized = std::str::from_utf8(&payload)
+                    .ok()
+                    .and_then(sanitize_chat_body);
+                let Some(body) = sanitized else {
+                    let mut s = send.lock().await;
+                    let _ =
+                        write_frame(&mut s, TAG_STATUS, b"chat message invalid or too long").await;
+                    continue;
+                };
+                chat_tokens -= 1.0;
+                let ts_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if let Some(env) = encode_chat_envelope(&peer_id, ts_ms, &body) {
+                    state.fan_out(&peer, TAG_CHAT, &env).await;
+                }
+            }
             _ => break,
         }
     }
@@ -591,6 +675,7 @@ pub struct PeerSession {
     status_rx: Mutex<mpsc::Receiver<String>>,
     avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
     avatar_rx: Mutex<broadcast::Receiver<(String, AvatarPacket)>>,
+    chat_tx: broadcast::Sender<(String, u64, String)>,
 }
 
 impl PeerSession {
@@ -640,6 +725,9 @@ impl PeerSession {
         let send = Arc::new(Mutex::new(send));
 
         let (status_tx, status_rx) = mpsc::channel::<String>(16);
+        let (chat_tx, _chat_rx) = broadcast::channel::<(String, u64, String)>(256);
+        let reader_chat_tx = chat_tx.clone();
+        let reader_safety = safety.clone();
         let reader_doc = doc.clone();
         tokio::spawn(async move {
             while let Ok((tag, payload)) = read_frame(&mut recv).await {
@@ -661,6 +749,18 @@ impl PeerSession {
                                 let d = reader_doc.lock().await;
                                 d.set_profile_name(origin, name);
                             }
+                        }
+                    }
+                    TAG_CHAT => {
+                        if let Some((sender_id, ts_ms, body)) = decode_chat_envelope(&payload) {
+                            if let Some(store) = &reader_safety {
+                                if let Ok(ep) = sender_id.parse::<EndpointId>() {
+                                    if store.is_chat_or_voice_suppressed(ep) {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let _ = reader_chat_tx.send((sender_id, ts_ms, body));
                         }
                     }
                     _ => break,
@@ -702,7 +802,22 @@ impl PeerSession {
             status_rx: Mutex::new(status_rx),
             avatar_tx,
             avatar_rx: Mutex::new(avatar_rx),
+            chat_tx,
         })
+    }
+
+    /// Send an ephemeral chat message (`TAG_CHAT = 0x08`) to the host for fan-out.
+    pub async fn send_chat(&self, body: &str) -> Result<(), BoxError> {
+        let Some(sanitized) = sanitize_chat_body(body) else {
+            return Err("chat message invalid or too long".into());
+        };
+        let mut send = self.send.lock().await;
+        write_frame(&mut send, TAG_CHAT, sanitized.as_bytes()).await
+    }
+
+    /// Subscribe to host-attributed incoming chat messages `(sender_id, timestamp_ms, body)`.
+    pub fn subscribe_chat(&self) -> broadcast::Receiver<(String, u64, String)> {
+        self.chat_tx.subscribe()
     }
 
     /// Send a CRDT diff for host admission; returns the host's verdict.

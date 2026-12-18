@@ -88,7 +88,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p worlds-core --features "uniffi c-abi" --all-targets -- -D warnings
 
       - name: Run Cargo check
         run: cargo check --workspace --all-targets
@@ -116,8 +118,8 @@ jobs:
       - name: Run unit and P2P integration tests
         run: cargo test --workspace
 
-      - name: Build Godot 4 GDExtension
-        run: cargo build -p linkpoint-gdext
+      - name: Run worlds-core UniFFI & C ABI tests
+        run: cargo test -p worlds-core --features "uniffi c-abi" --test ffi_and_c_abi
 
   uniffi-kotlin-and-android:
     name: UniFFI Kotlin Bindings & Android ARM64 Check
@@ -137,24 +139,27 @@ jobs:
       - name: Cache Cargo dependencies and build outputs
         uses: Swatinem/rust-cache@v2
 
-      - name: Build linkpoint-uniffi host library & bindgen CLI
-        run: cargo build -p linkpoint-uniffi --features bindgen-cli
+      - name: Build worlds-core host library & bindgen CLI
+        run: cargo build -p worlds-core --features "bindgen-cli c-abi"
+
+      - name: Verify worlds_core.h C header syntax
+        run: cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c worlds-core/include/worlds_core.h
 
       - name: Generate Kotlin bindings for Linkpoint-Android
         run: |
-          cargo run -p linkpoint-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
-            generate --library target/debug/liblinkpoint_uniffi.so \
+          cargo run -p worlds-core --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library target/debug/libworlds_core.so \
             --language kotlin --out-dir target/uniffi-kotlin
-          test -f target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
+          test -f target/uniffi-kotlin/uniffi/worlds_core/worlds_core.kt
 
-      - name: Build Android ARM64 shared library (linkpoint-core & linkpoint-uniffi)
+      - name: Build Android ARM64 shared library (worlds-core with uniffi)
         run: |
           NDK_TOOLCHAIN="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="${NDK_TOOLCHAIN}/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
-          cargo build -p linkpoint-core -p linkpoint-uniffi --target aarch64-linux-android
-          test -f target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
+          cargo build -p worlds-core --features uniffi --target aarch64-linux-android
+          test -f target/aarch64-linux-android/debug/libworlds_core.so
 
   ci-gate:
     name: CI Gate

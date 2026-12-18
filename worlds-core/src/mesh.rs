@@ -26,8 +26,9 @@ use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
-use crate::mesh_packet::{
-    AvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter, AVATAR_DATAGRAM_ALPN,
+pub use crate::mesh_packet::{
+    AvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter, AVATAR_DATAGRAM_ALPN, MSG_PRESENCE,
+    QUIC_MIN_MTU,
 };
 
 /// Default gossip topic ID for a planetoid swarm.

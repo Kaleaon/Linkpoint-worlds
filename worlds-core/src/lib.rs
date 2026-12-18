@@ -45,6 +45,11 @@
 //! - HTTPS invite URLs place encoded payloads strictly in the URL fragment (`#...`).
 //! - User-facing errors and prompts use plain language without protocol jargon.
 
+#[cfg(feature = "uniffi")]
+uniffi::setup_scaffolding!();
+
+// Canonical public subsystems (DECISIONS D11)
+pub mod abi;
 pub mod acl;
 pub mod aoi;
 pub mod asset_loader;
@@ -53,17 +58,19 @@ pub mod avatar;
 pub mod backup;
 pub mod blake3;
 pub mod blob;
+#[cfg(feature = "c-abi")]
+pub mod c_abi;
 pub mod checkpoint;
-pub mod controller;
-pub mod crdt;
+pub mod compat;
 pub mod crdt_worker;
 pub mod crypto;
 pub mod datagram;
 pub mod deeplink;
-pub mod direct;
 pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
+#[cfg(feature = "uniffi")]
+pub mod ffi;
 pub mod glb;
 pub mod health;
 pub mod history;
@@ -72,23 +79,23 @@ pub mod invite;
 pub mod ipc;
 pub mod json;
 pub mod loader;
+pub mod manifest;
 pub mod manifold;
 pub mod mesh;
-pub mod mesh_packet;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
-pub mod permissions;
 pub mod prediction;
 pub mod procedural;
 pub mod protocol;
+pub mod remote_wasm;
 pub mod report;
 pub mod runtime;
 pub mod safety;
 pub mod sandbox;
 pub mod session;
+pub mod session_core;
 pub mod session_keys;
-pub mod signed_invite;
 pub mod sim;
 pub mod swarm;
 pub mod terrain;
@@ -101,19 +108,28 @@ pub mod watermark;
 pub mod world;
 pub mod world_doc;
 
-pub mod abi;
-pub mod manifest;
-pub mod remote_wasm;
+// Internal/consolidated modules re-exported under their canonical owners
+// (`manifold`, `world_doc`, `net::direct`, `mesh`, `acl::permissions`, `invite::signed`)
+pub(crate) mod controller;
+pub(crate) mod crdt;
+pub(crate) mod direct;
+pub(crate) mod mesh_packet;
+pub(crate) mod permissions;
+pub(crate) mod signed_invite;
 
 pub use acl::{AclState, CapabilityToken, Role};
 pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
 pub use authority::{
     DiffVerifier, HostAuthority, ObjectReturnOutcome, VerifyError, SFU_ESCALATION_THRESHOLD,
 };
-pub use avatar::{AvatarFrame, AvatarPacket};
+pub use avatar::AvatarFrame;
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
+};
+pub use compat::{
+    AvatarManifest, AvatarRigProfile, CompatError, IdentityMapping, InventoryReceipt,
+    LicensePermissions, LinkpointIdentityClaim, WorldInviteLink, DEEP_LINK_PREFIX, SCHEMA_VERSION,
 };
 pub use crdt::{
     peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, CrdtError,
@@ -137,16 +153,14 @@ pub use identity::{
 };
 pub use loader::{ClientAssetLoader, LoadedAsset};
 pub use mesh::{
-    AvatarMeshNode, LocalAvatarState, MeshConfig, MeshStats, MeshStatsSnapshot, RemoteAvatarState,
-    DEFAULT_PLANET_TOPIC,
-};
-pub use mesh_packet::{
-    AvatarPacket as MeshAvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter,
-    AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
+    AvatarMeshNode, AvatarPacket as MeshAvatarPacket, GossipMessage, LocalAvatarState, MeshConfig,
+    MeshStats, MeshStatsSnapshot, PresenceHeartbeat, RemoteAvatarState, TickFilter,
+    AVATAR_DATAGRAM_ALPN, DEFAULT_PLANET_TOPIC, MSG_PRESENCE, QUIC_MIN_MTU,
 };
 pub use p2p_blobs::{
     EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
 };
+pub use packet::{AvatarPacket, AVATAR_PACKET_LEN};
 pub use permissions::{
     ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
     WorldPolicy, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY, PERM_NONE, PERM_TRANSFER,
@@ -186,7 +200,7 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
-pub use world_doc::SceneProp;
+pub use world_doc::{AdmissionError, SceneProp, WorldDoc};
 
 use abi::{LocalSimSnapshot, LocalTickInput};
 use datagram::{sender_key_hash, ItemTransformDatagram, WorldHostReconciler};

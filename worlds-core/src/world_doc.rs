@@ -310,6 +310,9 @@ impl WorldDoc {
     pub fn grant_editor(&mut self, peer: &str) {
         self.editors.insert(peer.to_string());
     }
+    pub fn revoke_editor(&mut self, peer: &str) -> bool {
+        self.editors.remove(peer)
+    }
     pub fn can_write(&self, peer: &str) -> bool {
         !self.owner.is_empty() && (peer == self.owner || self.editors.contains(peer))
     }
@@ -390,6 +393,23 @@ impl WorldDoc {
         let tree = self.doc.get_tree("scene");
         let _ = tree.mov(node, new_parent);
         self.doc.commit();
+    }
+
+    /// Delete a scene object node from the `"scene"` tree.
+    pub fn remove_object(&self, node: TreeID) -> bool {
+        let tree = self.doc.get_tree("scene");
+        if tree.delete(node).is_ok() {
+            self.doc.commit();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Locate a scene node by its canonical `TreeID` string representation (`"counter@peer"`).
+    pub fn find_node_by_id(&self, node_id: &str) -> Option<TreeID> {
+        let tree = self.doc.get_tree("scene");
+        tree.nodes().into_iter().find(|n| n.to_string() == node_id)
     }
 
     /// Update an object's `f64` world-space position (stored as a 24-byte little-endian blob).

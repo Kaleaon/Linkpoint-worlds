@@ -337,7 +337,7 @@ pub async fn run_authorized_datagram_loop(
     let recv_task = tokio::spawn(async move {
         let mut last_tick = 0_u32;
         while let Ok(bytes) = recv_conn.read_datagram().await {
-            if let Some(pkt) = AvatarPacket::from_bytes(&bytes) {
+            if let Some(pkt) = AvatarPacket::decode(&bytes) {
                 if pkt.tick > last_tick {
                     last_tick = pkt.tick;
                     if let Some(tx) = &event_tx {
@@ -357,13 +357,15 @@ pub async fn run_authorized_datagram_loop(
         interval.tick().await;
         let angle = tick as f32 * 0.05;
         let pkt = AvatarPacket {
+            tick,
+            flags: 0,
             pos: [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
             rot: [0.0, 0.0, 0.0, 1.0],
-            tick,
+            vel: [0.0, 0.0, 0.0],
         };
 
         if conn
-            .send_datagram(Bytes::copy_from_slice(&pkt.to_bytes()))
+            .send_datagram(Bytes::copy_from_slice(&pkt.encode()))
             .is_err()
         {
             break;

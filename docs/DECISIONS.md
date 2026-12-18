@@ -13,20 +13,26 @@
 
 ## Design decisions
 
-- **D1. Godot 4 via GDExtension + shared Rust `linkpoint-core` (Approved — see [ADR-0001](adr/ADR-0001-shared-rust-core-godot4-jolt.md)).**
-  Godot 4 is locked as the 3D engine for native desktop, Android, and XR clients,
-  connected to `linkpoint-core` via GDExtension (`crates/linkpoint-gdext`). Bevy and
-  PlayCanvas are removed from the MVP stack (browser-first WebGPU is out of scope).
-- **D2. Shared Rust `linkpoint-core` with UniFFI Kotlin bindings for `Linkpoint-Android`.**
-  `glam` manifold math, `loro` CRDT world state, `iroh` P2P transport, 32-byte
-  `AvatarPacket`s, and versioned compatibility schemas (`schema_version: 1`) live in
-  `crates/linkpoint-core` and are exported to Kotlin via `crates/linkpoint-uniffi` so
-  `Linkpoint-Android` reuses the exact same identity, ticket, and sync logic.
-  KMP modules (`world-format`) remain for `.lpworld`/`.oar` tooling.
-- **D3. Jolt Physics (double-precision) as the Godot 4 physics backend (Approved — see [ADR-0001](adr/ADR-0001-shared-rust-core-godot4-jolt.md)).**
-  Jolt Physics with double-precision support is locked for planetary and ring-world
-  manifolds (`physics/3d/physics_engine="Jolt Physics"`, global gravity zeroed).
-  Rapier is removed.
+- **D1. ~~Godot 4 via GDExtension + shared Rust `linkpoint-core`~~ *(Superseded by D11 — see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1.1)*.**
+  Previously locked Godot 4 via `crates/linkpoint-gdext` and `linkpoint-core` while
+  removing Bevy and PlayCanvas. **Superseded:** `worlds-core` is the sole canonical
+  client core (`uniffi` and `c-abi` features embedded directly inside `worlds-core`),
+  feeding Filament 1.81.0 shells across Android, iOS, desktop, and XR. `crates/linkpoint-core`,
+  `crates/linkpoint-gdext`, and the standalone root Bevy/Rapier binary have been retired.
+- **D2. ~~Shared Rust `linkpoint-core` with separate `linkpoint-uniffi`~~ *(Superseded by D11 — see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1.1)*.**
+  Previously placed manifold math, `loro` CRDT state, `iroh` P2P transport, 32-byte
+  `AvatarPacket`s, and versioned compatibility schemas (`SCHEMA_VERSION = 1`) in
+  `crates/linkpoint-core` + `crates/linkpoint-uniffi`. **Superseded:** all of these
+  contracts — upgraded to `f64` manifold math, 48-byte `AvatarPacket`s, `WorldDoc`
+  admission, ACLs, voice, safety, backup, procedural generation, and `compat`
+  (`SCHEMA_VERSION = 1`) — now live directly inside `worlds-core` behind the `uniffi`
+  (`worlds-core/src/ffi.rs`) and `c-abi` (`worlds-core/src/c_abi.rs`, `worlds_core.h`)
+  features. KMP modules (`world-format`) remain for `.lpworld`/`.oar` tooling.
+- **D3. ~~Jolt Physics (double-precision) as the Godot 4 physics backend~~ *(Superseded by D11)*.**
+  Previously locked Jolt Physics inside Godot 4 and removed Rapier. **Superseded:**
+  with Godot 4 and the root Bevy/Rapier binary retired, `worlds-core` owns deterministic
+  `f64` planetary and ring-world manifold kinematics (`manifold`/`terrain`) with
+  camera-relative `f32` projection at the FFI/C ABI boundary for Filament 1.81.0 shells.
 - **D4. Coordinate split is explicit.** Classic worlds: Z-up meters,
   region-shaped, exactly as shells render today. Manifold core math:
   right-handed Y-up. Conversion only at import boundaries.
