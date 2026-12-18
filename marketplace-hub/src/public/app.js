@@ -106,8 +106,6 @@ const state = {
   listings: [],
   cart: { items: [], totalCents: 0 },
   inventory: [],
-  orders: [],
-  crl: null,
   demoAnimId: null,
   activeDemoListingId: null,
 };
@@ -459,7 +457,6 @@ async function handleCheckout() {
 
 async function loadOrders() {
   const data = await api('/api/orders');
-  state.orders = data.orders;
   state.inventory = data.inventory;
 
   // Render creator node online/offline toggles
@@ -697,7 +694,6 @@ async function loadVerifierView() {
     api('/api/revocations'),
     api('/api/orders'),
   ]);
-  state.crl = revocationList;
   state.inventory = inventory;
 
   document.getElementById('crlVersionBadge').textContent = `CRL v${revocationList.version}`;

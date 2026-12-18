@@ -100,7 +100,6 @@ export class PinnedBlobStore {
       creatorNodeOnline: creatorOnline,
       // Returned as base64 ciphertext stream; never raw unencrypted mesh bytes
       ciphertextBase64: record.blobBytes.toString('base64'),
-      blobBytes: Buffer.from(record.blobBytes),
       headers: {
         'Cache-Control': 'no-store, no-cache, must-revalidate, private',
         'X-Iroh-Blob-Hash': record.blake3Hash,
