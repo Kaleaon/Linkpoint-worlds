@@ -13,7 +13,7 @@ use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use loro::{ExportMode, LoroDoc, VersionVector};
 use n0_future::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 pub mod acl_swarm;
@@ -36,6 +36,13 @@ pub const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default capacity for the bounded outbound CRDT diff channel.
 pub const DEFAULT_DIFF_CHANNEL_CAPACITY: usize = 64;
+
+/// Default timeout applied to unicast QUIC sync streams.
+pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of concurrent inbound unicast sync connections served by
+/// `PlanetSyncHandler`.
+pub const MAX_CONCURRENT_INBOUND_SYNCS: usize = 4;
 
 /// Error returned when a framed sync message exceeds the configured byte cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +128,7 @@ impl Default for SwarmConfig {
             diff_channel_capacity: DEFAULT_DIFF_CHANNEL_CAPACITY,
             anti_entropy_interval: Duration::from_secs(10),
             sync_retry_backoff: Duration::from_millis(250),
-            sync_timeout: Duration::from_secs(5),
+            sync_timeout: DEFAULT_SYNC_TIMEOUT,
             avatar_interval: Duration::from_millis(66),
             enable_avatar_sim: true,
             enable_edit_sim: true,
@@ -191,24 +198,52 @@ pub struct PlanetSyncHandler {
     doc: Arc<LoroDoc>,
     max_frame_bytes: usize,
     metrics: Arc<SwarmMetrics>,
+    sync_timeout: Duration,
+    concurrency: Arc<Semaphore>,
 }
 
 impl PlanetSyncHandler {
     pub fn new(doc: Arc<LoroDoc>, max_frame_bytes: usize, metrics: Arc<SwarmMetrics>) -> Self {
+        Self::with_timeout(doc, max_frame_bytes, metrics, DEFAULT_SYNC_TIMEOUT)
+    }
+
+    pub fn with_timeout(
+        doc: Arc<LoroDoc>,
+        max_frame_bytes: usize,
+        metrics: Arc<SwarmMetrics>,
+        sync_timeout: Duration,
+    ) -> Self {
         Self {
             doc,
             max_frame_bytes,
             metrics,
+            sync_timeout,
+            concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_SYNCS)),
         }
     }
 
     async fn handle_connection(&self, conn: Connection) -> Result<()> {
-        let (mut send, mut recv) = conn.accept_bi().await?;
+        let _permit = match Arc::clone(&self.concurrency).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                conn.close(3u32.into(), b"sync-busy");
+                return Err(anyhow!("inbound sync concurrency limit reached"));
+            }
+        };
+
+        let (mut send, mut recv) = tokio::time::timeout(self.sync_timeout, conn.accept_bi())
+            .await
+            .map_err(|_| anyhow!("timed out waiting for inbound sync stream"))??;
 
         // 1. Read initiator's version vector.
-        let remote_vv_bytes = match read_sync_frame(&mut recv, self.max_frame_bytes).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
+        let remote_vv_bytes = match tokio::time::timeout(
+            self.sync_timeout,
+            read_sync_frame(&mut recv, self.max_frame_bytes),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
                 if e.downcast_ref::<SyncFrameError>().is_some() {
                     self.metrics
                         .sync_oversized_rejected
@@ -216,6 +251,10 @@ impl PlanetSyncHandler {
                 }
                 let _ = recv.stop(1u32.into());
                 return Err(e);
+            }
+            Err(_) => {
+                let _ = recv.stop(1u32.into());
+                return Err(anyhow!("timed out reading remote VersionVector"));
             }
         };
 
@@ -232,15 +271,30 @@ impl PlanetSyncHandler {
 
         // 2. Send responder's version vector + missing updates delta for initiator.
         let local_vv_bytes = self.doc.oplog_vv().encode();
-        write_sync_frame(&mut send, &local_vv_bytes, self.max_frame_bytes).await?;
+        tokio::time::timeout(
+            self.sync_timeout,
+            write_sync_frame(&mut send, &local_vv_bytes, self.max_frame_bytes),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out writing local VersionVector"))??;
 
         let delta_for_remote = self.doc.export(ExportMode::updates(&remote_vv))?;
-        write_sync_frame(&mut send, &delta_for_remote, self.max_frame_bytes).await?;
+        tokio::time::timeout(
+            self.sync_timeout,
+            write_sync_frame(&mut send, &delta_for_remote, self.max_frame_bytes),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out writing delta for remote"))??;
 
         // 3. Read initiator's delta for responder and import.
-        let delta_from_remote = match read_sync_frame(&mut recv, self.max_frame_bytes).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
+        let delta_from_remote = match tokio::time::timeout(
+            self.sync_timeout,
+            read_sync_frame(&mut recv, self.max_frame_bytes),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
                 if e.downcast_ref::<SyncFrameError>().is_some() {
                     self.metrics
                         .sync_oversized_rejected
@@ -248,6 +302,10 @@ impl PlanetSyncHandler {
                 }
                 let _ = recv.stop(1u32.into());
                 return Err(e);
+            }
+            Err(_) => {
+                let _ = recv.stop(1u32.into());
+                return Err(anyhow!("timed out reading remote delta"));
             }
         };
 
@@ -266,7 +324,8 @@ impl PlanetSyncHandler {
             .fetch_add(1, Ordering::Relaxed);
         let _ = send.finish();
         // Wait briefly for peer to observe FIN before handler returns.
-        let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+        let fin_timeout = self.sync_timeout.min(Duration::from_secs(2));
+        let _ = tokio::time::timeout(fin_timeout, send.stopped()).await;
         Ok(())
     }
 }
@@ -376,12 +435,70 @@ pub fn spawn_gossip_and_router(
     let gossip = Gossip::builder()
         .max_message_size(config.max_gossip_message_size)
         .spawn(endpoint.clone());
-    let sync_handler = PlanetSyncHandler::new(doc, config.max_sync_frame_bytes, metrics);
+    let sync_handler = PlanetSyncHandler::with_timeout(
+        doc,
+        config.max_sync_frame_bytes,
+        metrics,
+        config.sync_timeout,
+    );
     let router = Router::builder(endpoint)
         .accept(iroh_gossip::ALPN, gossip.clone())
         .accept(PLANET_SYNC_ALPN, sync_handler)
         .spawn();
     (gossip, router)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncKind {
+    Bootstrap,
+    NeighborFallback,
+    LagRecovery,
+    AntiEntropy,
+    Retry,
+    BackpressureRecovery,
+}
+
+struct SyncOutcome {
+    kind: SyncKind,
+    peer_id: EndpointId,
+    result: Result<()>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_outbound_sync(
+    kind: SyncKind,
+    peer_id: EndpointId,
+    endpoint: &Endpoint,
+    doc: &Arc<LoroDoc>,
+    max_sync_frame_bytes: usize,
+    sync_timeout: Duration,
+    metrics: &Arc<SwarmMetrics>,
+    sync_result_tx: &mpsc::Sender<SyncOutcome>,
+) -> tokio::task::JoinHandle<()> {
+    let endpoint = endpoint.clone();
+    let doc = Arc::clone(doc);
+    let metrics = Arc::clone(metrics);
+    let tx = sync_result_tx.clone();
+    tokio::spawn(async move {
+        let result = match tokio::time::timeout(
+            sync_timeout,
+            sync_with_peer(&endpoint, peer_id, &doc, max_sync_frame_bytes, &metrics),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => Err(anyhow!(
+                "unicast sync with {peer_id} timed out after {sync_timeout:?}"
+            )),
+        };
+        let _ = tx
+            .send(SyncOutcome {
+                kind,
+                peer_id,
+                result,
+            })
+            .await;
+    })
 }
 
 /// Runs the planet gossip swarm loop with unicast QUIC initial sync, bounded
@@ -426,45 +543,34 @@ pub async fn run_planet_swarm(
     }
     println!("[SWARM {my_id}] joined swarm as {role}");
 
-    // Unicast initial sync with bootstrap peer instead of broadcasting MSG_SYNC_REQ.
+    // Unicast initial sync with bootstrap peer runs on a background task so
+    // receiver.next() begins polling immediately without blocking on QUIC sync.
+    let (sync_result_tx, mut sync_result_rx) = mpsc::channel::<SyncOutcome>(4);
+    let mut active_sync_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut pending_resync: Option<SyncKind> = None;
     let mut initial_sync_pending = false;
-    let mut failed_bootstrap: Option<EndpointId> = None;
-    if role == "joiner" {
-        if let Some(&bootstrap_id) = bootstrap_peers.first() {
-            let sync_res = tokio::time::timeout(
-                config.sync_timeout,
-                sync_with_peer(
-                    &endpoint,
-                    bootstrap_id,
-                    &doc,
-                    config.max_sync_frame_bytes,
-                    &metrics,
-                ),
-            )
-            .await;
-            let failed = match sync_res {
-                Ok(Ok(())) => false,
-                Ok(Err(e)) => {
-                    eprintln!(
-                        "[SYNC] bootstrap sync with {bootstrap_id} failed ({e}); will retry with NeighborUp peer"
-                    );
-                    true
-                }
-                Err(_) => {
-                    eprintln!(
-                        "[SYNC] bootstrap sync with {bootstrap_id} timed out; will retry with NeighborUp peer"
-                    );
-                    true
-                }
-            };
-            if failed {
-                metrics
-                    .unicast_sync_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                initial_sync_pending = true;
-                failed_bootstrap = Some(bootstrap_id);
-            }
+    let mut active_neighbors: HashSet<EndpointId> = HashSet::new();
+    for &peer in &bootstrap_peers {
+        if peer != my_id {
+            active_neighbors.insert(peer);
         }
+    }
+    let bootstrap_target = if role == "joiner" {
+        bootstrap_peers.first().copied()
+    } else {
+        None
+    };
+    if let Some(bootstrap_id) = bootstrap_target {
+        active_sync_task = Some(spawn_outbound_sync(
+            SyncKind::Bootstrap,
+            bootstrap_id,
+            &endpoint,
+            &doc,
+            config.max_sync_frame_bytes,
+            config.sync_timeout,
+            &metrics,
+            &sync_result_tx,
+        ));
     }
 
     let diff_sender = sender.clone();
@@ -543,12 +649,6 @@ pub async fn run_planet_swarm(
     };
 
     let mut last_ticks: HashMap<EndpointId, u32> = HashMap::new();
-    let mut active_neighbors: HashSet<EndpointId> = HashSet::new();
-    for &peer in &bootstrap_peers {
-        if peer != my_id && Some(peer) != failed_bootstrap {
-            active_neighbors.insert(peer);
-        }
-    }
     let mut neighbor_cursor: usize = 0;
 
     let mut anti_entropy_timer = tokio::time::interval(config.anti_entropy_interval);
@@ -581,6 +681,120 @@ pub async fn run_planet_swarm(
             _ = shutdown.cancelled() => {
                 break;
             }
+            Some(outcome) = sync_result_rx.recv() => {
+                active_sync_task = None;
+                match (outcome.kind, outcome.result) {
+                    (SyncKind::Bootstrap, Ok(())) => {
+                        if outcome.peer_id != my_id {
+                            active_neighbors.insert(outcome.peer_id);
+                        }
+                    }
+                    (SyncKind::Bootstrap, Err(e)) => {
+                        eprintln!(
+                            "[SYNC] bootstrap sync with {} failed ({e}); will retry with NeighborUp peer",
+                            outcome.peer_id
+                        );
+                        metrics
+                            .unicast_sync_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        initial_sync_pending = true;
+                        retry_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + current_retry_backoff);
+                        // If a live neighbor (other than the failed bootstrap peer) is
+                        // already recorded, drop the failed bootstrap peer and immediately
+                        // fall back to the live neighbor.
+                        let fallback_peer = active_neighbors
+                            .iter()
+                            .copied()
+                            .filter(|&p| p != outcome.peer_id)
+                            .min();
+                        if let Some(peer_id) = fallback_peer {
+                            active_neighbors.remove(&outcome.peer_id);
+                            active_sync_task = Some(spawn_outbound_sync(
+                                SyncKind::NeighborFallback,
+                                peer_id,
+                                &endpoint,
+                                &doc,
+                                config.max_sync_frame_bytes,
+                                config.sync_timeout,
+                                &metrics,
+                                &sync_result_tx,
+                            ));
+                        }
+                    }
+                    (SyncKind::NeighborFallback, Ok(())) => {
+                        initial_sync_pending = false;
+                    }
+                    (SyncKind::NeighborFallback, Err(e)) => {
+                        metrics
+                            .unicast_sync_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        eprintln!("[SYNC] fallback sync with {} failed: {e}", outcome.peer_id);
+                    }
+                    (SyncKind::LagRecovery, Ok(())) => {
+                        metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (SyncKind::LagRecovery, Err(e)) => {
+                        metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "[SYNC] lag recovery sync with {} failed: {e}",
+                            outcome.peer_id
+                        );
+                    }
+                    (SyncKind::AntiEntropy, Ok(())) => {
+                        metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
+                        initial_sync_pending = false;
+                    }
+                    (SyncKind::AntiEntropy, Err(e)) => {
+                        metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "[SYNC] anti-entropy sync with {} failed: {e}",
+                            outcome.peer_id
+                        );
+                    }
+                    (SyncKind::Retry, Ok(())) => {
+                        initial_sync_pending = false;
+                        current_retry_backoff = config.sync_retry_backoff;
+                    }
+                    (SyncKind::Retry, Err(e)) => {
+                        metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("[SYNC] retry sync with {} failed: {e}", outcome.peer_id);
+                        current_retry_backoff =
+                            (current_retry_backoff * 2).min(max_retry_backoff);
+                        retry_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + current_retry_backoff);
+                    }
+                    (SyncKind::BackpressureRecovery, Ok(())) => {
+                        metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (SyncKind::BackpressureRecovery, Err(e)) => {
+                        metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
+                        eprintln!(
+                            "[SYNC] backpressure/error recovery sync with {} failed: {e}",
+                            outcome.peer_id
+                        );
+                    }
+                }
+                if active_sync_task.is_none() {
+                    if let Some(resync_kind) = pending_resync.take() {
+                        if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor)
+                        {
+                            active_sync_task = Some(spawn_outbound_sync(
+                                resync_kind,
+                                peer_id,
+                                &endpoint,
+                                &doc,
+                                config.max_sync_frame_bytes,
+                                config.sync_timeout,
+                                &metrics,
+                                &sync_result_tx,
+                            ));
+                        }
+                    }
+                }
+            }
             maybe_event = receiver.next() => {
                 let Some(event_res) = maybe_event else {
                     break;
@@ -611,26 +825,17 @@ pub async fn run_planet_swarm(
                     Ok(Event::NeighborUp(peer_id)) => {
                         if peer_id != my_id {
                             active_neighbors.insert(peer_id);
-                            if initial_sync_pending {
-                                match sync_with_peer(
-                                    &endpoint,
+                            if initial_sync_pending && active_sync_task.is_none() {
+                                active_sync_task = Some(spawn_outbound_sync(
+                                    SyncKind::NeighborFallback,
                                     peer_id,
+                                    &endpoint,
                                     &doc,
                                     config.max_sync_frame_bytes,
+                                    config.sync_timeout,
                                     &metrics,
-                                )
-                                .await
-                                {
-                                    Ok(()) => {
-                                        initial_sync_pending = false;
-                                    }
-                                    Err(e) => {
-                                        metrics
-                                            .unicast_sync_failures
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        eprintln!("[SYNC] fallback sync with {peer_id} failed: {e}");
-                                    }
-                                }
+                                    &sync_result_tx,
+                                ));
                             }
                         }
                     }
@@ -640,24 +845,21 @@ pub async fn run_planet_swarm(
                     Ok(Event::Lagged) => {
                         metrics.lagged_events.fetch_add(1, Ordering::Relaxed);
                         eprintln!("[GOSSIP] receiver lagged; running unicast version-vector reconciliation");
-                        if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
-                            match sync_with_peer(
-                                &endpoint,
-                                peer_id,
-                                &doc,
-                                config.max_sync_frame_bytes,
-                                &metrics,
-                            )
-                            .await
-                            {
-                                Ok(()) => {
-                                    metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
-                                    eprintln!("[SYNC] lag recovery sync with {peer_id} failed: {e}");
-                                }
+                        if active_sync_task.is_none() {
+                            if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
+                                active_sync_task = Some(spawn_outbound_sync(
+                                    SyncKind::LagRecovery,
+                                    peer_id,
+                                    &endpoint,
+                                    &doc,
+                                    config.max_sync_frame_bytes,
+                                    config.sync_timeout,
+                                    &metrics,
+                                    &sync_result_tx,
+                                ));
                             }
+                        } else {
+                            pending_resync.get_or_insert(SyncKind::LagRecovery);
                         }
                     }
                     Ok(_) => {}
@@ -668,78 +870,62 @@ pub async fn run_planet_swarm(
                 }
             }
             _ = anti_entropy_timer.tick() => {
-                if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
-                    match sync_with_peer(
-                        &endpoint,
-                        peer_id,
-                        &doc,
-                        config.max_sync_frame_bytes,
-                        &metrics,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
-                            initial_sync_pending = false;
-                        }
-                        Err(e) => {
-                            metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("[SYNC] anti-entropy sync with {peer_id} failed: {e}");
-                        }
+                if active_sync_task.is_none() {
+                    if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
+                        active_sync_task = Some(spawn_outbound_sync(
+                            SyncKind::AntiEntropy,
+                            peer_id,
+                            &endpoint,
+                            &doc,
+                            config.max_sync_frame_bytes,
+                            config.sync_timeout,
+                            &metrics,
+                            &sync_result_tx,
+                        ));
                     }
                 }
             }
-            _ = &mut retry_sleep, if initial_sync_pending => {
+            _ = &mut retry_sleep, if initial_sync_pending && active_sync_task.is_none() => {
                 if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
-                    match sync_with_peer(
-                        &endpoint,
+                    active_sync_task = Some(spawn_outbound_sync(
+                        SyncKind::Retry,
                         peer_id,
+                        &endpoint,
                         &doc,
                         config.max_sync_frame_bytes,
+                        config.sync_timeout,
                         &metrics,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            initial_sync_pending = false;
-                            current_retry_backoff = config.sync_retry_backoff;
-                        }
-                        Err(e) => {
-                            metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("[SYNC] retry sync with {peer_id} failed: {e}");
-                            current_retry_backoff =
-                                (current_retry_backoff * 2).min(max_retry_backoff);
-                        }
-                    }
+                        &sync_result_tx,
+                    ));
                 } else {
                     current_retry_backoff = (current_retry_backoff * 2).min(max_retry_backoff);
+                    retry_sleep.as_mut().reset(tokio::time::Instant::now() + current_retry_backoff);
                 }
-                retry_sleep.as_mut().reset(tokio::time::Instant::now() + current_retry_backoff);
             }
             _ = sync_notify.notified() => {
-                if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
-                    match sync_with_peer(
-                        &endpoint,
-                        peer_id,
-                        &doc,
-                        config.max_sync_frame_bytes,
-                        &metrics,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("[SYNC] backpressure/error recovery sync with {peer_id} failed: {e}");
-                        }
+                if active_sync_task.is_none() {
+                    if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
+                        active_sync_task = Some(spawn_outbound_sync(
+                            SyncKind::BackpressureRecovery,
+                            peer_id,
+                            &endpoint,
+                            &doc,
+                            config.max_sync_frame_bytes,
+                            config.sync_timeout,
+                            &metrics,
+                            &sync_result_tx,
+                        ));
                     }
+                } else {
+                    pending_resync.get_or_insert(SyncKind::BackpressureRecovery);
                 }
             }
         }
     }
 
+    if let Some(t) = active_sync_task.take() {
+        t.abort();
+    }
     crdt_out_task.abort();
     if let Some(t) = avatar_out_task {
         t.abort();
