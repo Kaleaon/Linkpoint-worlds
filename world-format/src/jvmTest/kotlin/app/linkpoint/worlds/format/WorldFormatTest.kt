@@ -10,6 +10,9 @@ import java.nio.file.Files
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
@@ -959,6 +962,118 @@ fun main() {
         xxeImport.pkg.scene.objects.isEmpty() && xxeImport.loss.entries.any { it.contains("failed to parse XML") },
         xxeImport.loss.render(),
     )
+
+    // 9a. StAX object parser XXE DOCTYPE-only and internal-entity payloads rejected cleanly.
+    val doctypeOnlyXml = """<?xml version="1.0"?><!DOCTYPE SceneObjectGroup><SceneObjectGroup><RootPart><SceneObjectPart><Name>DoctypeOnly</Name></SceneObjectPart></RootPart></SceneObjectGroup>"""
+    val doctypeOnlyTar = OarImporter.TarWriter().apply { add("objects/doctype_only.xml", doctypeOnlyXml.toByteArray()) }
+    val doctypeOnlyGz = ByteArrayOutputStream().also { GZIPOutputStream(it).use { gz -> gz.write(doctypeOnlyTar.finish()) } }.toByteArray()
+    val doctypeOnlyImport = OarImporter.importOar(doctypeOnlyGz, title = "DOCTYPE Only", id = "xxe-doctype-1")
+    check(
+        "xml security: StAX rejects DOCTYPE-only object payload without entity reference",
+        doctypeOnlyImport.pkg.scene.objects.isEmpty() && doctypeOnlyImport.loss.entries.any { it.contains("failed to parse XML") },
+        doctypeOnlyImport.loss.render(),
+    )
+    val internalEntityXml = """<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "expanded">]><SceneObjectGroup><RootPart><SceneObjectPart><Name>&lol;</Name></SceneObjectPart></RootPart></SceneObjectGroup>"""
+    val internalEntityTar = OarImporter.TarWriter().apply { add("objects/internal_entity.xml", internalEntityXml.toByteArray()) }
+    val internalEntityGz = ByteArrayOutputStream().also { GZIPOutputStream(it).use { gz -> gz.write(internalEntityTar.finish()) } }.toByteArray()
+    val internalEntityImport = OarImporter.importOar(internalEntityGz, title = "Internal Entity", id = "xxe-entity-1")
+    check(
+        "xml security: StAX rejects internal entity DTD object payload",
+        internalEntityImport.pkg.scene.objects.isEmpty() && internalEntityImport.loss.entries.any { it.contains("failed to parse XML") },
+        internalEntityImport.loss.render(),
+    )
+
+    // 9b. StAX LightEntry ordering: LightEntry appearing AFTER LightColorA / LightIntensity, and Name appearing AFTER Shape.
+    val lightOrderOffXml = """<?xml version="1.0" encoding="utf-8"?>
+<SceneObjectGroup><RootPart><SceneObjectPart>
+  <UUID><Guid>${UUID.randomUUID()}</Guid></UUID>
+  <Shape>
+    <ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>
+    <LightColorA>1</LightColorA>
+    <LightIntensity>1.0</LightIntensity>
+    <LightEntry>false</LightEntry>
+  </Shape>
+  <Name>LightAfterOff</Name>
+</SceneObjectPart></RootPart></SceneObjectGroup>"""
+    val lightOrderOffTar = OarImporter.TarWriter().apply {
+        add("objects/light_off.xml", lightOrderOffXml.toByteArray())
+        add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
+    }
+    val lightOrderOffGz = ByteArrayOutputStream().also { GZIPOutputStream(it).use { gz -> gz.write(lightOrderOffTar.finish()) } }.toByteArray()
+    val lightOrderOffImport = OarImporter.importOar(lightOrderOffGz, title = "Light Off", id = "light-off-1")
+    check(
+        "xml edge cases: LightEntry=false after LightColorA/LightIntensity suppresses default light loss",
+        lightOrderOffImport.pkg.scene.objects.singleOrNull()?.name == "LightAfterOff" &&
+            lightOrderOffImport.loss.entries.none { it.contains("Shape.LightColorA") } &&
+            lightOrderOffImport.loss.entries.none { it.contains("Shape.LightIntensity") } &&
+            lightOrderOffImport.loss.entries.none { it.contains("Shape.LightEntry") },
+        lightOrderOffImport.loss.render(),
+    )
+    val lightOrderOnXml = """<?xml version="1.0" encoding="utf-8"?>
+<SceneObjectGroup><RootPart><SceneObjectPart>
+  <UUID><Guid>${UUID.randomUUID()}</Guid></UUID>
+  <Shape>
+    <ProfileCurve>1</ProfileCurve><PathCurve>16</PathCurve>
+    <LightColorA>1</LightColorA>
+    <LightIntensity>1.0</LightIntensity>
+    <LightEntry>true</LightEntry>
+  </Shape>
+  <Name>LightAfterOn</Name>
+</SceneObjectPart></RootPart></SceneObjectGroup>"""
+    val lightOrderOnTar = OarImporter.TarWriter().apply {
+        add("objects/light_on.xml", lightOrderOnXml.toByteArray())
+        add("terrains/terrain.r32", OarImporter.heightmapBytes(FloatArray(256 * 256) { 21f }))
+    }
+    val lightOrderOnGz = ByteArrayOutputStream().also { GZIPOutputStream(it).use { gz -> gz.write(lightOrderOnTar.finish()) } }.toByteArray()
+    val lightOrderOnImport = OarImporter.importOar(lightOrderOnGz, title = "Light On", id = "light-on-1")
+    check(
+        "xml edge cases: LightEntry=true after LightColorA/LightIntensity logs all three with resolved Name",
+        lightOrderOnImport.loss.entries.any { it.contains("LightAfterOn") && it.contains("Shape.LightColorA") } &&
+            lightOrderOnImport.loss.entries.any { it.contains("LightAfterOn") && it.contains("Shape.LightIntensity") } &&
+            lightOrderOnImport.loss.entries.any { it.contains("LightAfterOn") && it.contains("Shape.LightEntry") },
+        lightOrderOnImport.loss.render(),
+    )
+
+    // 9c. Concurrent importOar & exportOar thread safety (shared cached XML factories/builders).
+    val threadCount = 8
+    val iterationsPerThread = 6
+    val barrier = CyclicBarrier(threadCount)
+    val pool = Executors.newFixedThreadPool(threadCount)
+    try {
+        val futures = (0 until threadCount).map { workerIdx ->
+            pool.submit(
+                Callable {
+                    barrier.await()
+                    repeat(iterationsPerThread) { iter ->
+                        // Exercise StAX + DOM parseXml + error recovery + XMLOutputFactory concurrently.
+                        val impEdge = OarImporter.importOar(edgeOar, title = "Edge-$workerIdx-$iter", id = "conc-e-$workerIdx-$iter")
+                        fun WorldScene.withoutRandomTaskItemIds() = copy(
+                            objects = objects.map { obj ->
+                                obj.copy(taskInventory = obj.taskInventory.map { it.copy(itemId = "") })
+                            },
+                        )
+                        require(impEdge.pkg.scene.withoutRandomTaskItemIds() == edgeImport.pkg.scene.withoutRandomTaskItemIds()) {
+                            "concurrent edge scene mismatch"
+                        }
+                        require(impEdge.loss == edgeImport.loss) { "concurrent edge loss mismatch" }
+
+                        val impXxe = OarImporter.importOar(xxeGzip, title = "XXE-$workerIdx-$iter", id = "conc-x-$workerIdx-$iter")
+                        require(impXxe.pkg.scene.objects.isEmpty()) { "concurrent XXE should fail" }
+
+                        val (expBytes, expLoss) = OarImporter.exportOar(linkPkg)
+                        require(expLoss.entries.isEmpty()) { "concurrent export loss: ${expLoss.render()}" }
+                        val reimp = OarImporter.importOar(expBytes, title = "Link-$workerIdx-$iter", id = "conc-l-$workerIdx-$iter")
+                        require(reimp.pkg.scene == linkReimported.pkg.scene) { "concurrent linkset round-trip mismatch" }
+                    }
+                    true
+                },
+            )
+        }
+        val allConcurrentOk = futures.all { it.get() }
+        check("xml concurrency: parallel importOar & exportOar across $threadCount threads are thread-safe", allConcurrentOk)
+    } finally {
+        pool.shutdownNow()
+    }
 
     // 10. Tar long paths (> 100 bytes USTAR prefix, > 100 bytes single segment PAX, > 512 bytes multi-block PAX,
     //     UTF-8 long path, plus reading GNU LongLink 'L' and POSIX PAX 'x'/'g').
