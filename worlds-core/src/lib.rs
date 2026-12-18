@@ -134,7 +134,7 @@ pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
-pub use datagram::{AvatarDatagram, AvatarFlags, AVATAR_DATAGRAM_BYTES};
+pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
     WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
@@ -218,4 +218,4 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
-pub use world_doc::SceneProp;
+pub use world_doc::{PeerProfile, SceneProp};
