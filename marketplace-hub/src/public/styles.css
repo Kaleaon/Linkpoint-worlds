@@ -112,9 +112,9 @@ code {
 }
 
 .filter-bar {
-  display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 20px;
+  display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 20px;
 }
-.filter-bar input[type="text"] { flex: 1; min-width: 220px; }
+.filter-bar input[type="text"] { width: 100%; min-width: 0; }
 
 input, select, textarea {
   background: var(--surface-2);
@@ -169,6 +169,14 @@ input, select, textarea {
 .row-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 
 .field { display: flex; flex-direction: column; gap: 5px; font-size: 0.86rem; color: var(--muted); }
+.field-compact { gap: 4px; font-size: 0.78rem; min-width: 0; }
+.field-compact > span { line-height: 1.2; }
+.field-compact input,
+.field-compact select { max-width: 100%; }
+.field-grow { flex: 1 1 220px; min-width: 0; }
+.filter-group { border: 0; margin: 0; padding: 0; min-width: 0; }
+.filter-group legend { font-size: 0.78rem; color: var(--muted); padding: 0; margin-bottom: 4px; line-height: 1.2; }
+.filter-group-options { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-height: 38px; }
 .form-stack { display: flex; flex-direction: column; gap: 12px; }
 .perm-row { display: flex; gap: 16px; flex-wrap: wrap; }
 
