@@ -33,10 +33,6 @@ export class RevocationService {
     return this.entries.has(licenseId);
   }
 
-  getRevocationEntry(licenseId) {
-    return this.entries.get(licenseId) || null;
-  }
-
   getSignedRevocationList() {
     return this.signedCrl;
   }

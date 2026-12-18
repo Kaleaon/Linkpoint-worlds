@@ -49,16 +49,6 @@ export class CatalogService {
     return storefront;
   }
 
-  getStorefront(creatorDidOrSlug) {
-    if (this.storefronts.has(creatorDidOrSlug)) {
-      return this.storefronts.get(creatorDidOrSlug);
-    }
-    for (const sf of this.storefronts.values()) {
-      if (sf.slug === creatorDidOrSlug) return sf;
-    }
-    return null;
-  }
-
   listStorefronts() {
     return [...this.storefronts.values()].map((sf) => ({
       ...sf,
