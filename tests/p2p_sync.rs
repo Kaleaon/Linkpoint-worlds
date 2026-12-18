@@ -8,9 +8,9 @@
 
 use std::time::{Duration, Instant};
 
-use linkpoint_worlds::crdt::PropKind;
+use linkpoint_worlds::crdt::{PeerProfile, PropKind};
 use linkpoint_worlds::net::{NetEvent, NetHandle, NetMode};
-use linkpoint_worlds::protocol::AvatarPacket;
+use linkpoint_worlds::protocol::{AvatarPacket, EmoteKind, EmotePacket, EMOTE_FLAG_VOICE_ACTIVE};
 
 fn wait_for_ticket(host: &NetHandle, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
@@ -210,5 +210,118 @@ fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
     assert!(props.iter().all(|p| p.id != peer1_ids[0]));
 
     reconnecting_peer.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn peers_sync_profiles_and_exchange_ephemeral_emotes_with_zero_crdt_writes() {
+    let mut host = NetHandle::start(NetMode::Host {
+        seed: 777,
+        radius: 32.0,
+    });
+    let ticket = wait_for_ticket(&host, Duration::from_secs(10));
+
+    let mut guest = NetHandle::start(NetMode::Join { ticket });
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = host.drain_events();
+            let _ = guest.drain_events();
+            guest.crdt.world_params() == Some((777, 32.0))
+        }),
+        "guest did not receive initial WorldCrdt snapshot"
+    );
+
+    // Peer profile syncs display_name, avatar_manifest_hash, and capsule_color over CRDT.
+    let hash = format!("blake3:{}", "d".repeat(64));
+    host.crdt
+        .set_profile(
+            "host-key",
+            &PeerProfile {
+                display_name: "HostAlice".to_string(),
+                avatar_manifest_hash: Some(hash.clone()),
+                capsule_color: [0.25, 0.85, 0.55, 1.0],
+            },
+        )
+        .expect("set host profile");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let _ = host.drain_events();
+            let _ = guest.drain_events();
+            guest
+                .crdt
+                .get_profile("host-key")
+                .is_some_and(|p| p.display_name == "HostAlice")
+        }),
+        "guest did not receive host CRDT profile"
+    );
+
+    // Rename propagates over CRDT.
+    host.crdt
+        .set_profile(
+            "host-key",
+            &PeerProfile {
+                display_name: "HostAliceRenamed".to_string(),
+                avatar_manifest_hash: Some(hash),
+                capsule_color: [0.25, 0.85, 0.55, 1.0],
+            },
+        )
+        .expect("rename host profile");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let _ = host.drain_events();
+            let _ = guest.drain_events();
+            guest
+                .crdt
+                .get_profile("host-key")
+                .is_some_and(|p| p.display_name == "HostAliceRenamed")
+        }),
+        "guest did not observe renamed display_name"
+    );
+
+    // Snapshot LoroDoc state before triggering ephemeral emotes.
+    let host_vv_before = host.crdt.doc.oplog_vv();
+    let guest_vv_before = guest.crdt.doc.oplog_vv();
+
+    let host_emote = EmotePacket::new(EmoteKind::Wave, 1, EMOTE_FLAG_VOICE_ACTIVE, 1);
+    let guest_emote = EmotePacket::new(EmoteKind::Cheer, 2, 0, 1);
+    let sent_at = Instant::now();
+    host.publish_local_emote(host_emote);
+    guest.publish_local_emote(guest_emote);
+
+    let mut host_saw_guest = false;
+    let mut guest_saw_host = false;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            for ev in host.drain_events() {
+                if let NetEvent::RemoteEmote { packet, .. } = ev {
+                    if packet == guest_emote {
+                        host_saw_guest = true;
+                    }
+                }
+            }
+            for ev in guest.drain_events() {
+                if let NetEvent::RemoteEmote { packet, .. } = ev {
+                    if packet == host_emote {
+                        guest_saw_host = true;
+                    }
+                }
+            }
+            host_saw_guest && guest_saw_host
+        }),
+        "ephemeral emote datagrams did not arrive (host_saw_guest={host_saw_guest}, guest_saw_host={guest_saw_host})"
+    );
+    let elapsed = sent_at.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "emote datagram delivery unexpectedly slow: {elapsed:?}"
+    );
+
+    // Invariant: ephemeral emote datagrams MUST record zero CRDT writes.
+    assert_eq!(host.crdt.doc.oplog_vv(), host_vv_before);
+    assert_eq!(guest.crdt.doc.oplog_vv(), guest_vv_before);
+
+    guest.shutdown();
     host.shutdown();
 }

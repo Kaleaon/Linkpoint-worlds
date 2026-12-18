@@ -131,6 +131,16 @@ impl ItemTransformDatagram {
 pub const AVATAR_DATAGRAM_BYTES: usize = 48;
 
 /// Bitmask flags carried in the `flags` field of [`AvatarDatagram`].
+///
+/// Bit layout (32 bits total):
+/// - bit  0:      `GROUNDED`
+/// - bit  1:      `FLYING`
+/// - bit  2:      `TYPING`
+/// - bit  3:      `VOICE_ACTIVE`
+/// - bits 4..=7:  reserved for future boolean status flags
+/// - bits 8..=11: 4-bit active emote ID ([`EmoteId`], values `0..=15`)
+/// - bits 12..=15: 4-bit facial expression state ([`ExpressionState`], values `0..=15`)
+/// - bits 16..=31: reserved
 pub struct AvatarFlags;
 
 impl AvatarFlags {
@@ -142,6 +152,94 @@ impl AvatarFlags {
     pub const TYPING: u32 = 1 << 2;
     /// Local voice activity detection triggered while voice transmission is active.
     pub const VOICE_ACTIVE: u32 = 1 << 3;
+    /// Bit shift for the 4-bit active emote ID field.
+    pub const EMOTE_SHIFT: u32 = 8;
+    /// Bitmask for the 4-bit active emote ID field (bits `8..=11`).
+    pub const EMOTE_MASK: u32 = 0x0F << Self::EMOTE_SHIFT;
+    /// Bit shift for the 4-bit facial expression state field.
+    pub const EXPRESSION_SHIFT: u32 = 12;
+    /// Bitmask for the 4-bit facial expression state field (bits `12..=15`).
+    pub const EXPRESSION_MASK: u32 = 0x0F << Self::EXPRESSION_SHIFT;
+
+    /// Pack a 4-bit emote ID (`0..=15`) into its flag bit position.
+    pub const fn pack_emote(emote_id: u8) -> u32 {
+        ((emote_id & 0x0F) as u32) << Self::EMOTE_SHIFT
+    }
+
+    /// Unpack the 4-bit emote ID (`0..=15`) from `flags`.
+    pub const fn unpack_emote(flags: u32) -> u8 {
+        ((flags & Self::EMOTE_MASK) >> Self::EMOTE_SHIFT) as u8
+    }
+
+    /// Pack a 4-bit expression state (`0..=15`) into its flag bit position.
+    pub const fn pack_expression(expr_id: u8) -> u32 {
+        ((expr_id & 0x0F) as u32) << Self::EXPRESSION_SHIFT
+    }
+
+    /// Unpack the 4-bit expression state (`0..=15`) from `flags`.
+    pub const fn unpack_expression(flags: u32) -> u8 {
+        ((flags & Self::EXPRESSION_MASK) >> Self::EXPRESSION_SHIFT) as u8
+    }
+}
+
+/// 4-bit active emote identifier packed into [`AvatarDatagram::flags`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum EmoteId {
+    #[default]
+    None = 0,
+    Wave = 1,
+    Nod = 2,
+    Cheer = 3,
+    Clap = 4,
+    Sit = 5,
+    Shrug = 6,
+}
+
+impl EmoteId {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw & 0x0F {
+            1 => Self::Wave,
+            2 => Self::Nod,
+            3 => Self::Cheer,
+            4 => Self::Clap,
+            5 => Self::Sit,
+            6 => Self::Shrug,
+            _ => Self::None,
+        }
+    }
+}
+
+/// 4-bit facial expression state packed into [`AvatarDatagram::flags`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ExpressionState {
+    #[default]
+    Neutral = 0,
+    Happy = 1,
+    Surprised = 2,
+    Focused = 3,
+    Speaking = 4,
+}
+
+impl ExpressionState {
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw & 0x0F {
+            1 => Self::Happy,
+            2 => Self::Surprised,
+            3 => Self::Focused,
+            4 => Self::Speaking,
+            _ => Self::Neutral,
+        }
+    }
 }
 
 /// Ephemeral 48-byte avatar state datagram (20–30 Hz over unreliable QUIC datagrams).
@@ -168,6 +266,51 @@ impl AvatarDatagram {
             self.flags &= !AvatarFlags::VOICE_ACTIVE;
         }
         self
+    }
+
+    /// Returns the raw 4-bit active emote ID (`0..=15`) packed in `flags`.
+    pub fn emote_id(&self) -> u8 {
+        AvatarFlags::unpack_emote(self.flags)
+    }
+
+    /// Returns the decoded [`EmoteId`] packed in `flags`.
+    pub fn emote(&self) -> EmoteId {
+        EmoteId::from_u8(self.emote_id())
+    }
+
+    /// Returns a copy of this datagram with the 4-bit emote ID updated without
+    /// modifying status flags or expression bits.
+    pub fn with_emote_raw(mut self, emote_id: u8) -> Self {
+        self.flags = (self.flags & !AvatarFlags::EMOTE_MASK) | AvatarFlags::pack_emote(emote_id);
+        self
+    }
+
+    /// Returns a copy of this datagram with the active [`EmoteId`] set.
+    pub fn with_emote(self, emote: EmoteId) -> Self {
+        self.with_emote_raw(emote.as_u8())
+    }
+
+    /// Returns the raw 4-bit expression state (`0..=15`) packed in `flags`.
+    pub fn expression_id(&self) -> u8 {
+        AvatarFlags::unpack_expression(self.flags)
+    }
+
+    /// Returns the decoded [`ExpressionState`] packed in `flags`.
+    pub fn expression(&self) -> ExpressionState {
+        ExpressionState::from_u8(self.expression_id())
+    }
+
+    /// Returns a copy of this datagram with the 4-bit expression state updated
+    /// without modifying status flags or emote bits.
+    pub fn with_expression_raw(mut self, expr_id: u8) -> Self {
+        self.flags =
+            (self.flags & !AvatarFlags::EXPRESSION_MASK) | AvatarFlags::pack_expression(expr_id);
+        self
+    }
+
+    /// Returns a copy of this datagram with the [`ExpressionState`] set.
+    pub fn with_expression(self, expr: ExpressionState) -> Self {
+        self.with_expression_raw(expr.as_u8())
     }
 
     /// Encode this datagram into the exact 48-byte little-endian v1 wire representation.
@@ -401,5 +544,47 @@ mod tests {
             flags: 0,
         };
         assert!(AvatarDatagram::decode(&nan_dgram.encode()).is_none());
+    }
+
+    #[test]
+    fn packs_and_unpacks_emote_and_expression_bits_in_48_byte_wire_format() {
+        let base = AvatarDatagram {
+            pos: [3.0, 64.5, -1.25],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            vel: [0.5, 0.0, 0.5],
+            tick: 77,
+            flags: AvatarFlags::GROUNDED | AvatarFlags::VOICE_ACTIVE,
+        };
+
+        let with_social = base
+            .with_emote(EmoteId::Cheer)
+            .with_expression(ExpressionState::Happy);
+
+        let wire = with_social.encode();
+        assert_eq!(wire.len(), 48);
+
+        let decoded = AvatarDatagram::decode(&wire).expect("decode valid 48B datagram");
+        assert_eq!(decoded, with_social);
+        assert_eq!(decoded.emote(), EmoteId::Cheer);
+        assert_eq!(decoded.emote_id(), 3);
+        assert_eq!(decoded.expression(), ExpressionState::Happy);
+        assert_eq!(decoded.expression_id(), 1);
+        assert!(decoded.is_voice_active());
+        assert_ne!(decoded.flags & AvatarFlags::GROUNDED, 0);
+        assert_eq!(decoded.flags & AvatarFlags::FLYING, 0);
+
+        // Overwriting emote/expression with 4-bit max values must not bleed into adjacent bits.
+        let maxed = decoded.with_emote_raw(0xFF).with_expression_raw(0xFF);
+        assert_eq!(maxed.emote_id(), 0x0F);
+        assert_eq!(maxed.expression_id(), 0x0F);
+        assert!(maxed.is_voice_active());
+        assert_ne!(maxed.flags & AvatarFlags::GROUNDED, 0);
+        assert_eq!(maxed.flags & AvatarFlags::TYPING, 0);
+
+        // Clearing emote/expression restores the exact base flags.
+        let cleared = maxed
+            .with_emote(EmoteId::None)
+            .with_expression(ExpressionState::Neutral);
+        assert_eq!(cleared.flags, base.flags);
     }
 }

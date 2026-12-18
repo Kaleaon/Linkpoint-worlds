@@ -11,10 +11,15 @@ pub mod net;
 pub mod packet;
 
 pub use compat::{
-    AvatarManifest, AvatarRigProfile, CompatError, IdentityMapping, InventoryReceipt,
-    LicensePermissions, LinkpointIdentityClaim, WorldInviteLink, SCHEMA_VERSION,
+    AvatarFallbackReason, AvatarManifest, AvatarResolution, AvatarRigProfile, AvatarSafetyPolicy,
+    CompatError, IdentityMapping, InventoryReceipt, LicensePermissions, LinkpointIdentityClaim,
+    WorldInviteLink, DEFAULT_MAX_LOD0_TRIANGLES, SCHEMA_VERSION,
 };
-pub use crdt::{CrdtError, WorldCrdt};
+pub use crdt::{CrdtError, PeerProfile, WorldCrdt};
 pub use manifold::{CameraTransform, ManifoldKind, SphericalController};
 pub use net::{NetError, WorldEndpoint, WorldPeerSession, ALPN};
-pub use packet::{AvatarPacket, AvatarPacketFilter, AVATAR_PACKET_SIZE};
+pub use packet::{
+    AvatarPacket, AvatarPacketFilter, EmoteKind, EmotePacket, EmotePacketFilter, WorldDatagram,
+    AVATAR_PACKET_SIZE, EMOTE_FLAG_TYPING, EMOTE_FLAG_VOICE_ACTIVE, EMOTE_PACKET_SIZE,
+    EMOTE_PACKET_TAG,
+};

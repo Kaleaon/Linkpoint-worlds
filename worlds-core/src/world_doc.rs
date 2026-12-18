@@ -260,6 +260,15 @@ pub struct WorldDoc {
     editors: HashSet<String>,
 }
 
+/// Persistent per-peer profile metadata stored in the CRDT `profile` map,
+/// keyed by the authenticated peer endpoint ID.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeerProfile {
+    pub display_name: Option<String>,
+    pub avatar_manifest_hash: Option<String>,
+    pub capsule_color: Option<[f32; 4]>,
+}
+
 impl WorldDoc {
     /// Create a fresh world document owned by `owner` (endpoint key string).
     pub fn new(params: PlanetParams, manifold: Manifold, name: &str, owner: &str) -> Self {
@@ -326,6 +335,9 @@ impl WorldDoc {
     /// authenticated endpoint id (self-writable only: the session layer
     /// passes the connection's key, never a self-asserted one).
     pub fn set_profile_name(&self, peer: &str, display_name: &str) {
+        if peer.is_empty() {
+            return;
+        }
         let profile = self.doc.get_map("profile");
         if let Ok(entry) = profile.ensure_mergeable_map(peer) {
             let _ = entry.insert("display_name", display_name);
@@ -344,6 +356,152 @@ impl WorldDoc {
             }
             _ => None,
         }
+    }
+
+    /// Record or clear a peer's `AvatarManifest` BLAKE3 hash in the `profile`
+    /// map, keyed by the authenticated endpoint id.
+    pub fn set_profile_avatar_manifest_hash(&self, peer: &str, avatar_manifest_hash: Option<&str>) {
+        if peer.is_empty() {
+            return;
+        }
+        let profile = self.doc.get_map("profile");
+        if let Ok(entry) = profile.ensure_mergeable_map(peer) {
+            match avatar_manifest_hash.filter(|s| !s.trim().is_empty()) {
+                Some(hash) => {
+                    let _ = entry.insert("avatar_manifest_hash", hash);
+                }
+                None => {
+                    let _ = entry.delete("avatar_manifest_hash");
+                }
+            }
+            self.doc.commit();
+        }
+    }
+
+    pub fn profile_avatar_manifest_hash(&self, peer: &str) -> Option<String> {
+        let profile = self.doc.get_map("profile");
+        match profile.get(peer)? {
+            loro::ValueOrContainer::Container(loro::Container::Map(entry)) => {
+                match entry.get("avatar_manifest_hash")? {
+                    loro::ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Record a peer's RGBA `capsule_color` (`[f32; 4]`) in the `profile` map,
+    /// keyed by the authenticated endpoint id. Rejects non-finite channels.
+    pub fn set_profile_capsule_color(&self, peer: &str, color: [f32; 4]) -> bool {
+        if peer.is_empty() || !color.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let profile = self.doc.get_map("profile");
+        if let Ok(entry) = profile.ensure_mergeable_map(peer) {
+            let _ = entry.insert("capsule_color", pack_f32s(&color));
+            self.doc.commit();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn profile_capsule_color(&self, peer: &str) -> Option<[f32; 4]> {
+        let profile = self.doc.get_map("profile");
+        match profile.get(peer)? {
+            loro::ValueOrContainer::Container(loro::Container::Map(entry)) => {
+                match entry.get("capsule_color")? {
+                    loro::ValueOrContainer::Value(LoroValue::Binary(bytes))
+                        if bytes.len() == 16 =>
+                    {
+                        let r = f32::from_le_bytes(bytes[0..4].try_into().ok()?);
+                        let g = f32::from_le_bytes(bytes[4..8].try_into().ok()?);
+                        let b = f32::from_le_bytes(bytes[8..12].try_into().ok()?);
+                        let a = f32::from_le_bytes(bytes[12..16].try_into().ok()?);
+                        if [r, g, b, a].iter().all(|c| c.is_finite()) {
+                            Some([r, g, b, a])
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Atomically update a peer's `display_name`, `avatar_manifest_hash`, and
+    /// `capsule_color` in the `profile` map under the authenticated `peer` key.
+    pub fn set_profile(&self, peer: &str, data: &PeerProfile) -> bool {
+        if peer.is_empty() {
+            return false;
+        }
+        if let Some(color) = data.capsule_color {
+            if !color.iter().all(|c| c.is_finite()) {
+                return false;
+            }
+        }
+        let profile = self.doc.get_map("profile");
+        let Ok(entry) = profile.ensure_mergeable_map(peer) else {
+            return false;
+        };
+        if let Some(name) = &data.display_name {
+            let _ = entry.insert("display_name", name.as_str());
+        }
+        match data
+            .avatar_manifest_hash
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(hash) => {
+                let _ = entry.insert("avatar_manifest_hash", hash);
+            }
+            None => {
+                let _ = entry.delete("avatar_manifest_hash");
+            }
+        }
+        if let Some(color) = data.capsule_color {
+            let _ = entry.insert("capsule_color", pack_f32s(&color));
+        }
+        self.doc.commit();
+        true
+    }
+
+    /// Read a peer's complete [`PeerProfile`] from the CRDT `profile` map.
+    pub fn profile(&self, peer: &str) -> Option<PeerProfile> {
+        let profile = self.doc.get_map("profile");
+        let loro::ValueOrContainer::Container(loro::Container::Map(entry)) = profile.get(peer)?
+        else {
+            return None;
+        };
+        let display_name = match entry.get("display_name") {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => Some(s.to_string()),
+            _ => None,
+        };
+        let avatar_manifest_hash = match entry.get("avatar_manifest_hash") {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => Some(s.to_string()),
+            _ => None,
+        };
+        let capsule_color = match entry.get("capsule_color") {
+            Some(loro::ValueOrContainer::Value(LoroValue::Binary(bytes))) if bytes.len() == 16 => {
+                let r = f32::from_le_bytes(bytes[0..4].try_into().ok()?);
+                let g = f32::from_le_bytes(bytes[4..8].try_into().ok()?);
+                let b = f32::from_le_bytes(bytes[8..12].try_into().ok()?);
+                let a = f32::from_le_bytes(bytes[12..16].try_into().ok()?);
+                [r, g, b, a]
+                    .iter()
+                    .all(|c| c.is_finite())
+                    .then_some([r, g, b, a])
+            }
+            _ => None,
+        };
+        Some(PeerProfile {
+            display_name,
+            avatar_manifest_hash,
+            capsule_color,
+        })
     }
 
     pub fn doc(&self) -> &LoroDoc {
@@ -1105,5 +1263,46 @@ mod tests {
         }
 
         assert_eq!(doc.get_deep_value(), remote.get_deep_value());
+    }
+
+    #[test]
+    fn profile_map_stores_display_name_avatar_hash_and_capsule_color() {
+        let world = test_world(77);
+        let peer_a = "ed25519:peer-a";
+        let peer_b = "ed25519:peer-b";
+        let hash = format!("blake3:{}", "a".repeat(64));
+
+        assert!(world.set_profile(
+            peer_a,
+            &PeerProfile {
+                display_name: Some("Alice".into()),
+                avatar_manifest_hash: Some(hash.clone()),
+                capsule_color: Some([0.2, 0.8, 0.4, 1.0]),
+            },
+        ));
+        world.set_profile_name(peer_b, "Bob");
+
+        // Rejects non-finite colors and empty peer keys.
+        assert!(!world.set_profile_capsule_color(peer_a, [f32::NAN, 0.0, 0.0, 1.0]));
+        assert!(!world.set_profile("", &PeerProfile::default()));
+
+        let snap = world.export_snapshot();
+        let replica = WorldDoc::from_doc(LoroDoc::new());
+        replica.doc().import(&snap).unwrap();
+
+        let prof_a = replica.profile(peer_a).expect("peer A profile synced");
+        assert_eq!(prof_a.display_name.as_deref(), Some("Alice"));
+        assert_eq!(prof_a.avatar_manifest_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(prof_a.capsule_color, Some([0.2, 0.8, 0.4, 1.0]));
+        assert_eq!(replica.profile_name(peer_b).as_deref(), Some("Bob"));
+
+        // Clearing avatar hash leaves display_name and capsule_color intact.
+        replica.set_profile_avatar_manifest_hash(peer_a, None);
+        assert_eq!(replica.profile_avatar_manifest_hash(peer_a), None);
+        assert_eq!(replica.profile_name(peer_a).as_deref(), Some("Alice"));
+        assert_eq!(
+            replica.profile_capsule_color(peer_a),
+            Some([0.2, 0.8, 0.4, 1.0])
+        );
     }
 }

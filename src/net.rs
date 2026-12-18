@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::crdt::WorldCrdt;
-use crate::protocol::{AvatarDatagram, AvatarPacket, ALPN, MAX_PEERS};
+use crate::protocol::{AvatarDatagram, AvatarPacket, EmotePacket, ALPN, MAX_PEERS};
 
 /// Startup mode for the networking layer.
 #[derive(Debug, Clone)]
@@ -32,12 +32,14 @@ pub enum NetMode {
 /// Events emitted from the background `iroh` runtime to the Bevy ECS loop.
 #[derive(Debug, Clone)]
 pub enum NetEvent {
+    LocalIdentity { peer_id: String },
     Hosting { ticket: String },
     ConnectedToHost { remote_id: String },
     PeerJoined { peer_slot: u8, remote_id: String },
     PeerLeft { peer_slot: u8 },
     CrdtUpdated,
     RemoteAvatar { peer_slot: u8, packet: AvatarPacket },
+    RemoteEmote { peer_slot: u8, packet: EmotePacket },
     Error(String),
 }
 
@@ -46,6 +48,7 @@ pub struct NetHandle {
     pub crdt: WorldCrdt,
     event_rx: Mutex<std::sync::mpsc::Receiver<NetEvent>>,
     avatar_tx: watch::Sender<Option<AvatarPacket>>,
+    emote_tx: mpsc::UnboundedSender<EmotePacket>,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -61,9 +64,14 @@ impl NetHandle {
 
         let (event_tx, event_rx) = std::sync::mpsc::channel::<NetEvent>();
         let (avatar_tx, avatar_rx) = watch::channel::<Option<AvatarPacket>>(None);
+        let (emote_tx, emote_rx) = mpsc::unbounded_channel::<EmotePacket>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        if !matches!(mode, NetMode::Offline { .. }) {
+        if matches!(mode, NetMode::Offline { .. }) {
+            let _ = event_tx.send(NetEvent::LocalIdentity {
+                peer_id: "local-offline".to_string(),
+            });
+        } else {
             let thread_crdt = crdt.clone();
             std::thread::Builder::new()
                 .name("iroh-net-runtime".into())
@@ -75,8 +83,14 @@ impl NetHandle {
                     rt.block_on(async move {
                         let res = match mode {
                             NetMode::Host { .. } => {
-                                run_host(thread_crdt, event_tx.clone(), avatar_rx, shutdown_rx)
-                                    .await
+                                run_host(
+                                    thread_crdt,
+                                    event_tx.clone(),
+                                    avatar_rx,
+                                    emote_rx,
+                                    shutdown_rx,
+                                )
+                                .await
                             }
                             NetMode::Join { ticket } => {
                                 run_join(
@@ -84,6 +98,7 @@ impl NetHandle {
                                     thread_crdt,
                                     event_tx.clone(),
                                     avatar_rx,
+                                    emote_rx,
                                     shutdown_rx,
                                 )
                                 .await
@@ -102,6 +117,7 @@ impl NetHandle {
             crdt,
             event_rx: Mutex::new(event_rx),
             avatar_tx,
+            emote_tx,
             shutdown_tx: Some(shutdown_tx),
         }
     }
@@ -109,6 +125,12 @@ impl NetHandle {
     /// Publishes the latest local 32-byte `AvatarPacket` for unreliable datagram streaming.
     pub fn publish_local_avatar(&self, packet: AvatarPacket) {
         let _ = self.avatar_tx.send(Some(packet));
+    }
+
+    /// Publishes an 8-byte ephemeral `EmotePacket` over unreliable QUIC datagrams.
+    /// Never writes to `LoroDoc`.
+    pub fn publish_local_emote(&self, packet: EmotePacket) {
+        let _ = self.emote_tx.send(packet);
     }
 
     /// Drains all pending network events without blocking the render thread.
@@ -163,6 +185,7 @@ async fn run_host(
     crdt: WorldCrdt,
     event_tx: std::sync::mpsc::Sender<NetEvent>,
     avatar_rx: watch::Receiver<Option<AvatarPacket>>,
+    mut emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let endpoint = Endpoint::builder(presets::N0)
@@ -170,6 +193,10 @@ async fn run_host(
         .bind()
         .await
         .context("bind iroh host endpoint")?;
+
+    let _ = event_tx.send(NetEvent::LocalIdentity {
+        peer_id: endpoint.id().to_string(),
+    });
 
     // Wait briefly for relay/address discovery, but proceed even in local/offline sandboxes.
     let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
@@ -219,6 +246,19 @@ async fn run_host(
                             let _ = peer.conn.send_datagram(bytes.clone());
                         }
                     }
+                }
+            }
+        }
+    });
+
+    // Forward host's ephemeral 8-byte EmotePackets immediately over unreliable datagrams.
+    let peers_for_emote = Arc::clone(&peers);
+    let emote_task = tokio::spawn(async move {
+        while let Some(pkt) = emote_rx.recv().await {
+            let bytes = Bytes::copy_from_slice(&pkt.to_bytes());
+            if let Ok(table) = peers_for_emote.lock() {
+                for peer in table.values() {
+                    let _ = peer.conn.send_datagram(bytes.clone());
                 }
             }
         }
@@ -285,6 +325,7 @@ async fn run_host(
 
     local_diff_task.abort();
     avatar_task.abort();
+    emote_task.abort();
     endpoint.close().await;
     Ok(())
 }
@@ -326,13 +367,14 @@ async fn handle_host_peer(
         }
     });
 
-    // Datagram receiver: read 32-byte AvatarPackets from this peer, emit to Bevy,
-    // and relay to any other connected peers (3-8 peer sessions).
+    // Datagram receiver: read 32-byte AvatarPackets and 8-byte EmotePackets from this peer,
+    // emit to Bevy, and relay to any other connected peers (3-8 peer sessions).
     let dgram_conn = conn.clone();
     let dgram_peers = Arc::clone(&peers);
     let dgram_event_tx = event_tx.clone();
     let dgram_task = tokio::spawn(async move {
         let mut last_tick = 0_u32;
+        let mut last_emote_tick = 0_u32;
         while let Ok(bytes) = dgram_conn.read_datagram().await {
             if let Some(pkt) = AvatarPacket::from_bytes(&bytes) {
                 if pkt.tick >= last_tick {
@@ -343,6 +385,24 @@ async fn handle_host_peer(
                     });
                     let relayed =
                         Bytes::copy_from_slice(&AvatarDatagram::encode_relayed(peer_slot, &pkt));
+                    if let Ok(table) = dgram_peers.lock() {
+                        for (&other_slot, other_peer) in table.iter() {
+                            if other_slot != peer_slot {
+                                let _ = other_peer.conn.send_datagram(relayed.clone());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(pkt) = EmotePacket::from_bytes(&bytes) {
+                if pkt.tick >= last_emote_tick {
+                    last_emote_tick = pkt.tick;
+                    let _ = dgram_event_tx.send(NetEvent::RemoteEmote {
+                        peer_slot,
+                        packet: pkt,
+                    });
+                    let relayed = Bytes::copy_from_slice(&AvatarDatagram::encode_relayed_emote(
+                        peer_slot, &pkt,
+                    ));
                     if let Ok(table) = dgram_peers.lock() {
                         for (&other_slot, other_peer) in table.iter() {
                             if other_slot != peer_slot {
@@ -381,12 +441,17 @@ async fn run_join(
     crdt: WorldCrdt,
     event_tx: std::sync::mpsc::Sender<NetEvent>,
     avatar_rx: watch::Receiver<Option<AvatarPacket>>,
+    mut emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let ticket = EndpointTicket::from_str(ticket_str.trim()).context("parse EndpointTicket")?;
     let endpoint = Endpoint::bind(presets::N0)
         .await
         .context("bind iroh join endpoint")?;
+
+    let _ = event_tx.send(NetEvent::LocalIdentity {
+        peer_id: endpoint.id().to_string(),
+    });
 
     let conn = endpoint
         .connect(ticket.endpoint_addr().clone(), ALPN)
@@ -437,23 +502,60 @@ async fn run_join(
         }
     });
 
-    // Read unreliable avatar datagrams from host (slot 0) and relayed peers (slots 1..7).
+    // Send local 8-byte EmotePackets immediately over unreliable QUIC datagrams.
+    let emote_send_conn = conn.clone();
+    let emote_send_task = tokio::spawn(async move {
+        while let Some(pkt) = emote_rx.recv().await {
+            let bytes = Bytes::copy_from_slice(&pkt.to_bytes());
+            let _ = emote_send_conn.send_datagram(bytes);
+        }
+    });
+
+    // Read unreliable avatar & emote datagrams from host (slot 0) and relayed peers (slots 1..7).
     let recv_conn = conn.clone();
     let dgram_event_tx = event_tx.clone();
     let avatar_recv_task = tokio::spawn(async move {
         let mut last_ticks: HashMap<u8, u32> = HashMap::new();
+        let mut last_emote_ticks: HashMap<u8, u32> = HashMap::new();
         while let Ok(bytes) = recv_conn.read_datagram().await {
             let Some(decoded) = AvatarDatagram::decode(&bytes) else {
                 continue;
             };
-            let (peer_slot, packet) = match decoded {
-                AvatarDatagram::Direct(pkt) => (0u8, pkt),
-                AvatarDatagram::Relayed { peer_slot, packet } => (peer_slot, packet),
-            };
-            let entry = last_ticks.entry(peer_slot).or_insert(0);
-            if packet.tick >= *entry {
-                *entry = packet.tick;
-                let _ = dgram_event_tx.send(NetEvent::RemoteAvatar { peer_slot, packet });
+            match decoded {
+                AvatarDatagram::Direct(packet) => {
+                    let entry = last_ticks.entry(0u8).or_insert(0);
+                    if packet.tick >= *entry {
+                        *entry = packet.tick;
+                        let _ = dgram_event_tx.send(NetEvent::RemoteAvatar {
+                            peer_slot: 0,
+                            packet,
+                        });
+                    }
+                }
+                AvatarDatagram::Relayed { peer_slot, packet } => {
+                    let entry = last_ticks.entry(peer_slot).or_insert(0);
+                    if packet.tick >= *entry {
+                        *entry = packet.tick;
+                        let _ = dgram_event_tx.send(NetEvent::RemoteAvatar { peer_slot, packet });
+                    }
+                }
+                AvatarDatagram::DirectEmote(packet) => {
+                    let entry = last_emote_ticks.entry(0u8).or_insert(0);
+                    if packet.tick >= *entry {
+                        *entry = packet.tick;
+                        let _ = dgram_event_tx.send(NetEvent::RemoteEmote {
+                            peer_slot: 0,
+                            packet,
+                        });
+                    }
+                }
+                AvatarDatagram::RelayedEmote { peer_slot, packet } => {
+                    let entry = last_emote_ticks.entry(peer_slot).or_insert(0);
+                    if packet.tick >= *entry {
+                        *entry = packet.tick;
+                        let _ = dgram_event_tx.send(NetEvent::RemoteEmote { peer_slot, packet });
+                    }
+                }
             }
         }
     });
@@ -481,6 +583,7 @@ async fn run_join(
 
     writer_task.abort();
     avatar_send_task.abort();
+    emote_send_task.abort();
     avatar_recv_task.abort();
     endpoint.close().await;
     Ok(())
