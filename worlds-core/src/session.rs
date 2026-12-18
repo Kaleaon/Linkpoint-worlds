@@ -1,0 +1,1378 @@
+//! First-run onboarding state machine, world hosting (1-to-1 & iroh-gossip),
+//! deep-link joining, non-blocking post-session identity backup prompts,
+//! client-side B2/B3 [`WorldSession`] safety coordinator, 1-to-1 P2P sessions,
+//! and multi-peer gossip swarms:
+//! - Hardened signed-intent sessions (`run_session`, `run_planet_swarm`) enforcing
+//!   host-gated build intents and signature verification before `LoroDoc::import`.
+//! - `iroh` QUIC 1-to-1 sessions (`run_host`, `run_join`, `run_iroh_session`,
+//!   `run_datagram_loop`) offloading all `LoroDoc` work to [`CrdtWorker`].
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::Result;
+use bytes::Bytes;
+use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use iroh::{Endpoint, EndpointId, SecretKey};
+use iroh_tickets::endpoint::EndpointTicket;
+use loro::LoroDoc;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{broadcast, mpsc, Mutex};
+use tracing::{debug, warn};
+
+use crate::abi::{AsyncWasmResponse, LocalSimSnapshot, LocalTickInput};
+use crate::authority::{DiffVerifier, HostAuthority};
+use crate::backup::{
+    commit_verified_restore, decrypt_with_passkey_prf, restore_from_recovery_kit_file,
+    restore_from_recovery_phrase, BackupError, PasskeyBackupEnvelope, PlayerAssetState,
+    RecoveryKitFile, VerifiedRestore,
+};
+use crate::chat::{ChatChannel, ChatMessage, CHAT_INBOX_CAPACITY};
+use crate::crdt_worker::{CrdtHandle, CrdtWorker};
+use crate::datagram::{ItemTransformDatagram, WorldHostReconciler};
+use crate::health::{BlockedActionNotice, ItemStatusBadge};
+use crate::identity::{ensure_first_launch_identity, DidIdentity, IdentityError, KeychainStore};
+use crate::invite::{
+    parse_invite_input, InviteBundle, InviteError, InvitePayload, SessionMode,
+    DEFAULT_HTTPS_REDIRECT_BASE,
+};
+use crate::manifold::{ManifoldSurface, Vec3d};
+use crate::packet::AvatarPacket as CanonicalAvatarPacket;
+pub use crate::protocol::AvatarPacket;
+use crate::protocol::{
+    AvatarFrame, CreatorRpcTransport, IntentResult, ObjectReturnNotice, ProtocolError,
+    ScriptRpcMessage, SignedIntentEnvelope, WireFrame, MSG_AVATAR_POS, MSG_BUILD_INTENT,
+    MSG_CRDT_DIFF, MSG_INTENT_RESULT, MSG_RETURN_NOTICE, MSG_SCRIPT_RPC, MSG_SYNC_REQ,
+};
+use crate::remote_wasm::RpcBatch;
+use crate::report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+use crate::runtime::InteractiveItemRuntime;
+use crate::safety::{AvatarOverride, AvatarRenderMode, PeerSafetyStore};
+use crate::wasm_session::SafeDismount;
+use crate::world_doc::{SceneProp, WorldDoc};
+
+/// Active world session details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveWorldSession {
+    pub world_name: String,
+    pub host_name: String,
+    pub mode: SessionMode,
+    pub is_host: bool,
+    pub invite: Option<InviteBundle>,
+}
+
+/// Tracks onboarding progress so new players always enter a world BEFORE being
+/// prompted to back up their identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnboardingPhase {
+    /// Player just launched for the first time and hasn't completed a world session yet.
+    ReadyToExplore,
+    /// Player is currently inside a world.
+    InWorld,
+    /// Player completed their first world session; show non-blocking backup prompt.
+    PromptIdentityBackup,
+    /// Player has enabled passkey backup or exported a recovery kit.
+    IdentityProtected,
+    /// Player dismissed the non-blocking prompt for now (can still back up later).
+    BackupDeferred,
+}
+
+/// View model for the "Invite Friends" panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvitePanelView {
+    pub world_name: String,
+    pub mode_label: &'static str,
+    pub copy_invite_link: String,
+    pub deep_link: String,
+    pub qr_svg: String,
+    /// Only revealed when the user explicitly expands the "Advanced" toggle.
+    pub advanced_raw_ticket: String,
+    pub advanced_expanded: bool,
+}
+
+/// Abstraction over the `iroh` P2P transport (1-to-1 QUIC & `iroh-gossip` swarm).
+pub trait TransportConnector: Send + Sync {
+    /// Starts hosting a 1-to-1 or `iroh-gossip` session and returns `(endpoint_ticket, optional_topic_id)`.
+    fn start_host(
+        &self,
+        host_did: &str,
+        mode: SessionMode,
+    ) -> Result<(String, Option<String>), InviteError>;
+
+    /// Connects to a hosted world from a decoded `InvitePayload`.
+    fn join_session(&self, joiner_did: &str, payload: &InvitePayload) -> Result<(), InviteError>;
+}
+
+/// Local deterministic transport used for offline previews and integration tests.
+pub struct LocalSimulatedTransport {
+    pub peer_online: bool,
+}
+
+impl Default for LocalSimulatedTransport {
+    fn default() -> Self {
+        Self { peer_online: true }
+    }
+}
+
+impl TransportConnector for LocalSimulatedTransport {
+    fn start_host(
+        &self,
+        host_did: &str,
+        mode: SessionMode,
+    ) -> Result<(String, Option<String>), InviteError> {
+        let mut nonce = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let hex_nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let short_did = &host_did[host_did.len().saturating_sub(8)..];
+        let ticket = format!("iroh1_{short_did}_{hex_nonce}");
+        let topic_id = match mode {
+            SessionMode::Direct => None,
+            SessionMode::GossipSwarm => {
+                let mut topic = [0u8; 16];
+                rand::thread_rng().fill_bytes(&mut topic);
+                let hex_topic: String = topic.iter().map(|b| format!("{b:02x}")).collect();
+                Some(format!("gossip_{hex_topic}"))
+            }
+        };
+        Ok((ticket, topic_id))
+    }
+
+    fn join_session(&self, _joiner_did: &str, payload: &InvitePayload) -> Result<(), InviteError> {
+        payload.validate()?;
+        if !self.peer_online {
+            return Err(InviteError::OfflinePeer);
+        }
+        Ok(())
+    }
+}
+
+/// High-level client orchestrating silent DID creation, hosting, deep-link joining,
+/// non-blocking backup prompts, and start-screen identity restore.
+pub struct WorldClient {
+    keychain: Arc<dyn KeychainStore>,
+    identity: DidIdentity,
+    created_on_launch: bool,
+    display_name: String,
+    onboarding_phase: OnboardingPhase,
+    completed_sessions: u32,
+    active_session: Option<ActiveWorldSession>,
+    redirect_base: String,
+}
+
+impl WorldClient {
+    /// Launches the client, silently creating a DID keypair in the OS secure keychain
+    /// on first run without blocking the player from entering a world.
+    pub fn launch(
+        keychain: Arc<dyn KeychainStore>,
+        display_name: impl Into<String>,
+    ) -> Result<Self, IdentityError> {
+        let (identity, created_on_launch) = ensure_first_launch_identity(keychain.as_ref())?;
+        Ok(Self {
+            keychain,
+            identity,
+            created_on_launch,
+            display_name: display_name.into(),
+            onboarding_phase: OnboardingPhase::ReadyToExplore,
+            completed_sessions: 0,
+            active_session: None,
+            redirect_base: DEFAULT_HTTPS_REDIRECT_BASE.to_string(),
+        })
+    }
+
+    pub fn identity(&self) -> &DidIdentity {
+        &self.identity
+    }
+
+    pub fn created_on_launch(&self) -> bool {
+        self.created_on_launch
+    }
+
+    pub fn onboarding_phase(&self) -> OnboardingPhase {
+        self.onboarding_phase
+    }
+
+    pub fn active_session(&self) -> Option<&ActiveWorldSession> {
+        self.active_session.as_ref()
+    }
+
+    /// Returns `true` only after the player completes their first world session
+    /// and has not yet protected or deferred identity backup.
+    pub fn should_show_backup_prompt(&self) -> bool {
+        self.onboarding_phase == OnboardingPhase::PromptIdentityBackup
+    }
+
+    /// Starts hosting a 1-to-1 or `iroh-gossip` world and returns the "Invite Friends" panel view.
+    pub fn host_world(
+        &mut self,
+        world_name: impl Into<String>,
+        mode: SessionMode,
+        expires_at: Option<u64>,
+        transport: &dyn TransportConnector,
+    ) -> Result<InvitePanelView, InviteError> {
+        let world_name = world_name.into();
+        let (ticket, topic_id) = transport.start_host(self.identity.did(), mode)?;
+
+        let payload = match mode {
+            SessionMode::Direct => {
+                InvitePayload::new_direct(&world_name, &self.display_name, &ticket, expires_at)
+            }
+            SessionMode::GossipSwarm => InvitePayload::new_gossip_swarm(
+                &world_name,
+                &self.display_name,
+                &ticket,
+                topic_id.ok_or(InviteError::MissingGroupChannel)?,
+                expires_at,
+            ),
+        };
+
+        let bundle = payload.build_bundle(&self.redirect_base)?;
+        let panel = InvitePanelView {
+            world_name: world_name.clone(),
+            mode_label: mode.plain_language_label(),
+            copy_invite_link: bundle.https_fragment_url.clone(),
+            deep_link: bundle.deep_link.clone(),
+            qr_svg: bundle.qr_svg.clone(),
+            advanced_raw_ticket: ticket,
+            advanced_expanded: false,
+        };
+
+        self.active_session = Some(ActiveWorldSession {
+            world_name,
+            host_name: self.display_name.clone(),
+            mode,
+            is_host: true,
+            invite: Some(bundle),
+        });
+        self.onboarding_phase = OnboardingPhase::InWorld;
+        Ok(panel)
+    }
+
+    /// Handles an OS deep link (`linkpoint://join?t=...`), HTTPS fragment URL,
+    /// or pasted invite code and joins the target world without CLI arguments.
+    pub fn join_from_deep_link(
+        &mut self,
+        input: &str,
+        now_unix: u64,
+        transport: &dyn TransportConnector,
+    ) -> Result<&ActiveWorldSession, InviteError> {
+        let payload = parse_invite_input(input, now_unix)?;
+        transport.join_session(self.identity.did(), &payload)?;
+
+        self.active_session = Some(ActiveWorldSession {
+            world_name: payload.world_name,
+            host_name: payload.host_name,
+            mode: payload.mode,
+            is_host: false,
+            invite: None,
+        });
+        self.onboarding_phase = OnboardingPhase::InWorld;
+        Ok(self.active_session.as_ref().expect("just set"))
+    }
+
+    /// Leaves the active world session. After the player's first completed world
+    /// session, transitions to `PromptIdentityBackup` (non-blocking).
+    pub fn leave_world(&mut self) {
+        if self.active_session.take().is_some() {
+            self.completed_sessions += 1;
+            if self.completed_sessions == 1 && self.onboarding_phase == OnboardingPhase::InWorld {
+                self.onboarding_phase = OnboardingPhase::PromptIdentityBackup;
+            } else if self.onboarding_phase == OnboardingPhase::InWorld {
+                self.onboarding_phase = OnboardingPhase::ReadyToExplore;
+            }
+        }
+    }
+
+    /// Marks the player's identity as backed up (passkey or recovery kit).
+    pub fn mark_identity_protected(&mut self) {
+        self.onboarding_phase = OnboardingPhase::IdentityProtected;
+    }
+
+    /// Dismisses the non-blocking "Protect Your Identity" prompt without blocking play.
+    pub fn dismiss_backup_prompt(&mut self) {
+        if self.onboarding_phase == OnboardingPhase::PromptIdentityBackup {
+            self.onboarding_phase = OnboardingPhase::BackupDeferred;
+        }
+    }
+
+    /// Restores identity on the start screen from a passkey PRF backup envelope,
+    /// verifies the DID, saves it to the keychain, and loads player state.
+    pub fn restore_with_passkey<F>(
+        &mut self,
+        envelope: &PasskeyBackupEnvelope,
+        prf_secret: &[u8; 32],
+        load_state_for_did: F,
+    ) -> Result<VerifiedRestore, BackupError>
+    where
+        F: FnOnce(&str) -> Option<PlayerAssetState>,
+    {
+        let restored_id = decrypt_with_passkey_prf(envelope, prf_secret)?;
+        let verified =
+            commit_verified_restore(restored_id, self.keychain.as_ref(), load_state_for_did)?;
+        self.identity = verified.identity.clone();
+        self.onboarding_phase = OnboardingPhase::IdentityProtected;
+        Ok(verified)
+    }
+
+    /// Restores identity on the start screen from a 12-word recovery phrase.
+    pub fn restore_with_phrase<F>(
+        &mut self,
+        phrase: &str,
+        load_state_for_did: F,
+    ) -> Result<VerifiedRestore, BackupError>
+    where
+        F: FnOnce(&str) -> Option<PlayerAssetState>,
+    {
+        let restored_id = restore_from_recovery_phrase(phrase)?;
+        let verified =
+            commit_verified_restore(restored_id, self.keychain.as_ref(), load_state_for_did)?;
+        self.identity = verified.identity.clone();
+        self.onboarding_phase = OnboardingPhase::IdentityProtected;
+        Ok(verified)
+    }
+
+    /// Restores identity on the start screen from a passphrase-encrypted `.lpkey.json` file.
+    pub fn restore_with_recovery_kit<F>(
+        &mut self,
+        kit: &RecoveryKitFile,
+        passphrase: &str,
+        load_state_for_did: F,
+    ) -> Result<VerifiedRestore, BackupError>
+    where
+        F: FnOnce(&str) -> Option<PlayerAssetState>,
+    {
+        let restored_id = restore_from_recovery_kit_file(kit, passphrase)?;
+        let verified =
+            commit_verified_restore(restored_id, self.keychain.as_ref(), load_state_for_did)?;
+        self.identity = verified.identity.clone();
+        self.onboarding_phase = OnboardingPhase::IdentityProtected;
+        Ok(verified)
+    }
+}
+
+/// Ephemeral chat message attributed to an authenticated sender key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatFrame {
+    pub sender: EndpointId,
+    pub timestamp_ms: u64,
+    pub text: String,
+}
+
+/// Ephemeral voice frame attributed to an authenticated sender key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceFrame {
+    pub sender: EndpointId,
+    pub seq: u32,
+    pub data: Vec<u8>,
+}
+
+/// Peer avatar state tracked inside `WorldSession` for `PlanetRenderer`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderedAvatar {
+    pub peer: EndpointId,
+    pub packet: CanonicalAvatarPacket,
+    pub gltf_asset_hash: Option<String>,
+    pub render_mode: AvatarRenderMode,
+}
+
+#[derive(Debug, Clone)]
+struct PeerAvatarRecord {
+    packet: CanonicalAvatarPacket,
+    gltf_asset_hash: Option<String>,
+}
+
+/// Framed `MSG_SCRIPT_RPC` transport backed by [`WorldSession`] stream channels.
+///
+/// Outbound [`RpcBatch`] values are encoded as `WireFrame::ScriptRpc` frames
+/// (prefixed with `MSG_SCRIPT_RPC`) and sent without blocking the 30–60 Hz tick
+/// loop. Inbound `MSG_SCRIPT_RPC` frames delivered to [`WorldSession::ingest_script_rpc_frame`]
+/// are drained non-blockingly on the next tick.
+#[derive(Clone)]
+pub struct SessionCreatorRpcTransport {
+    outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    inbox: Arc<std::sync::Mutex<VecDeque<AsyncWasmResponse>>>,
+}
+
+impl SessionCreatorRpcTransport {
+    pub fn new(
+        outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+        inbox: Arc<std::sync::Mutex<VecDeque<AsyncWasmResponse>>>,
+    ) -> Self {
+        Self { outbound_tx, inbox }
+    }
+}
+
+impl CreatorRpcTransport for SessionCreatorRpcTransport {
+    fn submit_batch(&mut self, _endpoint_id: &str, batch: RpcBatch) -> Result<(), ProtocolError> {
+        let frame = WireFrame::ScriptRpc(ScriptRpcMessage::AsyncBatchRequest {
+            batch_id: batch.batch_id,
+            item_id: batch.item_id,
+            sent_at_ms: batch.sent_at_ms,
+            envelopes: batch.envelopes,
+        })
+        .encode()?;
+        self.outbound_tx.send(frame).map_err(|_| {
+            ProtocolError::Transport("WorldSession MSG_SCRIPT_RPC channel closed".into())
+        })
+    }
+
+    fn drain_responses(&mut self, _now_ms: u64) -> Vec<AsyncWasmResponse> {
+        self.inbox
+            .lock()
+            .map(|mut guard| guard.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    async fn exchange_script_rpc(
+        &self,
+        _endpoint_id: &str,
+        frame_bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        if frame_bytes.first().copied() != Some(MSG_SCRIPT_RPC) {
+            return Err(ProtocolError::Transport(
+                "expected MSG_SCRIPT_RPC frame".into(),
+            ));
+        }
+        self.outbound_tx.send(frame_bytes).map_err(|_| {
+            ProtocolError::Transport("WorldSession MSG_SCRIPT_RPC channel closed".into())
+        })?;
+        Ok(Vec::new())
+    }
+}
+
+/// Client-side B2/B3 session coordinating local safety filtering, Avatar Safety Shield,
+/// CRDT prop visibility, interactive item runtimes over `MSG_SCRIPT_RPC`, and signed
+/// abuse report submission without requiring a central server.
+pub struct WorldSession {
+    pub safety: Arc<PeerSafetyStore>,
+    pub world: Arc<WorldDoc>,
+    avatars: RwLock<HashMap<EndpointId, PeerAvatarRecord>>,
+    chat_inbox: RwLock<VecDeque<ChatMessage>>,
+    voice_inbox: RwLock<Vec<VoiceFrame>>,
+    report_endpoint: Option<(SocketAddr, String)>,
+    interactive_items: RwLock<HashMap<u64, InteractiveItemRuntime>>,
+    item_host_reconciler: RwLock<WorldHostReconciler>,
+    script_rpc_inbox: Arc<std::sync::Mutex<VecDeque<AsyncWasmResponse>>>,
+}
+
+/// Input fields for signing and submitting an abuse report via [`WorldSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbuseReportRequest {
+    pub target_type: ReportTargetType,
+    pub target_id: String,
+    pub category: ReportCategory,
+    pub notes: String,
+    pub timestamp_ms: u64,
+}
+
+impl WorldSession {
+    pub fn new(world: Arc<WorldDoc>, safety: Arc<PeerSafetyStore>) -> Self {
+        Self {
+            safety,
+            world,
+            avatars: RwLock::new(HashMap::new()),
+            chat_inbox: RwLock::new(VecDeque::with_capacity(CHAT_INBOX_CAPACITY)),
+            voice_inbox: RwLock::new(Vec::new()),
+            report_endpoint: None,
+            interactive_items: RwLock::new(HashMap::new()),
+            item_host_reconciler: RwLock::new(WorldHostReconciler::new()),
+            script_rpc_inbox: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Registers a unified [`InteractiveItemRuntime`] with this live [`WorldSession`].
+    pub fn register_interactive_item(&self, runtime: InteractiveItemRuntime) {
+        let item_id = runtime.manifest.item_id;
+        self.interactive_items
+            .write()
+            .unwrap()
+            .insert(item_id, runtime);
+    }
+
+    /// Removes a previously registered [`InteractiveItemRuntime`] from this session.
+    pub fn unregister_interactive_item(&self, item_id: u64) -> Option<InteractiveItemRuntime> {
+        self.interactive_items.write().unwrap().remove(&item_id)
+    }
+
+    /// Returns the number of active interactive items registered in this session.
+    pub fn interactive_item_count(&self) -> usize {
+        self.interactive_items.read().unwrap().len()
+    }
+
+    /// Creates a [`SessionCreatorRpcTransport`] wired to this session's inbound
+    /// `MSG_SCRIPT_RPC` queue and the provided outbound framed stream channel.
+    pub fn script_rpc_transport(
+        &self,
+        outbound_tx: mpsc::UnboundedSender<Vec<u8>>,
+    ) -> SessionCreatorRpcTransport {
+        SessionCreatorRpcTransport::new(outbound_tx, Arc::clone(&self.script_rpc_inbox))
+    }
+
+    /// Ingests an inbound framed `MSG_SCRIPT_RPC` wire frame received from the
+    /// session stream, queuing any [`AsyncWasmResponse`] entries for non-blocking
+    /// consumption on the next 30–60 Hz tick.
+    pub fn ingest_script_rpc_frame(&self, frame_bytes: &[u8]) -> Result<usize, ProtocolError> {
+        match WireFrame::decode(frame_bytes)? {
+            WireFrame::ScriptRpc(ScriptRpcMessage::AsyncBatchResponse { responses, .. }) => {
+                let count = responses.len();
+                self.script_rpc_inbox.lock().unwrap().extend(responses);
+                Ok(count)
+            }
+            WireFrame::ScriptRpc(_) => Ok(0),
+            _ => Err(ProtocolError::Transport(
+                "expected MSG_SCRIPT_RPC wire frame".into(),
+            )),
+        }
+    }
+
+    /// Steps a registered [`InteractiveItemRuntime`] at 30–60 Hz over any
+    /// [`CreatorRpcTransport`] without blocking on remote RPC round trips.
+    pub fn tick_interactive_item<T: CreatorRpcTransport + ?Sized>(
+        &self,
+        item_id: u64,
+        input: LocalTickInput,
+        now_ms: u64,
+        transport: &mut T,
+    ) -> Option<(LocalSimSnapshot, ItemTransformDatagram)> {
+        let mut items = self.interactive_items.write().unwrap();
+        let runtime = items.get_mut(&item_id)?;
+        let mut host = self.item_host_reconciler.write().unwrap();
+        Some(runtime.tick(input, now_ms, &mut host, transport))
+    }
+
+    /// Returns the unified plain-language [`ItemStatusBadge`] for a registered item.
+    pub fn item_status_badge(&self, item_id: u64, now_ms: u64) -> Option<ItemStatusBadge> {
+        let items = self.interactive_items.read().unwrap();
+        items.get(&item_id).map(|rt| rt.status_badge(now_ms))
+    }
+
+    /// Drains any [`BlockedActionNotice`] events emitted by a registered item.
+    pub fn drain_item_blocked_actions(&self, item_id: u64) -> Vec<BlockedActionNotice> {
+        let mut items = self.interactive_items.write().unwrap();
+        items
+            .get_mut(&item_id)
+            .map(InteractiveItemRuntime::drain_blocked_actions)
+            .unwrap_or_default()
+    }
+
+    /// Triggers a manual retry on a registered offline item.
+    pub fn trigger_item_manual_retry(&self, item_id: u64, now_ms: u64) -> bool {
+        let mut items = self.interactive_items.write().unwrap();
+        items
+            .get_mut(&item_id)
+            .map(|rt| rt.trigger_manual_retry(now_ms))
+            .unwrap_or(false)
+    }
+
+    /// Safely dismounts a seated avatar from a registered interactive item.
+    pub fn safe_dismount_item(
+        &self,
+        item_id: u64,
+        vehicle_pos: Vec3d,
+        manifold: &ManifoldSurface,
+    ) -> Option<SafeDismount> {
+        let mut items = self.interactive_items.write().unwrap();
+        items
+            .get_mut(&item_id)
+            .map(|rt| rt.safe_dismount(vehicle_pos, manifold))
+    }
+
+    pub fn with_report_endpoint(mut self, addr: SocketAddr, path: impl Into<String>) -> Self {
+        self.report_endpoint = Some((addr, path.into()));
+        self
+    }
+
+    /// Mute a peer locally: suppresses incoming chat and voice within one frame.
+    pub fn mute_peer(&self, peer: EndpointId) {
+        self.safety.mute_peer(peer);
+    }
+
+    pub fn unmute_peer(&self, peer: EndpointId) {
+        self.safety.unmute_peer(peer);
+    }
+
+    /// Block a peer locally: drops avatar datagrams, suppresses chat and voice,
+    /// evicts their active avatar, and hides scene props authored by that key.
+    pub fn block_peer(&self, peer: EndpointId) {
+        self.safety.block_peer(peer);
+        self.avatars.write().unwrap().remove(&peer);
+    }
+
+    pub fn unblock_peer(&self, peer: EndpointId) {
+        self.safety.unblock_peer(peer);
+    }
+
+    /// Register or update a peer's B3 glTF avatar asset hash.
+    pub fn set_peer_avatar_asset(&self, peer: EndpointId, gltf_asset_hash: Option<String>) {
+        if self.safety.is_blocked(peer) {
+            return;
+        }
+        if let Some(rec) = self.avatars.write().unwrap().get_mut(&peer) {
+            rec.gltf_asset_hash = gltf_asset_hash;
+        }
+    }
+
+    /// Per-peer Avatar Safety Shield show/hide override.
+    pub fn set_avatar_override(&self, peer: EndpointId, override_: Option<AvatarOverride>) {
+        self.safety.set_avatar_override(peer, override_);
+    }
+
+    /// One-tap Safe Mode toggle: takes effect immediately on the next `visible_avatars()` read
+    /// without restarting `WorldSession`.
+    pub fn set_safe_mode(&self, enabled: bool) {
+        self.safety.set_safe_mode(enabled);
+    }
+
+    /// Ingress boundary for ephemeral avatar datagrams. Returns `false` if dropped due to block.
+    pub fn ingest_avatar_packet(
+        &self,
+        origin: EndpointId,
+        packet: CanonicalAvatarPacket,
+        gltf_asset_hash: Option<String>,
+    ) -> bool {
+        if self.safety.is_blocked(origin) {
+            return false;
+        }
+        let mut guard = self.avatars.write().unwrap();
+        let entry = guard.entry(origin).or_insert_with(|| PeerAvatarRecord {
+            packet,
+            gltf_asset_hash: gltf_asset_hash.clone(),
+        });
+        if packet.tick >= entry.packet.tick {
+            entry.packet = packet;
+        }
+        if gltf_asset_hash.is_some() {
+            entry.gltf_asset_hash = gltf_asset_hash;
+        }
+        true
+    }
+
+    /// Ingress boundary for chat messages. Returns `false` if suppressed due to mute or block.
+    ///
+    /// Bounded to [`CHAT_INBOX_CAPACITY`] (256) entries with drop-oldest backpressure.
+    pub fn ingest_chat(&self, msg: ChatFrame) -> bool {
+        self.ingest_chat_message(ChatMessage {
+            channel: ChatChannel::Say,
+            sender: msg.sender,
+            recipient: None,
+            timestamp_ms: msg.timestamp_ms,
+            text: msg.text,
+        })
+    }
+
+    /// Ingress boundary for full channel-scoped `TAG_CHAT` messages.
+    /// Returns `false` if suppressed due to mute or block.
+    ///
+    /// Bounded to [`CHAT_INBOX_CAPACITY`] (256) entries with drop-oldest backpressure.
+    pub fn ingest_chat_message(&self, msg: ChatMessage) -> bool {
+        if self.safety.is_chat_or_voice_suppressed(msg.sender) {
+            return false;
+        }
+        let mut inbox = self.chat_inbox.write().unwrap();
+        if inbox.len() >= CHAT_INBOX_CAPACITY {
+            inbox.pop_front();
+        }
+        inbox.push_back(msg);
+        true
+    }
+
+    /// Ingress boundary for WebRTC voice frames. Returns `false` if suppressed due to mute or block.
+    pub fn ingest_voice(&self, frame: VoiceFrame) -> bool {
+        if self.safety.is_chat_or_voice_suppressed(frame.sender) {
+            return false;
+        }
+        self.voice_inbox.write().unwrap().push(frame);
+        true
+    }
+
+    /// Snapshot of currently visible avatars for `PlanetRenderer`, with Avatar Safety Shield
+    /// render modes computed live from `PeerSafetyStore`.
+    pub fn visible_avatars(&self) -> Vec<RenderedAvatar> {
+        let guard = self.avatars.read().unwrap();
+        guard
+            .iter()
+            .filter_map(|(&peer, rec)| {
+                let mode = self.safety.resolve_avatar_render_mode(peer);
+                if mode == AvatarRenderMode::Hidden {
+                    None
+                } else {
+                    Some(RenderedAvatar {
+                        peer,
+                        packet: rec.packet,
+                        gltf_asset_hash: rec.gltf_asset_hash.clone(),
+                        render_mode: mode,
+                    })
+                }
+            })
+            .collect()
+    }
+
+    /// Snapshot of scene props from the CRDT, locally hiding any props authored by blocked peers.
+    pub fn visible_props(&self) -> Vec<SceneProp> {
+        self.world.visible_objects(&self.safety)
+    }
+
+    pub fn drain_chat(&self) -> Vec<ChatFrame> {
+        self.chat_inbox
+            .write()
+            .unwrap()
+            .drain(..)
+            .map(|msg| ChatFrame {
+                sender: msg.sender,
+                timestamp_ms: msg.timestamp_ms,
+                text: msg.text,
+            })
+            .collect()
+    }
+
+    /// Drains all buffered `TAG_CHAT` messages (with channel and optional recipient) without blocking.
+    pub fn drain_chat_messages(&self) -> Vec<ChatMessage> {
+        self.chat_inbox.write().unwrap().drain(..).collect()
+    }
+
+    pub fn drain_voice(&self) -> Vec<VoiceFrame> {
+        std::mem::take(&mut *self.voice_inbox.write().unwrap())
+    }
+
+    /// Sign and deliver an abuse report to the configured directory or world host endpoint.
+    pub async fn submit_abuse_report(
+        &self,
+        reporter_secret: &SecretKey,
+        request: AbuseReportRequest,
+        timeout: Duration,
+    ) -> Result<(SignedAbuseReport, u16)> {
+        let (addr, path) = self
+            .report_endpoint
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no report endpoint configured on WorldSession"))?;
+        let report = SignedAbuseReport::sign(
+            reporter_secret,
+            request.target_type,
+            request.target_id,
+            request.category,
+            request.notes,
+            request.timestamp_ms,
+        )?;
+        let status = deliver_report_http(*addr, path, &report, timeout).await?;
+        Ok((report, status))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1-to-1 P2P session (`iroh` QUIC streams + unreliable datagrams) with all
+// `LoroDoc` operations offloaded to `CrdtWorker`.
+// ---------------------------------------------------------------------------
+
+/// ALPN protocol identifier for 1-to-1 planet sessions.
+pub const ALPN: &[u8] = b"planet-mvp/1";
+
+/// Statistics collected by `run_session` and `run_planet_swarm` for observability and testing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionStats {
+    pub verified_diffs_imported: usize,
+    pub forged_diffs_dropped: usize,
+    pub intents_accepted: usize,
+    pub intents_rejected: usize,
+    pub return_notices_verified: usize,
+    pub avatar_frames_received: usize,
+}
+
+/// Role configuration for `run_session` and `run_planet_swarm`.
+pub enum PeerRole {
+    Host {
+        authority: Arc<Mutex<HostAuthority>>,
+    },
+    Guest {
+        expected_host_did: String,
+    },
+}
+
+/// Ephemeral datagram channel for 20–30 Hz `AvatarPacket` traffic in 1-to-1 sessions,
+/// kept completely outside `WorldCrdt` and intent signing.
+pub struct DatagramChannel {
+    pub tx: mpsc::UnboundedSender<Bytes>,
+    pub rx: mpsc::UnboundedReceiver<Bytes>,
+}
+
+impl DatagramChannel {
+    /// Creates a connected pair of in-memory unreliable datagram channels for 1-to-1 sessions.
+    pub fn pair() -> (Self, Self) {
+        let (a_tx, b_rx) = mpsc::unbounded_channel();
+        let (b_tx, a_rx) = mpsc::unbounded_channel();
+        (Self { tx: a_tx, rx: a_rx }, Self { tx: b_tx, rx: b_rx })
+    }
+}
+
+/// Writes a length-prefixed framed message to a reliable stream.
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    framed: &[u8],
+) -> std::io::Result<()> {
+    send.write_u32(framed.len() as u32).await?;
+    send.write_all(framed).await?;
+    send.flush().await
+}
+
+/// Reads a length-prefixed framed message from a reliable stream.
+pub async fn read_frame<R: AsyncRead + Unpin>(recv: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+    let len = match recv.read_u32().await {
+        Ok(l) => l as usize,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    Ok(Some(buf))
+}
+
+/// Hardened 1-to-1 P2P session (`run_session`):
+/// - Reliable stream carries framed messages (`MSG_CRDT_DIFF`, `MSG_BUILD_INTENT`, `MSG_INTENT_RESULT`, `MSG_SYNC_REQ`, `MSG_RETURN_NOTICE`).
+/// - Every peer verifies the host (or delegated SFU) signature on `MSG_CRDT_DIFF` BEFORE calling `recv_doc.import`.
+/// - Non-host peers send signed `MSG_BUILD_INTENT` envelopes instead of raw diffs.
+/// - Ephemeral `AvatarPacket` datagrams flow over `datagrams` completely outside `WorldCrdt` and intent signing.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_session<W, R>(
+    role: PeerRole,
+    recv_doc: Arc<LoroDoc>,
+    mut send: W,
+    mut recv: R,
+    mut outbound_frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut datagrams: DatagramChannel,
+    mut outbound_avatars: mpsc::UnboundedReceiver<AvatarPacket>,
+    mut shutdown_rx: mpsc::Receiver<()>,
+    intent_results_tx: Option<mpsc::UnboundedSender<IntentResult>>,
+    return_notices_tx: Option<mpsc::UnboundedSender<ObjectReturnNotice>>,
+    now_ms_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+) -> SessionStats
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let stats = Arc::new(Mutex::new(SessionStats::default()));
+    let (internal_out_tx, mut internal_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    // If host, send initial host-signed snapshot immediately.
+    if let PeerRole::Host { authority } = &role {
+        if let Ok(snap) = authority.lock().await.export_signed_snapshot() {
+            if let Ok(framed) = snap.to_framed_bytes() {
+                let _ = internal_out_tx.send(framed);
+            }
+        }
+    }
+
+    // Writer task for reliable CRDT/intent stream.
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(frame) = internal_out_rx.recv() => {
+                    if write_frame(&mut send, &frame).await.is_err() {
+                        break;
+                    }
+                }
+                Some(frame) = outbound_frames.recv() => {
+                    if write_frame(&mut send, &frame).await.is_err() {
+                        break;
+                    }
+                }
+                else => break,
+            }
+        }
+    });
+
+    // Ephemeral avatar datagram loop (completely outside WorldCrdt and intent signing).
+    let avatar_stats = Arc::clone(&stats);
+    let avatar_task = tokio::spawn(async move {
+        let mut last_tick = 0_u32;
+        loop {
+            tokio::select! {
+                Some(pkt) = outbound_avatars.recv() => {
+                    let _ = datagrams.tx.send(Bytes::copy_from_slice(&pkt.to_bytes()));
+                }
+                Some(bytes) = datagrams.rx.recv() => {
+                    if let Some(pkt) = AvatarPacket::from_bytes(&bytes) {
+                        if pkt.tick > last_tick {
+                            last_tick = pkt.tick;
+                            avatar_stats.lock().await.avatar_frames_received += 1;
+                        }
+                    }
+                }
+                else => break,
+            }
+        }
+    });
+
+    // Reader loop for reliable stream with mandatory host-signature verification before `recv_doc.import`.
+    loop {
+        let frame = tokio::select! {
+            _ = shutdown_rx.recv() => break,
+            res = read_frame(&mut recv) => match res {
+                Ok(Some(f)) => f,
+                _ => break,
+            }
+        };
+        let Some((&tag, payload)) = frame.split_first() else {
+            continue;
+        };
+
+        match tag {
+            MSG_CRDT_DIFF => match &role {
+                PeerRole::Guest { expected_host_did } => {
+                    let now_ms = now_ms_fn();
+                    match DiffVerifier::verify_and_import(
+                        &recv_doc,
+                        payload,
+                        expected_host_did,
+                        now_ms,
+                    ) {
+                        Ok(_) => {
+                            stats.lock().await.verified_diffs_imported += 1;
+                        }
+                        Err(_) => {
+                            // Drop forged, unsigned, or non-host CRDT diffs without mutating WorldCrdt.
+                            stats.lock().await.forged_diffs_dropped += 1;
+                        }
+                    }
+                }
+                PeerRole::Host { .. } => {
+                    // Host is authoritative and NEVER imports raw/unsolicited MSG_CRDT_DIFF from guests.
+                    stats.lock().await.forged_diffs_dropped += 1;
+                }
+            },
+            MSG_SCRIPT_RPC => {
+                // Validate framed MSG_SCRIPT_RPC payload; interactive item responses are
+                // routed via SessionCreatorRpcTransport / WorldSession::ingest_script_rpc_frame.
+                let _ = WireFrame::decode(&frame);
+            }
+            MSG_BUILD_INTENT => {
+                if let PeerRole::Host { authority } = &role {
+                    if let Ok(intent_env) = SignedIntentEnvelope::from_payload(payload) {
+                        let (result, maybe_diff) =
+                            authority.lock().await.process_intent(&intent_env);
+                        match &result {
+                            IntentResult::Accepted { .. } => {
+                                stats.lock().await.intents_accepted += 1;
+                            }
+                            IntentResult::Rejected { .. } => {
+                                stats.lock().await.intents_rejected += 1;
+                            }
+                        }
+                        if let Ok(res_frame) = result.to_framed_bytes() {
+                            let _ = internal_out_tx.send(res_frame);
+                        }
+                        if let Some(diff) = maybe_diff {
+                            if let Ok(diff_frame) = diff.to_framed_bytes() {
+                                let _ = internal_out_tx.send(diff_frame);
+                            }
+                        }
+                    }
+                }
+            }
+            MSG_SYNC_REQ => {
+                if let PeerRole::Host { authority } = &role {
+                    if let Ok(snap) = authority.lock().await.export_signed_snapshot() {
+                        if let Ok(framed) = snap.to_framed_bytes() {
+                            let _ = internal_out_tx.send(framed);
+                        }
+                    }
+                }
+            }
+            MSG_INTENT_RESULT => {
+                if let Ok(res) = IntentResult::from_payload(payload) {
+                    if let Some(tx) = &intent_results_tx {
+                        let _ = tx.send(res);
+                    }
+                }
+            }
+            MSG_RETURN_NOTICE => {
+                if let PeerRole::Guest { expected_host_did } = &role {
+                    if let Ok(notice) = ObjectReturnNotice::from_payload(payload) {
+                        if notice.verify(expected_host_did).is_ok() {
+                            stats.lock().await.return_notices_verified += 1;
+                            if let Some(tx) = &return_notices_tx {
+                                let _ = tx.send(notice);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    drop(internal_out_tx);
+    writer_task.abort();
+    avatar_task.abort();
+    let final_stats = stats.lock().await.clone();
+    final_stats
+}
+
+/// Envelope delivered over a multi-peer gossip swarm bus.
+#[derive(Debug, Clone)]
+pub struct SwarmMessage {
+    pub sender_id: [u8; 32],
+    pub content: Bytes,
+}
+
+/// In-memory broadcast hub modelling an `iroh-gossip` topic for deterministic multi-peer tests.
+#[derive(Clone)]
+pub struct InMemorySwarmHub {
+    tx: broadcast::Sender<SwarmMessage>,
+}
+
+impl InMemorySwarmHub {
+    pub fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity);
+        Self { tx }
+    }
+
+    pub fn subscribe(
+        &self,
+    ) -> (
+        broadcast::Sender<SwarmMessage>,
+        broadcast::Receiver<SwarmMessage>,
+    ) {
+        (self.tx.clone(), self.tx.subscribe())
+    }
+
+    pub fn broadcast(&self, sender_id: [u8; 32], content: Bytes) {
+        let _ = self.tx.send(SwarmMessage { sender_id, content });
+    }
+}
+
+/// Hardened multi-peer gossip swarm loop (`run_planet_swarm`):
+/// - Every peer verifies the host (or SFU-delegated) signature on incoming `MSG_CRDT_DIFF` payloads
+///   BEFORE calling `doc.import`; forged or non-host diffs are dropped without mutating `WorldCrdt`.
+/// - Non-host peers send signed `MSG_BUILD_INTENT` frames rather than broadcasting raw `MSG_CRDT_DIFF`.
+/// - Only the host (or delegated SFU node) processes `MSG_BUILD_INTENT` and `MSG_SYNC_REQ`, broadcasting
+///   host-signed `MSG_CRDT_DIFF` and `MSG_INTENT_RESULT`.
+/// - Ephemeral `MSG_AVATAR_POS` (`AvatarFrame`) bypasses `WorldCrdt` and intent signing completely.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_planet_swarm(
+    my_id: [u8; 32],
+    role: PeerRole,
+    doc: Arc<LoroDoc>,
+    swarm_tx: broadcast::Sender<SwarmMessage>,
+    mut swarm_rx: broadcast::Receiver<SwarmMessage>,
+    mut shutdown_rx: mpsc::Receiver<()>,
+    intent_results_tx: Option<mpsc::UnboundedSender<IntentResult>>,
+    return_notices_tx: Option<mpsc::UnboundedSender<ObjectReturnNotice>>,
+    now_ms_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
+) -> SessionStats {
+    let mut stats = SessionStats::default();
+    let mut last_ticks: HashMap<[u8; 32], u32> = HashMap::new();
+
+    // Joiners request a host-signed snapshot upon joining the swarm.
+    if matches!(role, PeerRole::Guest { .. }) {
+        let _ = swarm_tx.send(SwarmMessage {
+            sender_id: my_id,
+            content: Bytes::from_static(&[MSG_SYNC_REQ]),
+        });
+    }
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.recv() => break,
+            recv_res = swarm_rx.recv() => {
+                let msg = match recv_res {
+                    Ok(m) => m,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                // Ignore self-echoed messages.
+                if msg.sender_id == my_id {
+                    continue;
+                }
+                let Some((&tag, payload)) = msg.content.split_first() else {
+                    continue;
+                };
+
+                match tag {
+                    MSG_CRDT_DIFF => match &role {
+                        PeerRole::Guest { expected_host_did } => {
+                            let now_ms = now_ms_fn();
+                            match DiffVerifier::verify_and_import(
+                                &doc,
+                                payload,
+                                expected_host_did,
+                                now_ms,
+                            ) {
+                                Ok(_) => stats.verified_diffs_imported += 1,
+                                Err(_) => stats.forged_diffs_dropped += 1,
+                            }
+                        }
+                        PeerRole::Host { .. } => {
+                            // Host never accepts unsolicited CRDT diffs from peers.
+                            stats.forged_diffs_dropped += 1;
+                        }
+                    },
+                    MSG_BUILD_INTENT => {
+                        if let PeerRole::Host { authority } = &role {
+                            if let Ok(intent_env) = SignedIntentEnvelope::from_payload(payload) {
+                                let (result, maybe_diff) =
+                                    authority.lock().await.process_intent(&intent_env);
+                                match &result {
+                                    IntentResult::Accepted { .. } => stats.intents_accepted += 1,
+                                    IntentResult::Rejected { .. } => stats.intents_rejected += 1,
+                                }
+                                if let Ok(res_frame) = result.to_framed_bytes() {
+                                    let _ = swarm_tx.send(SwarmMessage {
+                                        sender_id: my_id,
+                                        content: Bytes::from(res_frame),
+                                    });
+                                }
+                                if let Some(diff) = maybe_diff {
+                                    if let Ok(diff_frame) = diff.to_framed_bytes() {
+                                        let _ = swarm_tx.send(SwarmMessage {
+                                            sender_id: my_id,
+                                            content: Bytes::from(diff_frame),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MSG_AVATAR_POS => {
+                        // Dual-channel split: ephemeral avatar frames bypass CRDT & intent signing.
+                        // Also bind origin to gossip sender_id (ARCHITECTURE.md D5).
+                        if let Some(frame) = AvatarFrame::decode(payload) {
+                            if frame.origin == msg.sender_id {
+                                let entry = last_ticks.entry(frame.origin).or_insert(0);
+                                if frame.tick > *entry {
+                                    *entry = frame.tick;
+                                    stats.avatar_frames_received += 1;
+                                }
+                            }
+                        }
+                    }
+                    MSG_SYNC_REQ => {
+                        if let PeerRole::Host { authority } = &role {
+                            if let Ok(snap) = authority.lock().await.export_signed_snapshot() {
+                                if let Ok(framed) = snap.to_framed_bytes() {
+                                    let _ = swarm_tx.send(SwarmMessage {
+                                        sender_id: my_id,
+                                        content: Bytes::from(framed),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    MSG_INTENT_RESULT => {
+                        if let Ok(res) = IntentResult::from_payload(payload) {
+                            if let Some(tx) = &intent_results_tx {
+                                let _ = tx.send(res);
+                            }
+                        }
+                    }
+                    MSG_RETURN_NOTICE => {
+                        if let PeerRole::Guest { expected_host_did } = &role {
+                            if let Ok(notice) = ObjectReturnNotice::from_payload(payload) {
+                                if notice.verify(expected_host_did).is_ok() {
+                                    stats.return_notices_verified += 1;
+                                    if let Some(tx) = &return_notices_tx {
+                                        let _ = tx.send(notice);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    stats
+}
+
+/// Hosts a 1-to-1 planet session, accepting one peer connection over `iroh`.
+pub async fn run_host() -> Result<()> {
+    let endpoint = Endpoint::builder(presets::N0)
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await?;
+
+    endpoint.online().await;
+    let ticket = EndpointTicket::new(endpoint.addr());
+    println!("Hosting planet! Share this ticket:\n\n{ticket}\n");
+
+    let (crdt, diff_rx, worker_handle) = CrdtWorker::spawn(LoroDoc::new());
+    crdt.apply_edit(|doc| {
+        let world = doc.get_map("world");
+        world.insert("seed", 42_i64)?;
+        world.insert("radius", 50.0_f64)?;
+        Ok(())
+    })
+    .await?;
+
+    let incoming = endpoint.accept().await.expect("endpoint closed");
+    let conn = incoming.await?;
+    println!("Peer connected: {}", conn.remote_id());
+
+    let (send, recv) = conn.accept_bi().await?;
+    let res = run_iroh_session("host", conn, crdt, diff_rx, send, recv).await;
+    let _ = worker_handle.await;
+    res
+}
+
+/// Joins a 1-to-1 planet session using an [`EndpointTicket`].
+pub async fn run_join(ticket_str: &str) -> Result<()> {
+    let ticket = EndpointTicket::from_str(ticket_str)?;
+    let endpoint = Endpoint::bind(presets::N0).await?;
+
+    let conn = endpoint
+        .connect(ticket.endpoint_addr().clone(), ALPN)
+        .await?;
+    println!("Connected to host: {}", conn.remote_id());
+
+    let (crdt, diff_rx, worker_handle) = CrdtWorker::spawn(LoroDoc::new());
+    let (send, recv) = conn.open_bi().await?;
+    let res = run_iroh_session("joiner", conn, crdt, diff_rx, send, recv).await;
+    let _ = worker_handle.await;
+    res
+}
+
+/// Runs a 1-to-1 `iroh` planet session with all CRDT work offloaded to `crdt`.
+///
+/// - Awaits [`CrdtHandle::export_snapshot`] before sending the initial snapshot
+///   on the QUIC stream.
+/// - Awaits [`CrdtHandle::import`] in `crdt_reader` so the bounded worker
+///   channel applies natural QUIC stream backpressure.
+/// - Routes `edit_sim` mutations through [`CrdtHandle`].
+/// - Aborts spawned tasks and drops all `CrdtHandle` clones on shutdown so the
+///   blocking worker exits cleanly.
+pub async fn run_iroh_session(
+    role: &'static str,
+    conn: Connection,
+    crdt: CrdtHandle,
+    mut diff_rx: mpsc::Receiver<Vec<u8>>,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) -> Result<()> {
+    let snapshot = crdt.export_snapshot().await?;
+    send.write_u32(snapshot.len() as u32).await?;
+    send.write_all(&snapshot).await?;
+
+    let crdt_writer = tokio::spawn(async move {
+        while let Some(diff) = diff_rx.recv().await {
+            if send.write_u32(diff.len() as u32).await.is_err() {
+                break;
+            }
+            if send.write_all(&diff).await.is_err() {
+                break;
+            }
+            debug!(bytes = diff.len(), "[CRDT SEND]");
+        }
+    });
+
+    let recv_crdt = crdt.clone();
+    let crdt_reader = tokio::spawn(async move {
+        while let Ok(len) = recv.read_u32().await {
+            let mut buf = vec![0u8; len as usize];
+            if recv.read_exact(&mut buf).await.is_err() {
+                break;
+            }
+            if let Err(e) = recv_crdt.import(buf).await {
+                warn!(error = %e, bytes = len, "[CRDT ERR] failed to import diff");
+            } else {
+                debug!(bytes = len, "[CRDT RECV] imported diff");
+            }
+        }
+    });
+
+    let edit_crdt = crdt.clone();
+    let edit_sim = tokio::spawn(async move {
+        let mut count = 1_u32;
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        loop {
+            interval.tick().await;
+            let key = format!("{role}_prop_{count}");
+            if edit_crdt
+                .insert_map_i64("props", key, count as i64)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            count += 1;
+        }
+    });
+
+    let res = run_datagram_loop(conn).await;
+
+    crdt_writer.abort();
+    crdt_reader.abort();
+    edit_sim.abort();
+
+    let _ = crdt_writer.await;
+    let _ = crdt_reader.await;
+    let _ = edit_sim.await;
+    drop(crdt);
+
+    res
+}
+
+/// Runs the 20 Hz unreliable avatar datagram send/receive loop.
+pub async fn run_datagram_loop(conn: Connection) -> Result<()> {
+    let recv_conn = conn.clone();
+
+    let recv_task = tokio::spawn(async move {
+        let mut last_tick = 0_u32;
+        while let Ok(bytes) = recv_conn.read_datagram().await {
+            if let Some(pkt) = AvatarPacket::from_bytes(&bytes) {
+                if pkt.tick > last_tick {
+                    last_tick = pkt.tick;
+                    if pkt.tick % 20 == 0 {
+                        debug!(tick = pkt.tick, pos = ?pkt.pos, "[AVATAR]");
+                    }
+                }
+            }
+        }
+    });
+
+    let mut tick = 1_u32;
+    let mut interval = tokio::time::interval(Duration::from_millis(50));
+    loop {
+        interval.tick().await;
+        let angle = tick as f32 * 0.05;
+        let pkt = AvatarPacket {
+            pos: [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick,
+        };
+
+        if conn
+            .send_datagram(Bytes::copy_from_slice(&pkt.to_bytes()))
+            .is_err()
+        {
+            break;
+        }
+        tick += 1;
+    }
+
+    recv_task.abort();
+    let _ = recv_task.await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avatar_packet_round_trip_32_bytes() {
+        let pkt = AvatarPacket {
+            pos: [12.5, -3.25, 49.0],
+            rot: [0.0, 0.70710677, 0.0, 0.70710677],
+            tick: 123_456,
+        };
+        let bytes = pkt.to_bytes();
+        assert_eq!(bytes.len(), 32);
+        let decoded = AvatarPacket::from_bytes(&bytes).expect("valid 32B packet");
+        assert_eq!(decoded, pkt);
+        assert!(AvatarPacket::from_bytes(&bytes[..31]).is_none());
+    }
+}

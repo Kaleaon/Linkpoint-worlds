@@ -1,6 +1,6 @@
 # The `.lpworld` Bundle Format & World Sources Specification
 
-> **Status note**: Core manifest models (`world.json`, `scene.json`), zip packaging (`LpWorldPackage`), baseline validation (`WorldValidator` / `ViewerLimits`), and synthetic `.oar` import/export are **implemented** in `world-format/` (A2 scaffold). Extended scene components, binary terrain DCT encoding, glTF 2.0 `.glb` transcoding, and live directory feeds specified below are **target v1 contracts** for Phases 2–3 and are clearly marked where not yet implemented.
+> **Status note**: Core manifest models (`world.json`, `scene.json`), the optional `procedural` generator block schema/codec/validator (`Procedural.kt`), zip packaging (`LpWorldPackage`), baseline validation (`WorldValidator` / `ViewerLimits`), and synthetic `.oar` import/export are **implemented** in `world-format/` (A2 scaffold). Extended scene components, binary terrain DCT encoding, glTF 2.0 `.glb` transcoding, runtime procedural synthesis in `worlds-core` / viewer shells, and live directory feeds specified below are **target v1 contracts** for follow-up phases and are clearly marked where not yet implemented.
 
 ---
 
@@ -21,7 +21,7 @@ One portable bundle format (`.lpworld`) represents both world tracks so the stan
 
 A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compressed assets like `.j2k`, `.ogg`, `.png`, `.glb`, and `DEFLATED` for JSON/XML/raw heightmaps) or an unpacked directory with the identical layout during authoring:
 
-```
+```text
 <world-name>.lpworld  (ZIP archive or directory)
 ├── world.json                  # Required: versioned manifest (Section 3)
 ├── map.png                     # Recommended: 256×256 (or 512×512) top-down map tile
@@ -38,11 +38,14 @@ A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compre
 │   │                           #          J2K/PNG/KTX2 textures, Ogg Vorbis audio)
 │   ├── <uuid>.meta.json        # Optional: asset MIME/type, original format, source provenance
 │   └── <blake3-hex>.glb        # Manifold: BLAKE3 content-addressed glTF/GLB + provenance manifest
+├── plugins/                    # Optional: plugin bundles (Section 10.3); declarative/Lua/WASM only,
+│   └── <bundle>/plugin.json    #          signed manifest with declared permissions; never native/JVM
 └── signatures/
     └── manifest.sig.json       # Optional: Ed25519 signature over canonical world.json + digest table
 ```
 
 ### Versioning & Forward Compatibility
+
 - `format` is an integer schema version (currently `1`). It increments **only** on breaking changes.
 - Readers **must ignore unknown JSON fields** (`ignoreUnknownKeys` semantics, already enforced in `world-format/src/commonMain/.../Manifest.kt`).
 - Optional subdirectories (`terrain/`, `environment/`, `assets/`, `signatures/`) may be omitted when empty — for example, a pointer-only live grid bookmark bundle contains only `world.json` and optionally `map.png`.
@@ -66,6 +69,8 @@ A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compre
     "key": "ed25519:base64url-public-key"
   },
   "license": "CC-BY-4.0",
+  "maturity": "G",
+  "contentWarnings": [],
   "spawn": {
     "position": [128.0, 128.0, 25.0],
     "lookAt": [129.0, 128.0, 25.0]
@@ -95,17 +100,21 @@ A `.lpworld` bundle is a standard ZIP archive (using `STORED` for already-compre
 | `tags` | No | Implemented | Discovery tags (lowercase kebab-case recommended). |
 | `author` | No | Implemented | `{ "name": "...", "key": "ed25519:..." }`. |
 | `license` | Recommended | Implemented | SPDX identifier or license string; blank triggers a validator warning (`license unknown`). |
+| `maturity` | Recommended | Implemented | Optional content rating (`"G"`, `"M"`, or `"A"`). Omitted values default to unrated with a validator warning; unrecognized values fail validation (`format` stays `1` for backward compatibility). |
+| `contentWarnings` | No | Implemented | Optional list of content warning tags displayed beside maturity, author, and license before download. |
 | `spawn` | Yes | Implemented | `{ "position": [x, y, z], "lookAt": [x, y, z] }` in world coordinates (Z-up meters for classic; Y-up for manifold). |
 | `classic.regionSize` | Classic | Implemented | `[widthMeters, heightMeters]`: standard `[256, 256]` or varregion multiples of `16 m` (e.g., `[512, 512]`, `[1024, 1024]`). |
 | `classic.waterHeight` | Classic | Implemented | Water plane Z elevation in meters (valid range `[-10.0, 1000.0]`, default `20.0`). |
 | `classic.environment` | Classic | Implemented | EEP/Windlight preset identifier or UUID of an asset in `assets/` / `environment/`. Empty string uses the viewer default. |
 | `classic.remoteGrid` | Classic | Implemented | Optional live SL/OpenSim login URI or SLURL (`secondlife://`, `hop://`, `linkpoint://`). A classic bundle may be pointer-only. |
-| `manifold` | Manifold | Implemented | `{ "shape": "sphere|ring|flat", "seed": "<u64 decimal string>", "genVersion": 1, "radius": 64.0, "ownerKey": "ed25519:..." }`. `seed` is stored as a decimal string so JSON IEEE-754 doubles cannot round 64-bit integers. |
+| `manifold` | Manifold | Implemented | `{ "shape": "sphere\|ring\|flat", "seed": "<u64 decimal string>", "genVersion": 1, "radius": 64.0, "ownerKey": "ed25519:..." }`. `seed` is stored as a decimal string so JSON IEEE-754 doubles cannot round 64-bit integers. |
 | `externalAssets` | No | Implemented | List of asset UUIDs/hashes intentionally resolved externally (e.g., default library textures) so `WorldValidator` does not flag them as dangling. |
+| `procedural` | No | Implemented (schema + validator) | Optional `.kkrieger`-inspired deterministic procedural generator block (`version`, `seed`, `budgets`, `operators`, `outputs`; Section 11). Omitted when not used; `format` stays `1`. |
 
 ### 3.3 LLSD Equivalence
 
 When `world-host` exposes world metadata over SL/OpenSim LLSD capabilities (or when `environment/*.llsd` is embedded), `world.json` maps deterministically to an LLSD `map`:
+
 - JSON strings → LLSD `string` (or `uuid` when matching canonical UUID format for `id` and asset UUID fields).
 - JSON numbers → LLSD `integer` (`format`, `regionSize[]`, `genVersion`) or `real` (`waterHeight`, `radius`, `spawn` vectors).
 - JSON arrays/objects → LLSD `array` / `map`.
@@ -301,9 +310,358 @@ Live Second Life and OpenSimulator grids are represented in `world-directory` us
 
 - **Deep-Link / SLURL Handoff**: Selecting a live grid entry in the standalone explorer or directory invokes the platform URI handler (`secondlife://`, `hop://`, or `linkpoint://open?uri=...`) to launch Linkpoint Viewer directly to the grid and region without storing or proxying user credentials.
 - **Listing Honesty**: Every directory entry carries `verification` and `platformSupport` metadata. Worlds that fail `WorldValidator` or exceed a device tier's capabilities can still be *listed* with their issues shown, never silently stripped or misrepresented.
+- **Signed federated entries** (Dec 14, 2026 research; D15): Federated listings are owner-signed entries — `{world_id (owner pubkey), seq, issued_at, expires_at, name/description (capped), manifold params + seed hash, host endpoint(s), relay hints, snapshot blob hash, membership policy, tags}` — served by untrusted indexes that cannot forge them. Monotonic `seq`, expiry, and tombstones (`revoked: true` at a higher `seq`) are part of the entry contract; curation/block lists are separate signed documents, never edits to someone else's entry. A place names a destination (world + spawn), transferable by owner signature. Invite tickets remain valid with no directory entry at all.
 
 ---
 
 ## 9. Compatibility Validator Summary
 
 `world-format` ships `WorldValidator` (run on import, on save, and in CI). It enforces the authoritative Linkpoint Viewer limits detailed in [VIEWER-COMPATIBILITY.md](VIEWER-COMPATIBILITY.md) (manifest completeness, spawn bounds, region size & heightmap sample count, `MAX_FACES_PER_OBJECT = 45`, `ViewerLimits` scale/vertex/material/linkset/asset-size caps, normalized quaternions, parent integrity, and asset reference integrity). See [VIEWER-COMPATIBILITY.md §6](VIEWER-COMPATIBILITY.md#6-automated-compatibility-validator-checklist) for the full enforced-vs-planned checklist.
+
+## 10. Portals, References, Plugin Bundles & Extraction Honesty
+
+Added Dec 14, 2026 from [RESEARCH-2026-12-14.md](RESEARCH-2026-12-14.md)
+(D14, D16, D18). All of this section is **planned** unless a slice in
+[MVP-PLAN.md](MVP-PLAN.md) lands it; unknown fields are ignored by
+current readers per Section 2 versioning.
+
+### 10.1 Portal objects
+
+A portal is a placed scene object (classic `scene.json` object or
+manifold CRDT object) whose payload is a link, not geometry alone:
+
+```json
+{
+  "portal": {
+    "target": "directory-entry | invite-link | grid-address | manifold-ticket",
+    "destination": "linkpoint-world://join/...",
+    "preview": {
+      "title": "Harbor Sanctuary",
+      "thumbnail": "assets/<uuid-or-blake3-hex>",
+      "ownerKey": "ed25519:...",
+      "verification": "verified | unsigned | invalid"
+    },
+    "spawn": [128.0, 128.0, 25.0]
+  }
+}
+```
+
+Traversal resolves directory entry → invite → ticket, shows the
+preview and verification state before joining, and never carries
+Second Life credentials or assets across (D6, D7). See-through
+stencil rendering is a later layer; the link object ships first.
+
+### 10.2 Manifest and assets by reference
+
+The manifest stays small and mostly links: assets are referenced by
+UUID (classic) or BLAKE3 hash (manifold) and may live outside the
+bundle (`externalAssets`, Section 3) or be fetched by hash from the
+host or a media mirror, so a world package can be served from static
+hosting or a blob ticket with presence/join handled separately
+(JanusXR). Referenced assets carry provenance (creator key, hash,
+license) and are verified against their hash before use; a dangling
+reference is a validator finding, never a silent hole. Hosted
+storage is not permanence: every hosted world exports to a complete
+`.lpworld` on demand, with autosave snapshots (Soulshale/Eaglercraft
+export lesson).
+
+### 10.3 Plugin bundles
+
+World-supplied behavior ships as a bundle under `plugins/<bundle>/`
+with a `plugin.json` manifest: name, version, entrypoint, declared
+permissions, author key, and signature over the bundle digest.
+Tiers (D14): declarative behaviors (data only), Lua-like sandboxed
+scripts (budgets, no filesystem/network except host-mediated APIs),
+and signed WASM components. Native binaries and JVM bytecode are
+never valid bundle contents and validators reject them. World code
+is untrusted by default, including from friends; permissions are
+confirmed at load, and script security is never disabled.
+
+### 10.4 Extraction honesty
+
+Permission flags in this format are etiquette and UI policy, not
+enforcement (D16): anything a client renders can be extracted by
+that client, and a host can copy what it can reach. Creators are
+told this at export/publish time, outbound-permission switches let
+hosts refuse asset export, and content that must not be copied must
+not be sent in usable form. No Second Life assets enter Worlds in
+either direction (D7); `.oar` content carries its own terms.
+
+---
+
+## 11. Optional Procedural Generator Block (`procedural`)
+
+> **Implementation status**: The `procedural` manifest schema, Kotlin JSON codec (`Procedural.kt`), and `WorldValidator` guardrails are **implemented** in `world-format/`. Rust `worlds-core` consumes the identical JSON schema and executes procedural operators (`worlds-core/src/procedural.rs`, `ProceduralEngine`); executing them locally in viewer shells is **planned** follow-up work.
+
+Instead of shipping large pre-baked meshes, textures, and heightmaps inside every `.lpworld` archive, a world manifest (`world.json`) may declare an optional `.kkrieger`-inspired `procedural` block. The block describes a compact, deterministic recipe — a 64-bit seed, explicit safety budgets, a directed acyclic graph (DAG) of typed operators, and output bindings — so clients can synthesize terrain, modular architecture, and surface materials locally alongside any bundled GLB/LLMesh assets or static heightmaps.
+
+### 11.1 Language-Neutral JSON Schema
+
+The `procedural` object lives at the top level of `world.json` and uses a language-neutral JSON structure designed so both Kotlin (`world-format`) and Rust (`worlds-core` via `serde`) consume the exact same schema:
+
+```json
+{
+  "procedural": {
+    "version": 1,
+    "seed": "4294967297",
+    "budgets": {
+      "maxVertices": 250000,
+      "maxTextureResolution": 1024,
+      "maxInstances": 4096,
+      "maxOperators": 128
+    },
+    "operators": [
+      {
+        "id": "base_noise",
+        "kind": "terrain",
+        "op": "fbm_heightfield",
+        "inputs": [],
+        "params": {
+          "octaves": 5,
+          "frequency": 0.015,
+          "amplitude": 32.0,
+          "lacunarity": 2.0,
+          "persistence": 0.5
+        }
+      },
+      {
+        "id": "eroded_height",
+        "kind": "terrain",
+        "op": "hydraulic_erosion",
+        "inputs": ["base_noise"],
+        "params": {
+          "iterations": 2000,
+          "talusAngle": 0.75
+        }
+      },
+      {
+        "id": "stone_albedo",
+        "kind": "material",
+        "op": "cellular_stone",
+        "inputs": [],
+        "params": {
+          "scale": 8.0,
+          "roughness": 0.85,
+          "palette": "coastal_granite"
+        }
+      },
+      {
+        "id": "harbor_keep",
+        "kind": "architecture",
+        "op": "modular_bastion",
+        "inputs": ["eroded_height", "stone_albedo"],
+        "params": {
+          "floors": 3,
+          "footprint": [24.0, 24.0],
+          "origin": [128.0, 128.0, 20.0],
+          "crenellations": true
+        }
+      }
+    ],
+    "outputs": {
+      "terrainHeightmap": "eroded_height",
+      "architectureMeshes": ["harbor_keep"],
+      "materials": {
+        "slot_stone": "stone_albedo"
+      }
+    }
+  }
+}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `version` | Yes (default `1`) | Procedural recipe schema version integer. Currently `1`; increments only on breaking changes to operator semantics or wire schema. |
+| `seed` | Yes (default `"0"`) | Canonical unsigned 64-bit decimal integer stored as a string (`"0"`..`"18446744073709551615"`) so IEEE-754 JSON doubles cannot round values above $2^{53}$. Readers may also accept non-negative safe integers from hand-written manifests and normalize them to decimal strings. |
+| `budgets` | No | Optional explicit resource caps (`maxVertices`, `maxTextureResolution`, `maxInstances`, `maxOperators`). Any omitted field falls back to engine defaults bounded by `ProceduralLimits`. |
+| `operators` | Yes (default `[]`) | Ordered list of typed operator nodes forming a DAG. Each node has `id`, `kind`, `op`, `inputs` (array of upstream node IDs), and `params` (map of parameter keys to untagged finite numbers, strings, booleans, or finite numeric arrays). |
+| `outputs` | No | Maps generated node IDs to world slots: `terrainHeightmap` (single `terrain` node ID), `architectureMeshes` (list of unique `architecture` node IDs), and `materials` (map of material slot name to `material` node ID). |
+
+### 11.2 Operator Categories
+
+Every node in `procedural.operators` declares one of three `kind` categories:
+
+| `kind` | Purpose | Example `op` Names | Output Slot |
+|---|---|---|---|
+| `"terrain"` | Deterministic heightfields, domain warping, masks, hydraulic/thermal erosion, biome splat weights. | `fbm_heightfield`, `ridged_multifractal`, `hydraulic_erosion`, `terrace_clamp` | `outputs.terrainHeightmap` |
+| `"architecture"` | Modular structural geometry, CSG/extruded kits, facade grammars, bridges, plazas, and instanced architectural assemblies (may reference upstream `terrain` and `material` nodes). | `modular_bastion`, `column_arcade`, `stair_flight`, `facade_grammar` | `outputs.architectureMeshes[]` |
+| `"material"` | Procedural PBR surface synthesis (base color, normal, metallic-roughness, ambient occlusion maps matching Filament 1.81.0 `ResolvedPbr` slots). | `cellular_stone`, `weathered_timber`, `brushed_metal`, `pbr_compose` | `outputs.materials[<slot>]` |
+
+### 11.3 Determinism Contract
+
+To guarantee identical worlds across Kotlin/JVM, Rust `worlds-core`, Android, and desktop clients:
+
+1. **Seed Derivation**: Each operator node derives its deterministic substream PRNG seed from `(procedural.version, procedural.seed, node.id)` using a fixed hash/PRNG algorithm defined by `procedural.version`, never wall-clock time, OS entropy, or hash-map iteration order.
+2. **Canonical Evaluation Order**: Operators form a directed acyclic graph (DAG). Evaluation follows topological order with ties broken deterministically by declaration order in `operators[]`.
+3. **Finite Numeric Parameters Only**: Every numeric parameter (`Num` or `Vec` element) must be a finite IEEE-754 number (`NaN`, `+Infinity`, and `-Infinity` are rejected by both the JSON codec and `WorldValidator`).
+4. **Canonical Serialization**: Parameter maps (`params`) and material output maps (`outputs.materials`) are emitted with keys sorted lexicographically so manifests hash and diff deterministically.
+5. **Coexistence with Static Assets**: Procedural outputs compose alongside bundled `terrain/heightmap.r32`, `scene.json`, and `assets/` entries. When both a procedural terrain heightmap and static scene objects exist, scene objects sit in the same world coordinate frame (Z-up meters for `classic`, Y-up for `manifold`).
+
+### 11.4 Backward Compatibility When Omitted
+
+- `procedural` is **strictly optional** and `world.json`'s top-level `format` remains `1`.
+- Existing `.lpworld` archives that omit `procedural` (or set `"procedural": null`) deserialize with `procedural = null`, emit no `"procedural"` key on re-serialization, and pass `WorldValidator` with zero behavior change.
+- Older readers that do not yet understand `procedural` safely ignore the unknown top-level key per Section 2 (`ignoreUnknownKeys` forward-compatibility rule).
+
+### 11.5 Resource & Safety Budgets (`WorldValidator` Guardrails)
+
+Untrusted `.lpworld` archives must not be able to exhaust client CPU, GPU memory, or stack depth through adversarial procedural graphs. `WorldValidator` enforces the following hard guardrails on every manifest with a `procedural` block:
+
+| Guardrail | Limit / Rule (`ProceduralLimits`) | Validator Error Code |
+|---|---|---|
+| Schema version | Must equal `1` (`CURRENT_VERSION`) | `procedural-version` |
+| Seed format | Valid unsigned 64-bit decimal integer (`0`..`18446744073709551615`) | `procedural-seed` |
+| Vertex budget | `budgets.maxVertices` in `1..2_000_000` (when declared) | `procedural-budget` |
+| Texture resolution budget | `budgets.maxTextureResolution` in `1..2048` (`ViewerLimits.MAX_TEXTURE_DIMENSION`, when declared) | `procedural-budget` |
+| Instance budget | `budgets.maxInstances` in `1..65_536` (when declared) | `procedural-budget` |
+| Operator budget | `budgets.maxOperators` in `1..256` and `operators.size <= budgets.maxOperators` | `procedural-budget` |
+| Hard operator cap | `operators.size <= 256` (`MAX_OPERATORS`) | `procedural-operators` |
+| Node IDs | Unique, non-blank ASCII identifiers (`[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`) | `procedural-id` |
+| Operation names | Lowercase ASCII identifiers (`[a-z][a-z0-9_.-]{0,63}`) | `procedural-op` |
+| Input references | At most `16` inputs/node; every input must reference a declared operator ID | `procedural-input` |
+| Acyclic DAG | No self-references and no directed cycles (verified via 3-color DFS) | `procedural-cycle` |
+| Parameter hygiene | At most `64` params/node; valid keys; finite `Num`/`Vec` only; `Vec` length `1..16`; `Str` length `<= 256` with no ISO control characters | `procedural-param` |
+| Output bindings | Every output references a declared operator ID of matching `kind` (`terrain`, `architecture`, or `material`); no duplicate `architectureMeshes`; valid material slot keys; max `256` meshes / `256` materials | `procedural-output` |
+
+---
+
+## 12. Primitive Programs (`.lpp`)
+
+> **Implementation status (Dec 18, 2026)**: Slice 1 is implemented in
+> Rust `worlds-core` (`worlds-core/src/primitive_program.rs`): signed
+> primitive type, deterministic SDF evaluation, bounded meshing to
+> `ProceduralMesh`, canonical SoA binary codec, and validator budgets,
+> with unit tests including measured encoded sizes. Kotlin mirror,
+> manifest wiring, the inverse compiler, and avatar chunks are later
+> slices; nothing here is viewer-rendered yet.
+
+A primitive program is a data-only list of signed analytic primitives
+forming one asset (prop, building, avatar shell). It complements the
+§11 `procedural` block: §11 recipes are forward-authored and synthesize
+terrain/architecture/materials from a seed, while a primitive program
+*is* an asset, small enough to gossip over iroh and to edit as CRDT
+parameter deltas. The design follows Joe's Dec 18, 2026
+inverse-procedural-compilation research (signed SuperFrusta-style CSG,
+geodesic skin prior, garment panels, curve-codec motion, SoA binary
+container), adopted in stages with measured byte budgets at each stage.
+
+### 12.1 Primitive model
+
+Each primitive carries 8 shape parameters — anisotropic scale (×3
+half-extents, metres), corner rounding, dilation, taper (linear XY
+scale along local Z), bulge (mid-height XY scale), and onion/hollowing
+shell thickness — plus a transform (position + quaternion rotation), a
+CSG sign, and a material slot (`0..=63`). Positive primitives union by
+plain `min`; negative primitives carve by `max(d, -d_neg)`. Plain min
+(not smooth-min) keeps CSG sign semantics exact and evaluation
+deterministic. The field is exact for the rounded-box core; taper and
+bulge are coordinate warps and onion is `abs(d) - t`, so magnitude away
+from the surface is approximate while sign and gradient direction —
+what meshing and physics need — hold. Meshing is marching tetrahedra
+over the field on a capped grid (`4..=64` cells/axis, vertex budget
+enforced); resolution and primitive count are the LOD knobs, so no LOD
+chain is stored.
+
+### 12.2 Binary layout (version 1, GEO chunk only)
+
+| Region | Size | Contents |
+|---|---|---|
+| Header | 36 B | Magic `LPPG`, version `1`, flags/reserved (must be 0), primitive count (u32 LE), bbox frame min (3×f32), bbox extent (3×f32) |
+| GEO chunk header | 8 B | Tag `GEO1`, chunk length (u32 LE, `31 × count`) |
+| GEO body (SoA) | 31 B/primitive | Fields grouped by type: positions (3×u16 quantized in bbox frame, wrapping-delta coded per axis), rotation (4×i16), scale (3×u16 of max extent), rounding/dilation/onion (u16 of max extent), taper (i16, ±2), bulge (i16, ±4), packed sign+material (u8) |
+
+Encoding is canonical (`encode(decode(encode(p))) == encode(p)`), so
+BLAKE3 content addressing is stable. Measured sizes before any outer
+entropy coding (zstd/LZMA2/rANS): **1 primitive = 75 B, 64 = 2,028 B,
+256 = 7,980 B** (asserted in `primitive_program` tests). Later chunks
+(RIG / SKIN / CLOTH / MAT / ANIM) append after GEO under the same
+header; readers must reject unknown flags rather than guess.
+
+### 12.3 Budgets and untrusted-input rules
+
+Decoders enforce, before allocating proportionally to the declared
+count: encoded size ≤ `44 + 4096×31` B, count `1..=4096`, finite
+parameters, scale `0.001..=256` m per component, rounding
+`0..=min(scale)`, dilation/onion `0..=64` m, taper `-1.5..=1.5`,
+bulge `-1.0..=3.0`, quaternion norm near 1, material slot `≤63`,
+exact chunk length with no trailing bytes. Corrupt input returns a
+typed error; it must never panic. A program is data only — no code
+execution from an untrusted `.lpworld`, same posture as §11.5.
+
+### 12.4 Track integration (planned, later slices)
+
+- **Track B (manifold)**: programs are BLAKE3 content-addressed assets
+  (`assets/<blake3>.lpp`) beside GLB, fetched once and cached;
+  presence carries the avatar program hash; CRDT edits are
+  primitive-parameter deltas under the existing owner/editor admission.
+- **Track A (classic)**: a program emits `LLMesh` under the §6.2 caps
+  (8 materials/part, 65,534 verts/face, <256 parts) instead of storing
+  the mesh in the bundle.
+- **Inverse compiler**: v0 implemented (§12.6); glTF input and
+  rotated/tapered fitting are later upgrades.
+- **Avatar program**: RIG chunk (DFS parent indices + delta offsets),
+  skin weights derived at load by a geodesic prior plus sparse
+  residuals, CLOTH as 2D sewing panels, ANIM as error-bounded curves.
+
+### 12.5 Honesty bounds
+
+- The research's ~16 KB rigged-character figure is an illustrative
+  budget excluding the shared runtime, and several cited 2025–26
+  systems are research-grade and unverified here. Size claims ship
+  only as measured encodes (see §12.2).
+- Lossy on chaotic micro-detail (faces, sculpted wrinkles, foliage):
+  the escape hatch is a hybrid residual, not unbounded primitive count.
+- Encode is asymmetric (offline fitting, seconds–minutes) while decode
+  is milliseconds: compile at publish/import, synthesize at join.
+- Cloth determinism across GPUs is not free; clothing stays
+  cosmetic/out of CRDT truth until a deterministic settle exists.
+- No Second Life assets in Worlds (D7). Programs cover Worlds-native
+  assets and imports the creator owns.
+
+### 12.6 Inverse compiler v0 (mesh → primitive program)
+
+`worlds-core/src/inverse_compiler.rs` fits a program to a
+creator-owned triangle mesh without ML. Input is an indexed mesh
+(`InputMesh`, convertible from `ProceduralMesh`) or OBJ text (`v`/`f`
+lines only, polygons fan-triangulated); **glTF input is out of scope
+for v0**. The mesh is sampled into a bounded occupancy grid
+(ray-parity point-in-mesh at cell centres; longest axis
+`8..=64` cells, one padding cell per side, winding-independent so a
+nested shell reads as a cavity). Signed primitives are then added
+greedily in the spirit of ResFit/DualPrim: each step considers
+candidates from the residual (uncovered target) and false-positive
+connected components and their recursive half-splits — positive
+unions and, when enabled, negative carves — picks the one that most
+improves occupancy IoU on the grid, and refines its
+position/scale/rounding by deterministic coordinate descent. Fitting
+stops at the primitive budget (default 64, cap 512), the target IoU
+(default 0.98), or when no candidate improves IoU.
+
+Determinism: candidate generation order and tie-breaking are fixed,
+no hash-map iteration affects output, so the same mesh + options
+compile to identical encoded bytes (asserted in tests).
+
+Every compile returns a measured `CompileReport`: input
+vertices/triangles and raw-buffer byte estimate (12 B/vertex +
+4 B/index, excluding normals/UVs/textures), positive/negative
+primitive counts, encoded bytes via the §12.2 codec, occupancy IoU
+on the sampling grid, mean |program SDF| at input vertices (surface
+error, metres), grid dimensions and cell size, and explicit
+`loss_notes`. Loss is never silent (the `.oar` rule): v0 emits
+axis-aligned rounded boxes only (identity rotation,
+taper/bulge/onion = 0), a single material slot, and does not
+represent materials/UVs/textures, rig, skin weights, clothing, or
+animation; detail below the grid cell size is lost. Neural fitters
+(SuperFit-class) and rotated primitives are upgrade paths, not
+dependencies. Measured synthetic-case results are asserted in the
+`inverse_compiler` tests; no size or error claim ships without a
+measured encode. Sampling is O(cells × triangles) in v0, so very
+large meshes should be decimated before import.
+
+Measured synthetic cases (default options, 32-cell grid, asserted in
+tests): box 2×1×1 m → 1 positive, IoU 1.000, 75 B (raw 240 B);
+two-box union and L-shape → 2 positives, IoU 1.000, 106 B (raw
+480 B); hollow 3 m cube with 1 m cavity → 1 positive + 1 negative,
+IoU 1.000, 106 B (positives-only reaches IoU 0.970); UV sphere
+r = 1 m (800 vertices / 1,536 triangles) → 1 positive, IoU 0.991,
+75 B (raw 28,032 B), mean surface error 0.0027 m.

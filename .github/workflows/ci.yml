@@ -1,0 +1,308 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  repo-checks:
+    name: Repo Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      has_cargo: ${{ steps.detect-cargo.outputs.has_cargo }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Validate workflow YAML syntax
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import sys
+          import yaml
+
+          files = sorted(
+              glob.glob(".github/workflows/*.yml")
+              + glob.glob(".github/workflows/*.yaml")
+          )
+          if not files:
+              sys.exit("No workflow files found under .github/workflows/")
+
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  doc = yaml.safe_load(fh)
+              if not isinstance(doc, dict):
+                  sys.exit(f"{path}: expected a YAML mapping at document root")
+              if True not in doc and "on" not in doc:
+                  sys.exit(f"{path}: missing required top-level 'on' trigger")
+              jobs = doc.get("jobs")
+              if not isinstance(jobs, dict) or not jobs:
+                  sys.exit(f"{path}: missing or empty top-level 'jobs' mapping")
+              print(f"OK: {path}")
+          PY
+
+      - name: Detect Cargo.toml
+        id: detect-cargo
+        shell: bash
+        run: |
+          if [[ -f Cargo.toml ]]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+            echo "Detected Cargo.toml at repository root."
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+            echo "No Cargo.toml found at repository root; Cargo CI jobs will be skipped."
+          fi
+
+  rust-ci:
+    name: Rust CI
+    needs:
+      - repo-checks
+    if: ${{ needs.repo-checks.outputs.has_cargo == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Cargo check
+        run: cargo check --workspace --all-targets
+
+  test-cross-platform:
+    name: Test Workspace (${{ matrix.os }})
+    needs:
+      - repo-checks
+    if: ${{ needs.repo-checks.outputs.has_cargo == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run unit and P2P integration tests
+        run: cargo test --workspace
+
+      - name: Build Godot 4 GDExtension
+        run: cargo build -p linkpoint-gdext
+
+  uniffi-kotlin-and-android:
+    name: UniFFI Kotlin Bindings & Android ARM64 Check
+    needs:
+      - repo-checks
+    if: ${{ needs.repo-checks.outputs.has_cargo == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Cache JNA JAR for UniFFI Kotlin compilation
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/linkpoint-uniffi-kotlin
+          key: ${{ runner.os }}-uniffi-jna-5.16.0
+
+      - name: Build linkpoint-uniffi host library & bindgen CLI
+        run: cargo build -p linkpoint-uniffi --features bindgen-cli
+
+      - name: Generate and compile Kotlin bindings for Linkpoint-Android
+        shell: bash
+        env:
+          JNA_VERSION: '5.16.0'
+          JNA_SHA256: '3f5233589a799eb66dc2969afa3433fb56859d3d787c58b9bc7dd9e86f0a250c'
+        run: |
+          set -euo pipefail
+
+          if ! command -v kotlinc >/dev/null 2>&1; then
+            echo "::error::kotlinc is not available on PATH." >&2
+            exit 1
+          fi
+          kotlinc -version
+
+          cargo run -p linkpoint-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
+            generate --library target/debug/liblinkpoint_uniffi.so \
+            --language kotlin --out-dir target/uniffi-kotlin
+          test -s target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
+
+          JNA_CACHE_DIR="${HOME}/.cache/linkpoint-uniffi-kotlin"
+          JNA_JAR="${JNA_CACHE_DIR}/jna-${JNA_VERSION}.jar"
+          mkdir -p "${JNA_CACHE_DIR}"
+
+          if [[ ! -f "${JNA_JAR}" ]]; then
+            JNA_TMP="$(mktemp "${JNA_CACHE_DIR}/jna-${JNA_VERSION}.jar.XXXXXX")"
+            trap 'rm -f "${JNA_TMP}"' EXIT
+            if ! curl -fsSL --retry 3 --retry-delay 2 \
+              "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.jar" \
+              -o "${JNA_TMP}"; then
+              curl -fsSL --retry 3 --retry-delay 2 \
+                "https://maven-central.storage-download.googleapis.com/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.jar" \
+                -o "${JNA_TMP}"
+            fi
+            mv "${JNA_TMP}" "${JNA_JAR}"
+            trap - EXIT
+          fi
+
+          printf '%s  %s\n' "${JNA_SHA256}" "${JNA_JAR}" | sha256sum -c -
+
+          kotlinc \
+            -cp "${JNA_JAR}" \
+            -d target/uniffi-kotlin/linkpoint_uniffi.jar \
+            target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
+          test -s target/uniffi-kotlin/linkpoint_uniffi.jar
+
+      - name: Build Android ARM64 shared libraries (linkpoint-core, linkpoint-uniffi & linkpoint-gdext)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "${NDK_HOME}" || ! -d "${NDK_HOME}" ]]; then
+            echo "::error::Android NDK path not found (ANDROID_NDK_LATEST_HOME and ANDROID_NDK_HOME are unset or invalid)." >&2
+            exit 1
+          fi
+
+          NDK_TOOLCHAIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          NDK_CLANG="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+          NDK_AR="${NDK_TOOLCHAIN}/llvm-ar"
+
+          if [[ ! -x "${NDK_CLANG}" ]]; then
+            echo "::error::Android NDK clang compiler not found or not executable: ${NDK_CLANG}" >&2
+            exit 1
+          fi
+          if [[ ! -x "${NDK_AR}" ]]; then
+            echo "::error::Android NDK llvm-ar not found or not executable: ${NDK_AR}" >&2
+            exit 1
+          fi
+
+          export CC_aarch64_linux_android="${NDK_CLANG}"
+          export AR_aarch64_linux_android="${NDK_AR}"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_CLANG}"
+
+          cargo build -p linkpoint-core -p linkpoint-uniffi -p linkpoint-gdext --target aarch64-linux-android
+          test -s target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
+          test -s target/aarch64-linux-android/debug/liblinkpoint_gdext.so
+
+  web-reflow:
+    name: Web 320px Reflow Check
+    needs:
+      - repo-checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Playwright and Chromium
+        run: |
+          python3 -m pip install --upgrade playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run 320px reflow regression checks
+        run: python3 tests/reflow_check.py
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - repo-checks
+      - rust-ci
+      - test-cross-platform
+      - uniffi-kotlin-and-android
+      - web-reflow
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify required job results
+        shell: bash
+        env:
+          REPO_CHECKS_RESULT: ${{ needs.repo-checks.result }}
+          RUST_CI_RESULT: ${{ needs.rust-ci.result }}
+          TEST_CROSS_PLATFORM_RESULT: ${{ needs.test-cross-platform.result }}
+          UNIFFI_ANDROID_RESULT: ${{ needs.uniffi-kotlin-and-android.result }}
+          WEB_REFLOW_RESULT: ${{ needs.web-reflow.result }}
+        run: |
+          echo "repo-checks: ${REPO_CHECKS_RESULT}"
+          echo "rust-ci: ${RUST_CI_RESULT}"
+          echo "test-cross-platform: ${TEST_CROSS_PLATFORM_RESULT}"
+          echo "uniffi-kotlin-and-android: ${UNIFFI_ANDROID_RESULT}"
+          echo "web-reflow: ${WEB_REFLOW_RESULT}"
+
+          if [[ "${REPO_CHECKS_RESULT}" != "success" ]]; then
+            echo "::error::repo-checks did not succeed (result: ${REPO_CHECKS_RESULT})."
+            exit 1
+          fi
+
+          if [[ "${WEB_REFLOW_RESULT}" != "success" ]]; then
+            echo "::error::web-reflow did not succeed (result: ${WEB_REFLOW_RESULT})."
+            exit 1
+          fi
+
+          for job_result in \
+            "rust-ci:${RUST_CI_RESULT}" \
+            "test-cross-platform:${TEST_CROSS_PLATFORM_RESULT}" \
+            "uniffi-kotlin-and-android:${UNIFFI_ANDROID_RESULT}"; do
+            job_name="${job_result%%:*}"
+            result="${job_result#*:}"
+            if [[ "${result}" != "success" && "${result}" != "skipped" ]]; then
+              echo "::error::${job_name} did not succeed or skip (result: ${result})."
+              exit 1
+            fi
+          done
+
+          echo "All required CI checks passed."

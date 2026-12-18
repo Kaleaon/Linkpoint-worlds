@@ -20,24 +20,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+  build-worlds-core:
+    name: Build (worlds-core-linux-x86_64)
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: client-linux-x86_64
-            target_kind: client
-            os: ubuntu-latest
-          - target: server-linux-x86_64
-            target_kind: server
-            os: ubuntu-latest
-          - target: web-browser
-            target_kind: web
-            os: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -45,14 +32,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build and package release archive
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: '1.100.1'
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build, test, and package worlds-core
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-          TARGET: ${{ matrix.target }}
-          TARGET_KIND: ${{ matrix.target_kind }}
+          TARGET: worlds-core-linux-x86_64
+          TARGET_KIND: rust-binary
           REPOSITORY: ${{ github.repository }}
           COMMIT_SHA: ${{ github.sha }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
@@ -75,33 +70,45 @@ jobs:
             exit 1
           fi
 
+          (
+            cd worlds-core
+            cargo test --locked
+            cargo build --release --locked
+          )
+
+          BIN_SOURCE="target/release/worlds-host"
+          if [ ! -f "$BIN_SOURCE" ] || [ ! -s "$BIN_SOURCE" ] || [ ! -x "$BIN_SOURCE" ]; then
+            echo "Compiled worlds-core binary missing or not executable: $BIN_SOURCE" >&2
+            exit 1
+          fi
+
           ARCHIVE_STEM="linkpoint-worlds-${TARGET}-${RELEASE_TAG}"
           STAGE_DIR="staging/${ARCHIVE_STEM}"
           DIST_DIR="dist"
           ARCHIVE_PATH="${DIST_DIR}/${ARCHIVE_STEM}.tar.gz"
 
           rm -rf "$STAGE_DIR" "$DIST_DIR"
-          mkdir -p "$STAGE_DIR" "$DIST_DIR"
+          mkdir -p "${STAGE_DIR}/bin" "$DIST_DIR"
 
-          BUILD_MODE="scaffold"
-          if [ -f "Cargo.toml" ] || [ -f "project.godot" ] || [ -f "package.json" ]; then
-            BUILD_MODE="native"
-            echo "Detected project manifest; extend target build commands for ${TARGET}."
-          fi
-
+          install -m 0755 "$BIN_SOURCE" "${STAGE_DIR}/bin/worlds-host"
           if [ -f "README.md" ]; then
             cp "README.md" "${STAGE_DIR}/README.md"
           fi
 
+          BIN_REL_PATH="bin/worlds-host"
+          BIN_SHA256="$(sha256sum "${STAGE_DIR}/${BIN_REL_PATH}" | awk '{print $1}')"
+
           jq -n \
             --arg schema_version "1.0" \
-            --arg mode "$BUILD_MODE" \
+            --arg mode "native" \
             --arg repository "$REPOSITORY" \
             --arg release_tag "$RELEASE_TAG" \
             --arg target "$TARGET" \
             --arg target_kind "$TARGET_KIND" \
             --arg commit_sha "$COMMIT_SHA" \
             --arg workflow_ref "$WORKFLOW_REF" \
+            --arg artifact_path "$BIN_REL_PATH" \
+            --arg artifact_sha256 "$BIN_SHA256" \
             '{
               schema_version: $schema_version,
               mode: $mode,
@@ -110,7 +117,13 @@ jobs:
               target: $target,
               target_kind: $target_kind,
               commit_sha: $commit_sha,
-              workflow_ref: $workflow_ref
+              workflow_ref: $workflow_ref,
+              artifacts: [
+                {
+                  path: $artifact_path,
+                  sha256: $artifact_sha256
+                }
+              ]
             }' > "${STAGE_DIR}/release-manifest.json"
 
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct 2>/dev/null || date -u +%s)"
@@ -124,19 +137,447 @@ jobs:
             -czf "$ARCHIVE_PATH" \
             "$ARCHIVE_STEM"
 
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          tar -xzf "$ARCHIVE_PATH" -C "$VERIFY_DIR"
+
+          MANIFEST_PATH="${VERIFY_DIR}/${ARCHIVE_STEM}/release-manifest.json"
+          if [ ! -f "$MANIFEST_PATH" ]; then
+            echo "Missing release-manifest.json in ${ARCHIVE_PATH}" >&2
+            exit 1
+          fi
+          jq -e '.artifacts | type == "array" and length > 0' "$MANIFEST_PATH" >/dev/null
+
+          while IFS=$'\t' read -r rel_path expected_sha; do
+            if [ -z "$rel_path" ] || [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
+              echo "Unsafe or empty artifact path in manifest: ${rel_path}" >&2
+              exit 1
+            fi
+            if ! [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Invalid sha256 in manifest for ${rel_path}: ${expected_sha}" >&2
+              exit 1
+            fi
+            extracted_file="${VERIFY_DIR}/${ARCHIVE_STEM}/${rel_path}"
+            if [ ! -f "$extracted_file" ] || [ ! -s "$extracted_file" ]; then
+              echo "Packaged artifact missing or empty: ${rel_path}" >&2
+              exit 1
+            fi
+            actual_sha="$(sha256sum "$extracted_file" | awk '{print $1}')"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "SHA-256 mismatch for ${rel_path}: expected ${expected_sha}, got ${actual_sha}" >&2
+              exit 1
+            fi
+          done < <(jq -r '.artifacts[] | [.path, .sha256] | @tsv' "$MANIFEST_PATH")
+
+          EXTRACTED_BIN="${VERIFY_DIR}/${ARCHIVE_STEM}/bin/worlds-host"
+          if [ ! -x "$EXTRACTED_BIN" ]; then
+            echo "Extracted worlds-host binary is not executable" >&2
+            exit 1
+          fi
+          "$EXTRACTED_BIN" >/dev/null 2>&1
+
           ls -lh "$ARCHIVE_PATH"
 
       - name: Upload target archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: linkpoint-worlds-${{ matrix.target }}
-          path: dist/linkpoint-worlds-${{ matrix.target }}-*.tar.gz
+          name: linkpoint-worlds-worlds-core-linux-x86_64
+          path: dist/linkpoint-worlds-worlds-core-linux-x86_64-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-world-format:
+    name: Build (world-format-jvm)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install pinned Kotlin compiler
+        shell: bash
+        env:
+          KOTLIN_VERSION: '2.4.21'
+          KOTLIN_ZIP_SHA256: '7cc140e76daf416a0424a5557f99afd7ca89ebd463ea1101261e3e01c33e75cd'
+        run: |
+          set -euo pipefail
+          KOTLIN_ARCHIVE="${RUNNER_TEMP}/kotlin-compiler-${KOTLIN_VERSION}.zip"
+          KOTLIN_DIR="${RUNNER_TEMP}/kotlin"
+          curl -sSfL \
+            "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" \
+            -o "$KOTLIN_ARCHIVE"
+          printf '%s  %s\n' "$KOTLIN_ZIP_SHA256" "$KOTLIN_ARCHIVE" | sha256sum -c -
+          rm -rf "$KOTLIN_DIR"
+          mkdir -p "$KOTLIN_DIR"
+          unzip -qo "$KOTLIN_ARCHIVE" -d "$KOTLIN_DIR"
+          "${KOTLIN_DIR}/kotlinc/bin/kotlinc" -version
+
+      - name: Build, verify, and package world-format
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET: world-format-jvm
+          TARGET_KIND: kotlin-jvm-library
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+          else
+            RELEASE_TAG="${INPUT_RELEASE_TAG:-v0.0.0-dry-run}"
+          fi
+
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]] || [[ "$RELEASE_TAG" == *".."* ]]; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          if ! [[ "$TARGET" =~ ^[a-z0-9._-]+$ ]] || [[ "$TARGET" == *".."* ]]; then
+            echo "Invalid target identifier: $TARGET" >&2
+            exit 1
+          fi
+
+          KOTLINC="${RUNNER_TEMP}/kotlin/kotlinc/bin/kotlinc"
+          JAVA_HOME="$JAVA_HOME" KOTLINC="$KOTLINC" bash world-format/verify.sh
+
+          ARCHIVE_STEM="linkpoint-worlds-${TARGET}-${RELEASE_TAG}"
+          STAGE_DIR="staging/${ARCHIVE_STEM}"
+          DIST_DIR="dist"
+          ARCHIVE_PATH="${DIST_DIR}/${ARCHIVE_STEM}.tar.gz"
+          CLASSES_DIR="${RUNNER_TEMP}/world-format-classes"
+
+          rm -rf "$STAGE_DIR" "$DIST_DIR" "$CLASSES_DIR"
+          mkdir -p "${STAGE_DIR}/lib" "$DIST_DIR" "$CLASSES_DIR"
+
+          mapfile -t KOTLIN_SOURCES < <(find world-format/src/commonMain world-format/src/jvmMain -name '*.kt' | LC_ALL=C sort)
+          if [ "${#KOTLIN_SOURCES[@]}" -eq 0 ]; then
+            echo "No Kotlin main sources found in world-format/src" >&2
+            exit 1
+          fi
+
+          "$KOTLINC" "${KOTLIN_SOURCES[@]}" -d "$CLASSES_DIR"
+
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct 2>/dev/null || date -u +%s)"
+          JAR_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
+          JAR_REL_PATH="lib/world-format-${RELEASE_TAG}.jar"
+          JAR_ABS_PATH="$(pwd)/${STAGE_DIR}/${JAR_REL_PATH}"
+
+          (
+            cd "$CLASSES_DIR"
+            mapfile -t CLASS_FILES < <(find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+            if [ "${#CLASS_FILES[@]}" -eq 0 ]; then
+              echo "No compiled class files produced for world-format" >&2
+              exit 1
+            fi
+            jar --create --file "$JAR_ABS_PATH" --date "$JAR_DATE" "${CLASS_FILES[@]}"
+          )
+
+          if [ ! -f "${STAGE_DIR}/${JAR_REL_PATH}" ] || [ ! -s "${STAGE_DIR}/${JAR_REL_PATH}" ]; then
+            echo "Compiled world-format JAR missing or empty: ${JAR_REL_PATH}" >&2
+            exit 1
+          fi
+
+          JAR_ENTRIES="$(jar tf "${STAGE_DIR}/${JAR_REL_PATH}")"
+          if ! grep -q '^app/linkpoint/worlds/format/.*\.class$' <<< "$JAR_ENTRIES"; then
+            echo "world-format JAR does not contain expected compiled classes under app/linkpoint/worlds/format/" >&2
+            exit 1
+          fi
+
+          if grep -q 'Test.*\.class$' <<< "$JAR_ENTRIES"; then
+            echo "world-format JAR unexpectedly contains test classes" >&2
+            exit 1
+          fi
+
+          if [ -f "README.md" ]; then
+            cp "README.md" "${STAGE_DIR}/README.md"
+          fi
+
+          JAR_SHA256="$(sha256sum "${STAGE_DIR}/${JAR_REL_PATH}" | awk '{print $1}')"
+
+          jq -n \
+            --arg schema_version "1.0" \
+            --arg mode "native" \
+            --arg repository "$REPOSITORY" \
+            --arg release_tag "$RELEASE_TAG" \
+            --arg target "$TARGET" \
+            --arg target_kind "$TARGET_KIND" \
+            --arg commit_sha "$COMMIT_SHA" \
+            --arg workflow_ref "$WORKFLOW_REF" \
+            --arg artifact_path "$JAR_REL_PATH" \
+            --arg artifact_sha256 "$JAR_SHA256" \
+            '{
+              schema_version: $schema_version,
+              mode: $mode,
+              repository: $repository,
+              release_tag: $release_tag,
+              target: $target,
+              target_kind: $target_kind,
+              commit_sha: $commit_sha,
+              workflow_ref: $workflow_ref,
+              artifacts: [
+                {
+                  path: $artifact_path,
+                  sha256: $artifact_sha256
+                }
+              ]
+            }' > "${STAGE_DIR}/release-manifest.json"
+
+          tar \
+            --sort=name \
+            --owner=0 \
+            --group=0 \
+            --numeric-owner \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            -C "staging" \
+            -czf "$ARCHIVE_PATH" \
+            "$ARCHIVE_STEM"
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          tar -xzf "$ARCHIVE_PATH" -C "$VERIFY_DIR"
+
+          MANIFEST_PATH="${VERIFY_DIR}/${ARCHIVE_STEM}/release-manifest.json"
+          if [ ! -f "$MANIFEST_PATH" ]; then
+            echo "Missing release-manifest.json in ${ARCHIVE_PATH}" >&2
+            exit 1
+          fi
+          jq -e '.artifacts | type == "array" and length > 0' "$MANIFEST_PATH" >/dev/null
+
+          while IFS=$'\t' read -r rel_path expected_sha; do
+            if [ -z "$rel_path" ] || [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
+              echo "Unsafe or empty artifact path in manifest: ${rel_path}" >&2
+              exit 1
+            fi
+            if ! [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Invalid sha256 in manifest for ${rel_path}: ${expected_sha}" >&2
+              exit 1
+            fi
+            extracted_file="${VERIFY_DIR}/${ARCHIVE_STEM}/${rel_path}"
+            if [ ! -f "$extracted_file" ] || [ ! -s "$extracted_file" ]; then
+              echo "Packaged artifact missing or empty: ${rel_path}" >&2
+              exit 1
+            fi
+            actual_sha="$(sha256sum "$extracted_file" | awk '{print $1}')"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "SHA-256 mismatch for ${rel_path}: expected ${expected_sha}, got ${actual_sha}" >&2
+              exit 1
+            fi
+          done < <(jq -r '.artifacts[] | [.path, .sha256] | @tsv' "$MANIFEST_PATH")
+
+          ls -lh "$ARCHIVE_PATH"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linkpoint-worlds-world-format-jvm
+          path: dist/linkpoint-worlds-world-format-jvm-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linkpoint-worlds-crate:
+    name: Build (linkpoint-worlds-crate)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: '1.100.1'
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test and package linkpoint-worlds crate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET: crate
+          TARGET_KIND: rust-crate
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            RELEASE_TAG="$REF_NAME"
+          else
+            RELEASE_TAG="${INPUT_RELEASE_TAG:-v0.0.0-dry-run}"
+          fi
+
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]] || [[ "$RELEASE_TAG" == *".."* ]]; then
+            echo "Invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+          if ! [[ "$TARGET" =~ ^[a-z0-9._-]+$ ]] || [[ "$TARGET" == *".."* ]]; then
+            echo "Invalid target identifier: $TARGET" >&2
+            exit 1
+          fi
+
+          rm -rf target/package
+          cargo test --locked -p linkpoint-worlds
+          cargo package --locked -p linkpoint-worlds
+
+          shopt -s nullglob
+          crates=( target/package/linkpoint-worlds-*.crate )
+          if [ "${#crates[@]}" -ne 1 ] || [ ! -s "${crates[0]}" ]; then
+            echo "Expected exactly one non-empty .crate archive in target/package/, found ${#crates[@]}" >&2
+            exit 1
+          fi
+          CRATE_SOURCE="${crates[0]}"
+          CRATE_BASENAME="$(basename "$CRATE_SOURCE")"
+
+          ARCHIVE_STEM="linkpoint-worlds-${TARGET}-${RELEASE_TAG}"
+          STAGE_DIR="staging/${ARCHIVE_STEM}"
+          DIST_DIR="dist"
+          ARCHIVE_PATH="${DIST_DIR}/${ARCHIVE_STEM}.tar.gz"
+
+          rm -rf "$STAGE_DIR" "$DIST_DIR"
+          mkdir -p "${STAGE_DIR}/crate" "$DIST_DIR"
+
+          cp "$CRATE_SOURCE" "${STAGE_DIR}/crate/${CRATE_BASENAME}"
+          if [ -f "README.md" ]; then
+            cp "README.md" "${STAGE_DIR}/README.md"
+          fi
+
+          CRATE_REL_PATH="crate/${CRATE_BASENAME}"
+          CRATE_SHA256="$(sha256sum "${STAGE_DIR}/${CRATE_REL_PATH}" | awk '{print $1}')"
+
+          jq -n \
+            --arg schema_version "1.0" \
+            --arg mode "native" \
+            --arg repository "$REPOSITORY" \
+            --arg release_tag "$RELEASE_TAG" \
+            --arg target "$TARGET" \
+            --arg target_kind "$TARGET_KIND" \
+            --arg commit_sha "$COMMIT_SHA" \
+            --arg workflow_ref "$WORKFLOW_REF" \
+            --arg artifact_path "$CRATE_REL_PATH" \
+            --arg artifact_sha256 "$CRATE_SHA256" \
+            '{
+              schema_version: $schema_version,
+              mode: $mode,
+              repository: $repository,
+              release_tag: $release_tag,
+              target: $target,
+              target_kind: $target_kind,
+              commit_sha: $commit_sha,
+              workflow_ref: $workflow_ref,
+              artifacts: [
+                {
+                  path: $artifact_path,
+                  sha256: $artifact_sha256
+                }
+              ]
+            }' > "${STAGE_DIR}/release-manifest.json"
+
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct 2>/dev/null || date -u +%s)"
+          tar \
+            --sort=name \
+            --owner=0 \
+            --group=0 \
+            --numeric-owner \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            -C "staging" \
+            -czf "$ARCHIVE_PATH" \
+            "$ARCHIVE_STEM"
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          tar -xzf "$ARCHIVE_PATH" -C "$VERIFY_DIR"
+
+          MANIFEST_PATH="${VERIFY_DIR}/${ARCHIVE_STEM}/release-manifest.json"
+          if [ ! -f "$MANIFEST_PATH" ]; then
+            echo "Missing release-manifest.json in ${ARCHIVE_PATH}" >&2
+            exit 1
+          fi
+          jq -e '.artifacts | type == "array" and length > 0' "$MANIFEST_PATH" >/dev/null
+
+          while IFS=$'\t' read -r rel_path expected_sha; do
+            if [ -z "$rel_path" ] || [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
+              echo "Unsafe or empty artifact path in manifest: ${rel_path}" >&2
+              exit 1
+            fi
+            if ! [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "Invalid sha256 in manifest for ${rel_path}: ${expected_sha}" >&2
+              exit 1
+            fi
+            extracted_file="${VERIFY_DIR}/${ARCHIVE_STEM}/${rel_path}"
+            if [ ! -f "$extracted_file" ] || [ ! -s "$extracted_file" ]; then
+              echo "Packaged artifact missing or empty: ${rel_path}" >&2
+              exit 1
+            fi
+            actual_sha="$(sha256sum "$extracted_file" | awk '{print $1}')"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+              echo "SHA-256 mismatch for ${rel_path}: expected ${expected_sha}, got ${actual_sha}" >&2
+              exit 1
+            fi
+          done < <(jq -r '.artifacts[] | [.path, .sha256] | @tsv' "$MANIFEST_PATH")
+
+          CRATE_PREFIX="${CRATE_BASENAME%.crate}/"
+          CRATE_ENTRIES="$(tar -tzf "${VERIFY_DIR}/${ARCHIVE_STEM}/${CRATE_REL_PATH}")"
+          if ! grep -qxF "${CRATE_PREFIX}Cargo.toml" <<< "$CRATE_ENTRIES"; then
+            echo "Packaged crate is missing Cargo.toml" >&2
+            exit 1
+          fi
+          while IFS= read -r crate_entry; do
+            [ -n "$crate_entry" ] || continue
+            if [[ "$crate_entry" != "${CRATE_PREFIX}"* ]]; then
+              echo "Unexpected crate archive prefix in ${CRATE_BASENAME}: ${crate_entry}" >&2
+              exit 1
+            fi
+            crate_rel="${crate_entry#"${CRATE_PREFIX}"}"
+            case "$crate_rel" in
+              Cargo.toml | Cargo.toml.orig | Cargo.lock | README.md | .cargo_vcs_info.json | src/* | tests/*)
+                ;;
+              *)
+                echo "Unexpected file in ${CRATE_BASENAME}: ${crate_rel}" >&2
+                exit 1
+                ;;
+            esac
+          done <<< "$CRATE_ENTRIES"
+
+          ls -lh "$ARCHIVE_PATH"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linkpoint-worlds-crate
+          path: dist/linkpoint-worlds-crate-*.tar.gz
           if-no-files-found: error
           retention-days: 7
 
   publish:
     name: Attest and Publish Release
-    needs: build
+    needs:
+      - build-worlds-core
+      - build-world-format
+      - build-linkpoint-worlds-crate
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -150,6 +591,78 @@ jobs:
           pattern: linkpoint-worlds-*
           path: dist
           merge-multiple: true
+
+      - name: Verify release archive payloads and manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+          archives=( dist/*.tar.gz )
+          if [ "${#archives[@]}" -ne 3 ]; then
+            echo "Expected 3 release archives in dist/, found ${#archives[@]}" >&2
+            exit 1
+          fi
+
+          for prefix in \
+            "dist/linkpoint-worlds-worlds-core-linux-x86_64-" \
+            "dist/linkpoint-worlds-world-format-jvm-" \
+            "dist/linkpoint-worlds-crate-"; do
+            matches=( "${prefix}"*.tar.gz )
+            if [ "${#matches[@]}" -ne 1 ]; then
+              echo "Expected 1 archive matching ${prefix}*.tar.gz, found ${#matches[@]}" >&2
+              exit 1
+            fi
+          done
+
+          VERIFY_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_ROOT"' EXIT
+
+          for archive in "${archives[@]}"; do
+            archive_stem="$(basename "$archive" .tar.gz)"
+            extract_dir="${VERIFY_ROOT}/${archive_stem}"
+            mkdir -p "$extract_dir"
+            tar -xzf "$archive" -C "$extract_dir"
+
+            root_dir="${extract_dir}/${archive_stem}"
+            manifest="${root_dir}/release-manifest.json"
+            if [ ! -f "$manifest" ]; then
+              echo "Archive ${archive} is missing ${archive_stem}/release-manifest.json" >&2
+              exit 1
+            fi
+
+            if ! jq -e '.artifacts | type == "array" and length > 0' "$manifest" >/dev/null; then
+              echo "Archive ${archive} has empty or missing artifacts array in release-manifest.json" >&2
+              exit 1
+            fi
+
+            while IFS=$'\t' read -r rel_path expected_sha; do
+              if [ -z "$rel_path" ] || [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
+                echo "Unsafe or empty artifact path in ${archive}: ${rel_path}" >&2
+                exit 1
+              fi
+              if [ "$rel_path" = "README.md" ] || [ "$rel_path" = "release-manifest.json" ]; then
+                echo "Manifest artifact entry in ${archive} must reference a compiled payload, not ${rel_path}" >&2
+                exit 1
+              fi
+              if ! [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "Invalid sha256 in ${archive} for ${rel_path}: ${expected_sha}" >&2
+                exit 1
+              fi
+              payload="${root_dir}/${rel_path}"
+              if [ ! -f "$payload" ] || [ ! -s "$payload" ]; then
+                echo "Compiled payload missing or empty in ${archive}: ${rel_path}" >&2
+                exit 1
+              fi
+              actual_sha="$(sha256sum "$payload" | awk '{print $1}')"
+              if [ "$actual_sha" != "$expected_sha" ]; then
+                echo "SHA-256 mismatch in ${archive} for ${rel_path}: expected ${expected_sha}, got ${actual_sha}" >&2
+                exit 1
+              fi
+            done < <(jq -r '.artifacts[] | [.path, .sha256] | @tsv' "$manifest")
+
+            echo "Verified archive payload and manifest: ${archive}"
+          done
 
       - name: Generate and verify SHA256SUMS.txt
         shell: bash

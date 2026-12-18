@@ -18,7 +18,9 @@ fn free_port() -> u16 {
 
 fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> String {
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let req = match body {
         Some(b) => format!(
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
@@ -92,19 +94,19 @@ fn end_to_end_lobby_host_join_and_single_instance_ipc() {
 
     // 2. Start a second remote world host and send its linkpoint:// URI via single-instance IPC
     let remote_kp = Keypair::generate();
-    let remote_cfg =
-        WorldConfig::new_random("Nebula Sphere", ManifoldKind::Sphere, 48.0, remote_kp.public)
-            .unwrap();
+    let remote_cfg = WorldConfig::new_random(
+        "Nebula Sphere",
+        ManifoldKind::Sphere,
+        48.0,
+        remote_kp.public,
+    )
+    .unwrap();
     let remote_host = WorldHost::start(remote_kp, remote_cfg, "127.0.0.1:0").unwrap();
     let remote_uri = remote_host.create_invite(Some(3600)).to_custom_uri();
 
     // Launch a second worlds-lobby process with the linkpoint:// URI — it must forward via IPC and exit 0
     let ipc_out = Command::new(bin)
-        .args([
-            "--ipc-socket",
-            sock.to_str().unwrap(),
-            &remote_uri,
-        ])
+        .args(["--ipc-socket", sock.to_str().unwrap(), &remote_uri])
         .output()
         .expect("failed to invoke secondary worlds-lobby");
     assert!(ipc_out.status.success());
@@ -133,7 +135,10 @@ fn end_to_end_lobby_host_join_and_single_instance_ipc() {
     // 3. Confirm the deep link switch in the running instance
     let confirm_resp = http_request(port, "POST", "/api/ipc/confirm", Some("{}"));
     let confirm_json = json::parse(&confirm_resp).unwrap();
-    assert_eq!(confirm_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        confirm_json.get("ok").and_then(JsonValue::as_bool),
+        Some(true)
+    );
     assert_eq!(
         confirm_json
             .get("world")
