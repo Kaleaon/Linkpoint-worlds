@@ -1,4 +1,5 @@
 import { blake3Hex } from '/crypto/blake3.mjs';
+import { createTabsController } from '/components/tabs.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
@@ -156,20 +157,46 @@ function showToast(msg, isError = false) {
   el._timer = setTimeout(() => el.classList.add('hidden'), 4200);
 }
 
-function switchTab(tabId) {
-  document.querySelectorAll('.tab').forEach((t) => {
-    t.classList.toggle('active', t.dataset.tab === tabId);
-  });
-  document.querySelectorAll('.panel').forEach((p) => {
-    p.classList.toggle('active', p.id === `tab-${tabId}`);
-  });
+const panelLoadState = new Map();
+
+function beginPanelLoad(key) {
+  const prev = panelLoadState.get(key);
+  if (prev) {
+    prev.controller.abort();
+  }
+  const seq = (prev?.seq || 0) + 1;
+  const controller = new AbortController();
+  panelLoadState.set(key, { seq, controller });
+  return {
+    signal: controller.signal,
+    isStale: () => controller.signal.aborted || panelLoadState.get(key)?.seq !== seq,
+  };
+}
+
+let tabsController = null;
+
+function handleTabActivated(tabId) {
+  if (!state.authToken) return;
   if (tabId === 'cart') loadCart();
   if (tabId === 'orders') loadOrders();
   if (tabId === 'creator') loadCreatorPayouts();
   if (tabId === 'verifier') loadVerifierView();
 }
 
+function switchTab(tabId, options = {}) {
+  if (tabsController) {
+    tabsController.activate(tabId, options);
+  }
+}
+
 async function init() {
+  const tablist = document.querySelector('[role="tablist"]');
+  if (tablist) {
+    tabsController = createTabsController(tablist, {
+      onActivate: handleTabActivated,
+    });
+  }
+
   state.bootstrap = await api('/api/bootstrap');
   await authenticateBrowserSession();
   document.getElementById('activeBuyerDid').textContent = shortDid(state.identity.did);
@@ -185,10 +212,6 @@ async function init() {
   pubSelect.innerHTML = `<option value="${state.identity.did}">My Authenticated DID (${shortDid(state.identity.did)})</option>`;
   ledSelect.innerHTML = `<option value="${state.identity.did}">My Creator Ledger (${shortDid(state.identity.did)})</option>`;
 
-  document.querySelectorAll('.tab').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-  });
-
   ['searchQuery', 'filterCategory', 'filterMaturity', 'filterStorefront', 'filterCopy', 'filterModify', 'filterTransfer', 'filterDemo'].forEach((id) => {
     document.getElementById(id).addEventListener('input', loadCatalog);
     document.getElementById(id).addEventListener('change', loadCatalog);
@@ -200,7 +223,7 @@ async function init() {
     if (state.activeDemoListingId) {
       await addToCart(state.activeDemoListingId, null);
       closeDemoModal();
-      switchTab('cart');
+      switchTab('cart', { focus: true });
     }
   });
   document.getElementById('pubPrice').addEventListener('input', updateLiveFeePreview);
@@ -214,6 +237,7 @@ async function init() {
 }
 
 async function loadCatalog() {
+  const { signal, isStale } = beginPanelLoad('catalog');
   const params = new URLSearchParams();
   const q = document.getElementById('searchQuery').value.trim();
   if (q) params.set('q', q);
@@ -226,7 +250,14 @@ async function loadCatalog() {
   if (document.getElementById('filterTransfer').checked) params.set('transfer', 'true');
   if (document.getElementById('filterDemo').checked) params.set('demoOnly', 'true');
 
-  const data = await api(`/api/listings?${params.toString()}`);
+  let data;
+  try {
+    data = await api(`/api/listings?${params.toString()}`, { signal });
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
   state.listings = data.listings;
   const grid = document.getElementById('catalogGrid');
   if (!state.listings.length) {
@@ -375,7 +406,15 @@ async function addToCart(listingId, giftToDid) {
 }
 
 async function loadCart() {
-  const { cart } = await api('/api/cart');
+  const { signal, isStale } = beginPanelLoad('cart');
+  let cart;
+  try {
+    ({ cart } = await api('/api/cart', { signal }));
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
   state.cart = cart;
   renderCart();
 }
@@ -458,12 +497,22 @@ async function handleCheckout() {
 }
 
 async function loadOrders() {
-  const data = await api('/api/orders');
+  const { signal, isStale } = beginPanelLoad('orders');
+  let data;
+  let bootstrapFresh;
+  try {
+    data = await api('/api/orders', { signal });
+    if (isStale()) return;
+    bootstrapFresh = await api('/api/bootstrap', { signal });
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
   state.orders = data.orders;
   state.inventory = data.inventory;
 
   // Render creator node online/offline toggles
-  const bootstrapFresh = await api('/api/bootstrap');
   const toggleEl = document.getElementById('creatorNodeToggles');
   toggleEl.innerHTML = bootstrapFresh.storefronts
     .map(
@@ -644,7 +693,15 @@ async function handlePublishListing(e) {
 }
 
 async function loadCreatorPayouts() {
-  const summary = await api('/api/creators/payouts');
+  const { signal, isStale } = beginPanelLoad('creator');
+  let summary;
+  try {
+    summary = await api('/api/creators/payouts', { signal });
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
   document.getElementById('feeScheduleBox').innerHTML = `
     <strong>Commission Schedule (${summary.schedule.version}):</strong> ${summary.schedule.description}<br/>
     <span class="muted">Connected Processor Account: <code>${summary.connectedAccount.processorAccountId}</code> (${summary.connectedAccount.kycStatus} • ${summary.connectedAccount.taxFormDelegated})</span>
@@ -693,10 +750,19 @@ async function handleRunPayout() {
 }
 
 async function loadVerifierView() {
-  const [{ revocationList }, { inventory }] = await Promise.all([
-    api('/api/revocations'),
-    api('/api/orders'),
-  ]);
+  const { signal, isStale } = beginPanelLoad('verifier');
+  let revocationList;
+  let inventory;
+  try {
+    [{ revocationList }, { inventory }] = await Promise.all([
+      api('/api/revocations', { signal }),
+      api('/api/orders', { signal }),
+    ]);
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
   state.crl = revocationList;
   state.inventory = inventory;
 

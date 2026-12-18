@@ -24,19 +24,65 @@
     </div>
   </header>
 
-  <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="catalog">1. Marketplace Catalog</button>
-    <button class="tab" data-tab="cart">2. Cart &amp; Checkout <span class="pill" id="cartCountBadge">0</span></button>
-    <button class="tab" data-tab="orders">3. Inventory, Redelivery &amp; Refunds</button>
-    <button class="tab" data-tab="creator">4. Creator Studio &amp; Payouts</button>
-    <button class="tab" data-tab="verifier">5. Federated World &amp; WASM Verifier</button>
+  <nav class="tabs" role="tablist" aria-label="Marketplace Hub Views">
+    <button
+      type="button"
+      id="tab-btn-catalog"
+      class="tab active"
+      role="tab"
+      aria-selected="true"
+      aria-controls="tab-catalog"
+      tabindex="0"
+      data-tab="catalog"
+    >1. Marketplace Catalog</button>
+    <button
+      type="button"
+      id="tab-btn-cart"
+      class="tab"
+      role="tab"
+      aria-selected="false"
+      aria-controls="tab-cart"
+      tabindex="-1"
+      data-tab="cart"
+    >2. Cart &amp; Checkout <span class="pill" id="cartCountBadge">0</span></button>
+    <button
+      type="button"
+      id="tab-btn-orders"
+      class="tab"
+      role="tab"
+      aria-selected="false"
+      aria-controls="tab-orders"
+      tabindex="-1"
+      data-tab="orders"
+    >3. Inventory, Redelivery &amp; Refunds</button>
+    <button
+      type="button"
+      id="tab-btn-creator"
+      class="tab"
+      role="tab"
+      aria-selected="false"
+      aria-controls="tab-creator"
+      tabindex="-1"
+      data-tab="creator"
+    >4. Creator Studio &amp; Payouts</button>
+    <button
+      type="button"
+      id="tab-btn-verifier"
+      class="tab"
+      role="tab"
+      aria-selected="false"
+      aria-controls="tab-verifier"
+      tabindex="-1"
+      data-tab="verifier"
+    >5. Federated World &amp; WASM Verifier</button>
   </nav>
 
   <main class="container">
     <div id="toast" class="toast hidden"></div>
 
     <!-- TAB 1: CATALOG -->
-    <section id="tab-catalog" class="panel active">
+    <section id="tab-catalog" class="panel active" role="tabpanel" aria-labelledby="tab-btn-catalog" tabindex="0">
+      <h2 class="panel-heading">Marketplace Catalog</h2>
       <div class="filter-bar card">
         <input type="text" id="searchQuery" placeholder="Search 3D wearables, vehicles, storefronts..." />
         <select id="filterCategory">
@@ -64,7 +110,7 @@
     </section>
 
     <!-- TAB 2: CART & CHECKOUT -->
-    <section id="tab-cart" class="panel">
+    <section id="tab-cart" class="panel" role="tabpanel" aria-labelledby="tab-btn-cart" tabindex="0" hidden>
       <div class="two-col">
         <div class="card">
           <h2>Shopping Cart</h2>
@@ -92,7 +138,7 @@
     </section>
 
     <!-- TAB 3: INVENTORY, REDELIVERY & REFUNDS -->
-    <section id="tab-orders" class="panel">
+    <section id="tab-orders" class="panel" role="tabpanel" aria-labelledby="tab-btn-orders" tabindex="0" hidden>
       <div class="card">
         <div class="row-between">
           <div>
@@ -107,7 +153,7 @@
     </section>
 
     <!-- TAB 4: CREATOR STUDIO & PAYOUTS -->
-    <section id="tab-creator" class="panel">
+    <section id="tab-creator" class="panel" role="tabpanel" aria-labelledby="tab-btn-creator" tabindex="0" hidden>
       <div class="two-col">
         <div class="card">
           <h2>Sign &amp; Publish DID-Signed Asset</h2>
@@ -175,7 +221,7 @@
     </section>
 
     <!-- TAB 5: FEDERATED WORLD & WASM VERIFIER -->
-    <section id="tab-verifier" class="panel">
+    <section id="tab-verifier" class="panel" role="tabpanel" aria-labelledby="tab-btn-verifier" tabindex="0" hidden>
       <div class="two-col">
         <div class="card">
           <h2>Third-Party World &amp; Remote WASM Host</h2>

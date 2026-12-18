@@ -95,6 +95,11 @@ code {
 .tab.active {
   color: #0b1120; background: var(--primary);
 }
+.tab:focus-visible,
+[role="tabpanel"]:focus-visible {
+  outline: 2px solid #f8fafc;
+  outline-offset: 2px;
+}
 .pill {
   background: rgba(15, 23, 42, 0.35); color: inherit;
   padding: 1px 7px; border-radius: 999px; font-size: 0.78rem;
@@ -103,6 +108,13 @@ code {
 .container { max-width: 1320px; margin: 0 auto; padding: 22px 28px 60px; }
 .panel { display: none; }
 .panel.active { display: block; }
+.panel[hidden] { display: none; }
+.panel-heading {
+  margin: 0 0 14px;
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: var(--text);
+}
 
 .card {
   background: var(--surface);
