@@ -49,26 +49,43 @@
     <!-- BUYER TAB: CATALOG -->
     <section id="tab-catalog" class="panel active">
       <div class="filter-bar card">
-        <input type="text" id="searchQuery" placeholder="Search 3D wearables, vehicles, architecture..." aria-label="Search catalog" />
-        <select id="filterCategory" aria-label="Filter by category">
-          <option value="All">All Categories</option>
-          <option value="Wearables">Wearables</option>
-          <option value="Vehicles">Vehicles</option>
-          <option value="Architecture">Architecture</option>
-        </select>
-        <select id="filterMaturity" aria-label="Filter by maturity rating">
-          <option value="All">All Ratings</option>
-          <option value="General">General</option>
-          <option value="Moderate">Moderate</option>
-          <option value="Adult">Adult</option>
-        </select>
-        <select id="filterStorefront" aria-label="Filter by creator storefront">
-          <option value="">All Creators</option>
-        </select>
-        <label class="chk"><input type="checkbox" id="filterCopy" /> Copy</label>
-        <label class="chk"><input type="checkbox" id="filterModify" /> Modify</label>
-        <label class="chk"><input type="checkbox" id="filterTransfer" /> Transfer</label>
-        <label class="chk"><input type="checkbox" id="filterDemo" /> Try-On Available</label>
+        <label class="field field-compact field-grow" for="searchQuery">
+          <span>Search catalog</span>
+          <input type="text" id="searchQuery" placeholder="e.g., wearables, vehicles, architecture..." />
+        </label>
+        <label class="field field-compact" for="filterCategory">
+          <span>Category</span>
+          <select id="filterCategory">
+            <option value="All">All Categories</option>
+            <option value="Wearables">Wearables</option>
+            <option value="Vehicles">Vehicles</option>
+            <option value="Architecture">Architecture</option>
+          </select>
+        </label>
+        <label class="field field-compact" for="filterMaturity">
+          <span>Rating</span>
+          <select id="filterMaturity">
+            <option value="All">All Ratings</option>
+            <option value="General">General</option>
+            <option value="Moderate">Moderate</option>
+            <option value="Adult">Adult</option>
+          </select>
+        </label>
+        <label class="field field-compact" for="filterStorefront">
+          <span>Storefront</span>
+          <select id="filterStorefront">
+            <option value="">All Creators</option>
+          </select>
+        </label>
+        <fieldset class="filter-group">
+          <legend>Permissions</legend>
+          <div class="filter-group-options">
+            <label class="chk" for="filterCopy"><input type="checkbox" id="filterCopy" /> Copy</label>
+            <label class="chk" for="filterModify"><input type="checkbox" id="filterModify" /> Modify</label>
+            <label class="chk" for="filterTransfer"><input type="checkbox" id="filterTransfer" /> Transfer</label>
+            <label class="chk" for="filterDemo"><input type="checkbox" id="filterDemo" /> Try-On Available</label>
+          </div>
+        </fieldset>
       </div>
 
       <div id="catalogGrid" class="grid"></div>
@@ -170,7 +187,10 @@
       <div class="card">
         <div class="row-between">
           <h2>Earnings &amp; Payouts</h2>
-          <select id="ledgerCreatorSelect" aria-label="Select creator storefront"></select>
+          <label class="field field-compact" for="ledgerCreatorSelect">
+            <span>Creator storefront</span>
+            <select id="ledgerCreatorSelect"></select>
+          </label>
         </div>
         <div id="feeScheduleBox" class="schedule-box"></div>
         <div id="creatorBalances" class="kpi-grid"></div>
