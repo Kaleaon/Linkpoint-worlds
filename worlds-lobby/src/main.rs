@@ -7,6 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use worlds_core::crdt::CheckpointMeta;
 use worlds_core::crypto::Keypair;
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
@@ -40,16 +41,18 @@ struct PendingDeepLink {
 struct LobbyState {
     keypair: Keypair,
     https_fallback_base: String,
+    state_dir: PathBuf,
     session: Option<ActiveSession>,
     pending_deep_link: Option<PendingDeepLink>,
     history: WorldHistoryStore,
 }
 
 impl LobbyState {
-    fn new(history_path: PathBuf, https_fallback_base: String) -> Self {
+    fn new(history_path: PathBuf, state_dir: PathBuf, https_fallback_base: String) -> Self {
         Self {
             keypair: Keypair::generate(),
             https_fallback_base,
+            state_dir,
             session: None,
             pending_deep_link: None,
             history: WorldHistoryStore::load_or_empty(history_path),
@@ -95,6 +98,15 @@ impl LobbyState {
                             host.connected_guests()
                                 .into_iter()
                                 .map(JsonValue::String)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "checkpoints",
+                        JsonValue::Array(
+                            host.list_checkpoints()
+                                .iter()
+                                .map(checkpoint_meta_to_json)
                                 .collect(),
                         ),
                     ),
@@ -163,6 +175,7 @@ struct CliOptions {
     port: u16,
     ipc_socket: PathBuf,
     history_file: PathBuf,
+    state_dir: PathBuf,
     fallback_base: String,
     incoming_uri: Option<String>,
     register_uri_mode: bool,
@@ -172,6 +185,7 @@ fn parse_cli() -> CliOptions {
     let mut port: u16 = 7878;
     let mut ipc_socket = default_ipc_socket_path();
     let mut history_file = env::temp_dir().join("linkpoint-worlds-history.json");
+    let mut state_dir: Option<PathBuf> = None;
     let mut fallback_base = DEFAULT_HTTPS_FALLBACK_BASE.to_string();
     let mut incoming_uri: Option<String> = None;
     let mut register_uri_mode = false;
@@ -195,6 +209,11 @@ fn parse_cli() -> CliOptions {
                     history_file = PathBuf::from(p);
                 }
             }
+            "--state-dir" => {
+                if let Some(p) = args.next() {
+                    state_dir = Some(PathBuf::from(p));
+                }
+            }
             "--fallback-base" => {
                 if let Some(u) = args.next() {
                     fallback_base = u;
@@ -212,10 +231,18 @@ fn parse_cli() -> CliOptions {
         }
     }
 
+    let state_dir = state_dir.unwrap_or_else(|| {
+        history_file
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("linkpoint-worlds-lobby-state")
+    });
+
     CliOptions {
         port,
         ipc_socket,
         history_file,
+        state_dir,
         fallback_base,
         incoming_uri,
         register_uri_mode,
@@ -267,6 +294,7 @@ fn main() {
 
     let state = Arc::new(Mutex::new(LobbyState::new(
         opts.history_file,
+        opts.state_dir,
         opts.fallback_base,
     )));
 
@@ -395,6 +423,18 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
                 &obj(vec![("ok", JsonValue::Bool(true))]).to_json_string(),
             );
         }
+        ("GET", "/api/checkpoints") => {
+            let resp = handle_api_checkpoints_list(&state);
+            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+        }
+        ("POST", "/api/checkpoints/save") => {
+            let resp = handle_api_checkpoints_save(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+        }
+        ("POST", "/api/checkpoints/restore") => {
+            let resp = handle_api_checkpoints_restore(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+        }
         _ => send_http(&mut stream, 404, "text/plain", "Not Found"),
     }
 }
@@ -424,7 +464,12 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         Err(e) => return api_err(&e.to_string()),
     };
 
-    let host = match WorldHost::start(guard.keypair.clone(), cfg.clone(), "127.0.0.1:0") {
+    let host = match WorldHost::start_with_state_dir(
+        guard.keypair.clone(),
+        cfg.clone(),
+        "127.0.0.1:0",
+        &guard.state_dir,
+    ) {
         Ok(h) => h,
         Err(e) => return api_err(&format!("Could not start world host: {e}")),
     };
@@ -623,6 +668,96 @@ fn handle_api_ipc_confirm(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
     perform_join(state, &raw_uri, "Explorer")
 }
 
+fn checkpoint_meta_to_json(meta: &CheckpointMeta) -> JsonValue {
+    obj(vec![
+        ("name", JsonValue::String(meta.name.clone())),
+        (
+            "created_at_unix_secs",
+            JsonValue::Number(meta.created_at_unix_secs as f64),
+        ),
+        ("acl_epoch", JsonValue::Number(meta.acl_epoch as f64)),
+        (
+            "snapshot_bytes_len",
+            JsonValue::Number(meta.snapshot_bytes_len as f64),
+        ),
+        ("automatic", JsonValue::Bool(meta.automatic)),
+    ])
+}
+
+fn handle_api_checkpoints_list(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
+    let guard = state.lock().unwrap();
+    if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
+        let items: Vec<JsonValue> = host
+            .list_checkpoints()
+            .iter()
+            .map(checkpoint_meta_to_json)
+            .collect();
+        obj(vec![
+            ("ok", JsonValue::Bool(true)),
+            ("checkpoints", JsonValue::Array(items)),
+        ])
+    } else {
+        api_err("No hosted world is active.")
+    }
+}
+
+fn handle_api_checkpoints_save(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
+    let val = if body.trim().is_empty() {
+        obj(vec![])
+    } else {
+        match json::parse(body) {
+            Ok(v) => v,
+            Err(e) => return api_err(&format!("Invalid JSON: {e}")),
+        }
+    };
+    let name = val.get("name").and_then(JsonValue::as_str);
+    let automatic = val
+        .get("automatic")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let guard = state.lock().unwrap();
+    if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
+        match host.save_checkpoint(name, automatic) {
+            Ok(meta) => obj(vec![
+                ("ok", JsonValue::Bool(true)),
+                ("checkpoint", checkpoint_meta_to_json(&meta)),
+            ]),
+            Err(e) => api_err(&e),
+        }
+    } else {
+        api_err("No hosted world is active.")
+    }
+}
+
+fn handle_api_checkpoints_restore(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
+    let val = match json::parse(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid JSON: {e}")),
+    };
+    let Some(name) = val
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return api_err("Missing required 'name' field.");
+    };
+    let guard = state.lock().unwrap();
+    if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
+        match host.restore_checkpoint(name) {
+            Ok((meta, doc)) => obj(vec![
+                ("ok", JsonValue::Bool(true)),
+                ("restored", checkpoint_meta_to_json(&meta)),
+                ("world", doc.config.to_json()),
+                ("revision", JsonValue::Number(doc.revision as f64)),
+            ]),
+            Err(e) => api_err(&e),
+        }
+    } else {
+        api_err("No hosted world is active.")
+    }
+}
+
 fn api_err(message: &str) -> JsonValue {
     obj(vec![
         ("ok", JsonValue::Bool(false)),
@@ -642,4 +777,105 @@ fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "worlds-lobby-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn checkpoint_api_save_list_restore_and_host_only_guard() {
+        let dir = unique_temp_dir("cp-api");
+        let state = Arc::new(Mutex::new(LobbyState::new(
+            dir.join("history.json"),
+            dir.join("state"),
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+        )));
+
+        // Without an active hosted world, all checkpoint routes reject.
+        assert_eq!(
+            handle_api_checkpoints_list(&state)
+                .get("ok")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            handle_api_checkpoints_save(&state, r#"{"name":"before"}"#)
+                .get("ok")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            handle_api_checkpoints_restore(&state, r#"{"name":"before"}"#)
+                .get("ok")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        // Start a hosted world.
+        let host_resp = handle_api_host(
+            &state,
+            r#"{"world_name":"Checkpoint Island","manifold":"sphere","radius":64}"#,
+        );
+        assert_eq!(host_resp.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+        // Add an initial object and save a named checkpoint.
+        {
+            let guard = state.lock().unwrap();
+            if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
+                host.upsert_scene_object("obj-1", "monument");
+            }
+        }
+        let save_resp = handle_api_checkpoints_save(&state, r#"{"name":"before_grief"}"#);
+        assert_eq!(save_resp.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+        // List checkpoints shows our saved checkpoint.
+        let list_resp = handle_api_checkpoints_list(&state);
+        assert_eq!(list_resp.get("ok").and_then(JsonValue::as_bool), Some(true));
+        let list_json = list_resp.to_json_string();
+        assert!(list_json.contains("before_grief"));
+
+        // Mutate scene and lock the world, then restore checkpoint.
+        {
+            let guard = state.lock().unwrap();
+            if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
+                host.upsert_scene_object("obj-2", "grief-junk");
+                host.set_locked(true);
+            }
+        }
+        let restore_resp = handle_api_checkpoints_restore(&state, r#"{"name":"before_grief"}"#);
+        assert_eq!(
+            restore_resp.get("ok").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // Scene reverted to obj-1 only, while lock state remained intact.
+        {
+            let guard = state.lock().unwrap();
+            if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
+                let doc = host.current_doc();
+                assert_eq!(doc.scene_objects.len(), 1);
+                assert!(doc.scene_objects.contains_key("obj-1"));
+                assert!(!doc.scene_objects.contains_key("obj-2"));
+                assert!(doc.config.locked);
+            } else {
+                panic!("expected active hosting session");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

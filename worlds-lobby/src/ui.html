@@ -445,6 +445,19 @@
         <button class="btn-secondary" onclick="copyText(currentState.invite.custom_uri, 'linkpoint:// URI copied!')">Copy linkpoint://</button>
         <button class="btn-secondary" onclick="copyText(currentState.invite.raw_ticket, 'Raw EndpointTicket copied!')">Raw Ticket</button>
       </div>
+      <div id="checkpoints-panel" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
+          <div>
+            <strong style="font-size:14px;">Checkpoints &amp; Rollback</strong>
+            <div style="font-size:12px; color:var(--muted);">Save named snapshots and roll back destructive edits without restarting.</div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <input type="text" id="checkpoint-name-input" placeholder="Checkpoint name (optional)" style="width:210px; padding:7px 10px; font-size:13px;" />
+            <button class="btn-primary" onclick="saveCheckpoint()">Save Checkpoint</button>
+          </div>
+        </div>
+        <div id="checkpoints-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+      </div>
     </section>
 
     <div class="grid-2">
@@ -674,6 +687,29 @@
       await refreshState();
     }
 
+    async function saveCheckpoint() {
+      const input = document.getElementById('checkpoint-name-input');
+      const name = input ? input.value.trim() : '';
+      const res = await api('/api/checkpoints/save', name ? { name } : {});
+      if (!res.ok) {
+        showToast(res.error || 'Could not save checkpoint.');
+        return;
+      }
+      if (input) input.value = '';
+      showToast(`Saved checkpoint "${res.checkpoint.name}".`);
+      await refreshState();
+    }
+
+    async function restoreCheckpoint(name) {
+      const res = await api('/api/checkpoints/restore', { name });
+      if (!res.ok) {
+        showToast(res.error || 'Could not restore checkpoint.');
+        return;
+      }
+      showToast(`Restored checkpoint "${name}".`);
+      await refreshState();
+    }
+
     async function toggleBookmark(id, bookmarked) {
       await api('/api/bookmark', { id, bookmarked });
       await refreshState();
@@ -770,6 +806,29 @@
           document.getElementById('active-https-link').textContent = currentState.invite.https_url;
         } else {
           linkRow.style.display = 'none';
+        }
+
+        const cpPanel = document.getElementById('checkpoints-panel');
+        const cpList = document.getElementById('checkpoints-list');
+        if (isHost) {
+          cpPanel.style.display = 'block';
+          const cps = s.checkpoints || [];
+          if (cps.length === 0) {
+            cpList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No checkpoints saved yet. Save a named snapshot before major edits.</div>';
+          } else {
+            cpList.innerHTML = cps.slice().reverse().map(cp => `
+              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
+                <div>
+                  <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
+                  <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
+                  <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
+                </div>
+                <button class="btn-secondary" onclick="restoreCheckpoint('${escapeHtml(cp.name)}')">Restore</button>
+              </div>
+            `).join('');
+          }
+        } else {
+          cpPanel.style.display = 'none';
         }
       } else {
         banner.classList.remove('visible');

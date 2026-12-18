@@ -6,8 +6,10 @@
 
 use std::collections::HashMap;
 
+use bevy::app::AppExit;
 use bevy::input::mouse::MouseMotion;
 use bevy::prelude::*;
+use bevy::window::WindowCloseRequested;
 use bevy_rapier3d::prelude::*;
 use loro::TreeID;
 
@@ -21,11 +23,13 @@ use crate::protocol::{AvatarPacket, MAX_PEERS};
 
 /// Launches the playable Bevy 3D window for the given networking mode.
 pub fn run_app(mode: NetMode) {
-    let initial_params = match &mode {
-        NetMode::Host { seed, radius } | NetMode::Offline { seed, radius } => PlanetParams {
-            seed: *seed,
-            radius: *radius,
-        },
+    let fallback_params = match &mode {
+        NetMode::Host { seed, radius, .. } | NetMode::Offline { seed, radius, .. } => {
+            PlanetParams {
+                seed: *seed,
+                radius: *radius,
+            }
+        }
         NetMode::Join { .. } => PlanetParams::default(),
     };
 
@@ -36,6 +40,12 @@ pub fn run_app(mode: NetMode) {
     };
 
     let net_handle = NetHandle::start(mode);
+    let initial_params = net_handle
+        .crdt
+        .world_params()
+        .map(|(seed, radius)| PlanetParams { seed, radius })
+        .unwrap_or(fallback_params);
+    let autosave_enabled = net_handle.world_path().is_some();
 
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.03, 0.05, 0.11)))
@@ -55,6 +65,9 @@ pub fn run_app(mode: NetMode) {
             avatar_tick: 1,
             avatar_send_timer: Timer::from_seconds(0.05, TimerMode::Repeating),
             crdt_dirty: true,
+            autosave_enabled,
+            autosave_pending: false,
+            autosave_timer: Timer::from_seconds(2.0, TimerMode::Once),
         })
         .insert_resource(NetResource(net_handle))
         .insert_resource(SyncedProps::default())
@@ -81,6 +94,7 @@ pub fn run_app(mode: NetMode) {
                 placement_reticle_system,
                 prop_editing_system,
                 sync_crdt_props_system,
+                autosave_and_exit_system,
                 sync_remote_avatars_system,
                 stream_local_avatar_system,
                 update_hud_system,
@@ -106,6 +120,18 @@ struct WorldState {
     avatar_tick: u32,
     avatar_send_timer: Timer,
     crdt_dirty: bool,
+    autosave_enabled: bool,
+    autosave_pending: bool,
+    autosave_timer: Timer,
+}
+
+impl WorldState {
+    fn mark_autosave_dirty(&mut self) {
+        if self.autosave_enabled {
+            self.autosave_pending = true;
+            self.autosave_timer.reset();
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -309,6 +335,14 @@ fn poll_network_events(
                     world_state.params = PlanetParams { seed, radius };
                 }
                 world_state.crdt_dirty = true;
+                if net.0.is_host_or_offline() {
+                    world_state.mark_autosave_dirty();
+                }
+            }
+            NetEvent::CheckpointRestored => {
+                world_state.selected_prop = None;
+                world_state.crdt_dirty = true;
+                world_state.status_line = "World restored by host checkpoint".to_string();
             }
             NetEvent::RemoteAvatar { peer_slot, packet } => {
                 let pos = Vec3::from_array(packet.pos);
@@ -512,6 +546,7 @@ fn prop_editing_system(
             Ok(id) => {
                 world_state.selected_prop = Some(id);
                 world_state.crdt_dirty = true;
+                world_state.mark_autosave_dirty();
                 world_state.status_line = format!("Placed {}", kind.label());
             }
             Err(err) => {
@@ -546,6 +581,7 @@ fn prop_editing_system(
                 .is_ok()
             {
                 world_state.crdt_dirty = true;
+                world_state.mark_autosave_dirty();
                 world_state.status_line = "Moved selected prop".to_string();
             }
         }
@@ -559,8 +595,78 @@ fn prop_editing_system(
         if let Some(id) = world_state.selected_prop.take() {
             if net.0.crdt.delete_prop(id).is_ok() {
                 world_state.crdt_dirty = true;
+                world_state.mark_autosave_dirty();
                 world_state.status_line = "Deleted selected prop".to_string();
             }
+        }
+    }
+
+    // Host/Offline-only hotkey: F5 saves a manual checkpoint snapshot.
+    if keys.just_pressed(KeyCode::F5) {
+        if !net.0.is_host_or_offline() {
+            world_state.status_line = "Host-only: cannot save checkpoint".to_string();
+        } else {
+            match net.0.save_checkpoint(None, false) {
+                Ok(meta) => {
+                    world_state.status_line = format!(
+                        "Saved checkpoint '{}' ({} B)",
+                        meta.name, meta.snapshot_bytes_len
+                    );
+                }
+                Err(err) => {
+                    world_state.status_line = format!("Checkpoint save failed: {err}");
+                }
+            }
+        }
+    }
+
+    // Host/Offline-only hotkey: F9 rolls back to the previous saved checkpoint.
+    if keys.just_pressed(KeyCode::F9) {
+        if !net.0.is_host_or_offline() {
+            world_state.status_line = "Host-only: cannot restore checkpoint".to_string();
+        } else {
+            match net.0.rollback_checkpoint() {
+                Ok(name) => {
+                    world_state.selected_prop = None;
+                    if let Some((seed, radius)) = net.0.crdt.world_params() {
+                        world_state.params = PlanetParams { seed, radius };
+                    }
+                    world_state.crdt_dirty = true;
+                    world_state.autosave_pending = false;
+                    world_state.status_line = format!("Restored checkpoint '{name}'");
+                }
+                Err(err) => {
+                    world_state.status_line = format!("Checkpoint rollback failed: {err}");
+                }
+            }
+        }
+    }
+}
+
+fn autosave_and_exit_system(
+    time: Res<Time>,
+    net: Res<NetResource>,
+    mut world_state: ResMut<WorldState>,
+    mut exit_events: EventReader<AppExit>,
+    mut close_events: EventReader<WindowCloseRequested>,
+) {
+    let exiting = !exit_events.is_empty() || !close_events.is_empty();
+    exit_events.clear();
+    close_events.clear();
+
+    if exiting && world_state.autosave_enabled {
+        world_state.autosave_pending = false;
+        if let Err(err) = net.0.save_snapshot_now() {
+            eprintln!("[PERSIST] exit snapshot flush failed: {err:#}");
+        }
+        return;
+    }
+
+    if world_state.autosave_enabled && world_state.autosave_pending {
+        world_state.autosave_timer.tick(time.delta());
+        if world_state.autosave_timer.just_finished() {
+            world_state.autosave_pending = false;
+            net.0.trigger_background_save();
         }
     }
 }
@@ -745,11 +851,17 @@ fn update_hud_system(
         None => "n/a".to_string(),
     };
 
+    let checkpoint_hint = if world_state.mode_label == "JOIN" {
+        ""
+    } else {
+        "\n         Checkpoints: F5 Save  |  F9 Rollback"
+    };
+
     text.0 = format!(
         "Linkpoint Worlds [{}]  |  Seed: {}  Radius: {:.1}m  |  Peers: {}/{}  Props: {}\n\
          Shape: [1] Cube  [2] Sphere  [3] Pillar  (Active: {})\n\
          Move: WASD + Space  |  Orbit: Right-Drag or Q/E/R/F\n\
-         Build: Left-Click/B Place  |  Tab Select  |  M Move  |  X Delete\n\
+         Build: Left-Click/B Place  |  Tab Select  |  M Move  |  X Delete{}\n\
          Ticket: {}\n\
          Status: {}",
         world_state.mode_label,
@@ -759,6 +871,7 @@ fn update_hud_system(
         MAX_PEERS,
         synced.entities.len(),
         world_state.selected_kind.label(),
+        checkpoint_hint,
         ticket_preview,
         world_state.status_line,
     );

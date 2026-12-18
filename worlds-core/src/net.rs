@@ -15,6 +15,7 @@ use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
+use crate::envelope::{DiffKind, SignedDiffEnvelope};
 use crate::packet::{flags, is_newer_tick, AvatarPacket};
 use crate::world_doc::WorldDoc;
 
@@ -40,6 +41,9 @@ const TAG_HELLO: u8 = 0x06;
 /// map keyed by the connection's authenticated id and fans out
 /// `origin\nname` to the other peers; a name is never self-keyed.
 const TAG_PROFILE: u8 = 0x07;
+/// Host -> peers: host-signed `SignedDiffEnvelope` with `DiffKind::CheckpointRestore`.
+/// Peers verify the host's Ed25519 signature and atomically replace their `WorldDoc`.
+const TAG_CHECKPOINT_RESTORE: u8 = 0x08;
 
 /// Default bound on concurrently hosted peers (B2 host loop).
 pub const MAX_PEERS: usize = 16;
@@ -466,6 +470,38 @@ impl HostSession {
         self.state.peers.lock().await.len()
     }
 
+    /// Host-only: atomically restore the hosted world from `snapshot_bytes` while
+    /// preserving current editor grants/revocations, persist via `on_change`, and
+    /// broadcast a host-signed `DiffKind::CheckpointRestore` envelope to all connected peers.
+    pub async fn restore_checkpoint(
+        &self,
+        host_secret: &SecretKey,
+        snapshot_bytes: &[u8],
+        acl_epoch: u64,
+    ) -> Result<SignedDiffEnvelope, BoxError> {
+        let authoritative_bytes = {
+            let mut w = self.state.world.lock().await;
+            w.replace_from_checkpoint_snapshot(snapshot_bytes)?;
+            if let Some(on_change) = &self.state.on_change {
+                on_change(&w);
+            }
+            w.export_snapshot()
+        };
+
+        let envelope = SignedDiffEnvelope::sign(
+            host_secret,
+            DiffKind::CheckpointRestore,
+            acl_epoch,
+            None,
+            authoritative_bytes,
+        );
+        let encoded = envelope.encode()?;
+        self.state
+            .fan_out("", TAG_CHECKPOINT_RESTORE, &encoded)
+            .await;
+        Ok(envelope)
+    }
+
     pub async fn shutdown(self) {
         self.endpoint.close().await;
         let _ = self.task.await;
@@ -567,6 +603,16 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
                     }
                 }
             }
+            TAG_CHECKPOINT_RESTORE => {
+                // Host-only operation: reject any checkpoint restore attempt from non-host peers.
+                let mut s = send.lock().await;
+                let _ = write_frame(
+                    &mut s,
+                    TAG_STATUS,
+                    b"host-only: checkpoint restore rejected",
+                )
+                .await;
+            }
             _ => break,
         }
     }
@@ -641,6 +687,7 @@ impl PeerSession {
 
         let (status_tx, status_rx) = mpsc::channel::<String>(16);
         let reader_doc = doc.clone();
+        let expected_host = host.clone();
         tokio::spawn(async move {
             while let Ok((tag, payload)) = read_frame(&mut recv).await {
                 match tag {
@@ -649,6 +696,17 @@ impl PeerSession {
                     TAG_DIFF => {
                         let d = reader_doc.lock().await;
                         let _ = d.import_snapshot_as_guest(&payload);
+                    }
+                    TAG_CHECKPOINT_RESTORE => {
+                        if let Ok(envelope) = SignedDiffEnvelope::decode(&payload) {
+                            if envelope.kind == DiffKind::CheckpointRestore
+                                && envelope.author_id.to_string() == expected_host
+                                && envelope.verify_signature().is_ok()
+                            {
+                                let mut d = reader_doc.lock().await;
+                                let _ = d.replace_from_checkpoint_snapshot(&envelope.diff_bytes);
+                            }
+                        }
                     }
                     TAG_STATUS => {
                         let _ = status_tx

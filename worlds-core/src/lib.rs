@@ -117,7 +117,8 @@ pub use blob::{
 };
 pub use crdt::{
     peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, CrdtError,
-    IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError, REMOTE_ORIGIN_PREFIX,
+    IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError,
+    DEFAULT_MAX_AUTO_CHECKPOINTS, REMOTE_ORIGIN_PREFIX,
 };
 pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,

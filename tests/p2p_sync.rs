@@ -41,6 +41,8 @@ fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
     let mut host = NetHandle::start(NetMode::Host {
         seed: 2026,
         radius: 36.0,
+        world_path: None,
+        no_save: true,
     });
     let ticket = wait_for_ticket(&host, Duration::from_secs(10));
     assert!(!ticket.is_empty());
@@ -211,4 +213,179 @@ fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
 
     reconnecting_peer.shutdown();
     host.shutdown();
+}
+
+#[test]
+fn restart_host_and_offline_restores_exact_props_and_transforms() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("lpw-restart-test-{}-{nanos}", std::process::id()));
+    let world_path = dir.join("world.loro");
+
+    // 1. Offline session: place props, move one, shut down cleanly (flushes atomic snapshot).
+    let expected_props = {
+        let mut offline = NetHandle::start(NetMode::Offline {
+            seed: 9001,
+            radius: 44.0,
+            world_path: Some(world_path.clone()),
+            no_save: false,
+        });
+        let p1 = offline
+            .crdt
+            .spawn_prop(
+                PropKind::Cube,
+                [3.0, 44.5, -1.25],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                PropKind::Cube.default_color(),
+            )
+            .expect("spawn cube");
+        let _p2 = offline
+            .crdt
+            .spawn_prop(
+                PropKind::Cylinder,
+                [-4.0, 44.5, 2.5],
+                [0.0, 0.70710677, 0.0, 0.70710677],
+                [1.0, 1.0, 1.0],
+                PropKind::Cylinder.default_color(),
+            )
+            .expect("spawn pillar");
+        offline
+            .crdt
+            .move_prop(p1, [6.25, 44.5, -3.5], [0.0, 1.0, 0.0, 0.0])
+            .expect("move cube");
+        let props = offline.crdt.list_props();
+        offline.shutdown();
+        props
+    };
+
+    assert!(
+        world_path.exists(),
+        "world.loro must be written on shutdown"
+    );
+
+    // 2. Relaunch in Host mode with the same --world path: exact props and transforms restored.
+    let mut restarted = NetHandle::start(NetMode::Host {
+        seed: 1,
+        radius: 10.0,
+        world_path: Some(world_path.clone()),
+        no_save: false,
+    });
+    assert_eq!(restarted.crdt.world_params(), Some((9001, 44.0)));
+    let loaded_props = restarted.crdt.list_props();
+    assert_eq!(loaded_props.len(), expected_props.len());
+    for expected in &expected_props {
+        let found = loaded_props
+            .iter()
+            .find(|p| p.id == expected.id)
+            .expect("expected prop restored after restart");
+        assert_eq!(found.kind, expected.kind);
+        assert_eq!(found.pos, expected.pos);
+        assert_eq!(found.rot, expected.rot);
+        assert_eq!(found.scale, expected.scale);
+    }
+
+    restarted.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn host_checkpoint_rollback_syncs_signed_restore_to_connected_peer() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("lpw-rollback-p2p-{}-{nanos}", std::process::id()));
+    let world_path = dir.join("world.loro");
+
+    let mut host = NetHandle::start(NetMode::Host {
+        seed: 777,
+        radius: 36.0,
+        world_path: Some(world_path),
+        no_save: false,
+    });
+    let ticket = wait_for_ticket(&host, Duration::from_secs(10));
+
+    let monument_id = host
+        .crdt
+        .spawn_prop(
+            PropKind::Cube,
+            [0.0, 36.5, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            PropKind::Cube.default_color(),
+        )
+        .expect("spawn monument");
+
+    // Save a named checkpoint before destructive edits.
+    let cp = host
+        .save_checkpoint(Some("before_grief"), false)
+        .expect("save checkpoint");
+    assert_eq!(cp.name, "before_grief");
+
+    let mut peer = NetHandle::start(NetMode::Join { ticket });
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = peer.drain_events();
+            let _ = host.drain_events();
+            peer.crdt.list_props().len() == 1
+        }),
+        "peer did not receive initial monument"
+    );
+
+    // Guests must be rejected from saving or restoring checkpoints.
+    assert!(peer.save_checkpoint(Some("guest_cp"), false).is_err());
+    assert!(peer.rollback_checkpoint().is_err());
+
+    // Place extra unwanted props and verify both host and peer see 3 props.
+    for i in 0..2 {
+        host.crdt
+            .spawn_prop(
+                PropKind::Sphere,
+                [(i + 1) as f32 * 3.0, 36.5, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                PropKind::Sphere.default_color(),
+            )
+            .expect("spawn junk");
+    }
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = peer.drain_events();
+            let _ = host.drain_events();
+            peer.crdt.list_props().len() == 3
+        }),
+        "peer did not receive junk props"
+    );
+
+    // Host rolls back to "before_grief" and broadcasts signed MSG_CHECKPOINT_RESTORE.
+    let restored_name = host.rollback_checkpoint().expect("host rollback");
+    assert_eq!(restored_name, "before_grief");
+    assert_eq!(host.crdt.list_props().len(), 1);
+
+    let mut saw_restore_event = false;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            for ev in peer.drain_events() {
+                if matches!(ev, NetEvent::CheckpointRestored) {
+                    saw_restore_event = true;
+                }
+            }
+            let _ = host.drain_events();
+            let props = peer.crdt.list_props();
+            props.len() == 1 && props[0].id == monument_id
+        }),
+        "peer did not converge onto restored checkpoint (props={})",
+        peer.crdt.list_props().len()
+    );
+    assert!(
+        saw_restore_event,
+        "peer should emit CheckpointRestored event"
+    );
+
+    peer.shutdown();
+    host.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }
