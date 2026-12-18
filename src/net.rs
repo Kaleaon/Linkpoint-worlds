@@ -79,8 +79,19 @@ pub struct NetHandle {
 }
 
 impl NetHandle {
-    /// Spawns the networking session on a dedicated Tokio runtime thread.
+    /// Spawns the networking session on a dedicated Tokio runtime thread using
+    /// the default `presets::N0` endpoint (relays + NAT traversal for WAN play).
     pub fn start(mode: NetMode) -> Self {
+        Self::start_with_local_only(mode, false)
+    }
+
+    /// Spawns the networking session using a direct local-only `presets::Minimal`
+    /// endpoint (ideal for LAN and deterministic offline/CI integration tests).
+    pub fn start_local(mode: NetMode) -> Self {
+        Self::start_with_local_only(mode, true)
+    }
+
+    fn start_with_local_only(mode: NetMode, local_only: bool) -> Self {
         let crdt = match &mode {
             NetMode::Host { seed, radius } | NetMode::Offline { seed, radius } => {
                 WorldCrdt::new(*seed, *radius)
@@ -111,30 +122,18 @@ impl NetHandle {
                         .build()
                         .expect("build tokio runtime");
                     rt.block_on(async move {
+                        let args = NetRuntimeArgs {
+                            crdt: thread_crdt,
+                            event_tx: event_tx.clone(),
+                            avatar_rx,
+                            emote_rx,
+                            chat_rx,
+                            shutdown_rx,
+                            local_only,
+                        };
                         let res = match mode {
-                            NetMode::Host { .. } => {
-                                run_host(
-                                    thread_crdt,
-                                    event_tx.clone(),
-                                    avatar_rx,
-                                    emote_rx,
-                                    chat_rx,
-                                    shutdown_rx,
-                                )
-                                .await
-                            }
-                            NetMode::Join { ticket } => {
-                                run_join(
-                                    &ticket,
-                                    thread_crdt,
-                                    event_tx.clone(),
-                                    avatar_rx,
-                                    emote_rx,
-                                    chat_rx,
-                                    shutdown_rx,
-                                )
-                                .await
-                            }
+                            NetMode::Host { .. } => run_host(args).await,
+                            NetMode::Join { ticket } => run_join(&ticket, args).await,
                             NetMode::Offline { .. } => Ok(()),
                         };
                         if let Err(err) = res {
@@ -309,26 +308,48 @@ async fn read_framed(recv: &mut RecvStream) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-async fn run_host(
+struct NetRuntimeArgs {
     crdt: WorldCrdt,
     event_tx: std::sync::mpsc::Sender<NetEvent>,
     avatar_rx: watch::Receiver<Option<(AvatarPacket, u32)>>,
-    mut emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
-    mut chat_rx: mpsc::UnboundedReceiver<(ChatChannel, Option<u8>, String)>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<()> {
-    let endpoint = Endpoint::builder(presets::N0)
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await
-        .context("bind iroh host endpoint")?;
+    emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
+    chat_rx: mpsc::UnboundedReceiver<(ChatChannel, Option<u8>, String)>,
+    shutdown_rx: watch::Receiver<bool>,
+    local_only: bool,
+}
+
+async fn run_host(args: NetRuntimeArgs) -> Result<()> {
+    let NetRuntimeArgs {
+        crdt,
+        event_tx,
+        avatar_rx,
+        mut emote_rx,
+        mut chat_rx,
+        mut shutdown_rx,
+        local_only,
+    } = args;
+    let endpoint = if local_only {
+        Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .context("bind local iroh host endpoint")?
+    } else {
+        Endpoint::builder(presets::N0)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .context("bind iroh host endpoint")?
+    };
 
     let _ = event_tx.send(NetEvent::LocalIdentity {
         peer_id: endpoint.id().to_string(),
     });
 
-    // Wait briefly for relay/address discovery, but proceed even in local/offline sandboxes.
-    let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
+    if !local_only {
+        // Wait briefly for relay/address discovery, but proceed even in local/offline sandboxes.
+        let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
+    }
 
     let host_id = endpoint.id().to_string();
     let ticket = EndpointTicket::new(endpoint.addr()).to_string();
@@ -668,19 +689,26 @@ async fn handle_host_peer(
     Ok(())
 }
 
-async fn run_join(
-    ticket_str: &str,
-    crdt: WorldCrdt,
-    event_tx: std::sync::mpsc::Sender<NetEvent>,
-    avatar_rx: watch::Receiver<Option<(AvatarPacket, u32)>>,
-    mut emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
-    mut chat_rx: mpsc::UnboundedReceiver<(ChatChannel, Option<u8>, String)>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<()> {
+async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
+    let NetRuntimeArgs {
+        crdt,
+        event_tx,
+        avatar_rx,
+        mut emote_rx,
+        mut chat_rx,
+        mut shutdown_rx,
+        local_only,
+    } = args;
     let ticket = EndpointTicket::from_str(ticket_str.trim()).context("parse EndpointTicket")?;
-    let endpoint = Endpoint::bind(presets::N0)
-        .await
-        .context("bind iroh join endpoint")?;
+    let endpoint = if local_only {
+        Endpoint::bind(presets::Minimal)
+            .await
+            .context("bind local iroh join endpoint")?
+    } else {
+        Endpoint::bind(presets::N0)
+            .await
+            .context("bind iroh join endpoint")?
+    };
 
     let _ = event_tx.send(NetEvent::LocalIdentity {
         peer_id: endpoint.id().to_string(),
