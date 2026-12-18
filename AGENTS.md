@@ -49,18 +49,30 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## Kotlin `world-format` verification
+## Module verification harnesses
 
-Run the `world-format` verification harness before committing changes to `world-format/` (resolves `java` and `kotlinc` from `PATH`, or honors explicit `JAVA_HOME` / `KOTLINC` overrides):
+Run the `worlds-core` verification harness before committing changes to `worlds-core/` (resolves `cargo` from `PATH`, running `cargo fmt -- --check` and `cargo test --locked`):
+
+```sh
+bash worlds-core/verify.sh
+```
+
+Run the Kotlin module verification harnesses before committing changes to `world-format/`, `world-host/`, `world-directory/`, or `explorer/` (each script resolves `java` and `kotlinc` from `PATH`, or honors explicit `JAVA_HOME` / `KOTLINC` overrides):
 
 ```sh
 bash world-format/verify.sh
+bash world-host/verify.sh
+bash world-directory/verify.sh
+bash explorer/verify.sh
 ```
 
-Or run the self-contained Gradle build and `verifyFormat` task (JDK 21):
+Or run each module's self-contained Gradle build and verification task (`verifyFormat`, `verifyHost`, `verifyDirectory`, `verifyExplorer`) with JDK 21:
 
 ```sh
 (cd world-format && ./gradlew check)
+(cd world-host && ./gradlew check)
+(cd world-directory && ./gradlew check)
+(cd explorer && ./gradlew check)
 ```
 
 ## CI Parity Checks

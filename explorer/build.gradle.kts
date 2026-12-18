@@ -3,9 +3,15 @@
 // (linkpoint-design Ktheme, map tiles, preview) comes later. The
 // dependency-free gate is verify.sh (kotlinc + harness on fixed
 // port 18805).
+import org.gradle.language.base.plugins.LifecycleBasePlugin
+
 plugins {
-    kotlin("jvm") version "2.4.0"
+    kotlin("jvm") version "2.4.21"
     application
+}
+
+repositories {
+    mavenCentral()
 }
 
 kotlin {
@@ -30,4 +36,16 @@ kotlin {
 
 application {
     mainClass.set("app.linkpoint.worlds.explorer.ExplorerKt")
+}
+
+val verifyExplorer by tasks.registering(JavaExec::class) {
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    description = "Runs the dependency-free ExplorerTest harness."
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("app.linkpoint.worlds.explorer.ExplorerTestKt")
+    jvmArgs("-Djava.net.preferIPv4Stack=true")
+}
+
+tasks.named("check") {
+    dependsOn(verifyExplorer)
 }
