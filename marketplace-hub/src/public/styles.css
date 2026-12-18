@@ -8,6 +8,12 @@
   --primary: #38bdf8;
   --primary-dark: #0284c7;
   --accent: #a855f7;
+  --accent-surface: #7e22ce;
+  --accent-surface-hover: #9333ea;
+  --accent-on-surface: #ffffff;
+  --accent-border: #c084fc;
+  --focus-ring-outer: #f8fafc;
+  --focus-ring-inner: #0b1120;
   --success: #22c55e;
   --warning: #f59e0b;
   --danger: #ef4444;
@@ -156,10 +162,30 @@ input, select, textarea {
 }
 .btn:hover { filter: brightness(1.12); }
 .btn.primary { background: var(--primary); color: #0b1120; border-color: var(--primary); }
-.btn.secondary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn.secondary {
+  background: var(--accent-surface);
+  color: var(--accent-on-surface);
+  border-color: var(--accent-border);
+}
+.btn.secondary:hover {
+  background: var(--accent-surface-hover);
+  filter: none;
+}
 .btn.danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); }
 .btn.ghost { background: transparent; }
 .btn.full { width: 100%; padding: 11px; }
+
+.btn:focus-visible,
+.tab:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--focus-ring-outer);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--focus-ring-inner);
+}
 
 .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 20px; }
 .stack { display: flex; flex-direction: column; gap: 16px; margin-top: 16px; }
