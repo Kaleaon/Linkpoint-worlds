@@ -22,11 +22,14 @@
 //!   side; admission state is host-local, never taken from the CRDT).
 //! - `guest-world.loro` — last joined world's document (joiner side), so
 //!   a rejoin syncs by version-vector delta instead of full snapshot.
+//! - `friends.json` — mutual DID-signed friends roster & sequence state.
+//! - `safety.json` — local `PeerSafetyStore` blocklist, mute, and trust sets.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -42,7 +45,7 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSec
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::AssetError;
-use crate::net::BoxError;
+use crate::net::{BoxError, OnWorldChanged};
 use crate::world_doc::WorldDoc;
 
 /// Multicodec prefix for Ed25519 public keys in `did:key` (`0xed`, `0x01`) per W3C did:key spec.
@@ -694,6 +697,8 @@ pub const EDITORS_FILE: &str = "world.editors";
 pub const GUEST_WORLD_FILE: &str = "guest-world.loro";
 pub const CHECKPOINTS_DIR: &str = "checkpoints";
 pub const CHECKPOINT_INDEX_FILE: &str = "index.json";
+pub const FRIENDS_FILE: &str = "friends.json";
+pub const SAFETY_FILE: &str = "safety.json";
 
 /// Default state dir: `~/.linkpoint-worlds`.
 pub fn default_state_dir() -> PathBuf {
@@ -718,6 +723,23 @@ impl Identity {
     /// Public endpoint id string — the admission/profile key everywhere.
     pub fn id(&self) -> String {
         self.secret.public().to_string()
+    }
+
+    /// Public `iroh::EndpointId` derived from the persistent Ed25519 key.
+    pub fn endpoint_id(&self) -> iroh::EndpointId {
+        self.secret.public()
+    }
+
+    /// Canonical W3C `did:key:z...` identifier for this persistent Ed25519 identity.
+    pub fn did_key(&self) -> String {
+        encode_did_key(self.secret.public().as_bytes())
+    }
+
+    /// Convert into a `worlds_core::crypto::Keypair` backed by the exact same
+    /// 32-byte Ed25519 secret seed so `WorldHost` invites and `iroh` social
+    /// connections share one persistent keypair.
+    pub fn to_crypto_keypair(&self) -> crate::crypto::Keypair {
+        crate::crypto::Keypair::from_secret(self.secret.to_bytes())
     }
 
     /// Load the identity from `state_dir`, creating (and persisting) a
@@ -768,11 +790,16 @@ impl Identity {
     }
 }
 
-/// Persist the hosted world snapshot + editor grants into the state dir.
-pub fn save_hosted_world(state_dir: &Path, world: &WorldDoc) -> Result<(), BoxError> {
+/// Persist a pre-exported hosted world snapshot + editor grant list into the
+/// state dir without holding any `WorldDoc` lock during disk I/O.
+pub fn save_hosted_world_bytes(
+    state_dir: &Path,
+    snapshot: &[u8],
+    editors: &[String],
+) -> Result<(), BoxError> {
     std::fs::create_dir_all(state_dir)?;
-    write_atomic(&state_dir.join(WORLD_FILE), &world.export_snapshot())?;
-    let editors = world.editors().join("\n");
+    write_atomic(&state_dir.join(WORLD_FILE), snapshot)?;
+    let editors = editors.join("\n");
     let editors = if editors.is_empty() {
         editors
     } else {
@@ -780,6 +807,155 @@ pub fn save_hosted_world(state_dir: &Path, world: &WorldDoc) -> Result<(), BoxEr
     };
     write_atomic(&state_dir.join(EDITORS_FILE), editors.as_bytes())?;
     Ok(())
+}
+
+/// Persist the hosted world snapshot + editor grants into the state dir.
+pub fn save_hosted_world(state_dir: &Path, world: &WorldDoc) -> Result<(), BoxError> {
+    let snapshot = world.export_snapshot();
+    let editors = world.editors();
+    save_hosted_world_bytes(state_dir, &snapshot, &editors)
+}
+
+struct PersisterShared {
+    dirty_gen: AtomicU64,
+    saves_completed: AtomicU64,
+    shutdown: AtomicBool,
+    notify: tokio::sync::Notify,
+    last_error: Mutex<Option<String>>,
+}
+
+/// Coalescing background persister for a hosted `WorldDoc`.
+///
+/// Signals from `mark_dirty()` / `on_change_callback()` are non-blocking and
+/// coalesce rapid mutation bursts into a single serialized background worker
+/// that snapshots under a brief world lock and performs atomic disk writes via
+/// `tokio::task::spawn_blocking`.
+pub struct HostedWorldPersister {
+    shared: Arc<PersisterShared>,
+    flushed_rx: tokio::sync::watch::Receiver<u64>,
+}
+
+impl HostedWorldPersister {
+    /// Spawn a background worker that persists `world` into `state_dir`
+    /// whenever `mark_dirty()` is signaled.
+    pub fn spawn(state_dir: PathBuf, world: Arc<tokio::sync::Mutex<WorldDoc>>) -> Self {
+        let shared = Arc::new(PersisterShared {
+            dirty_gen: AtomicU64::new(0),
+            saves_completed: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+            last_error: Mutex::new(None),
+        });
+        let (flushed_tx, flushed_rx) = tokio::sync::watch::channel(0u64);
+        let worker_shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let mut last_persisted_gen = 0u64;
+            loop {
+                let notified = worker_shared.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let snap_gen = worker_shared.dirty_gen.load(Ordering::Acquire);
+                if snap_gen > last_persisted_gen {
+                    let (snapshot, editors) = {
+                        let w = world.lock().await;
+                        (w.export_snapshot(), w.editors())
+                    };
+                    let dir = state_dir.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        save_hosted_world_bytes(&dir, &snapshot, &editors)
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(())) => {
+                            *worker_shared
+                                .last_error
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = None;
+                            worker_shared
+                                .saves_completed
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            eprintln!("warning: could not persist world: {msg}");
+                            *worker_shared
+                                .last_error
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("world persist task failed: {e}");
+                            eprintln!("warning: {msg}");
+                            *worker_shared
+                                .last_error
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                        }
+                    }
+                    last_persisted_gen = snap_gen;
+                    let _ = flushed_tx.send(last_persisted_gen);
+                    continue;
+                }
+
+                if worker_shared.shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                notified.await;
+            }
+        });
+        Self { shared, flushed_rx }
+    }
+
+    /// Record that the hosted world changed and wake the background worker.
+    /// Non-blocking; safe to invoke immediately after dropping the world lock.
+    pub fn mark_dirty(&self) {
+        self.shared.dirty_gen.fetch_add(1, Ordering::Release);
+        self.shared.notify.notify_one();
+    }
+
+    /// Build a non-blocking `OnWorldChanged` callback suitable for
+    /// `HostSession::start`.
+    pub fn on_change_callback(&self) -> OnWorldChanged {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move || {
+            shared.dirty_gen.fetch_add(1, Ordering::Release);
+            shared.notify.notify_one();
+        })
+    }
+
+    /// Number of successful disk saves completed by the background worker.
+    pub fn saves_completed(&self) -> u64 {
+        self.shared.saves_completed.load(Ordering::Relaxed)
+    }
+
+    /// Wait until all dirty signals observed prior to this call have been
+    /// persisted to disk.
+    pub async fn flush(&self) -> Result<(), BoxError> {
+        let target_gen = self.shared.dirty_gen.load(Ordering::Acquire);
+        self.shared.notify.notify_one();
+        let mut rx = self.flushed_rx.clone();
+        rx.wait_for(|&flushed| flushed >= target_gen)
+            .await
+            .map_err(|_| -> BoxError { "world persister worker exited unexpectedly".into() })?;
+        if let Some(err) = self
+            .shared
+            .last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HostedWorldPersister {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.notify.notify_one();
+    }
 }
 
 /// Load a previously hosted world, restoring editor grants. `None` when
@@ -822,17 +998,18 @@ fn load_doc(path: &Path) -> Result<Option<WorldDoc>, BoxError> {
 }
 
 /// Write via temp file + rename so a crash mid-write cannot truncate
-/// the only copy of a world/identity/checkpoint.
+/// the only copy of a world/identity/checkpoint. Appends `.tmp` to the full
+/// filename so sibling files with different extensions (`world.loro` vs
+/// `world.editors`) never collide on the same temp file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), BoxError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let tmp = match path.file_name().and_then(|n| n.to_str()) {
-        Some(name) => path.with_file_name(format!("{name}.tmp")),
-        None => path.with_extension("tmp"),
-    };
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&tmp)?;
@@ -1386,6 +1563,57 @@ mod tests {
         assert_eq!(loaded.owner(), identity.id());
         assert!(loaded.can_write("editor-peer-id"), "editor grant restored");
         assert!(!loaded.can_write("some-guest"));
+        assert!(!dir.join("world.tmp").exists());
+        assert!(!dir.join("world.loro.tmp").exists());
+        assert!(!dir.join("world.editors.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hosted_world_persister_coalesces_bursts_and_flushes_final_state() {
+        use crate::manifold::Manifold;
+        use crate::terrain::PlanetParams;
+
+        let dir = temp_state("persister-burst");
+        let identity = Identity::load_or_create(&dir, None).unwrap();
+        let mut world = WorldDoc::new(
+            PlanetParams::default(),
+            Manifold::Sphere,
+            "Burst World",
+            &identity.id(),
+        );
+        world.grant_editor("burst-editor");
+        let world = Arc::new(tokio::sync::Mutex::new(world));
+        let persister = HostedWorldPersister::spawn(dir.clone(), Arc::clone(&world));
+        let on_change = persister.on_change_callback();
+
+        const BURST: usize = 30;
+        for i in 0..BURST {
+            {
+                let w = world.lock().await;
+                w.spawn_object(
+                    None,
+                    &format!("blake3:{i:064x}"),
+                    [i as f64, 65.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0; 3],
+                    &identity.id(),
+                )
+                .unwrap();
+            }
+            on_change();
+        }
+
+        persister.flush().await.unwrap();
+        assert!(
+            persister.saves_completed() >= 1 && persister.saves_completed() < BURST as u64,
+            "expected coalesced saves (< {BURST}), got {}",
+            persister.saves_completed()
+        );
+
+        let loaded = load_hosted_world(&dir).unwrap().expect("flushed world");
+        assert_eq!(loaded.scene_entity_count(), BURST);
+        assert!(loaded.can_write("burst-editor"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

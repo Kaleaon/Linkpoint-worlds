@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use iroh::RelayMode;
 use iroh_gossip::TopicId;
-use loro::LoroDoc;
+use loro::{ExportMode, LoroDoc};
 
 use worlds_core::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
 use worlds_core::mesh::{AvatarMeshNode, MeshConfig};
@@ -379,4 +379,343 @@ async fn ac4_live_iroh_datagram_mesh_and_concurrent_loro_crdt_convergence() {
     node_a.shutdown().await.unwrap();
     node_b.shutdown().await.unwrap();
     node_c.shutdown().await.unwrap();
+}
+
+async fn spawn_settled_3_peer_mesh(topic: TopicId, initial_snapshot: &[u8]) -> Vec<AvatarMeshNode> {
+    let config = MeshConfig {
+        topic,
+        aoi: AoiConfig {
+            presence_rate_hz: 2.0,
+            ..Default::default()
+        },
+        reconcile_interval: Duration::from_millis(200),
+        relay_mode: RelayMode::Disabled,
+    };
+
+    let make_doc = || {
+        let doc = Arc::new(LoroDoc::new());
+        doc.import(initial_snapshot).expect("import seed snapshot");
+        doc
+    };
+
+    let n0 = AvatarMeshNode::spawn(config.clone(), [0.0, 64.0, 0.0], make_doc(), vec![])
+        .await
+        .expect("spawn peer 0");
+    let a0 = n0.addr();
+
+    let n1 = AvatarMeshNode::spawn(
+        config.clone(),
+        [100.0, 64.0, 0.0],
+        make_doc(),
+        vec![a0.clone()],
+    )
+    .await
+    .expect("spawn peer 1");
+    let a1 = n1.addr();
+
+    let n2 = AvatarMeshNode::spawn(
+        config,
+        [200.0, 64.0, 0.0],
+        make_doc(),
+        vec![a0.clone(), a1.clone()],
+    )
+    .await
+    .expect("spawn peer 2");
+    let a2 = n2.addr();
+
+    n0.add_peer_addr(a1.clone()).await;
+    n0.add_peer_addr(a2.clone()).await;
+    n1.add_peer_addr(a2.clone()).await;
+    n2.add_peer_addr(a1.clone()).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            n0.wait_gossip_joined(),
+            n1.wait_gossip_joined(),
+            n2.wait_gossip_joined(),
+        );
+    })
+    .await
+    .expect("all 3 existing peers should join the gossip topic");
+
+    let mut nodes = vec![n0, n1, n2];
+    nodes.sort_by_key(|n| n.id());
+
+    // Wait until every peer sees both of the other existing peers in active_neighbors.
+    let ids: Vec<_> = nodes.iter().map(|n| n.id()).collect();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut mesh_settled = false;
+    while Instant::now() < deadline {
+        let mut all_connected = true;
+        for (idx, node) in nodes.iter().enumerate() {
+            let neighbors = node.active_neighbors().await;
+            for (other_idx, other_id) in ids.iter().enumerate() {
+                if idx != other_idx && !neighbors.contains(other_id) {
+                    all_connected = false;
+                    break;
+                }
+            }
+            if !all_connected {
+                break;
+            }
+        }
+        if all_connected {
+            mesh_settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        mesh_settled,
+        "expected all 3 existing peers to observe each other in active_neighbors"
+    );
+
+    // Allow any initial bootstrap sync responses among the 3 peers to settle.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    nodes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_responder_join_4_peers_and_zero_neighbor_up_snapshots() {
+    let topic = TopicId::from_bytes([0x51; 32]);
+    let seed_doc = LoroDoc::new();
+    {
+        let props = seed_doc.get_map("props");
+        for i in 0..20_i64 {
+            props.insert(&format!("obj_{i:02}"), i).unwrap();
+        }
+        seed_doc.commit();
+    }
+    let full_snapshot = seed_doc.export(ExportMode::Snapshot).unwrap();
+
+    let existing = spawn_settled_3_peer_mesh(topic, &full_snapshot).await;
+    assert!(existing[0].id() < existing[1].id() && existing[1].id() < existing[2].id());
+
+    let before_sent: Vec<u64> = existing.iter().map(|n| n.stats().crdt_diffs_sent).collect();
+    let bootstrap_addrs: Vec<_> = existing.iter().map(|n| n.addr()).collect();
+
+    let joiner_doc = Arc::new(LoroDoc::new());
+    let joiner_cfg = MeshConfig {
+        topic,
+        aoi: AoiConfig {
+            presence_rate_hz: 2.0,
+            ..Default::default()
+        },
+        reconcile_interval: Duration::from_millis(200),
+        relay_mode: RelayMode::Disabled,
+    };
+    let joiner = AvatarMeshNode::spawn(
+        joiner_cfg,
+        [300.0, 64.0, 0.0],
+        Arc::clone(&joiner_doc),
+        bootstrap_addrs,
+    )
+    .await
+    .expect("spawn 4th joining peer");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut converged = false;
+    while Instant::now() < deadline {
+        if joiner_doc.get_map("props").get("obj_19").is_some() {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "4th peer should converge on world state via single-responder delta sync"
+    );
+
+    // Wait briefly to confirm no non-elected peer sends duplicate snapshots or NeighborUp dumps.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let sent_deltas: Vec<u64> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, n)| n.stats().crdt_diffs_sent - before_sent[i])
+        .collect();
+    let total_sent: u64 = sent_deltas.iter().sum();
+
+    assert_eq!(
+        sent_deltas,
+        vec![1, 0, 0],
+        "only the lowest EndpointId peer should reply once; non-elected peers and NeighborUp must send 0"
+    );
+    assert_eq!(
+        total_sent, 1,
+        "per-join crdt_diffs_sent across existing peers must equal 1"
+    );
+    assert!(
+        joiner.stats().crdt_diffs_received >= 1,
+        "joiner should record received sync response in crdt_diffs_received"
+    );
+
+    joiner.shutdown().await.unwrap();
+    for node in existing {
+        node.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn warm_rejoin_receives_delta_strictly_smaller_than_snapshot() {
+    let topic = TopicId::from_bytes([0x52; 32]);
+    let base_doc = LoroDoc::new();
+    {
+        let props = base_doc.get_map("props");
+        for i in 0..50_i64 {
+            props.insert(&format!("base_prop_{i:02}"), i).unwrap();
+        }
+        base_doc.commit();
+    }
+    let base_snapshot = base_doc.export(ExportMode::Snapshot).unwrap();
+
+    // Apply a single new edit on top of the base history.
+    base_doc
+        .get_map("props")
+        .insert("warm_delta_prop", 777_i64)
+        .unwrap();
+    base_doc.commit();
+    let full_snapshot = base_doc.export(ExportMode::Snapshot).unwrap();
+
+    let existing = spawn_settled_3_peer_mesh(topic, &full_snapshot).await;
+    let before_sent: Vec<u64> = existing.iter().map(|n| n.stats().crdt_diffs_sent).collect();
+    let bootstrap_addrs: Vec<_> = existing.iter().map(|n| n.addr()).collect();
+
+    // Warm rejoiner already has base_snapshot and only needs the missing delta.
+    let warm_doc = Arc::new(LoroDoc::new());
+    warm_doc.import(&base_snapshot).unwrap();
+    let warm_cfg = MeshConfig {
+        topic,
+        aoi: AoiConfig {
+            presence_rate_hz: 2.0,
+            ..Default::default()
+        },
+        reconcile_interval: Duration::from_millis(200),
+        relay_mode: RelayMode::Disabled,
+    };
+    let warm_joiner = AvatarMeshNode::spawn(
+        warm_cfg,
+        [300.0, 64.0, 0.0],
+        Arc::clone(&warm_doc),
+        bootstrap_addrs,
+    )
+    .await
+    .expect("spawn warm rejoiner");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut converged = false;
+    while Instant::now() < deadline {
+        if warm_doc.get_map("props").get("warm_delta_prop").is_some() {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "warm rejoiner should converge on new edit via version-vector delta sync"
+    );
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let received_delta_bytes = warm_joiner.last_sync_bytes_received();
+    assert!(
+        received_delta_bytes > 0 && received_delta_bytes < full_snapshot.len() as u64,
+        "warm rejoin delta ({received_delta_bytes} B) must be strictly smaller than full snapshot ({} B)",
+        full_snapshot.len()
+    );
+
+    let total_sent: u64 = existing
+        .iter()
+        .enumerate()
+        .map(|(i, n)| n.stats().crdt_diffs_sent - before_sent[i])
+        .sum();
+    assert_eq!(
+        total_sent, 1,
+        "warm rejoin should trigger exactly 1 responder broadcast across existing peers"
+    );
+
+    warm_joiner.shutdown().await.unwrap();
+    for node in existing {
+        node.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn responder_failover_increments_attempt_and_converges_from_next_peer() {
+    let topic = TopicId::from_bytes([0x53; 32]);
+    let seed_doc = LoroDoc::new();
+    seed_doc
+        .get_map("props")
+        .insert("failover_prop", 999_i64)
+        .unwrap();
+    seed_doc.commit();
+    let full_snapshot = seed_doc.export(ExportMode::Snapshot).unwrap();
+
+    let existing = spawn_settled_3_peer_mesh(topic, &full_snapshot).await;
+    assert!(existing[0].id() < existing[1].id() && existing[1].id() < existing[2].id());
+
+    // Simulate the elected lowest EndpointId peer failing to reply on attempt 0.
+    existing[0].set_suppress_sync_replies(true);
+
+    let before_sent: Vec<u64> = existing.iter().map(|n| n.stats().crdt_diffs_sent).collect();
+    let bootstrap_addrs: Vec<_> = existing.iter().map(|n| n.addr()).collect();
+
+    let joiner_doc = Arc::new(LoroDoc::new());
+    let joiner_cfg = MeshConfig {
+        topic,
+        aoi: AoiConfig {
+            presence_rate_hz: 2.0,
+            ..Default::default()
+        },
+        reconcile_interval: Duration::from_millis(200),
+        relay_mode: RelayMode::Disabled,
+    };
+    let joiner = AvatarMeshNode::spawn(
+        joiner_cfg,
+        [300.0, 64.0, 0.0],
+        Arc::clone(&joiner_doc),
+        bootstrap_addrs,
+    )
+    .await
+    .expect("spawn failover joiner");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut converged = false;
+    while Instant::now() < deadline {
+        if joiner_doc.get_map("props").get("failover_prop").is_some() {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "joiner should converge from next active peer when lowest responder does not reply"
+    );
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    assert!(
+        joiner.last_sync_attempt() >= 1,
+        "joiner must increment attempt after attempt 0 times out; got {}",
+        joiner.last_sync_attempt()
+    );
+
+    let sent_deltas: Vec<u64> = existing
+        .iter()
+        .enumerate()
+        .map(|(i, n)| n.stats().crdt_diffs_sent - before_sent[i])
+        .collect();
+    assert_eq!(
+        sent_deltas,
+        vec![0, 1, 0],
+        "lowest peer was silent (0), next active peer replied on attempt 1 (1), highest stayed silent (0)"
+    );
+
+    joiner.shutdown().await.unwrap();
+    for node in existing {
+        node.shutdown().await.unwrap();
+    }
 }

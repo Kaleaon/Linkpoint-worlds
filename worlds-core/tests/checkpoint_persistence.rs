@@ -429,9 +429,12 @@ async fn live_host_session_checkpoint_restore_syncs_connected_peer_and_keeps_rev
         .unwrap();
 
     let world = Arc::new(Mutex::new(world));
+    let world_for_save = world.clone();
     let save_dir = host_dir.clone();
-    let on_change = Arc::new(move |w: &WorldDoc| {
-        let _ = save_hosted_world(&save_dir, w);
+    let on_change = Arc::new(move || {
+        if let Ok(w) = world_for_save.try_lock() {
+            let _ = save_hosted_world(&save_dir, &w);
+        }
     });
     let host_session = HostSession::start(host_ep, world.clone(), MAX_PEERS, Some(on_change));
     let ticket = host_session.ticket();

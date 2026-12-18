@@ -11,6 +11,7 @@ use crate::signed_invite::{
     INVITE_PROTOCOL_VERSION,
 };
 use crate::world::{ManifoldKind, TopicId, WorldConfig, WorldDoc};
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -75,6 +76,8 @@ struct HostSharedState {
     doc: WorldDoc,
     connected_guests: Vec<String>,
     checkpoints: CheckpointStore,
+    /// Signatures of explicitly host-approved invites allowed even while the world is locked.
+    approved_invite_sigs: HashSet<String>,
 }
 
 /// Live serverless world host bound to a local socket (modeling an `iroh` endpoint).
@@ -118,6 +121,7 @@ impl WorldHost {
             doc: WorldDoc::new(config),
             connected_guests: Vec::new(),
             checkpoints,
+            approved_invite_sigs: HashSet::new(),
         }));
         let shared_clone = Arc::clone(&shared);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -177,9 +181,24 @@ impl WorldHost {
         InvitePayload::create_signed(&cfg, &ticket, &self.keypair, ttl_secs)
     }
 
+    /// Creates a scoped signed invite and registers its signature as explicitly
+    /// host-approved so the recipient can enter even if the world is locked.
+    /// Cleared automatically whenever `rotate_topic()` is called.
+    pub fn create_approved_invite(&self, ttl_secs: Option<u64>) -> InvitePayload {
+        let invite = self.create_invite(ttl_secs);
+        let sig_hex = hex_encode(&invite.signature);
+        self.shared
+            .lock()
+            .unwrap()
+            .approved_invite_sigs
+            .insert(sig_hex);
+        invite
+    }
+
     pub fn rotate_topic(&self) -> TopicId {
         let mut guard = self.shared.lock().unwrap();
         guard.doc.revision += 1;
+        guard.approved_invite_sigs.clear();
         guard.doc.config.rotate_topic()
     }
 
@@ -325,6 +344,7 @@ fn handle_guest_handshake(
     }
 
     let req_topic = req.get("topic_id").and_then(JsonValue::as_str);
+    let req_invite_sig = req.get("invite_sig").and_then(JsonValue::as_str);
     let guest_name = req
         .get("guest_name")
         .and_then(JsonValue::as_str)
@@ -332,17 +352,6 @@ fn handle_guest_handshake(
         .to_string();
 
     let mut guard = shared.lock().unwrap();
-    if guard.doc.config.locked {
-        let _ = send_json_line(
-            stream,
-            &obj(vec![
-                ("status", JsonValue::String("error".into())),
-                ("code", JsonValue::String("world_locked".into())),
-            ]),
-        );
-        return;
-    }
-
     // If a signed invite specified a TopicId, enforce exact match (reject rotated topics).
     if let Some(topic_hex) = req_topic {
         if topic_hex != guard.doc.config.topic_hex() {
@@ -351,6 +360,22 @@ fn handle_guest_handshake(
                 &obj(vec![
                     ("status", JsonValue::String("error".into())),
                     ("code", JsonValue::String("topic_rotated".into())),
+                ]),
+            );
+            return;
+        }
+    }
+
+    if guard.doc.config.locked {
+        let approved = req_invite_sig
+            .map(|sig| guard.approved_invite_sigs.contains(sig))
+            .unwrap_or(false);
+        if !approved {
+            let _ = send_json_line(
+                stream,
+                &obj(vec![
+                    ("status", JsonValue::String("error".into())),
+                    ("code", JsonValue::String("world_locked".into())),
                 ]),
             );
             return;
@@ -381,7 +406,8 @@ pub fn join_world_from_input(raw_input: &str, guest_name: &str) -> Result<WorldD
     match parsed {
         JoinInput::Invite(invite) => {
             let ticket = invite.decoded_ticket()?;
-            dial_host(&ticket, Some(&invite.topic_id), guest_name)
+            let sig_hex = hex_encode(&invite.signature);
+            dial_host_with_invite_sig(&ticket, Some(&invite.topic_id), Some(&sig_hex), guest_name)
         }
         JoinInput::RawTicket(ticket) => dial_host(&ticket, None, guest_name),
     }
@@ -390,6 +416,15 @@ pub fn join_world_from_input(raw_input: &str, guest_name: &str) -> Result<WorldD
 pub fn dial_host(
     ticket: &EndpointTicket,
     expected_topic: Option<&TopicId>,
+    guest_name: &str,
+) -> Result<WorldDoc, JoinError> {
+    dial_host_with_invite_sig(ticket, expected_topic, None, guest_name)
+}
+
+fn dial_host_with_invite_sig(
+    ticket: &EndpointTicket,
+    expected_topic: Option<&TopicId>,
+    invite_sig: Option<&str>,
     guest_name: &str,
 ) -> Result<WorldDoc, JoinError> {
     let mut last_err = String::from("no addresses in ticket");
@@ -417,6 +452,9 @@ pub fn dial_host(
     ];
     if let Some(topic) = expected_topic {
         req_fields.push(("topic_id", JsonValue::String(hex_encode(topic))));
+    }
+    if let Some(sig) = invite_sig {
+        req_fields.push(("invite_sig", JsonValue::String(sig.to_string())));
     }
     send_json_line(&mut stream, &obj(req_fields))
         .map_err(|e| JoinError::ConnectionFailed(e.to_string()))?;
@@ -589,6 +627,7 @@ mod tests {
             doc: WorldDoc::new(cfg),
             connected_guests: Vec::new(),
             checkpoints: CheckpointStore::default(),
+            approved_invite_sigs: HashSet::new(),
         }));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

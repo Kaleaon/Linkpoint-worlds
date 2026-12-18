@@ -101,6 +101,95 @@
       border-color: rgba(245, 158, 11, 0.45);
       background: rgba(245, 158, 11, 0.12);
     }
+    .pill.status-join_me { color: #38bdf8; border-color: rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.12); }
+    .pill.status-online { color: var(--teal); border-color: rgba(45, 212, 191, 0.45); background: var(--ok-bg); }
+    .pill.status-ask_me { color: var(--amber); border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
+    .pill.status-busy { color: var(--danger); border-color: rgba(248, 113, 113, 0.45); background: var(--danger-bg); }
+    .pill.status-offline { color: var(--muted); border-color: var(--border); background: var(--panel-alt); }
+    .status-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .status-dot.join_me { background: #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.7); }
+    .status-dot.online { background: var(--teal); box-shadow: 0 0 8px rgba(45, 212, 191, 0.7); }
+    .status-dot.ask_me { background: var(--amber); box-shadow: 0 0 8px rgba(245, 158, 11, 0.65); }
+    .status-dot.busy { background: var(--danger); }
+    .status-dot.offline { background: #64748b; }
+    select.status-select {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      outline: none;
+    }
+    select.status-select:focus { border-color: var(--accent); }
+    .banner-stack {
+      display: grid;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .request-banner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 14px 16px;
+      border-radius: var(--radius);
+      background: linear-gradient(135deg, rgba(79, 140, 255, 0.14), rgba(45, 212, 191, 0.08));
+      border: 1px solid rgba(79, 140, 255, 0.5);
+    }
+    .request-banner.invite-req {
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(79, 140, 255, 0.08));
+      border-color: rgba(245, 158, 11, 0.55);
+    }
+    .request-banner.approved-inv {
+      background: linear-gradient(135deg, rgba(45, 212, 191, 0.15), rgba(79, 140, 255, 0.08));
+      border-color: rgba(45, 212, 191, 0.55);
+    }
+    .friend-add-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 12px 0 16px;
+    }
+    .friend-add-row input[type="text"] {
+      flex: 1;
+      min-width: 220px;
+    }
+    .friend-row-title {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .vault-details {
+      margin-top: 16px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .vault-details summary {
+      cursor: pointer;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .vault-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-top: 12px;
+    }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -466,12 +555,24 @@
         </div>
       </div>
       <div class="header-meta">
-        <span class="pill" id="identity-pill">Key: loading…</span>
+        <span class="pill" id="identity-pill" style="cursor:pointer;" onclick="copyText(currentState && currentState.did ? currentState.did : '', 'DID copied!')" title="Click to copy your did:key">Key: loading…</span>
+        <span class="pill" id="presence-pill">
+          <span class="status-dot online" id="local-status-dot"></span>
+          <select class="status-select" id="presence-select" aria-label="Presence Status" onchange="setPresenceStatus(this.value)" style="border:none;background:transparent;padding:0 4px;">
+            <option value="join_me">Join Me</option>
+            <option value="online" selected>Online</option>
+            <option value="ask_me">Ask Me</option>
+            <option value="busy">Busy</option>
+            <option value="offline">Offline</option>
+          </select>
+        </span>
         <span class="pill live" id="ipc-pill">Single-Instance IPC Ready</span>
       </div>
     </header>
 
     <main>
+      <div class="banner-stack" id="social-banners" aria-live="polite"></div>
+
       <section class="card active-banner" id="active-banner">
         <div class="active-top">
           <div>
@@ -562,6 +663,52 @@
           <div class="alert" id="join-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
         </section>
       </div>
+
+      <section class="card" style="margin-bottom:22px;">
+        <div class="history-header">
+          <div>
+            <h2 style="margin-bottom:2px;">Friends &amp; Live Presence</h2>
+            <p class="sub" style="margin:0;">Serverless DID-signed mutual friends over <code>iroh</code> (<code>linkpoint-worlds/social/1</code>). Join friends in one click or request an invite.</p>
+          </div>
+          <span class="pill" id="friends-count-pill">0 Friends</span>
+        </div>
+
+        <div class="field-label">Your Shareable Friend Code</div>
+        <div class="invite-box" style="margin-top:4px;">
+          <code id="my-friend-code">lpfriend1_...</code>
+          <button type="button" class="btn-primary" onclick="copyText(currentState ? currentState.friend_code : '', 'Friend code copied!')">Copy Friend Code</button>
+          <button type="button" class="btn-secondary" onclick="copyText(currentState ? currentState.did : '', 'DID copied!')">Copy DID</button>
+        </div>
+
+        <label class="field-label" for="friend-code-input" style="margin-top:14px;">Add Friend by Code or DID</label>
+        <div class="friend-add-row">
+          <input type="text" id="friend-code-input" placeholder="Paste lpfriend1_... friend code or did:key:z..." />
+          <button type="button" class="btn-primary" id="btn-send-friend-req" onclick="sendFriendRequest()">Send Friend Request</button>
+        </div>
+        <div class="alert" id="social-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
+
+        <div class="history-list" id="friends-list">
+          <div class="empty-state">No friends yet. Copy your Friend Code above and share it with a friend to connect.</div>
+        </div>
+
+        <details class="vault-details">
+          <summary>Encrypted Friends Backup &amp; Restore (lpvault/v1)</summary>
+          <div class="vault-grid">
+            <div>
+              <label class="field-label" for="vault-passphrase">Vault Passphrase</label>
+              <input type="text" id="vault-passphrase" placeholder="Enter passphrase to seal or unlock lpvault/v1" />
+              <div class="actions-row">
+                <button type="button" class="btn-secondary" onclick="exportFriendsVault()">Export Encrypted Vault</button>
+                <button type="button" class="btn-primary" onclick="importFriendsVault()">Restore Friends from Vault</button>
+              </div>
+            </div>
+            <div>
+              <label class="field-label" for="vault-b64">Encrypted Vault Blob (base64url)</label>
+              <textarea id="vault-b64" placeholder="Exported lpvault/v1 blob appears here, or paste a backup blob to restore…"></textarea>
+            </div>
+          </div>
+        </details>
+      </section>
 
       <section class="card">
         <div class="history-header">
@@ -839,6 +986,295 @@
       await refreshState();
     }
 
+    async function setPresenceStatus(status) {
+      const res = await api('/api/social/status', { status });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not update presence status.');
+        return;
+      }
+      showToast(`Presence status set to ${formatStatusLabel(status)}`);
+      await refreshState();
+    }
+
+    async function sendFriendRequest() {
+      setAlert('social-alert', '', '');
+      const inputEl = document.getElementById('friend-code-input');
+      const input = inputEl.value.trim();
+      if (!input) {
+        setAlert('social-alert', 'error', 'Paste a friend code (lpfriend1_...) or DID first.');
+        return;
+      }
+      const res = await api('/api/social/friend-request', { input });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not send friend request.');
+        return;
+      }
+      inputEl.value = '';
+      setAlert('social-alert', 'ok', 'Signed friend request sent over iroh.');
+      await refreshState();
+    }
+
+    async function acceptFriendRequest(peerDid, trustPeer) {
+      const res = await api('/api/social/friend-accept', { peer_did: peerDid, trust_peer: trustPeer });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not accept friend request.');
+        return;
+      }
+      showToast(trustPeer ? 'Friend added & marked trusted!' : 'Friend added!');
+      await refreshState();
+    }
+
+    async function rejectFriendRequest(peerDid) {
+      await api('/api/social/friend-reject', { peer_did: peerDid });
+      showToast('Friend request declined.');
+      await refreshState();
+    }
+
+    async function removeFriend(peerDid) {
+      await api('/api/social/friend-remove', { peer_did: peerDid });
+      showToast('Friend removed.');
+      await refreshState();
+    }
+
+    async function joinFriend(peerDid) {
+      setAlert('social-alert', '', '');
+      const res = await api('/api/social/join-friend', { peer_did: peerDid });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not join friend.');
+        return;
+      }
+      showToast(`Joined "${res.world.world_name}"!`);
+      await refreshState();
+    }
+
+    async function requestInvite(peerDid) {
+      setAlert('social-alert', '', '');
+      const res = await api('/api/social/request-invite', { peer_did: peerDid, message: 'Can I join your world?' });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not send invite request.');
+        return;
+      }
+      setAlert('social-alert', 'ok', 'Invite request sent! Waiting for host approval.');
+      await refreshState();
+    }
+
+    async function respondInviteRequest(requestId, approve) {
+      const res = await api('/api/social/invite-respond', { request_id: requestId, approve });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not respond to invite request.');
+        return;
+      }
+      showToast(approve ? 'Scoped invite sent to friend!' : 'Invite request declined.');
+      await refreshState();
+    }
+
+    async function acceptReceivedInvite(requestId) {
+      setAlert('social-alert', '', '');
+      const res = await api('/api/social/accept-received-invite', { request_id: requestId });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not join approved world.');
+        return;
+      }
+      showToast(`Joined "${res.world.world_name}"!`);
+      await refreshState();
+    }
+
+    async function dismissReceivedInvite(requestId) {
+      await api('/api/social/dismiss-received-invite', { request_id: requestId });
+      await refreshState();
+    }
+
+    async function toggleBlockPeer(peerDid, blocked) {
+      const res = await api('/api/social/block', { peer_did: peerDid, blocked });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not update block status.');
+        return;
+      }
+      showToast(blocked ? 'Peer blocked in PeerSafetyStore.' : 'Peer unblocked.');
+      await refreshState();
+    }
+
+    async function toggleTrustPeer(peerDid, trusted) {
+      const res = await api('/api/social/trust', { peer_did: peerDid, trusted });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not update trust status.');
+        return;
+      }
+      showToast(trusted ? 'Peer marked trusted in PeerSafetyStore.' : 'Peer trust removed.');
+      await refreshState();
+    }
+
+    async function exportFriendsVault() {
+      setAlert('social-alert', '', '');
+      const passphrase = document.getElementById('vault-passphrase').value;
+      const res = await api('/api/social/vault/export', { passphrase });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not export encrypted vault.');
+        return;
+      }
+      document.getElementById('vault-b64').value = res.vault_b64;
+      await copyText(res.vault_b64, 'Encrypted lpvault/v1 backup exported & copied!');
+    }
+
+    async function importFriendsVault() {
+      setAlert('social-alert', '', '');
+      const passphrase = document.getElementById('vault-passphrase').value;
+      const vault_b64 = document.getElementById('vault-b64').value.trim();
+      const res = await api('/api/social/vault/import', { vault_b64, passphrase });
+      if (!res.ok) {
+        setAlert('social-alert', 'error', res.error || 'Could not unlock encrypted vault.');
+        return;
+      }
+      setAlert('social-alert', 'ok', `Restored ${res.restored_count} friend(s) from lpvault/v1 backup.`);
+      await refreshState();
+    }
+
+    function formatStatusLabel(status) {
+      switch (status) {
+        case 'join_me': return 'Join Me';
+        case 'online': return 'Online';
+        case 'ask_me': return 'Ask Me';
+        case 'busy': return 'Busy';
+        default: return 'Offline';
+      }
+    }
+
+    function shortDid(did) {
+      if (!did) return '';
+      return did.length > 22 ? `${did.slice(0, 14)}…${did.slice(-6)}` : did;
+    }
+
+    function renderSocial() {
+      if (!currentState) return;
+      const status = currentState.presence_status || 'online';
+      const selectEl = document.getElementById('presence-select');
+      if (selectEl && document.activeElement !== selectEl) {
+        selectEl.value = status;
+      }
+      const dotEl = document.getElementById('local-status-dot');
+      if (dotEl) {
+        dotEl.className = `status-dot ${status}`;
+      }
+      const codeEl = document.getElementById('my-friend-code');
+      if (codeEl && currentState.friend_code) {
+        codeEl.textContent = currentState.friend_code;
+      }
+
+      // Render pending friend requests, incoming invite requests, and approved invites.
+      const banners = [];
+      const pendingFriends = (currentState.pending_friend_requests || []).filter(r => !r.outgoing);
+      for (const req of pendingFriends) {
+        banners.push(`
+          <div class="request-banner">
+            <div>
+              <strong>Friend Request from ${escapeHtml(req.display_name)}</strong>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">
+                <code>${escapeHtml(shortDid(req.peer_did))}</code>${req.note ? ` · "${escapeHtml(req.note)}"` : ''}
+              </div>
+            </div>
+            <div class="actions-row" style="margin-top:0;">
+              <button class="btn-primary" onclick="acceptFriendRequest('${escapeHtml(req.peer_did)}', true)">Accept &amp; Trust</button>
+              <button class="btn-secondary" onclick="acceptFriendRequest('${escapeHtml(req.peer_did)}', false)">Accept</button>
+              <button class="btn-danger" onclick="rejectFriendRequest('${escapeHtml(req.peer_did)}')">Decline</button>
+            </div>
+          </div>
+        `);
+      }
+
+      const inviteReqs = currentState.pending_invite_requests || [];
+      for (const req of inviteReqs) {
+        banners.push(`
+          <div class="request-banner invite-req">
+            <div>
+              <strong>Invite Request from ${escapeHtml(req.requester_name)}</strong>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">
+                <code>${escapeHtml(shortDid(req.peer_did))}</code>${req.message ? ` · "${escapeHtml(req.message)}"` : ''}
+              </div>
+            </div>
+            <div class="actions-row" style="margin-top:0;">
+              <button class="btn-primary" onclick="respondInviteRequest('${escapeHtml(req.request_id)}', true)">Approve Invite</button>
+              <button class="btn-danger" onclick="respondInviteRequest('${escapeHtml(req.request_id)}', false)">Decline</button>
+            </div>
+          </div>
+        `);
+      }
+
+      const receivedInvs = currentState.received_invites || [];
+      for (const inv of receivedInvs) {
+        banners.push(`
+          <div class="request-banner approved-inv">
+            <div>
+              <strong>${escapeHtml(inv.host_name)} approved your invite to "${escapeHtml(inv.world_name)}"</strong>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">Scoped Ed25519-signed invite ready to join.</div>
+            </div>
+            <div class="actions-row" style="margin-top:0;">
+              <button class="btn-primary" onclick="acceptReceivedInvite('${escapeHtml(inv.request_id)}')">Join World</button>
+              <button class="btn-secondary" onclick="dismissReceivedInvite('${escapeHtml(inv.request_id)}')">Dismiss</button>
+            </div>
+          </div>
+        `);
+      }
+      document.getElementById('social-banners').innerHTML = banners.join('');
+
+      // Render Friends Roster
+      const friends = currentState.friends || [];
+      const outgoing = (currentState.pending_friend_requests || []).filter(r => r.outgoing);
+      document.getElementById('friends-count-pill').textContent = `${friends.length} Friend${friends.length === 1 ? '' : 's'}`;
+
+      const listEl = document.getElementById('friends-list');
+      if (friends.length === 0 && outgoing.length === 0) {
+        listEl.innerHTML = '<div class="empty-state">No friends yet. Copy your Friend Code above and share it with a friend to connect.</div>';
+        return;
+      }
+
+      const rows = friends.map(f => {
+        const st = f.blocked ? 'offline' : (f.status || 'offline');
+        const joinBtn = f.blocked
+          ? '<span class="pill locked">Blocked</span>'
+          : f.joinability === 'open'
+            ? `<button class="btn-primary" onclick="joinFriend('${escapeHtml(f.peer_did)}')">Join Friend</button>`
+            : f.joinability === 'request_invite'
+              ? `<button class="btn-warn" onclick="requestInvite('${escapeHtml(f.peer_did)}')">Request Invite</button>`
+              : '';
+        return `
+          <div class="history-item">
+            <div class="history-info">
+              <div class="friend-row-title">
+                <span class="status-dot ${st}"></span>
+                <strong>${escapeHtml(f.display_name)}</strong>
+                <span class="pill status-${st}">${formatStatusLabel(st)}</span>
+                ${f.world_title && !f.blocked ? `<span class="pill">In: ${escapeHtml(f.world_title)}</span>` : ''}
+                ${f.trusted && !f.blocked ? '<span class="pill live">Trusted</span>' : ''}
+              </div>
+              <small><code>${escapeHtml(shortDid(f.peer_did))}</code></small>
+            </div>
+            <div class="actions-row" style="margin-top:0;">
+              ${joinBtn}
+              ${!f.blocked ? `<button class="btn-secondary" onclick="toggleTrustPeer('${escapeHtml(f.peer_did)}', ${!f.trusted})">${f.trusted ? 'Untrust' : 'Trust'}</button>` : ''}
+              <button class="${f.blocked ? 'btn-secondary' : 'btn-danger'}" onclick="toggleBlockPeer('${escapeHtml(f.peer_did)}', ${!f.blocked})">${f.blocked ? 'Unblock' : 'Block'}</button>
+              <button class="btn-secondary" onclick="removeFriend('${escapeHtml(f.peer_did)}')">Remove</button>
+            </div>
+          </div>
+        `;
+      });
+
+      for (const out of outgoing) {
+        rows.push(`
+          <div class="history-item" style="opacity:0.8;">
+            <div class="history-info">
+              <div class="friend-row-title">
+                <span class="status-dot offline"></span>
+                <strong>${escapeHtml(out.display_name)}</strong>
+                <span class="pill">Pending Acceptance</span>
+              </div>
+              <small><code>${escapeHtml(shortDid(out.peer_did))}</code></small>
+            </div>
+          </div>
+        `);
+      }
+      listEl.innerHTML = rows.join('');
+    }
+
     function escapeHtml(str) {
       return String(str).replace(/[&<>"']/g, c => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -1062,7 +1498,9 @@
     function renderState() {
       if (!currentState) return;
       const identityEl = document.getElementById('identity-pill');
-      const identityText = `Key: ${currentState.identity_fingerprint}`;
+      const namePrefix = currentState.display_name ? `${currentState.display_name} · ` : '';
+      const didText = currentState.did ? shortDid(currentState.did) : currentState.identity_fingerprint;
+      const identityText = `${namePrefix}${didText}`;
       if (identityEl.textContent !== identityText) {
         identityEl.textContent = identityText;
       }
@@ -1180,6 +1618,7 @@
         closeIpcModal();
       }
 
+      renderSocial();
       renderHistory();
     }
 
