@@ -8,6 +8,7 @@ import app.linkpoint.worlds.directory.PackageRef
 import app.linkpoint.worlds.format.Author
 import app.linkpoint.worlds.format.ClassicSpec
 import app.linkpoint.worlds.format.LpWorldPackage
+import app.linkpoint.worlds.format.MaturityRating
 import app.linkpoint.worlds.format.OarImporter
 import app.linkpoint.worlds.format.Spawn
 import app.linkpoint.worlds.format.WorldKind
@@ -64,6 +65,51 @@ fun main() {
         check("package copied into library", homeA.packageFile(added).isFile)
         check("catalog lists it", homeA.load().entries.size == 1)
         check("search finds it", homeA.load().search("explorer").size == 1)
+        check("world with real warnings saves validationStatus=warnings",
+            added.verification.validationStatus == "warnings",
+            "got ${added.verification.validationStatus}")
+
+        // -- validationStatus for clean ("ok") and invalid ("errors") worlds ---
+        val statusHome = ExplorerHome(File(tmp, "status-home"))
+        val cleanWorld = LpWorldPackage(
+            manifest = WorldManifest(
+                id = "clean-explorer-world",
+                kind = WorldKind.CLASSIC,
+                title = "Clean Explorer World",
+                description = "Clean world with license, maturity, and map tile",
+                license = "CC-BY-4.0",
+                maturity = MaturityRating.G,
+                author = Author(name = "Tester"),
+                spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
+                classic = ClassicSpec(),
+            ),
+            scene = WorldScene(
+                objects = listOf(
+                    WorldObject(id = "obj-1", name = "Cube", position = listOf(128.0, 128.0, 24.0)),
+                ),
+            ),
+            entries = mapOf("map.png" to byteArrayOf(1)),
+        )
+        val cleanFile = File(tmp, "clean.lpworld").apply { writeBytes(cleanWorld.toBytes()) }
+        val (cleanEntry, cleanNote) = statusHome.add(cleanFile)
+        check("clean .lpworld saves validationStatus=ok",
+            cleanEntry.verification.validationStatus == "ok" &&
+                statusHome.load().find(cleanEntry.entryId)?.verification?.validationStatus == "ok",
+            "got ${cleanEntry.verification.validationStatus}, note=$cleanNote")
+
+        val brokenWorld = cleanWorld.let {
+            LpWorldPackage(
+                manifest = it.manifest.copy(id = "broken-explorer-world", title = ""),
+                scene = it.scene,
+                entries = it.entries,
+            )
+        }
+        val brokenFile = File(tmp, "broken.lpworld").apply { writeBytes(brokenWorld.toBytes()) }
+        val (brokenEntry, _) = statusHome.add(brokenFile)
+        check("invalid .lpworld saves validationStatus=errors",
+            brokenEntry.verification.validationStatus == "errors" &&
+                statusHome.load().find(brokenEntry.entryId)?.verification?.validationStatus == "errors",
+            "got ${brokenEntry.verification.validationStatus}")
 
         // -- add .oar (synthetic export; real OpenSim .oar still owed) ---------
         val (oarBytes, _) = OarImporter.exportOar(syntheticWorld())

@@ -63,9 +63,9 @@ class ExplorerHome(val root: File) {
         val dest = File(worldsDir, "$safeId.lpworld")
         dest.writeBytes(pkg.toBytes())
         val status = when {
-            report.ok && report.issues.isEmpty() -> "ok"
-            report.ok -> "warnings"
-            else -> "errors"
+            report.errors.isNotEmpty() -> "errors"
+            report.warnings.isNotEmpty() -> "warnings"
+            else -> "ok"
         }
         val entry = DirectoryEntry.forPackage(
             pkg.manifest, "worlds/${dest.name}", pkg.entries.containsKey("map.png"), status,
