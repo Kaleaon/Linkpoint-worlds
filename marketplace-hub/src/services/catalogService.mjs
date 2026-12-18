@@ -27,6 +27,22 @@ export class CatalogService {
     this.storefronts = new Map();
     /** @type {Map<string, Array<object>>} listingId -> reviews[] */
     this.reviews = new Map();
+    /** @type {Map<string, number>} listingId -> active sales count */
+    this.salesCounts = new Map();
+  }
+
+  recordSale(listingId) {
+    if (!this.listings.has(listingId)) return 0;
+    const next = (this.salesCounts.get(listingId) || 0) + 1;
+    this.salesCounts.set(listingId, next);
+    return next;
+  }
+
+  recordSaleReversal(listingId) {
+    if (!this.listings.has(listingId)) return 0;
+    const next = Math.max(0, (this.salesCounts.get(listingId) || 0) - 1);
+    this.salesCounts.set(listingId, next);
+    return next;
   }
 
   registerStorefront({ creatorDid, name, slug, bio = '', processorAccountId }) {
@@ -94,12 +110,16 @@ export class CatalogService {
     assetFormat = 'glb',
     provenanceManifest,
     releaseNotes = 'Initial release',
+    createdAt = null,
   }) {
     if (!MATURITY_RATINGS.includes(maturityRating)) {
       throw codedError('INVALID_MATURITY_RATING', `Invalid maturityRating: ${maturityRating}`);
     }
-    if (!Number.isInteger(priceCents) || priceCents < 50) {
-      throw codedError('INVALID_PRICE', 'priceCents must be an integer >= 50 ($0.50 minimum)');
+    if (!Number.isInteger(priceCents) || (priceCents !== 0 && priceCents < 50)) {
+      throw codedError(
+        'INVALID_PRICE',
+        'priceCents must be 0 (freebie) or an integer >= 50 ($0.50 minimum)',
+      );
     }
 
     // Step 1: Verify creator DID provenance signature BEFORE pinning
@@ -136,7 +156,7 @@ export class CatalogService {
 
     const listingId = `lst_${crypto.randomBytes(6).toString('hex')}`;
     const feeBreakdown = this.payoutService.calculateFeeSplit(priceCents);
-    const createdAt = new Date().toISOString();
+    const resolvedCreatedAt = createdAt || new Date().toISOString();
     const resolvedWasmScriptId = wasmScriptId || provenanceManifest.wasmScriptId || null;
     const resolvedPreviewMeshSpec = previewMeshSpec || { shape: 'wearable-visor', accentColor: '#38bdf8' };
 
@@ -149,7 +169,7 @@ export class CatalogService {
       previewMeshSpec: resolvedPreviewMeshSpec,
       provenanceManifest,
       releaseNotes: String(releaseNotes || 'Initial release').trim(),
-      publishedAt: createdAt,
+      publishedAt: resolvedCreatedAt,
     };
 
     const listing = {
@@ -176,12 +196,13 @@ export class CatalogService {
       storefrontName: storefront.name,
       provenanceManifest,
       feeBreakdown,
-      createdAt,
-      updatedAt: createdAt,
+      createdAt: resolvedCreatedAt,
+      updatedAt: resolvedCreatedAt,
     };
 
     this.listings.set(listingId, listing);
     this.reviews.set(listingId, []);
+    this.salesCounts.set(listingId, 0);
     return this.enrichListing(listing);
   }
 
@@ -245,10 +266,11 @@ export class CatalogService {
       listing.maturityRating = maturityRating;
     }
     if (priceCents !== undefined) {
-      if (!Number.isInteger(priceCents) || priceCents < 50) {
-        const err = new Error('priceCents must be an integer >= 50 ($0.50 minimum)');
-        err.code = 'INVALID_PRICE';
-        throw err;
+      if (!Number.isInteger(priceCents) || (priceCents !== 0 && priceCents < 50)) {
+        throw codedError(
+          'INVALID_PRICE',
+          'priceCents must be 0 (freebie) or an integer >= 50 ($0.50 minimum)',
+        );
       }
       listing.priceCents = priceCents;
       listing.feeBreakdown = this.payoutService.calculateFeeSplit(priceCents);
@@ -407,31 +429,33 @@ export class CatalogService {
       creatorNodeOnline: this.blobStore.isCreatorNodeOnline(listing.creatorDid),
       reviewCount: listingReviews.length,
       averageRating: avgRating,
+      salesCount: this.salesCounts.get(listing.listingId) || 0,
       reviews: listingReviews,
     };
   }
 
   /**
-   * Search and filter listings by query, category, maturity rating,
-   * permission flags (copy, modify, transfer), merchant storefront, and demo availability.
+   * Search, filter, and sort listings by query, category, maturity rating,
+   * permission flags (copy, modify, transfer), merchant storefront, demo availability,
+   * price range (minPriceCents, maxPriceCents, freeOnly), and sort mode.
    * Excludes `unlisted` items unless `includeUnlisted` is truthy.
    */
   searchListings(filters = {}) {
     let items = [...this.listings.values()];
+    const normalizedQuery = filters.q ? String(filters.q).trim().toLowerCase() : '';
 
     const includeUnlisted = filters.includeUnlisted === true || filters.includeUnlisted === 'true';
     if (!includeUnlisted) {
       items = items.filter((l) => l.status === 'active');
     }
 
-    if (filters.q) {
-      const q = filters.q.toLowerCase();
+    if (normalizedQuery) {
       items = items.filter(
         (l) =>
-          l.title.toLowerCase().includes(q) ||
-          l.description.toLowerCase().includes(q) ||
-          l.category.toLowerCase().includes(q) ||
-          l.storefrontName.toLowerCase().includes(q),
+          l.title.toLowerCase().includes(normalizedQuery) ||
+          l.description.toLowerCase().includes(normalizedQuery) ||
+          l.category.toLowerCase().includes(normalizedQuery) ||
+          l.storefrontName.toLowerCase().includes(normalizedQuery),
       );
     }
     if (filters.category && filters.category !== 'All') {
@@ -457,8 +481,88 @@ export class CatalogService {
         (l) => l.storefrontSlug === filters.storefront || l.creatorDid === filters.storefront,
       );
     }
+    if (filters.freeOnly === true || filters.freeOnly === 'true') {
+      items = items.filter((l) => l.priceCents === 0);
+    }
+    if (
+      filters.minPriceCents !== undefined &&
+      filters.minPriceCents !== null &&
+      filters.minPriceCents !== ''
+    ) {
+      const minPrice = Number(filters.minPriceCents);
+      if (Number.isFinite(minPrice)) {
+        items = items.filter((l) => l.priceCents >= minPrice);
+      }
+    }
+    if (
+      filters.maxPriceCents !== undefined &&
+      filters.maxPriceCents !== null &&
+      filters.maxPriceCents !== ''
+    ) {
+      const maxPrice = Number(filters.maxPriceCents);
+      if (Number.isFinite(maxPrice)) {
+        items = items.filter((l) => l.priceCents <= maxPrice);
+      }
+    }
 
-    return items.map((l) => this.enrichListing(l));
+    const enriched = items.map((l) => this.enrichListing(l));
+    const sortMode = filters.sort || 'relevance';
+
+    const relevanceScore = (listing) => {
+      if (!normalizedQuery) return 0;
+      const title = listing.title.toLowerCase();
+      const storefront = listing.storefrontName.toLowerCase();
+      const category = listing.category.toLowerCase();
+      const desc = listing.description.toLowerCase();
+      let score = 0;
+      if (title === normalizedQuery) score += 100;
+      else if (title.startsWith(normalizedQuery)) score += 60;
+      else if (title.includes(normalizedQuery)) score += 40;
+      if (storefront.includes(normalizedQuery)) score += 25;
+      if (category.includes(normalizedQuery)) score += 20;
+      if (desc.includes(normalizedQuery)) score += 10;
+      return score;
+    };
+
+    const tieBreak = (a, b) => {
+      const createdDiff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      if (createdDiff !== 0) return createdDiff;
+      return a.listingId.localeCompare(b.listingId);
+    };
+
+    enriched.sort((a, b) => {
+      switch (sortMode) {
+        case 'price_asc': {
+          const diff = a.priceCents - b.priceCents;
+          return diff !== 0 ? diff : tieBreak(a, b);
+        }
+        case 'price_desc': {
+          const diff = b.priceCents - a.priceCents;
+          return diff !== 0 ? diff : tieBreak(a, b);
+        }
+        case 'newest': {
+          return tieBreak(a, b);
+        }
+        case 'rating': {
+          const ratingA = a.averageRating === null ? -1 : a.averageRating;
+          const ratingB = b.averageRating === null ? -1 : b.averageRating;
+          if (ratingB !== ratingA) return ratingB - ratingA;
+          if (b.reviewCount !== a.reviewCount) return b.reviewCount - a.reviewCount;
+          return tieBreak(a, b);
+        }
+        case 'best_selling': {
+          const diff = b.salesCount - a.salesCount;
+          return diff !== 0 ? diff : tieBreak(a, b);
+        }
+        case 'relevance':
+        default: {
+          const scoreDiff = relevanceScore(b) - relevanceScore(a);
+          return scoreDiff !== 0 ? scoreDiff : tieBreak(a, b);
+        }
+      }
+    });
+
+    return enriched;
   }
 
   addReview({ listingId, buyerDid, buyerName, rating, comment, verifiedPurchase = false }) {

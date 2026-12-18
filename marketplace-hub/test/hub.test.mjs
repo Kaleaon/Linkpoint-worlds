@@ -636,6 +636,213 @@ test('Listing lifecycle: edit metadata/price/perms without altering past orders,
   assert.equal(checkV2AfterRevoke.code, 'LICENSE_REVOKED');
 });
 
+test('Catalog sort modes (all 6) with deterministic tie-breaking and price/freeOnly filters', () => {
+  const { hub, actors } = createSeededHub();
+  const rawMesh = Buffer.from('synthetic-mesh:sort-test', 'utf8');
+  const sharedTimestamp = '2026-12-10T12:00:00.000Z';
+
+  // Publish two listings with identical price and createdAt to verify deterministic listingId tie-break
+  const tieA = hub.signAndPublishAsCreator({
+    creatorIdentity: actors.creatorNova,
+    rawMeshBytes: rawMesh,
+    title: 'Tie Item Alpha',
+    description: 'Alpha wearable',
+    category: 'Wearables',
+    priceCents: 1000,
+    permissions: { copy: true, modify: false, transfer: false },
+    createdAt: sharedTimestamp,
+  });
+  const tieB = hub.signAndPublishAsCreator({
+    creatorIdentity: actors.creatorNova,
+    rawMeshBytes: rawMesh,
+    title: 'Tie Item Beta',
+    description: 'Beta wearable',
+    category: 'Wearables',
+    priceCents: 1000,
+    permissions: { copy: true, modify: false, transfer: false },
+    createdAt: sharedTimestamp,
+  });
+
+  // Sort price_asc
+  const asc = hub.catalogService.searchListings({ sort: 'price_asc' });
+  for (let i = 1; i < asc.length; i++) {
+    assert.ok(asc[i].priceCents >= asc[i - 1].priceCents);
+  }
+  assert.equal(asc[0].priceCents, 0);
+
+  // Tie-break check for equal price + equal createdAt -> listingId ascending
+  const tiePair = asc.filter((l) => l.listingId === tieA.listingId || l.listingId === tieB.listingId);
+  assert.equal(tiePair.length, 2);
+  assert.ok(tiePair[0].listingId.localeCompare(tiePair[1].listingId) < 0);
+
+  // Sort price_desc
+  const desc = hub.catalogService.searchListings({ sort: 'price_desc' });
+  for (let i = 1; i < desc.length; i++) {
+    assert.ok(desc[i].priceCents <= desc[i - 1].priceCents);
+  }
+  assert.equal(desc[desc.length - 1].priceCents, 0);
+
+  // Sort newest
+  const newest = hub.catalogService.searchListings({ sort: 'newest' });
+  for (let i = 1; i < newest.length; i++) {
+    assert.ok(Date.parse(newest[i].createdAt) <= Date.parse(newest[i - 1].createdAt));
+  }
+
+  // Sort rating (listing1 has 5.0, listing2 has 4.0, unrated below)
+  const byRating = hub.catalogService.searchListings({ sort: 'rating' });
+  assert.equal(byRating[0].averageRating, 5);
+  assert.equal(byRating[1].averageRating, 4);
+  assert.equal(byRating[2].averageRating, null);
+
+  // Sort best_selling
+  hub.checkoutService.addToCart({ buyerDid: actors.buyerMaya.did, listingId: tieB.listingId });
+  hub.checkoutService.checkoutCart({ buyerDid: actors.buyerMaya.did, paymentMethodToken: 'pm_tok_visa_4242' });
+  hub.checkoutService.addToCart({ buyerDid: actors.friendDevon.did, listingId: tieB.listingId });
+  hub.checkoutService.checkoutCart({ buyerDid: actors.friendDevon.did, paymentMethodToken: 'pm_tok_visa_4242' });
+
+  const bestSelling = hub.catalogService.searchListings({ sort: 'best_selling' });
+  assert.equal(bestSelling[0].listingId, tieB.listingId);
+  assert.equal(bestSelling[0].salesCount, 2);
+
+  // Sort relevance with query prefers title match over description match
+  const rel = hub.catalogService.searchListings({ q: 'Tie Item Alpha', sort: 'relevance' });
+  assert.equal(rel[0].listingId, tieA.listingId);
+
+  // Price range filters: minPriceCents, maxPriceCents, freeOnly
+  const range = hub.catalogService.searchListings({ minPriceCents: 1000, maxPriceCents: 2000 });
+  assert.ok(range.length >= 2);
+  assert.ok(range.every((l) => l.priceCents >= 1000 && l.priceCents <= 2000));
+
+  const freeItems = hub.catalogService.searchListings({ freeOnly: true });
+  assert.ok(freeItems.length >= 1);
+  assert.ok(freeItems.every((l) => l.priceCents === 0));
+});
+
+test('Freebies ($0.00): price validation, zero fee split, zero-cost checkout, mixed cart, duplicate guard, and non-refundable check', () => {
+  const { hub, actors, listings } = createSeededHub();
+  const rawMesh = Buffer.from('synthetic-mesh:freebie-test', 'utf8');
+
+  // PayoutService.calculateFeeSplit(0) returns 0 for all fee fields
+  const zeroSplit = hub.payoutService.calculateFeeSplit(0);
+  assert.equal(zeroSplit.grossAmountCents, 0);
+  assert.equal(zeroSplit.platformFeeCents, 0);
+  assert.equal(zeroSplit.processorFeeCents, 0);
+  assert.equal(zeroSplit.creatorNetCents, 0);
+  assert.equal(zeroSplit.processorFixedFeeCents, 0);
+
+  // Reject 1..49 cents and negative prices with INVALID_PRICE
+  for (const invalidPrice of [-100, -1, 1, 25, 49]) {
+    assert.throws(
+      () =>
+        hub.signAndPublishAsCreator({
+          creatorIdentity: actors.creatorNova,
+          rawMeshBytes: rawMesh,
+          title: `Bad Price ${invalidPrice}`,
+          description: 'Invalid price test',
+          category: 'Wearables',
+          priceCents: invalidPrice,
+          permissions: { copy: true, modify: false, transfer: false },
+        }),
+      (err) => err.code === 'INVALID_PRICE',
+    );
+  }
+
+  // Publish valid $0.00 freebie
+  const freebie = hub.signAndPublishAsCreator({
+    creatorIdentity: actors.creatorNova,
+    rawMeshBytes: rawMesh,
+    title: 'Freebie Welcome Visor',
+    description: 'Zero-cost starter item',
+    category: 'Wearables',
+    priceCents: 0,
+    permissions: { copy: true, modify: true, transfer: false },
+  });
+  assert.equal(freebie.priceCents, 0);
+  assert.equal(freebie.feeBreakdown.platformFeeCents, 0);
+  assert.equal(freebie.feeBreakdown.processorFeeCents, 0);
+  assert.equal(freebie.feeBreakdown.creatorNetCents, 0);
+
+  // Zero-cost checkout still enforces PCI guard (assertNoRawCardData)
+  hub.checkoutService.addToCart({ buyerDid: actors.buyerMaya.did, listingId: freebie.listingId });
+  assert.throws(
+    () =>
+      hub.checkoutService.checkoutCart({
+        buyerDid: actors.buyerMaya.did,
+        rawRequestPayload: { cardNumber: '4242424242424242' },
+      }),
+    (err) => err.code === 'RAW_CARD_DATA_REJECTED',
+  );
+
+  // Zero-cost checkout without paymentMethodToken bypasses paymentGateway and escrow
+  const chargesBefore = hub.paymentGateway.charges.size;
+  const ledgerBefore = hub.payoutService.ledger.length;
+  const freeCheckout = hub.checkoutService.checkoutCart({
+    buyerDid: actors.buyerMaya.did,
+  });
+  assert.equal(hub.paymentGateway.charges.size, chargesBefore);
+  assert.equal(hub.payoutService.ledger.length, ledgerBefore);
+  assert.equal(freeCheckout.order.totalCents, 0);
+  assert.ok(freeCheckout.settlement.settlementRef.startsWith('free_'));
+  assert.equal(freeCheckout.licenses.length, 1);
+  const freeLic = freeCheckout.licenses[0];
+  assert.ok(freeLic.settlementRef.startsWith('free_'));
+  assert.equal(freeLic.escrowReleasesAt, null);
+  assert.equal(verifyLicenseReceipt(freeLic.receipt, hub.hubIdentity.did).valid, true);
+
+  // Duplicate unrevoked freebie claim by same recipient is blocked
+  hub.checkoutService.addToCart({ buyerDid: actors.buyerMaya.did, listingId: freebie.listingId });
+  assert.throws(
+    () => hub.checkoutService.checkoutCart({ buyerDid: actors.buyerMaya.did }),
+    (err) => err.code === 'FREEBIE_ALREADY_CLAIMED',
+  );
+  hub.checkoutService.clearCart(actors.buyerMaya.did);
+
+  // Refunding a $0.00 license is rejected with FREE_LICENSE_NON_REFUNDABLE and never calls refundPayment
+  let refundPaymentCalled = false;
+  const origRefund = hub.paymentGateway.refundPayment.bind(hub.paymentGateway);
+  hub.paymentGateway.refundPayment = (...args) => {
+    refundPaymentCalled = true;
+    return origRefund(...args);
+  };
+  assert.throws(
+    () =>
+      hub.revocationService.processRefundOrChargeback({
+        licenseId: freeLic.licenseId,
+        requesterDid: actors.buyerMaya.did,
+        reason: 'refund',
+      }),
+    (err) => err.code === 'FREE_LICENSE_NON_REFUNDABLE',
+  );
+  assert.equal(refundPaymentCalled, false);
+  hub.paymentGateway.refundPayment = origRefund;
+
+  // Mixed cart (1 freebie gifted to Devon + 1 paid item): charges only paid subtotal, no $0.00 escrow row
+  const paidListing = listings[0]; // $14.99
+  hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: freebie.listingId,
+    giftToDid: actors.friendDevon.did,
+  });
+  hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: paidListing.listingId,
+  });
+
+  const ledgerCountBeforeMixed = hub.payoutService.ledger.length;
+  const mixedCheckout = hub.checkoutService.checkoutCart({
+    buyerDid: actors.buyerMaya.did,
+    paymentMethodToken: 'pm_tok_visa_4242',
+  });
+  assert.equal(mixedCheckout.order.totalCents, paidListing.priceCents);
+  assert.equal(mixedCheckout.settlement.amountCents, paidListing.priceCents);
+  assert.equal(mixedCheckout.licenses.length, 2);
+  assert.equal(hub.payoutService.ledger.length, ledgerCountBeforeMixed + 1);
+  assert.ok(hub.payoutService.ledger.every((e) => e.grossAmountCents > 0));
+  for (const lic of mixedCheckout.licenses) {
+    assert.equal(verifyLicenseReceipt(lic.receipt, hub.hubIdentity.did).valid, true);
+  }
+});
+
 test('CRL snapshot caching, LRU bound, tamper rejection with reused version, and standalone verifier safety', () => {
   const { hub, actors, listings } = createSeededHub();
   const target = listings[0];

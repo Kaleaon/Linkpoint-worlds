@@ -440,7 +440,9 @@ test('Security: challenge replay/forgery rejected, cross-DID isolation enforced,
 
 test('HTTP API listing lifecycle: PATCH edits, unlist 409 guards, POST/GET versions, versioned redelivery & cross-version CRL revocation', async () => {
   const { server, hub, actors } = createHubServer(undefined, { allowSandboxSigning: true });
-  const target = hub.catalogService.searchListings()[0]; // Nova Atelier's Solstice Holo-Visor
+  const target = hub.catalogService
+    .searchListings()
+    .find((l) => l.creatorDid === actors.creatorNova.did && l.priceCents > 0);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
@@ -702,6 +704,129 @@ test('HTTP API listing lifecycle: PATCH edits, unlist 409 guards, POST/GET versi
       assert.equal(vrBody.remoteWasmCheck.executed, false);
       assert.equal(vrBody.remoteWasmCheck.code, 'LICENSE_REVOKED');
     }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('HTTP API: catalog sort & price filters, $0.00 freebie publish, tokenless checkout, world verify, and refund rejection', async () => {
+  const { server, actors } = createHubServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const buyerSession = await authenticateAs(base, actors.buyerMaya);
+    const creatorSession = await authenticateAs(base, actors.creatorNova);
+
+    // 1. Sort & price filter query params on GET /api/listings
+    const ascRes = await fetch(`${base}/api/listings?sort=price_asc`);
+    assert.equal(ascRes.status, 200);
+    const { listings: ascListings } = await ascRes.json();
+    assert.equal(ascListings[0].priceCents, 0);
+    for (let i = 1; i < ascListings.length; i++) {
+      assert.ok(ascListings[i].priceCents >= ascListings[i - 1].priceCents);
+    }
+
+    const freeOnlyRes = await fetch(`${base}/api/listings?freeOnly=true`);
+    assert.equal(freeOnlyRes.status, 200);
+    const { listings: freeListings } = await freeOnlyRes.json();
+    assert.ok(freeListings.length >= 1);
+    assert.ok(freeListings.every((l) => l.priceCents === 0));
+
+    const rangeRes = await fetch(`${base}/api/listings?minPriceCents=1500&maxPriceCents=2500&sort=price_desc`);
+    assert.equal(rangeRes.status, 200);
+    const { listings: rangeListings } = await rangeRes.json();
+    assert.ok(rangeListings.length >= 1);
+    assert.ok(rangeListings.every((l) => l.priceCents >= 1500 && l.priceCents <= 2500));
+
+    // 2. Creator publishes a $0.00 freebie via POST /api/listings (and 25 cents is rejected with 400)
+    const enc = encryptAssetBundle(Buffer.from('synthetic-mesh:api-freebie', 'utf8'));
+    const manifest = createSignedProvenanceManifest({
+      creatorIdentity: actors.creatorNova,
+      assetHash: enc.blake3Hash,
+      assetFormat: 'glb',
+      encryptedSizeBytes: enc.sizeBytes,
+      title: 'API Promo Freebie',
+      permissions: { copy: true, modify: true, transfer: false },
+    });
+
+    const badPriceRes = await fetch(`${base}/api/listings`, {
+      method: 'POST',
+      headers: authHeaders(creatorSession.token),
+      body: JSON.stringify({
+        title: 'API Promo Freebie',
+        description: 'Invalid 25c price',
+        category: 'Wearables',
+        priceCents: 25,
+        assetFormat: 'glb',
+        encryptedBlobBase64: enc.blobBytes.toString('base64'),
+        contentKeyBase64Url: enc.keyBase64Url,
+        provenanceManifest: manifest,
+      }),
+    });
+    assert.equal(badPriceRes.status, 400);
+
+    const pubFreeRes = await fetch(`${base}/api/listings`, {
+      method: 'POST',
+      headers: authHeaders(creatorSession.token),
+      body: JSON.stringify({
+        title: 'API Promo Freebie',
+        description: 'Zero-cost starter wearable',
+        category: 'Wearables',
+        priceCents: 0,
+        assetFormat: 'glb',
+        encryptedBlobBase64: enc.blobBytes.toString('base64'),
+        contentKeyBase64Url: enc.keyBase64Url,
+        provenanceManifest: manifest,
+      }),
+    });
+    assert.equal(pubFreeRes.status, 201);
+    const { listing: publishedFreebie } = await pubFreeRes.json();
+    assert.equal(publishedFreebie.priceCents, 0);
+    assert.equal(publishedFreebie.feeBreakdown.platformFeeCents, 0);
+    assert.equal(publishedFreebie.feeBreakdown.processorFeeCents, 0);
+    assert.equal(publishedFreebie.feeBreakdown.creatorNetCents, 0);
+
+    // 3. Add freebie to cart and checkout WITHOUT paymentMethodToken
+    const addRes = await fetch(`${base}/api/cart/items`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ listingId: publishedFreebie.listingId }),
+    });
+    assert.equal(addRes.status, 200);
+
+    const checkoutRes = await fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({}),
+    });
+    assert.equal(checkoutRes.status, 201);
+    const checkoutBody = await checkoutRes.json();
+    assert.equal(checkoutBody.order.totalCents, 0);
+    assert.ok(checkoutBody.settlement.settlementRef.startsWith('free_'));
+    const freeLicenseId = checkoutBody.licenses[0].licenseId;
+
+    // 4. Freebie license passes POST /api/world/verify
+    const verifyRes = await fetch(`${base}/api/world/verify`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ licenseId: freeLicenseId }),
+    });
+    assert.equal(verifyRes.status, 200);
+    const verifyBody = await verifyRes.json();
+    assert.equal(verifyBody.decryptionKeyCheck.allowed, true);
+    assert.ok(verifyBody.decryptionKeyCheck.decryptionKey?.keyBase64Url);
+
+    // 5. Refund request on $0.00 license is rejected with 400 FREE_LICENSE_NON_REFUNDABLE
+    const refundRes = await fetch(`${base}/api/licenses/${freeLicenseId}/refund`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ reason: 'refund' }),
+    });
+    assert.equal(refundRes.status, 400);
+    const refundBody = await refundRes.json();
+    assert.equal(refundBody.code, 'FREE_LICENSE_NON_REFUNDABLE');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

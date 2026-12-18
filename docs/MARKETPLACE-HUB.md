@@ -12,9 +12,9 @@ This document specifies the **Managed Reference Marketplace Hub** (`marketplace-
                                    │ HTTPS / JSON API
                                    ▼
 ┌─────────────────── Linkpoint Worlds Managed Hub (Reference) ─────────────────┐
-│  • CatalogService      — creator-signed index, maturity, perms, storefronts  │
+│  • CatalogService      — creator-signed index, sort, price filters, freebies │
 │  • DemoService         — short-lived RAM-only tokens + 3D demo watermarks    │
-│  • CheckoutService     — multi-item cart, gift-to-DID, atomic license mint   │
+│  • CheckoutService     — multi-item cart, gift-to-DID, freebie & fiat mint   │
 │  • PinnedBlobStore     — BLAKE3 `iroh-blobs` encrypted mirror & redelivery   │
 │  • PayoutService       — published fee schedule, 7-day escrow, auto payouts  │
 │  • RevocationService   — refunds/chargebacks + signed Ed25519 CRL            │
@@ -56,7 +56,7 @@ Required on every creator upload. The hub rejects any upload lacking a valid cre
 
 ### 2.2 Federated DID License Receipt (`linkpoint.worlds/license/v1`)
 
-Minted atomically **only after** fiat payment settlement succeeds. Supports Gift-to-DID (`buyerDid` = recipient, `purchaserDid` = payer).
+Minted atomically **only after** fiat payment settlement succeeds (`ch_...` settlementRef), or directly with a `free_...` settlementRef for `$0.00` promotional freebies (bypassing fiat settlement and escrow). Supports Gift-to-DID (`buyerDid` = recipient, `purchaserDid` = payer).
 
 ```json
 {

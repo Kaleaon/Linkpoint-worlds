@@ -90,6 +90,7 @@ export class ManagedMarketplaceHub {
     demoEnabled = true,
     wasmScriptId = null,
     previewMeshSpec = null,
+    createdAt = null,
   }) {
     const encrypted = encryptAssetBundle(rawMeshBytes);
     const provenanceManifest = createSignedProvenanceManifest({
@@ -117,6 +118,7 @@ export class ManagedMarketplaceHub {
       contentKeyBase64Url: encrypted.keyBase64Url,
       assetFormat,
       provenanceManifest,
+      createdAt,
     });
   }
 
@@ -205,6 +207,8 @@ export function createSeededHub() {
       Buffer.from(JSON.stringify({ asset: { version: '2.0', generator: 'Linkpoint Creator Tool' }, mesh: name }), 'utf8'),
     ]);
 
+  const baseTimeMs = Date.now();
+
   const listing1 = hub.signAndPublishAsCreator({
     creatorIdentity: creatorNova,
     rawMeshBytes: makeSyntheticGlb('Solstice Holo-Visor'),
@@ -219,6 +223,7 @@ export function createSeededHub() {
     demoEnabled: true,
     wasmScriptId: 'wasm_visor_hud_v2',
     previewMeshSpec: { shape: 'visor', accentColor: '#38bdf8', vertices: 4280, lods: 3 },
+    createdAt: new Date(baseTimeMs - 1000).toISOString(),
   });
 
   const listing2 = hub.signAndPublishAsCreator({
@@ -235,6 +240,7 @@ export function createSeededHub() {
     demoEnabled: true,
     wasmScriptId: 'wasm_skiff_flight_v1',
     previewMeshSpec: { shape: 'skiff', accentColor: '#a855f7', vertices: 12450, lods: 4 },
+    createdAt: new Date(baseTimeMs - 2000).toISOString(),
   });
 
   const listing3 = hub.signAndPublishAsCreator({
@@ -251,6 +257,7 @@ export function createSeededHub() {
     demoEnabled: true,
     wasmScriptId: null,
     previewMeshSpec: { shape: 'cloak', accentColor: '#f472b6', vertices: 8920, lods: 3 },
+    createdAt: new Date(baseTimeMs - 3000).toISOString(),
   });
 
   const listing4 = hub.signAndPublishAsCreator({
@@ -267,6 +274,24 @@ export function createSeededHub() {
     demoEnabled: false,
     wasmScriptId: 'wasm_pavilion_lights_v1',
     previewMeshSpec: { shape: 'dome', accentColor: '#34d399', vertices: 15800, lods: 4 },
+    createdAt: new Date(baseTimeMs - 4000).toISOString(),
+  });
+
+  const listing5 = hub.signAndPublishAsCreator({
+    creatorIdentity: creatorNova,
+    rawMeshBytes: makeSyntheticGlb('Starter Holo-Beacon'),
+    assetFormat: 'glb',
+    title: 'Starter Holo-Beacon (Promotional Freebie)',
+    description:
+      'Free welcome beacon prop for new explorers. Zero processor fees with a full offline-verifiable DID license receipt.',
+    category: 'Architecture',
+    maturityRating: 'General',
+    priceCents: 0,
+    permissions: { copy: true, modify: true, transfer: false },
+    demoEnabled: true,
+    wasmScriptId: null,
+    previewMeshSpec: { shape: 'beacon', accentColor: '#4ade80', vertices: 1640, lods: 2 },
+    createdAt: new Date(baseTimeMs - 5000).toISOString(),
   });
 
   hub.catalogService.addReview({
@@ -297,6 +322,6 @@ export function createSeededHub() {
       operator,
       worldHost,
     },
-    listings: [listing1, listing2, listing3, listing4],
+    listings: [listing1, listing2, listing3, listing4, listing5],
   };
 }

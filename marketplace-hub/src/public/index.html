@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Linkpoint Worlds — Managed Hub &amp; Federated DID Licenses</title>
+  <title>Linkpoint Worlds — Marketplace</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -11,25 +11,36 @@
     <div class="brand">
       <div class="brand-logo">LW</div>
       <div>
-        <h1>Linkpoint Worlds <span class="badge">Managed Hub</span></h1>
-        <p class="subtitle">Federated DID Licenses • Pinned <code>iroh-blobs</code> Mirrors • RAM-Only Demos • Signed CRL</p>
+        <h1>Linkpoint Worlds <span class="badge">Marketplace</span></h1>
+        <p class="subtitle">3D wearables, vehicles, and architecture for Linkpoint Worlds</p>
       </div>
     </div>
-    <div class="identity-pill" id="identityPill">
-      <span class="dot online"></span>
-      <div>
-        <div class="id-label">Authenticated Session DID</div>
-        <code id="activeBuyerDid">Signing in...</code>
+
+    <div class="header-controls">
+      <div class="role-switcher" role="group" aria-label="Workspace mode">
+        <button class="role-btn active" id="roleBuyerBtn" data-role="buyer" aria-pressed="true">Buyer Storefront</button>
+        <button class="role-btn" id="roleCreatorBtn" data-role="creator" aria-pressed="false">Creator Studio</button>
+      </div>
+
+      <div class="identity-pill" id="identityPill">
+        <span class="dot online"></span>
+        <div>
+          <div class="id-label">Signed in as</div>
+          <div class="id-name" id="activeBuyerName">Loading...</div>
+        </div>
       </div>
     </div>
   </header>
 
-  <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="catalog">1. Marketplace Catalog</button>
-    <button class="tab" data-tab="cart">2. Cart &amp; Checkout <span class="pill" id="cartCountBadge">0</span></button>
-    <button class="tab" data-tab="orders">3. Inventory, Redelivery &amp; Refunds</button>
-    <button class="tab" data-tab="creator">4. Creator Studio &amp; Payouts</button>
-    <button class="tab" data-tab="verifier">5. Federated World &amp; WASM Verifier</button>
+  <nav class="tabs" id="buyerTabs" role="tablist" aria-label="Buyer Storefront sections">
+    <button class="tab active" data-role="buyer" data-tab="catalog" role="tab" aria-selected="true">Catalog</button>
+    <button class="tab" data-role="buyer" data-tab="cart" role="tab" aria-selected="false">Cart <span class="pill" id="cartCountBadge">0</span></button>
+    <button class="tab" data-role="buyer" data-tab="orders" role="tab" aria-selected="false">Inventory</button>
+  </nav>
+
+  <nav class="tabs hidden" id="creatorTabs" role="tablist" aria-label="Creator Studio sections">
+    <button class="tab active" data-role="creator" data-tab="creator-publish" role="tab" aria-selected="true">Publish</button>
+    <button class="tab" data-role="creator" data-tab="creator-payouts" role="tab" aria-selected="false">Payouts</button>
   </nav>
 
   <main class="container">
@@ -37,12 +48,12 @@
     <div id="srAlertRegion" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
     <div id="toast" class="toast hidden"></div>
 
-    <!-- TAB 1: CATALOG -->
+    <!-- BUYER TAB: CATALOG -->
     <section id="tab-catalog" class="panel active">
       <div class="filter-bar card">
         <label class="field field-compact field-grow" for="searchQuery">
           <span>Search catalog</span>
-          <input type="text" id="searchQuery" placeholder="e.g., wearables, vehicles, storefronts..." />
+          <input type="text" id="searchQuery" placeholder="e.g., wearables, vehicles, architecture..." />
         </label>
         <label class="field field-compact" for="filterCategory">
           <span>Category</span>
@@ -54,9 +65,9 @@
           </select>
         </label>
         <label class="field field-compact" for="filterMaturity">
-          <span>Maturity</span>
+          <span>Rating</span>
           <select id="filterMaturity">
-            <option value="All">All Maturity</option>
+            <option value="All">All Ratings</option>
             <option value="General">General</option>
             <option value="Moderate">Moderate</option>
             <option value="Adult">Adult</option>
@@ -65,16 +76,36 @@
         <label class="field field-compact" for="filterStorefront">
           <span>Storefront</span>
           <select id="filterStorefront">
-            <option value="">All Storefronts</option>
+            <option value="">All Creators</option>
           </select>
         </label>
+        <label class="field field-compact" for="filterSort">
+          <span>Sort by</span>
+          <select id="filterSort">
+            <option value="relevance">Relevance</option>
+            <option value="price_asc">Price: Low to High</option>
+            <option value="price_desc">Price: High to Low</option>
+            <option value="newest">Newest First</option>
+            <option value="rating">Highest Rated</option>
+            <option value="best_selling">Best Selling</option>
+          </select>
+        </label>
+        <label class="field field-compact" for="filterMinPrice">
+          <span>Min price (USD)</span>
+          <input type="number" id="filterMinPrice" class="price-input" min="0" step="0.01" placeholder="0.00" />
+        </label>
+        <label class="field field-compact" for="filterMaxPrice">
+          <span>Max price (USD)</span>
+          <input type="number" id="filterMaxPrice" class="price-input" min="0" step="0.01" placeholder="Any" />
+        </label>
         <fieldset class="filter-group">
-          <legend>Permissions</legend>
+          <legend>Filters &amp; permissions</legend>
           <div class="filter-group-options">
+            <label class="chk" for="filterFreeOnly"><input type="checkbox" id="filterFreeOnly" /> Free Only</label>
             <label class="chk" for="filterCopy"><input type="checkbox" id="filterCopy" /> Copy</label>
             <label class="chk" for="filterModify"><input type="checkbox" id="filterModify" /> Modify</label>
             <label class="chk" for="filterTransfer"><input type="checkbox" id="filterTransfer" /> Transfer</label>
-            <label class="chk" for="filterDemo"><input type="checkbox" id="filterDemo" /> Demo Only</label>
+            <label class="chk" for="filterDemo"><input type="checkbox" id="filterDemo" /> Try-On Available</label>
           </div>
         </fieldset>
       </div>
@@ -82,256 +113,216 @@
       <div id="catalogGrid" class="grid"></div>
     </section>
 
-    <!-- TAB 2: CART & CHECKOUT -->
+    <!-- BUYER TAB: CART & CHECKOUT -->
     <section id="tab-cart" class="panel">
       <div class="two-col">
         <div class="card">
           <h2>Shopping Cart</h2>
-          <p class="muted">Multi-item cart supporting Gift-to-DID recipients and atomic Ed25519 license minting.</p>
+          <p class="muted">Review your items and gift recipients before completing your purchase.</p>
           <div id="cartItemsList"></div>
         </div>
         <div class="card">
-          <h2>Delegated Fiat Checkout</h2>
+          <h2>Checkout</h2>
           <div class="security-banner">
-            <strong>PCI &amp; KYC Delegation:</strong> Card custody, KYC, and tax forms are handled exclusively by the compliant third-party processor. Zero raw card data is accepted or stored by this hub.
+            <strong>Secure Payments:</strong> Payments are processed by our certified payment partner. Card numbers are never stored by Linkpoint Worlds.
           </div>
-          <label class="field">
-            <span>Processor-Issued Payment Token</span>
-            <select id="paymentTokenSelect">
-              <option value="pm_tok_visa_4242">pm_tok_visa_4242 — Visa ending 4242 (Settles)</option>
-              <option value="pm_tok_applepay_9911">pm_tok_applepay_9911 — Apple Pay Token (Settles)</option>
-              <option value="pm_tok_decline_0002">pm_tok_decline_0002 — Declined Card (Tests Atomic Rollback)</option>
+          <label class="field" id="paymentMethodField">
+            <span>Payment Method</span>
+            <select id="paymentMethodSelect">
+              <option value="visa_4242">Visa ending in 4242</option>
+              <option value="apple_pay">Apple Pay</option>
             </select>
           </label>
           <div id="checkoutTotals" class="totals-box"></div>
-          <button id="checkoutBtn" class="btn primary full">Settle Payment &amp; Mint DID Licenses</button>
+          <button id="checkoutBtn" class="btn primary full">Complete Purchase</button>
           <div id="checkoutResult" class="result-box hidden"></div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 3: INVENTORY, REDELIVERY & REFUNDS -->
+    <!-- BUYER TAB: INVENTORY -->
     <section id="tab-orders" class="panel">
       <div class="card">
-        <div class="row-between">
-          <div>
-            <h2>Buyer Inventory &amp; Order History</h2>
-            <p class="muted">Trigger self-service redelivery from pinned <code>iroh-blobs</code> mirrors even when a creator node goes offline, or request an escrow refund to revoke a DID license.</p>
-          </div>
-          <div id="creatorNodeToggles" class="node-toggles"></div>
+        <div>
+          <h2>Your Inventory</h2>
+          <p class="muted">Redeliver your purchased items anytime or request a refund within the 7-day window.</p>
         </div>
       </div>
       <div id="inventoryList" class="stack"></div>
       <div id="redeliveryOutput" class="card hidden"></div>
     </section>
 
-    <!-- TAB 4: CREATOR STUDIO & PAYOUTS -->
-    <section id="tab-creator" class="panel">
-      <div class="two-col">
-        <div class="card">
-          <h2>Sign &amp; Publish DID-Signed Asset</h2>
-          <p class="muted">Client-side AES-256-GCM encryption + Ed25519 provenance signature. Raw unencrypted <code>.glb</code>/<code>.fbx</code> files are rejected by the hub.</p>
-          <form id="publishForm" class="form-stack">
+    <!-- CREATOR TAB: PUBLISH -->
+    <section id="tab-creator-publish" class="panel">
+      <div class="card narrow-card">
+        <h2>Publish a New Listing</h2>
+        <p class="muted">Add a new 3D item to the marketplace. Assets are automatically packaged and verified when you publish.</p>
+        <form id="publishForm" class="form-stack">
+          <label class="field">
+            <span>Storefront</span>
+            <select id="pubCreatorDid"></select>
+          </label>
+          <label class="field">
+            <span>Listing Title</span>
+            <input type="text" id="pubTitle" value="" placeholder="e.g. Nebula Chrono-Wings" required />
+          </label>
+          <label class="field">
+            <span>Description</span>
+            <textarea id="pubDesc" rows="3" placeholder="Describe your item, features, and avatar or world compatibility..."></textarea>
+          </label>
+          <div class="row-grid">
             <label class="field">
-              <span>Creator Storefront</span>
-              <select id="pubCreatorDid"></select>
+              <span>Category</span>
+              <select id="pubCategory">
+                <option>Wearables</option>
+                <option>Vehicles</option>
+                <option>Architecture</option>
+              </select>
             </label>
             <label class="field">
-              <span>Listing Title</span>
-              <input type="text" id="pubTitle" value="Nebula Chrono-Wings (Rigged)" required />
+              <span>Rating</span>
+              <select id="pubMaturity">
+                <option>General</option>
+                <option>Moderate</option>
+                <option>Adult</option>
+              </select>
             </label>
             <label class="field">
-              <span>Description</span>
-              <textarea id="pubDesc" rows="2">Animated holographic wings with remote WASM flight trails.</textarea>
-            </label>
-            <div class="row-grid">
-              <label class="field">
-                <span>Category</span>
-                <select id="pubCategory">
-                  <option>Wearables</option>
-                  <option>Vehicles</option>
-                  <option>Architecture</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Maturity</span>
-                <select id="pubMaturity">
-                  <option>General</option>
-                  <option>Moderate</option>
-                  <option>Adult</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>Price (USD)</span>
-                <input type="number" id="pubPrice" step="0.01" min="0.50" value="19.99" required />
-              </label>
-            </div>
-            <div class="perm-row">
-              <label class="chk"><input type="checkbox" id="pubCopy" checked /> Copy</label>
-              <label class="chk"><input type="checkbox" id="pubModify" checked /> Modify</label>
-              <label class="chk"><input type="checkbox" id="pubTransfer" /> Transfer</label>
-              <label class="chk"><input type="checkbox" id="pubDemo" checked /> Enable RAM Demo</label>
-            </div>
-            <div id="liveFeeSplit" class="fee-preview"></div>
-            <button type="submit" class="btn primary">Encrypt, Sign with DID &amp; Publish</button>
-          </form>
-        </div>
-
-        <div class="card">
-          <div class="row-between">
-            <h2>Published Fee Schedule &amp; Payout Ledger</h2>
-            <label class="field field-compact" for="ledgerCreatorSelect">
-              <span>Creator storefront</span>
-              <select id="ledgerCreatorSelect"></select>
+              <span>Price (USD)</span>
+              <input type="number" id="pubPrice" step="0.01" min="0" value="" placeholder="19.99" required />
             </label>
           </div>
-          <div id="feeScheduleBox" class="schedule-box"></div>
-          <div id="creatorBalances" class="kpi-grid"></div>
-          <div class="row-actions">
-            <button id="runPayoutBtn" class="btn secondary">Run Automated Payout (Operator Only)</button>
+          <div class="perm-row">
+            <label class="chk"><input type="checkbox" id="pubCopy" checked /> Copy</label>
+            <label class="chk"><input type="checkbox" id="pubModify" checked /> Modify</label>
+            <label class="chk"><input type="checkbox" id="pubTransfer" /> Transfer</label>
+            <label class="chk"><input type="checkbox" id="pubDemo" checked /> Enable Try-On Preview</label>
           </div>
-          <h3>Sale &amp; Escrow Ledger</h3>
-          <div id="creatorLedgerList" class="stack-sm"></div>
-        </div>
+          <div id="liveFeeSplit" class="fee-preview"></div>
+          <button type="submit" class="btn primary">Publish Listing</button>
+        </form>
       </div>
 
-      <div class="card" style="margin-top: 20px;">
+      <div class="card mt-14" id="creatorListingsCard">
         <div class="row-between">
           <div>
-            <h2>My Listings (Lifecycle &amp; Version Management)</h2>
-            <p class="muted">Edit metadata or pricing, toggle active/unlisted visibility without breaking prior buyer redelivery, or ship patched asset versions with fresh Ed25519 provenance.</p>
+            <h2>My Listings</h2>
+            <p class="muted">Edit details, unlist or relist items, and publish updated asset versions for your storefront.</p>
           </div>
-          <button id="refreshMyListingsBtn" class="btn">Refresh My Listings</button>
         </div>
-        <div id="myListingsTable" class="stack-sm" style="margin-top: 14px;"></div>
+        <div id="creatorListingsList" class="stack-sm mt-12"></div>
       </div>
     </section>
 
-    <!-- TAB 5: FEDERATED WORLD & WASM VERIFIER -->
-    <section id="tab-verifier" class="panel">
-      <div class="two-col">
-        <div class="card">
-          <h2>Third-Party World &amp; Remote WASM Host</h2>
-          <p class="muted">Verifies DID License Receipts and the Signed CRL completely offline using the open schemas — zero hub lock-in.</p>
-          <label class="field">
-            <span>Select Minted License to Test</span>
-            <select id="verifyLicenseSelect"></select>
+    <!-- CREATOR TAB: PAYOUTS -->
+    <section id="tab-creator-payouts" class="panel">
+      <div class="card">
+        <div class="row-between">
+          <h2>Earnings &amp; Payouts</h2>
+          <label class="field field-compact" for="ledgerCreatorSelect">
+            <span>Creator storefront</span>
+            <select id="ledgerCreatorSelect"></select>
           </label>
-          <button id="runVerifyBtn" class="btn primary full">Check Decryption Key &amp; Execute Remote WASM Script</button>
-          <div id="verifierResults" class="stack-sm" style="margin-top: 14px;"></div>
         </div>
-
-        <div class="card">
-          <div class="row-between">
-            <h2>Signed Cryptographic Revocation List (CRL)</h2>
-            <span class="badge" id="crlVersionBadge">v0</span>
-          </div>
-          <p class="muted">Hub DID: <code id="crlHubDid">...</code></p>
-          <div id="crlEntriesList" class="stack-sm"></div>
-          <details style="margin-top: 12px;">
-            <summary>View Raw Signed CRL JSON (<code>linkpoint.worlds/revocation-list/v1</code>)</summary>
-            <pre id="crlRawJson" class="code-block" tabindex="0" role="region" aria-label="Raw signed cryptographic revocation list JSON"></pre>
-          </details>
-        </div>
+        <div id="feeScheduleBox" class="schedule-box"></div>
+        <div id="creatorBalances" class="kpi-grid"></div>
+        <h3>Recent Sales</h3>
+        <div id="creatorLedgerList" class="stack-sm"></div>
       </div>
     </section>
   </main>
 
-  <!-- EDIT LISTING MODAL -->
-  <div id="editListingModal" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
-      <div class="row-between">
-        <div>
-          <h2>Edit Listing Metadata &amp; Pricing</h2>
-          <p class="muted" id="editListingMeta">Past order totals and already-minted buyer permissions remain unchanged.</p>
-        </div>
-        <button id="closeEditListingBtn" class="btn ghost">Close</button>
-      </div>
-      <form id="editListingForm" class="form-stack" style="margin-top: 14px;">
-        <input type="hidden" id="editListingId" />
-        <label class="field">
-          <span>Listing Title</span>
-          <input type="text" id="editTitle" required />
-        </label>
-        <label class="field">
-          <span>Description</span>
-          <textarea id="editDesc" rows="2"></textarea>
-        </label>
-        <div class="row-grid">
-          <label class="field">
-            <span>Category</span>
-            <select id="editCategory">
-              <option>Wearables</option>
-              <option>Vehicles</option>
-              <option>Architecture</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Maturity</span>
-            <select id="editMaturity">
-              <option>General</option>
-              <option>Moderate</option>
-              <option>Adult</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Price (USD)</span>
-            <input type="number" id="editPrice" step="0.01" min="0.50" required />
-          </label>
-        </div>
-        <div class="perm-row">
-          <label class="chk"><input type="checkbox" id="editCopy" /> Copy</label>
-          <label class="chk"><input type="checkbox" id="editModify" /> Modify</label>
-          <label class="chk"><input type="checkbox" id="editTransfer" /> Transfer</label>
-          <label class="chk"><input type="checkbox" id="editDemo" /> Enable RAM Demo</label>
-        </div>
-        <div class="row-actions" style="justify-content: flex-end; margin-top: 8px;">
-          <button type="button" id="cancelEditListingBtn" class="btn ghost">Cancel</button>
-          <button type="submit" class="btn primary">Save Listing Changes</button>
-        </div>
-      </form>
-    </div>
-  </div>
+  <footer class="app-footer">
+    <span class="muted">Linkpoint Worlds Marketplace</span>
+    <button id="devInspectorToggle" class="btn ghost btn-sm" aria-expanded="false" aria-controls="devInspectorDrawer">
+      Developer Inspector
+    </button>
+  </footer>
 
-  <!-- PUBLISH NEW VERSION MODAL -->
-  <div id="publishVersionModal" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
-      <div class="row-between">
+  <!-- COLLAPSIBLE DEVELOPER INSPECTOR DRAWER (closed by default; open via footer or ?dev=1) -->
+  <aside id="devInspectorDrawer" class="dev-drawer hidden" aria-label="Developer Inspector" aria-hidden="true">
+    <div class="dev-drawer-inner">
+      <div class="dev-drawer-header">
         <div>
-          <h2 id="pubVersionModalTitle">Publish Patched Asset Version</h2>
-          <p class="muted" id="pubVersionModalMeta">Encrypts in browser (AES-256-GCM), signs fresh Ed25519 provenance, and keeps all prior blobs pinned for rollback.</p>
+          <h2>Developer Inspector <span class="badge amber">Protocol &amp; Test Tools</span></h2>
+          <p class="muted">Inspect DID session state, toggle creator nodes, test declined payments, fast-forward escrow, and verify federated world licenses &amp; CRL.</p>
         </div>
-        <button id="closePubVersionBtn" class="btn ghost">Close</button>
+        <button id="closeDevInspectorBtn" class="btn ghost">Close Inspector</button>
       </div>
-      <form id="publishVersionForm" class="form-stack" style="margin-top: 14px;">
-        <input type="hidden" id="pubVersionListingId" />
-        <label class="field">
-          <span>Release Notes</span>
-          <input type="text" id="pubVersionNotes" placeholder="Fixed mesh rigging weights and updated HUD script" required />
-        </label>
-        <label class="field">
-          <span>Remote WASM Script ID (optional)</span>
-          <input type="text" id="pubVersionWasmId" placeholder="e.g. wasm_visor_hud_v3" />
-        </label>
-        <label class="field">
-          <span>Patched Asset Payload Summary (encrypted client-side before upload)</span>
-          <textarea id="pubVersionMeshPayload" rows="2">patched-mesh-rigging-v2</textarea>
-        </label>
-        <div class="row-actions" style="justify-content: flex-end; margin-top: 8px;">
-          <button type="button" id="cancelPubVersionBtn" class="btn ghost">Cancel</button>
-          <button type="submit" class="btn primary">Encrypt, Sign &amp; Publish New Version</button>
-        </div>
-      </form>
-    </div>
-  </div>
 
-  <!-- RAM-ONLY DEMO MODAL -->
+      <div class="dev-grid">
+        <!-- Session & Node Controls -->
+        <section class="card dev-section">
+          <h3>Session &amp; Creator Node Controls</h3>
+          <div class="dev-kv">
+            <div><span class="muted">Session DID:</span> <code id="devSessionDid">—</code></div>
+            <div><span class="muted">Role:</span> <code id="devSessionRole">—</code></div>
+            <div><span class="muted">Hub DID:</span> <code id="devHubDid">—</code></div>
+          </div>
+          <h4 class="dev-subhead">Creator Node Status (<code>iroh-blobs</code> Mirror Failover)</h4>
+          <div id="creatorNodeToggles" class="node-toggles"></div>
+          <div id="devNodeResult" class="muted mt-8"></div>
+        </section>
+
+        <!-- Test Payment Tokens & Escrow Fast-Forward -->
+        <section class="card dev-section">
+          <h3>Checkout &amp; Escrow Simulators</h3>
+          <label class="field">
+            <span>Processor Test Payment Token</span>
+            <select id="devPaymentTokenSelect"></select>
+          </label>
+          <div class="row-actions">
+            <button id="devTestCheckoutBtn" class="btn secondary">Run Cart Checkout with Test Token</button>
+          </div>
+          <div id="devCheckoutResult" class="result-box hidden"></div>
+
+          <hr class="dev-divider" />
+          <h4 class="dev-subhead">Escrow &amp; Automated Payout</h4>
+          <p class="muted">Triggers <code>POST /api/creators/payouts/run</code> with 8-day fast-forward parameter (operator role required by server).</p>
+          <div class="row-actions">
+            <button id="runPayoutBtn" class="btn secondary">Fast-Forward Escrow (8d) &amp; Run Payout</button>
+          </div>
+          <div id="devPayoutResult" class="muted"></div>
+        </section>
+
+        <!-- Federated World & WASM Verifier -->
+        <section class="card dev-section">
+          <h3>Federated World &amp; Remote WASM Verifier</h3>
+          <p class="muted">Verifies DID License Receipts and the Signed CRL offline against the open schemas.</p>
+          <label class="field">
+            <span>Select Minted License to Verify</span>
+            <select id="verifyLicenseSelect"></select>
+          </label>
+          <div class="row-actions">
+            <button id="runVerifyBtn" class="btn primary full">Check Decryption Key &amp; Execute Remote WASM Script</button>
+          </div>
+          <div id="verifierResults" class="stack-sm"></div>
+        </section>
+
+        <!-- Signed CRL Viewer -->
+        <section class="card dev-section">
+          <div class="row-between">
+            <h3>Signed Cryptographic Revocation List (CRL)</h3>
+            <span class="badge" id="crlVersionBadge">CRL v0</span>
+          </div>
+          <p class="muted">Hub DID: <code id="crlHubDid">...</code></p>
+          <div id="crlEntriesList" class="stack-sm"></div>
+          <details class="mt-12">
+            <summary>View Raw Signed CRL JSON (<code>linkpoint.worlds/revocation-list/v1</code>)</summary>
+            <pre id="crlRawJson" class="code-block" tabindex="0" role="region" aria-label="Raw signed cryptographic revocation list JSON"></pre>
+          </details>
+        </section>
+      </div>
+    </div>
+  </aside>
+
+  <!-- TRY-ON PREVIEW MODAL -->
   <dialog id="demoModal" class="modal" aria-labelledby="demoModalTitle" aria-describedby="demoModalMeta">
     <div class="modal-card">
       <div class="row-between">
         <div>
-          <h2 id="demoModalTitle">RAM-Only Try-On Demo</h2>
-          <p class="muted" id="demoModalMeta">Streaming encrypted asset into volatile RAM...</p>
+          <h2 id="demoModalTitle">Try-On Preview</h2>
+          <p class="muted" id="demoModalMeta">Loading interactive 3D preview...</p>
         </div>
         <div class="modal-header-actions">
           <button id="toggleDemoAnimBtn" type="button" class="btn ghost" aria-pressed="false">Pause animation</button>
@@ -344,18 +335,127 @@
           width="640"
           height="300"
           role="img"
-          aria-label="Interactive 3D wireframe preview for RAM-only try-on demo"
-        >Interactive 3D wireframe preview for RAM-only try-on demo.</canvas>
-        <div class="demo-watermark-overlay" id="demoWatermarkOverlay">DEMO ONLY • VOLATILE RAM</div>
-        <div class="demo-ram-badge">RAM-ONLY • NO DISK PERSISTENCE • EPHEMERAL KEY</div>
+          aria-label="Interactive 3D wireframe preview for try-on preview"
+        >Interactive 3D wireframe preview for try-on preview.</canvas>
+        <div class="demo-watermark-overlay" id="demoWatermarkOverlay">PREVIEW</div>
+        <div class="demo-preview-badge">Try-On Preview</div>
       </div>
-      <div class="demo-details" id="demoTokenDetails"></div>
-      <div class="row-between" style="margin-top: 14px;">
-        <span class="muted">Satisfied with fit? Purchase to mint a portable DID license.</span>
+      <div class="demo-details" id="demoItemDetails"></div>
+      <div class="row-between mt-14">
+        <span class="muted">Like how it looks? Add it to your cart to keep it in your inventory.</span>
         <button id="demoBuyNowBtn" type="button" class="btn primary">Add to Cart</button>
       </div>
     </div>
   </dialog>
+
+  <!-- GIFT RECIPIENT PICKER MODAL -->
+  <div id="giftModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="giftModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="row-between">
+        <div>
+          <h2 id="giftModalTitle">Send as a Gift</h2>
+          <p class="muted" id="giftModalItemSummary">Choose who should receive this item.</p>
+        </div>
+        <button id="closeGiftBtn" class="btn ghost">Close</button>
+      </div>
+      <form id="giftForm" class="form-stack mt-14">
+        <label class="field">
+          <span>Recipient</span>
+          <select id="giftRecipientSelect" required></select>
+        </label>
+        <div class="row-between mt-8">
+          <button type="button" id="cancelGiftBtn" class="btn ghost">Cancel</button>
+          <button type="submit" class="btn primary">Add Gift to Cart</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- EDIT LISTING MODAL -->
+  <div id="editListingModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="editListingModalTitle">
+    <div class="modal-card">
+      <div class="row-between">
+        <div>
+          <h2 id="editListingModalTitle">Edit Listing</h2>
+          <p class="muted">Update storefront details, pricing, or permissions. Past purchases remain unchanged.</p>
+        </div>
+        <button id="closeEditListingBtn" type="button" class="btn ghost">Close</button>
+      </div>
+      <form id="editListingForm" class="form-stack mt-14">
+        <label class="field">
+          <span>Listing Title</span>
+          <input type="text" id="editTitle" required />
+        </label>
+        <label class="field">
+          <span>Description</span>
+          <textarea id="editDesc" rows="3"></textarea>
+        </label>
+        <div class="row-grid">
+          <label class="field">
+            <span>Category</span>
+            <select id="editCategory">
+              <option>Wearables</option>
+              <option>Vehicles</option>
+              <option>Architecture</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Rating</span>
+            <select id="editMaturity">
+              <option>General</option>
+              <option>Moderate</option>
+              <option>Adult</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Price (USD)</span>
+            <input type="number" id="editPrice" step="0.01" min="0" required />
+          </label>
+        </div>
+        <div class="perm-row">
+          <label class="chk"><input type="checkbox" id="editCopy" /> Copy</label>
+          <label class="chk"><input type="checkbox" id="editModify" /> Modify</label>
+          <label class="chk"><input type="checkbox" id="editTransfer" /> Transfer</label>
+          <label class="chk"><input type="checkbox" id="editDemo" /> Enable Try-On Preview</label>
+        </div>
+        <div class="row-between mt-8">
+          <button type="button" id="cancelEditListingBtn" class="btn ghost">Cancel</button>
+          <button type="submit" class="btn primary">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- PUBLISH NEW VERSION MODAL -->
+  <div id="publishVersionModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="publishVersionModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="row-between">
+        <div>
+          <h2 id="publishVersionModalTitle">Publish Asset Update</h2>
+          <p class="muted" id="publishVersionSummary">Upload a new version for existing buyers to redeliver.</p>
+        </div>
+        <button id="closePublishVersionBtn" type="button" class="btn ghost">Close</button>
+      </div>
+      <form id="publishVersionForm" class="form-stack mt-14">
+        <label class="field">
+          <span>Release Notes</span>
+          <input type="text" id="verReleaseNotes" placeholder="e.g. Fixed rigging and improved textures" required />
+        </label>
+        <label class="field">
+          <span>Interactive Script ID (optional)</span>
+          <input type="text" id="verWasmScriptId" placeholder="Leave blank to keep current script" />
+        </label>
+        <label class="field">
+          <span>Updated Asset Revision</span>
+          <input type="text" id="verMeshPayload" placeholder="e.g. mesh-revision-v2" required />
+        </label>
+        <div class="row-between mt-8">
+          <button type="button" id="cancelPublishVersionBtn" class="btn ghost">Cancel</button>
+          <button type="submit" class="btn primary">Publish Version</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <script type="module" src="/app.js"></script>
 </body>

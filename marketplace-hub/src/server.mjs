@@ -24,6 +24,12 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
 };
 
+const STATIC_SECURITY_HEADERS = {
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'",
+  'X-Content-Type-Options': 'nosniff',
+};
+
 function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data, null, 2);
   res.writeHead(status, {
@@ -134,6 +140,8 @@ function errorStatus(err) {
     LISTING_UNLISTED: 409,
     ESCROW_WINDOW_EXPIRED: 409,
     ALREADY_REVOKED: 409,
+    FREEBIE_ALREADY_CLAIMED: 409,
+    FREE_LICENSE_NON_REFUNDABLE: 400,
     PAYMENT_DECLINED: 402,
     LISTING_NOT_FOUND: 404,
     VERSION_NOT_FOUND: 404,
@@ -289,6 +297,8 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           }
         }
 
+        const minPriceParam = url.searchParams.get('minPriceCents');
+        const maxPriceParam = url.searchParams.get('maxPriceCents');
         const filters = {
           q: url.searchParams.get('q') || undefined,
           category: url.searchParams.get('category') || undefined,
@@ -299,6 +309,10 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           demoOnly: url.searchParams.get('demoOnly') || undefined,
           storefront: storefrontFilter,
           includeUnlisted: wantUnlisted,
+          sort: url.searchParams.get('sort') || undefined,
+          minPriceCents: minPriceParam !== null && minPriceParam !== '' ? Number(minPriceParam) : undefined,
+          maxPriceCents: maxPriceParam !== null && maxPriceParam !== '' ? Number(maxPriceParam) : undefined,
+          freeOnly: url.searchParams.get('freeOnly') || undefined,
         };
         return sendJson(res, 200, {
           listings: hub.catalogService.searchListings(filters),
@@ -617,7 +631,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         assertNoRawCardData(body);
         const result = hub.checkoutService.checkoutCart({
           buyerDid,
-          paymentMethodToken: body.paymentMethodToken || 'pm_tok_visa_4242',
+          paymentMethodToken: body.paymentMethodToken ?? null,
           rawRequestPayload: body,
         });
         return sendJson(res, 201, result);
@@ -773,6 +787,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         res.writeHead(200, {
           'Content-Type': MIME_TYPES['.mjs'],
           'Content-Length': content.length,
+          ...STATIC_SECURITY_HEADERS,
         });
         return res.end(content);
       }
@@ -787,6 +802,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           res.writeHead(200, {
             'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
             'Content-Length': content.length,
+            ...STATIC_SECURITY_HEADERS,
           });
           return res.end(content);
         }
