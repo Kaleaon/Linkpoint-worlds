@@ -3,6 +3,7 @@ package app.linkpoint.worlds.host
 import app.linkpoint.worlds.format.Json
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.WorldKind
+import app.linkpoint.worlds.format.XmlEscape
 import app.linkpoint.worlds.format.json
 import app.linkpoint.worlds.format.jsonArr
 import app.linkpoint.worlds.format.jsonObj
@@ -693,10 +694,9 @@ class WorldHost(
                 "<name>${Regex.escape(name)}</name>\\s*<value>\\s*(?:<string>)?(.*?)(?:</string>)?\\s*</value>",
                 RegexOption.DOT_MATCHES_ALL,
             ).find(xml) ?: return null
-            return m.groupValues[1]
-                .replace(Regex("<[^>]+>"), "")
-                .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
-                .trim()
+            return XmlEscape.unescape(
+                m.groupValues[1].replace(Regex("<[^>]+>"), ""),
+            ).trim()
         }
     }
 }

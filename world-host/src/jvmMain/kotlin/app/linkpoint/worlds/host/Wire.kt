@@ -1,6 +1,7 @@
 package app.linkpoint.worlds.host
 
 import app.linkpoint.worlds.format.WorldObject
+import app.linkpoint.worlds.format.XmlEscape
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -521,7 +522,5 @@ object LlsdXml {
         }
     }
 
-    fun escape(s: String): String = s
-        .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        .replace("\"", "&quot;")
+    fun escape(s: String): String = XmlEscape.escape(s)
 }

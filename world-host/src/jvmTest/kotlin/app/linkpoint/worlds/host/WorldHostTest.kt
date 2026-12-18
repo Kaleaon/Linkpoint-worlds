@@ -392,6 +392,30 @@ fun main() {
         open.close()
     }
 
+    // LlsdXml.escape + WorldHost.xmlMember XML entity round-trips.
+    run {
+        val samples = listOf(
+            """A & B <tag> "quoted"""",
+            "&lt;already&gt; &amp; &quot;escaped&quot;",
+            "&amp;lt;double&amp;gt;",
+        )
+        for ((idx, sample) in samples.withIndex()) {
+            val escaped = LlsdXml.escape(sample)
+            val xml = "<member><name>field</name><value><string>$escaped</string></value></member>"
+            val decoded = WorldHost.xmlMember(xml, "field")
+            check("xmlMember round-trip sample #$idx", decoded == sample, "escaped=$escaped decoded=$decoded")
+        }
+        check(
+            "LlsdXml.escape encodes &, <, >, and \"",
+            LlsdXml.escape("""&<>""" + "\"") == "&amp;&lt;&gt;&quot;",
+            LlsdXml.escape("""&<>""" + "\""),
+        )
+        check(
+            "WorldHost.xmlMember preserves pre-escaped &amp;lt; as &lt;",
+            WorldHost.xmlMember("<member><name>k</name><value><string>&amp;lt;</string></value></member>", "k") == "&lt;",
+        )
+    }
+
     println("world-host: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
 }
