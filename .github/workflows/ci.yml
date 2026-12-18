@@ -156,6 +156,23 @@ jobs:
           cargo build -p linkpoint-core -p linkpoint-uniffi --target aarch64-linux-android
           test -f target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
 
+  web-reflow:
+    name: Web 320px Reflow Check
+    needs:
+      - repo-checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Playwright and Chromium
+        run: |
+          python3 -m pip install --upgrade playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run 320px reflow regression checks
+        run: python3 tests/reflow_check.py
+
   ci-gate:
     name: CI Gate
     needs:
@@ -163,6 +180,7 @@ jobs:
       - rust-ci
       - test-cross-platform
       - uniffi-kotlin-and-android
+      - web-reflow
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -173,14 +191,21 @@ jobs:
           RUST_CI_RESULT: ${{ needs.rust-ci.result }}
           TEST_CROSS_PLATFORM_RESULT: ${{ needs.test-cross-platform.result }}
           UNIFFI_ANDROID_RESULT: ${{ needs.uniffi-kotlin-and-android.result }}
+          WEB_REFLOW_RESULT: ${{ needs.web-reflow.result }}
         run: |
           echo "repo-checks: ${REPO_CHECKS_RESULT}"
           echo "rust-ci: ${RUST_CI_RESULT}"
           echo "test-cross-platform: ${TEST_CROSS_PLATFORM_RESULT}"
           echo "uniffi-kotlin-and-android: ${UNIFFI_ANDROID_RESULT}"
+          echo "web-reflow: ${WEB_REFLOW_RESULT}"
 
           if [[ "${REPO_CHECKS_RESULT}" != "success" ]]; then
             echo "::error::repo-checks did not succeed (result: ${REPO_CHECKS_RESULT})."
+            exit 1
+          fi
+
+          if [[ "${WEB_REFLOW_RESULT}" != "success" ]]; then
+            echo "::error::web-reflow did not succeed (result: ${WEB_REFLOW_RESULT})."
             exit 1
           fi
 
