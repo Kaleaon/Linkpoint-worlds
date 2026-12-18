@@ -8,6 +8,7 @@
  */
 
 import crypto from 'node:crypto';
+import { codedError } from '../errors.mjs';
 import {
   MATURITY_RATINGS,
   normalizePermissions,
@@ -95,22 +96,19 @@ export class CatalogService {
     releaseNotes = 'Initial release',
   }) {
     if (!MATURITY_RATINGS.includes(maturityRating)) {
-      const err = new Error(`Invalid maturityRating: ${maturityRating}`);
-      err.code = 'INVALID_MATURITY_RATING';
-      throw err;
+      throw codedError('INVALID_MATURITY_RATING', `Invalid maturityRating: ${maturityRating}`);
     }
     if (!Number.isInteger(priceCents) || priceCents < 50) {
-      const err = new Error('priceCents must be an integer >= 50 ($0.50 minimum)');
-      err.code = 'INVALID_PRICE';
-      throw err;
+      throw codedError('INVALID_PRICE', 'priceCents must be an integer >= 50 ($0.50 minimum)');
     }
 
     // Step 1: Verify creator DID provenance signature BEFORE pinning
     const provCheck = verifyProvenanceManifest(provenanceManifest);
     if (!provCheck.valid) {
-      const err = new Error(`Rejected upload: invalid creator DID provenance signature (${provCheck.reason})`);
-      err.code = 'INVALID_PROVENANCE_SIGNATURE';
-      throw err;
+      throw codedError(
+        'INVALID_PROVENANCE_SIGNATURE',
+        `Rejected upload: invalid creator DID provenance signature (${provCheck.reason})`,
+      );
     }
 
     // Step 2: Pin encrypted blob (also enforces raw unencrypted mesh rejection)
@@ -123,11 +121,10 @@ export class CatalogService {
 
     // Step 3: Verify BLAKE3 hash matches signed provenance manifest
     if (pinResult.blake3Hash !== provenanceManifest.assetHash) {
-      const err = new Error(
+      throw codedError(
+        'PROVENANCE_HASH_MISMATCH',
         `Rejected upload: encrypted blob BLAKE3 hash (${pinResult.blake3Hash}) does not match signed provenance (${provenanceManifest.assetHash})`,
       );
-      err.code = 'PROVENANCE_HASH_MISMATCH';
-      throw err;
     }
 
     const storefront =
@@ -466,14 +463,10 @@ export class CatalogService {
 
   addReview({ listingId, buyerDid, buyerName, rating, comment, verifiedPurchase = false }) {
     if (!this.listings.has(listingId)) {
-      const err = new Error(`Listing not found: ${listingId}`);
-      err.code = 'LISTING_NOT_FOUND';
-      throw err;
+      throw codedError('LISTING_NOT_FOUND', `Listing not found: ${listingId}`);
     }
     if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
-      const err = new Error('Rating must be an integer between 1 and 5');
-      err.code = 'INVALID_RATING';
-      throw err;
+      throw codedError('INVALID_RATING', 'Rating must be an integer between 1 and 5');
     }
     const review = {
       reviewId: `rev_${crypto.randomBytes(5).toString('hex')}`,

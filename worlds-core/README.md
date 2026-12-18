@@ -18,6 +18,7 @@ Rust networking, state-sync, and encrypted asset core for **Linkpoint Worlds** (
 ## What it implements
 
 ### Host-gated signed intents, permissions & Loro undo
+
 - **Cryptographic DID identity (`src/identity.rs`)**: Ed25519 `did:key:z...`
   encoding/decoding and domain-separated signing/verification.
 - **Access control & Second Life-style permissions (`src/permissions.rs`)**:
@@ -77,6 +78,7 @@ Implements the dual-channel P2P architecture for 1–30 peer serverless personal
   - Monotonic `TickFilter` drops stale or out-of-order datagrams (`pkt.tick <= last_tick`) without blocking newer frames.
 
 ### Encrypted Asset Distribution & Forensic Watermarking
+
 - **Single encrypted base blob (`src/blob.rs`)**: `CreatorUploadPipeline` encrypts each UGC `.glb` mesh once with a random 32-byte Content Encryption Key (ChaCha20-Poly1305), computes a perceptual 3D geometry hash, signs the canonical header and ciphertext with the creator's Ed25519 `did:key`, and derives a single shared BLAKE3 `AssetHash`.
 - **CRDT scene compatibility (`src/crdt.rs`)**: `WorldCrdt` uses `loro::LoroDoc` and `LoroTree` (`"scene"` tree) with the single shared `"asset_hash"` metadata field so all peers fetch the exact same content-addressed blob.
 - **Content-addressed P2P caching (`src/p2p_blobs.rs`)**: `IrohBlobsSwarm` serves the encrypted base blob from the origin once and from peer caches thereafter (O(1) origin bulk egress; 93.75% hit rate at 16 viewers, 99.90% at 1,000 viewers). `EncryptedDiskBlobCache` stores only encrypted `.encblob` files under partitioned `cache/federated/blobs/` (TPV isolation; never plaintext `.glb` or `.fbx`).

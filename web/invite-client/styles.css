@@ -415,15 +415,18 @@ details.advanced-box summary {
   font-size: 0.75rem;
 }
 
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
+dialog.modal-dialog {
+  width: min(580px, calc(100vw - 40px));
+  max-width: 580px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  overflow: visible;
+}
+
+dialog.modal-dialog::backdrop {
   background: rgba(2, 6, 23, 0.75);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  z-index: 50;
 }
 
 .modal-card {
