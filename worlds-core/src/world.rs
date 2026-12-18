@@ -1,8 +1,9 @@
 //! Per-world manifold parameters, random `world_seed` & `TopicId` generation,
 //! CRDT-shaped `WorldDoc` state, topic rotation, and world locking.
 
-use crate::crypto::{hex_encode, random_bytes_32, random_u64, PublicKey};
-use crate::json::{obj, JsonValue};
+use rand::rngs::OsRng;
+use rand::{Rng, RngCore};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -63,7 +64,7 @@ pub struct WorldConfig {
     pub world_seed: u64,
     pub gen_version: u32,
     pub topic_id: TopicId,
-    pub owner_pubkey: PublicKey,
+    pub owner_pubkey: [u8; 32],
     pub locked: bool,
 }
 
@@ -97,7 +98,7 @@ impl WorldConfig {
         world_name: impl Into<String>,
         manifold: ManifoldKind,
         radius: f64,
-        owner_pubkey: PublicKey,
+        owner_pubkey: [u8; 32],
     ) -> Result<Self, WorldConfigError> {
         let name = world_name.into().trim().to_string();
         if name.is_empty() {
@@ -118,13 +119,16 @@ impl WorldConfig {
             });
         }
 
+        let mut topic_id = [0u8; 32];
+        OsRng.fill_bytes(&mut topic_id);
+
         Ok(Self {
             world_name: name,
             manifold,
             radius,
-            world_seed: random_u64(),
+            world_seed: OsRng.gen(),
             gen_version: DEFAULT_GEN_VERSION,
-            topic_id: random_bytes_32(),
+            topic_id,
             owner_pubkey,
             locked: false,
         })
@@ -133,9 +137,10 @@ impl WorldConfig {
     /// Rotates the world's `TopicId` to a fresh 32-byte random value, invalidating
     /// previously shared invite links.
     pub fn rotate_topic(&mut self) -> TopicId {
-        let mut next = random_bytes_32();
+        let mut next = [0u8; 32];
+        OsRng.fill_bytes(&mut next);
         while next == self.topic_id {
-            next = random_bytes_32();
+            OsRng.fill_bytes(&mut next);
         }
         self.topic_id = next;
         next
@@ -146,39 +151,30 @@ impl WorldConfig {
     }
 
     pub fn topic_hex(&self) -> String {
-        hex_encode(&self.topic_id)
+        hex::encode(self.topic_id)
     }
 
     pub fn topic_fingerprint(&self) -> String {
-        hex_encode(&self.topic_id[..6])
+        hex::encode(&self.topic_id[..6])
     }
 
     pub fn owner_fingerprint(&self) -> String {
-        hex_encode(&self.owner_pubkey[..8])
+        hex::encode(&self.owner_pubkey[..8])
     }
 
-    pub fn to_json(&self) -> JsonValue {
-        obj(vec![
-            ("world_name", JsonValue::String(self.world_name.clone())),
-            ("manifold", JsonValue::String(self.manifold.as_str().into())),
-            ("radius", JsonValue::Number(self.radius)),
-            ("world_seed", JsonValue::String(self.world_seed.to_string())),
-            ("gen_version", JsonValue::Number(self.gen_version as f64)),
-            ("topic_id", JsonValue::String(self.topic_hex())),
-            (
-                "topic_fingerprint",
-                JsonValue::String(self.topic_fingerprint()),
-            ),
-            (
-                "owner_pubkey",
-                JsonValue::String(hex_encode(&self.owner_pubkey)),
-            ),
-            (
-                "owner_fingerprint",
-                JsonValue::String(self.owner_fingerprint()),
-            ),
-            ("locked", JsonValue::Bool(self.locked)),
-        ])
+    pub fn to_json(&self) -> Value {
+        json!({
+            "world_name": self.world_name,
+            "manifold": self.manifold.as_str(),
+            "radius": self.radius,
+            "world_seed": self.world_seed.to_string(),
+            "gen_version": self.gen_version,
+            "topic_id": self.topic_hex(),
+            "topic_fingerprint": self.topic_fingerprint(),
+            "owner_pubkey": hex::encode(self.owner_pubkey),
+            "owner_fingerprint": self.owner_fingerprint(),
+            "locked": self.locked,
+        })
     }
 }
 
@@ -201,31 +197,29 @@ impl WorldDoc {
         }
     }
 
-    pub fn to_json(&self) -> JsonValue {
-        let mut scene_map = BTreeMap::new();
+    pub fn to_json(&self) -> Value {
+        let mut scene_map = Map::new();
         for (k, v) in &self.scene_objects {
-            scene_map.insert(k.clone(), JsonValue::String(v.clone()));
+            scene_map.insert(k.clone(), Value::String(v.clone()));
         }
-        obj(vec![
-            ("world", self.config.to_json()),
-            ("scene", JsonValue::Object(scene_map)),
-            ("revision", JsonValue::Number(self.revision as f64)),
-        ])
+        json!({
+            "world": self.config.to_json(),
+            "scene": Value::Object(scene_map),
+            "revision": self.revision,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::Keypair;
+    use ed25519_dalek::SigningKey;
 
     #[test]
     fn generates_unique_random_seed_and_topic() {
-        let kp = Keypair::generate();
-        let w1 =
-            WorldConfig::new_random("Luna One", ManifoldKind::Sphere, 64.0, kp.public).unwrap();
-        let w2 =
-            WorldConfig::new_random("Halo Ring", ManifoldKind::Ring, 128.0, kp.public).unwrap();
+        let pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let w1 = WorldConfig::new_random("Luna One", ManifoldKind::Sphere, 64.0, pubkey).unwrap();
+        let w2 = WorldConfig::new_random("Halo Ring", ManifoldKind::Ring, 128.0, pubkey).unwrap();
 
         assert_ne!(w1.topic_id, w2.topic_id);
         assert_ne!(w1.topic_id, [7u8; 32]); // Never hardcoded PLANET_TOPIC
@@ -234,9 +228,8 @@ mod tests {
 
     #[test]
     fn rotate_topic_changes_topic_id() {
-        let kp = Keypair::generate();
-        let mut w =
-            WorldConfig::new_random("Orbital", ManifoldKind::Ring, 96.0, kp.public).unwrap();
+        let pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let mut w = WorldConfig::new_random("Orbital", ManifoldKind::Ring, 96.0, pubkey).unwrap();
         let old_topic = w.topic_id;
         let new_topic = w.rotate_topic();
         assert_ne!(old_topic, new_topic);
@@ -245,17 +238,17 @@ mod tests {
 
     #[test]
     fn validates_title_and_radius_bounds() {
-        let kp = Keypair::generate();
+        let pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
         assert_eq!(
-            WorldConfig::new_random("   ", ManifoldKind::Sphere, 64.0, kp.public).unwrap_err(),
+            WorldConfig::new_random("   ", ManifoldKind::Sphere, 64.0, pubkey).unwrap_err(),
             WorldConfigError::EmptyTitle
         );
         assert!(matches!(
-            WorldConfig::new_random("Small", ManifoldKind::Sphere, 4.0, kp.public),
+            WorldConfig::new_random("Small", ManifoldKind::Sphere, 4.0, pubkey),
             Err(WorldConfigError::InvalidRadius { .. })
         ));
         assert!(matches!(
-            WorldConfig::new_random("Huge", ManifoldKind::Sphere, 5000.0, kp.public),
+            WorldConfig::new_random("Huge", ManifoldKind::Sphere, 5000.0, pubkey),
             Err(WorldConfigError::InvalidRadius { .. })
         ));
     }

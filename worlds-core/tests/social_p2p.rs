@@ -15,7 +15,7 @@ async fn end_to_end_friends_presence_join_request_invite_rotation_and_block() {
     let id_a = Identity::load_or_create(dir_a.path(), Some("Alice")).unwrap();
     let id_b = Identity::load_or_create(dir_b.path(), Some("Bob")).unwrap();
     assert_eq!(
-        id_a.to_crypto_keypair().public,
+        id_a.to_signing_key().verifying_key().to_bytes(),
         *id_a.endpoint_id().as_bytes()
     );
 
@@ -56,10 +56,15 @@ async fn end_to_end_friends_presence_join_request_invite_rotation_and_block() {
 
     // 2. Host an unlocked world with status JoinMe -> Friend B sees live presence
     //    and joins in one click without copying an invite link.
-    let kp_a = id_a.to_crypto_keypair();
-    let cfg = WorldConfig::new_random("Starlight Sphere", ManifoldKind::Sphere, 64.0, kp_a.public)
-        .unwrap();
-    let host = Arc::new(WorldHost::start(kp_a, cfg.clone(), "127.0.0.1:0").unwrap());
+    let signing_key_a = id_a.to_signing_key();
+    let cfg = WorldConfig::new_random(
+        "Starlight Sphere",
+        ManifoldKind::Sphere,
+        64.0,
+        signing_key_a.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let host = Arc::new(WorldHost::start(signing_key_a, cfg.clone(), "127.0.0.1:0").unwrap());
     node_a.set_hosted_world(Some(Arc::clone(&host))).await;
     let delivered = node_a.set_status(PresenceStatus::JoinMe).await;
     assert_eq!(delivered, 1);
