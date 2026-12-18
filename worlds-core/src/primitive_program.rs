@@ -342,11 +342,11 @@ impl PrimitiveProgram {
         out.push(0); // flags
         out.extend_from_slice(&0u16.to_le_bytes()); // reserved
         out.extend_from_slice(&(n as u32).to_le_bytes());
-        for val in &bbox_min {
-            out.extend_from_slice(&val.to_le_bytes());
+        for v in bbox_min {
+            out.extend_from_slice(&v.to_le_bytes());
         }
-        for val in &extent {
-            out.extend_from_slice(&val.to_le_bytes());
+        for v in extent {
+            out.extend_from_slice(&v.to_le_bytes());
         }
         out.extend_from_slice(b"GEO1");
         out.extend_from_slice(&((n * 31) as u32).to_le_bytes());
