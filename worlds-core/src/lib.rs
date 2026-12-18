@@ -80,6 +80,7 @@ pub mod p2p_blobs;
 pub mod packet;
 pub mod permissions;
 pub mod prediction;
+pub mod primitive_program;
 pub mod procedural;
 pub mod protocol;
 pub mod report;
@@ -151,6 +152,9 @@ pub use p2p_blobs::{
 pub use permissions::{
     ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
     WorldPolicy, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY, PERM_NONE, PERM_TRANSFER,
+};
+pub use primitive_program::{
+    PrimitiveProgram, PrimitiveProgramError, PrimitiveProgramLimits, PrimitiveSign, SignedPrimitive,
 };
 pub use procedural::{
     derive_node_seed, DeterministicRng, EffectiveBudgets, GeneratedWorld, Heightfield,
