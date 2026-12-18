@@ -1,4 +1,5 @@
 import { blake3Hex } from '/crypto/blake3.mjs';
+import { announceStatus, announceAlert } from '/announcer.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
@@ -104,6 +105,8 @@ const state = {
   authToken: null,
   authRole: null,
   listings: [],
+  lastCatalogCount: null,
+  catalogRequestSeq: 0,
   cart: { items: [], totalCents: 0 },
   inventory: [],
   demoAnimId: null,
@@ -145,13 +148,20 @@ async function authenticateBrowserSession() {
   state.authRole = session.role;
 }
 
-function showToast(msg, isError = false) {
+function showToast(msg, isError = false, { announce = true } = {}) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.borderColor = isError ? '#ef4444' : '#38bdf8';
   el.classList.remove('hidden');
   clearTimeout(el._timer);
   el._timer = setTimeout(() => el.classList.add('hidden'), 4200);
+  if (announce) {
+    if (isError) {
+      announceAlert(msg);
+    } else {
+      announceStatus(msg);
+    }
+  }
 }
 
 function switchTab(tabId) {
@@ -188,8 +198,10 @@ async function init() {
   });
 
   ['searchQuery', 'filterCategory', 'filterMaturity', 'filterStorefront', 'filterCopy', 'filterModify', 'filterTransfer', 'filterDemo'].forEach((id) => {
-    document.getElementById(id).addEventListener('input', loadCatalog);
-    document.getElementById(id).addEventListener('change', loadCatalog);
+    const el = document.getElementById(id);
+    const onFilterChange = () => loadCatalog({ announce: true });
+    el.addEventListener('input', onFilterChange);
+    el.addEventListener('change', onFilterChange);
   });
 
   document.getElementById('checkoutBtn').addEventListener('click', handleCheckout);
@@ -201,7 +213,7 @@ async function init() {
       switchTab('cart');
     }
   });
-  document.getElementById('pubPrice').addEventListener('input', updateLiveFeePreview);
+  document.getElementById('pubPrice').addEventListener('input', () => updateLiveFeePreview({ announce: true }));
   document.getElementById('publishForm').addEventListener('submit', handlePublishListing);
   document.getElementById('ledgerCreatorSelect').addEventListener('change', loadCreatorPayouts);
   document.getElementById('runPayoutBtn').addEventListener('click', handleRunPayout);
@@ -211,7 +223,8 @@ async function init() {
   await Promise.all([loadCatalog(), loadCart(), loadOrders(), loadVerifierView()]);
 }
 
-async function loadCatalog() {
+async function loadCatalog({ announce = false } = {}) {
+  const requestSeq = ++state.catalogRequestSeq;
   const params = new URLSearchParams();
   const q = document.getElementById('searchQuery').value.trim();
   if (q) params.set('q', q);
@@ -225,7 +238,21 @@ async function loadCatalog() {
   if (document.getElementById('filterDemo').checked) params.set('demoOnly', 'true');
 
   const data = await api(`/api/listings?${params.toString()}`);
+  if (requestSeq !== state.catalogRequestSeq) return;
+
+  const prevCount = state.lastCatalogCount;
   state.listings = data.listings;
+  state.lastCatalogCount = state.listings.length;
+
+  if (announce && prevCount !== null && state.listings.length !== prevCount) {
+    const count = state.listings.length;
+    const summary =
+      count === 0
+        ? 'No listings match your filters.'
+        : `Showing ${count} ${count === 1 ? 'listing' : 'listings'}.`;
+    announceStatus(summary, { debounceMs: 350 });
+  }
+
   const grid = document.getElementById('catalogGrid');
   if (!state.listings.length) {
     grid.innerHTML = `<div class="card muted">No creator-signed listings match your filters.</div>`;
@@ -409,12 +436,23 @@ function renderCart() {
 
   listEl.querySelectorAll('[data-remove-cart]').forEach((b) =>
     b.addEventListener('click', async () => {
-      const { cart } = await api(
-        `/api/cart/items/${b.dataset.removeCart}`,
-        { method: 'DELETE' },
-      );
-      state.cart = cart;
-      renderCart();
+      try {
+        const removed = state.cart.items.find((i) => i.cartItemId === b.dataset.removeCart);
+        const { cart } = await api(
+          `/api/cart/items/${b.dataset.removeCart}`,
+          { method: 'DELETE' },
+        );
+        state.cart = cart;
+        renderCart();
+        const remaining = cart.itemCount || 0;
+        const remainingText =
+          remaining === 0
+            ? 'Cart is now empty.'
+            : `${remaining} ${remaining === 1 ? 'item' : 'items'} remaining in cart.`;
+        announceStatus(`Removed ${removed ? removed.title : 'item'} from cart. ${remainingText}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
     }),
   );
 
@@ -446,12 +484,17 @@ async function handleCheckout() {
       <p class="muted" style="margin-top:8px;">Atomically minted <strong>${data.licenses.length}</strong> Ed25519-signed DID License Receipt(s):</p>
       <pre class="code-block">${JSON.stringify(data.licenses[0].receipt, null, 2)}</pre>
     `;
-    showToast(`Order ${data.order.orderId} settled and DID licenses minted!`);
+    const licCount = data.licenses.length;
+    showToast(`Order ${data.order.orderId} settled and DID licenses minted!`, false, { announce: false });
+    announceStatus(
+      `Payment settled for order ${data.order.orderId}. Minted ${licCount} DID ${licCount === 1 ? 'license' : 'licenses'}.`,
+    );
     await Promise.all([loadCart(), loadOrders(), loadVerifierView()]);
   } catch (err) {
     resultBox.classList.remove('hidden');
     resultBox.innerHTML = `<div class="badge red">Checkout Declined — Atomic Rollback</div><p class="muted">${err.message}. Zero DID licenses were minted.</p>`;
-    showToast(err.message, true);
+    showToast(err.message, true, { announce: false });
+    announceAlert(`Checkout declined: ${err.message}. Zero DID licenses were minted.`);
   }
 }
 
@@ -546,12 +589,16 @@ async function handleRedelivery(licenseId) {
       <h3 style="margin:8px 0 4px;">${res.listingTitle} (Redelivery #${res.redeliveryCount})</h3>
       <p class="muted">Source: <strong>${res.servedFrom}</strong> • Cipher: <code>${res.encryptedStream.algorithm}</code> • BLAKE3: <code>${res.encryptedStream.blake3Hash.slice(0, 24)}…</code> • Size: ${res.encryptedStream.sizeBytes} bytes</p>
     `;
-    showToast(`Redelivered encrypted asset from ${res.servedFrom}`);
+    showToast(`Redelivered encrypted asset from ${res.servedFrom}`, false, { announce: false });
+    announceStatus(
+      `Redelivered ${res.listingTitle} from ${res.servedFrom} (redelivery #${res.redeliveryCount}).`,
+    );
     await loadOrders();
   } catch (err) {
     out.classList.remove('hidden');
     out.innerHTML = `<div class="badge red">Redelivery Blocked</div><p class="muted">${err.message}</p>`;
-    showToast(err.message, true);
+    showToast(err.message, true, { announce: false });
+    announceAlert(`Redelivery blocked: ${err.message}`);
   }
 }
 
@@ -571,8 +618,9 @@ async function handleRefund(licenseId) {
   }
 }
 
-function updateLiveFeePreview() {
-  const cents = Math.round(Number(document.getElementById('pubPrice').value || 0) * 100);
+function updateLiveFeePreview({ announce = false } = {}) {
+  const rawPrice = Number(document.getElementById('pubPrice').value || 0);
+  const cents = Number.isFinite(rawPrice) ? Math.round(rawPrice * 100) : 0;
   const platformFee = Math.round(cents * 0.1);
   const procFee = Math.round(cents * 0.029) + 30;
   const net = Math.max(0, cents - platformFee - procFee);
@@ -581,6 +629,12 @@ function updateLiveFeePreview() {
     Gross ${fmtUsd(cents)} → Hub Fee (10%): ${fmtUsd(platformFee)} • Processor (2.9%+$0.30): ${fmtUsd(procFee)} •
     <strong>Creator Net: ${fmtUsd(net)}</strong>
   `;
+  if (announce) {
+    announceStatus(
+      `Fee preview updated: Gross ${fmtUsd(cents)}, Hub Fee ${fmtUsd(platformFee)}, Processor ${fmtUsd(procFee)}, Creator Net ${fmtUsd(net)}.`,
+      { debounceMs: 350 },
+    );
+  }
 }
 
 async function handlePublishListing(e) {
@@ -731,29 +785,41 @@ async function loadVerifierView() {
 async function handleWorldVerify() {
   const licenseId = document.getElementById('verifyLicenseSelect').value;
   if (!licenseId) return showToast('Purchase an item first to verify a DID license.', true);
-  const data = await api('/api/world/verify', {
-    method: 'POST',
-    body: JSON.stringify({ licenseId }),
-  });
+  try {
+    const data = await api('/api/world/verify', {
+      method: 'POST',
+      body: JSON.stringify({ licenseId }),
+    });
 
-  const k = data.decryptionKeyCheck;
-  const w = data.remoteWasmCheck;
-  document.getElementById('verifierResults').innerHTML = `
-    <div class="status-card ${k.allowed ? 'ok' : 'blocked'}">
-      <div class="row-between">
-        <strong>Decryption Key Request (${data.worldName})</strong>
-        <span class="badge ${k.allowed ? 'green' : 'red'}">${k.code}</span>
+    const k = data.decryptionKeyCheck;
+    const w = data.remoteWasmCheck;
+    document.getElementById('verifierResults').innerHTML = `
+      <div class="status-card ${k.allowed ? 'ok' : 'blocked'}">
+        <div class="row-between">
+          <strong>Decryption Key Request (${data.worldName})</strong>
+          <span class="badge ${k.allowed ? 'green' : 'red'}">${k.code}</span>
+        </div>
+        <p class="muted">${k.reason}</p>
       </div>
-      <p class="muted">${k.reason}</p>
-    </div>
-    <div class="status-card ${w.executed ? 'ok' : 'blocked'}">
-      <div class="row-between">
-        <strong>Remote WASM Script Execution (<code>${w.scriptId}</code>)</strong>
-        <span class="badge ${w.executed ? 'green' : 'red'}">${w.code}</span>
+      <div class="status-card ${w.executed ? 'ok' : 'blocked'}">
+        <div class="row-between">
+          <strong>Remote WASM Script Execution (<code>${w.scriptId}</code>)</strong>
+          <span class="badge ${w.executed ? 'green' : 'red'}">${w.code}</span>
+        </div>
+        <p class="muted">${w.executed ? w.output.effect : w.reason}</p>
       </div>
-      <p class="muted">${w.executed ? w.output.effect : w.reason}</p>
-    </div>
-  `;
+    `;
+
+    const keySummary = k.allowed
+      ? `Decryption key allowed (${k.code})`
+      : `Decryption key blocked (${k.code})`;
+    const wasmSummary = w.executed
+      ? `Remote WASM executed (${w.code})`
+      : `Remote WASM blocked (${w.code})`;
+    announceStatus(`Verification for ${data.worldName}: ${keySummary}. ${wasmSummary}.`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
 }
 
 init();
