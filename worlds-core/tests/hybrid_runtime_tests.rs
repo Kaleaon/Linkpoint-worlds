@@ -412,16 +412,18 @@ async fn creator_node_outage_falls_back_within_timeout_and_shows_health_badge() 
             }
         }
     ));
-    // Local fallback added +5 to previous heading 10 -> 15 without stalling buyer steering.
+    // Local read-only mode preserves state (heading = 10) without executing local WASM.
     let heading = i32::from_le_bytes(r2.output.try_into().unwrap());
-    assert_eq!(heading, 15);
+    assert_eq!(heading, 10);
+    assert_eq!(runtime.sandbox().compile_count(), 0);
 
-    // Health badge is visible, non-blocking, has clear cause text and working reconnect action.
+    // Status badge is visible, non-blocking, uses plain language (no internal jargon), and has Retry.
     let badge = runtime.health_badge("rover-2").unwrap();
     assert!(badge.visible);
     assert_eq!(badge.status, HealthStatus::Degraded);
-    assert_eq!(badge.badge_label, "Local Fallback");
-    assert!(badge.cause_text.contains("60 ms"));
+    assert!(badge.can_manual_retry);
+    assert!(!badge.detail.contains("60 ms"));
+    assert!(badge.detail.to_lowercase().contains("paused"));
     let reconnect = badge.reconnect_action.expect("reconnect action present");
     assert!(reconnect.enabled);
     assert_eq!(reconnect.item_id, "rover-2");
@@ -461,12 +463,13 @@ async fn high_rtt_switches_to_local_fallback_and_recovers_with_backoff_and_recon
             cause: FallbackCause::RttCeilingExceeded { ceiling_ms: 33, .. }
         }
     ));
-    assert_eq!(i32::from_le_bytes(r1.output.try_into().unwrap()), 10);
+    assert_eq!(runtime.sandbox().compile_count(), 0);
 
     let badge = runtime.health_badge("rover-3").unwrap();
     assert!(badge.visible);
-    assert_eq!(badge.badge_label, "High Latency · Local Mode");
-    assert!(badge.cause_text.contains("33 ms"));
+    assert!(!badge.title.to_lowercase().contains("rtt"));
+    assert!(!badge.detail.contains("33 ms"));
+    assert!(!badge.detail.to_lowercase().contains("interactive budget"));
 
     // Probe before backoff elapses -> skipped.
     assert!(matches!(
@@ -498,13 +501,13 @@ async fn high_rtt_switches_to_local_fallback_and_recovers_with_backoff_and_recon
         ExecutionMode::RemoteOnline
     );
 
-    // Next steering action runs remotely starting from reconciled heading 10 (+10 -> 20).
+    // Next steering action runs remotely starting from reconciled heading 0 (+10 -> 10).
     let r2 = runtime
         .execute_action("rover-3", "steer", &[1])
         .await
         .unwrap();
     assert!(!r2.executed_locally);
-    assert_eq!(r2.output, b"remote_heading:20");
+    assert_eq!(r2.output, b"remote_heading:10");
 }
 
 #[tokio::test]
@@ -882,7 +885,9 @@ async fn creator_permanent_retirement_activates_did_verified_escrow_bundle() {
 
     let badge = runtime.health_badge("rover-9").unwrap();
     assert_eq!(badge.status, HealthStatus::EscrowLocal);
-    assert_eq!(badge.badge_label, "Archived Local Mode");
+    assert_eq!(badge.title, "Offline archive mode");
+    assert!(!badge.detail.to_lowercase().contains("did-verified"));
+    assert!(!badge.detail.to_lowercase().contains("archival escrow"));
     assert!(badge.visible);
 }
 
@@ -1008,7 +1013,8 @@ fn register_item_and_activate_escrow_reject_invalid_wasm_eagerly() {
     let clock = Arc::new(MockClock::new(110_000));
     let mut runtime = HybridScriptRuntime::new(ScriptRuntimeConfig::default(), transport, clock);
 
-    // Invalid fallback WASM bytes (validly signed) must fail eagerly during register_item.
+    // Fallback WASM modules are never compiled or executed in LocalWasmSandbox during
+    // normal registration (LocalWasmSandbox is reserved strictly for verified escrow bundles).
     let bad_fallback = creator.sign_wasm_module(
         "bad-wasm-item",
         WasmModuleKind::LocalFallback,
@@ -1024,14 +1030,10 @@ fn register_item_and_activate_escrow_reject_invalid_wasm_eagerly() {
         ownership_receipt: None,
         escrow_bundle: None,
     };
-    assert!(matches!(
-        runtime.register_item(bad_pkg),
-        Err(RuntimeError::Sandbox(SandboxError::WasmError(_)))
-    ));
-    assert!(matches!(
-        runtime.item_mode("bad-wasm-item"),
-        Err(RuntimeError::ItemNotFound(_))
-    ));
+    runtime
+        .register_item(bad_pkg)
+        .expect("fallback WASM is not compiled into LocalWasmSandbox");
+    assert_eq!(runtime.sandbox().compile_count(), 0);
 
     // Register a valid item, then try activating an escrow bundle with invalid WASM bytecode.
     runtime
@@ -1210,28 +1212,27 @@ async fn hybrid_runtime_compiles_fallback_and_escrow_modules_once_across_repeate
         transport.clone(),
         clock.clone(),
     );
+    // Registering an item does not compile any local WASM until creator-retired escrow is activated.
     runtime.register_item(pkg).unwrap();
-    assert_eq!(runtime.sandbox().compile_count(), 1);
+    assert_eq!(runtime.sandbox().compile_count(), 0);
 
-    // Run 30 ticks in LocalFallback mode: fallback module must be compiled only once.
+    // Run 30 ticks in temporary LocalFallback mode: LocalWasmSandbox is never invoked.
     transport.set_online(false);
-    for tick in 1..=30 {
+    for _tick in 1..=30 {
         clock.advance_ms(16);
         let res = runtime
             .execute_action("rover-cache", "steer", &[1])
             .await
             .unwrap();
         assert!(res.executed_locally);
-        assert_eq!(i32::from_le_bytes(res.output.try_into().unwrap()), tick * 5);
     }
-    assert_eq!(runtime.sandbox().compile_count(), 1);
+    assert_eq!(runtime.sandbox().compile_count(), 0);
     assert_eq!(runtime.checkpoint_store().total_writes(), 1);
 
-    // Activate escrow archival bundle: archival module compiles once, then never again.
+    // Activate verified creator-retired escrow bundle: archival module compiles once, then never again.
     runtime.activate_escrow_bundle("rover-cache", None).unwrap();
-    assert_eq!(runtime.sandbox().compile_count(), 2);
+    assert_eq!(runtime.sandbox().compile_count(), 1);
 
-    let base_heading = 30 * 5;
     for tick in 1..=30 {
         clock.advance_ms(16);
         let res = runtime
@@ -1242,8 +1243,8 @@ async fn hybrid_runtime_compiles_fallback_and_escrow_modules_once_across_repeate
         assert!(matches!(res.mode, ExecutionMode::EscrowArchived { .. }));
         assert_eq!(
             i32::from_le_bytes(res.output.try_into().unwrap()),
-            base_heading + tick * 10
+            tick * 10
         );
     }
-    assert_eq!(runtime.sandbox().compile_count(), 2);
+    assert_eq!(runtime.sandbox().compile_count(), 1);
 }

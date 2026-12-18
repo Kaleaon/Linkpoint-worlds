@@ -1,12 +1,15 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use tempfile::TempDir;
+use worlds_core::manifold::Vec3d;
 use worlds_core::{
-    compute_perceptual_3d_hash, extract_watermark, AssetError, AssetHash, BuyerReceipt,
-    ClientAssetLoader, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedDiskBlobCache,
-    FetchSource, IdentityKeypair, IrohBlobsSwarm, LicenseAuthority, ViewerSessionKeypair,
-    VolatileMesh, WorldCrdt, GLB_MAGIC, MAX_ENVELOPE_BYTES,
+    compute_perceptual_3d_hash, extract_watermark, AssetError, AssetFailureReason, AssetHash,
+    AssetRenderState, BlobSource, BuyerReceipt, ClientAssetLoader, CreatorUploadPipeline,
+    EncryptedAssetBlob, EncryptedAssetLoader, EncryptedDiskBlobCache, FetchSource, IdentityKeypair,
+    IrohBlobsSwarm, LicenseAuthority, PlaceholderKind, ViewerSessionKeypair, VolatileMesh,
+    WorldCrdt, GLB_MAGIC, MAX_ENVELOPE_BYTES,
 };
 
 const FIVE_MB: usize = 5_000_000;
@@ -527,7 +530,7 @@ fn warm_disk_cache_hit_skips_swarm_fetch_and_preserves_watermark() {
 }
 
 #[test]
-fn tampered_disk_cache_blob_is_rejected_with_hash_mismatch() {
+fn corrupted_disk_cache_blob_self_heals_and_refetches_from_swarm() {
     let creator = IdentityKeypair::from_seed([0x71; 32]);
     let authority_id = IdentityKeypair::from_seed([0x72; 32]);
     let viewer = IdentityKeypair::from_seed([0x73; 32]);
@@ -562,23 +565,449 @@ fn tampered_disk_cache_blob_is_rejected_with_hash_mismatch() {
         )
         .unwrap();
 
-    let loader = ClientAssetLoader::new(viewer.did(), session, Some(cache));
+    let loader = EncryptedAssetLoader::new(viewer.did(), session, Some(cache.clone()));
 
     // Populate cache via cold load.
-    let _ = loader
+    let cold = loader
         .load_by_hash(&published.asset_hash, &mut swarm, &envelope, BASE_TIME + 5)
         .unwrap();
     assert!(cached_path.exists());
+    assert_eq!(swarm.metrics().total_requests, 1);
 
     // Corrupt a byte in the cached .encblob file on disk.
     let mut on_disk = fs::read(&cached_path).unwrap();
     on_disk[0] ^= 0xFF;
     fs::write(&cached_path, &on_disk).unwrap();
 
-    // Subsequent load must fail closed with AssetError::HashMismatch and make no swarm fetch.
-    let err = loader.load_by_hash(&published.asset_hash, &mut swarm, &envelope, BASE_TIME + 5);
+    // Subsequent load self-heals: deletes the bad file, re-fetches from the swarm without error,
+    // re-populates the valid encrypted cache entry, and produces identical watermarked geometry.
+    let healed = loader
+        .load_by_hash(&published.asset_hash, &mut swarm, &envelope, BASE_TIME + 5)
+        .unwrap();
+    assert_eq!(healed.fetch_source, FetchSource::Origin);
+    assert_eq!(swarm.metrics().total_requests, 2);
+    assert!(cached_path.exists());
+    assert_eq!(
+        healed.gpu_buffer.vertex_positions,
+        cold.gpu_buffer.vertex_positions
+    );
+    assert_eq!(cache.current_bytes(), published.serialized_blob.len());
+
+    // Next load hits the healed local disk cache with zero additional swarm requests.
+    let warm = loader
+        .load_by_hash(&published.asset_hash, &mut swarm, &envelope, BASE_TIME + 5)
+        .unwrap();
+    assert_eq!(warm.fetch_source, FetchSource::LocalDiskCache);
+    assert_eq!(swarm.metrics().total_requests, 2);
+}
+
+#[test]
+fn standard_gltf_2_0_external_glb_parses_watermarks_and_uploads() {
+    let creator = IdentityKeypair::from_seed([0x91; 32]);
+    let authority_id = IdentityKeypair::from_seed([0x92; 32]);
+    let viewer = IdentityKeypair::from_seed([0x93; 32]);
+
+    // Build a standard external glTF 2.0 .glb (Blender-style meshes/primitives/accessors/bufferViews/images).
+    let src_mesh = VolatileMesh::generate_sphere_mesh(128, 0);
+    let fake_png = b"\x89PNG\r\n\x1a\nstandard-gltf2-embedded-texture";
+
+    let mut bin = Vec::new();
+    for p in &src_mesh.positions {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let uv_offset = bin.len();
+    for uv in &src_mesh.uvs {
+        for c in uv {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let img_offset = bin.len();
+    bin.extend_from_slice(fake_png);
+
+    let json = serde_json::json!({
+        "asset": { "version": "2.0", "generator": "Blender 4.2 glTF I/O" },
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": uv_offset, "target": 34962 },
+            { "buffer": 0, "byteOffset": uv_offset, "byteLength": img_offset - uv_offset, "target": 34962 },
+            { "buffer": 0, "byteOffset": img_offset, "byteLength": fake_png.len() }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": src_mesh.positions.len(), "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5126, "count": src_mesh.uvs.len(), "type": "VEC2" }
+        ],
+        "meshes": [{
+            "name": "ExternalProp",
+            "primitives": [{ "attributes": { "POSITION": 0, "TEXCOORD_0": 1 } }]
+        }],
+        "images": [{ "bufferView": 2, "mimeType": "image/png" }]
+    });
+
+    let mut json_bytes = json.to_string().into_bytes();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(0x20);
+    }
+    let bin_padded_len = (bin.len() + 3) & !3;
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_padded_len;
+    let mut external_glb = Vec::with_capacity(total_len);
+    external_glb.extend_from_slice(&GLB_MAGIC);
+    external_glb.extend_from_slice(&2u32.to_le_bytes());
+    external_glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    external_glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    external_glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    external_glb.extend_from_slice(&json_bytes);
+    external_glb.extend_from_slice(&(bin_padded_len as u32).to_le_bytes());
+    external_glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    external_glb.extend_from_slice(&bin);
+    while external_glb.len() < total_len {
+        external_glb.push(0x00);
+    }
+
+    let published = CreatorUploadPipeline::publish_glb(&creator, &external_glb, BASE_TIME)
+        .expect("standard glTF 2.0 GLB should publish");
+
+    let mut authority = LicenseAuthority::new(authority_id, 300);
+    authority.register_asset(
+        published.asset_hash,
+        published.content_encryption_key.clone(),
+    );
+    let session = ViewerSessionKeypair::generate();
+    let (envelope, _) = authority
+        .issue_envelope(
+            &published.asset_hash,
+            &viewer.did(),
+            &session.public_key_bytes(),
+            None,
+            BASE_TIME,
+        )
+        .unwrap();
+
+    let disk = TempDir::new().unwrap();
+    let cache = EncryptedDiskBlobCache::open_with_cap(disk.path(), 1024 * 1024).unwrap();
+    let placeholder = PlaceholderKind::BoundingBox {
+        half_extents: Vec3d::new(1.0, 1.0, 1.0),
+    };
+    let mut loader = EncryptedAssetLoader::spawn_for_asset(
+        published.asset_hash,
+        placeholder,
+        published.serialized_blob.len(),
+        viewer.did(),
+        session,
+        Some(cache),
+    );
+
+    assert_eq!(
+        loader.render_state(),
+        AssetRenderState::Placeholder {
+            kind: placeholder,
+            progress: 0.0,
+            decrypting: false,
+        }
+    );
+
+    for chunk in published.serialized_blob.chunks(512) {
+        loader.on_stream_chunk(chunk);
+    }
+    loader
+        .on_stream_complete_encrypted(FetchSource::Origin, &envelope, BASE_TIME + 5)
+        .unwrap();
+    assert!(matches!(
+        loader.render_state(),
+        AssetRenderState::BlendingIn { .. }
+    ));
+    loader.tick_transition(200);
+    assert_eq!(loader.render_state(), AssetRenderState::Ready);
+
+    let gpu = loader.gpu_buffer().expect("GPU buffer should be ready");
+    assert_eq!(gpu.vertex_positions.len(), src_mesh.positions.len());
+    assert_eq!(gpu.uvs.len(), src_mesh.uvs.len());
+    assert_eq!(gpu.texture_bytes, fake_png);
+
+    let extracted = extract_watermark(
+        &src_mesh.positions,
+        &gpu.vertex_positions,
+        published.asset_hash.as_bytes(),
+    )
+    .expect("watermark must extract cleanly from standard glTF 2.0 mesh");
+    let record = authority
+        .lookup_watermark(extracted.watermark_id)
+        .expect("watermark record should resolve");
+    assert_eq!(record.viewer_did, viewer.did());
+}
+
+#[test]
+fn stream_completion_errors_transition_to_failed_and_retry_recovers() {
+    let creator = IdentityKeypair::from_seed([0xA1; 32]);
+    let authority_id = IdentityKeypair::from_seed([0xA2; 32]);
+    let viewer = IdentityKeypair::from_seed([0xA3; 32]);
+
+    let mesh = VolatileMesh::generate_sphere_mesh(128, 64);
+    let glb = mesh.to_glb_bytes().unwrap();
+    let published = CreatorUploadPipeline::publish_glb(&creator, &glb, BASE_TIME).unwrap();
+
+    let mut authority = LicenseAuthority::new(authority_id, 60);
+    authority.register_asset(
+        published.asset_hash,
+        published.content_encryption_key.clone(),
+    );
+    let session = ViewerSessionKeypair::generate();
+    let (envelope, _) = authority
+        .issue_envelope(
+            &published.asset_hash,
+            &viewer.did(),
+            &session.public_key_bytes(),
+            None,
+            BASE_TIME,
+        )
+        .unwrap();
+
+    let placeholder = PlaceholderKind::BoundingBox {
+        half_extents: Vec3d::new(0.5, 0.5, 0.5),
+    };
+    let mut loader = EncryptedAssetLoader::spawn_for_asset(
+        published.asset_hash,
+        placeholder,
+        published.serialized_blob.len(),
+        viewer.did(),
+        session,
+        None,
+    );
+
+    // 1. Inject hash mismatch -> exits decrypting: true into Failed(CorruptedDownload).
+    let mut bad_bytes = published.serialized_blob.clone();
+    bad_bytes[0] ^= 0xFF;
+    loader.on_stream_chunk(&bad_bytes);
+    let err = loader.on_stream_complete_encrypted(FetchSource::Origin, &envelope, BASE_TIME + 5);
     assert!(matches!(err, Err(AssetError::HashMismatch { .. })));
-    assert_eq!(swarm.metrics().total_requests, 1);
+    assert_eq!(
+        loader.render_state(),
+        AssetRenderState::Failed {
+            kind: placeholder,
+            reason: AssetFailureReason::CorruptedDownload,
+            retryable: true,
+        }
+    );
+    let msg = AssetFailureReason::CorruptedDownload.user_message();
+    assert!(!msg.contains("BLAKE3") && !msg.contains("HashMismatch"));
+
+    // 2. Call retry -> resets cleanly to Placeholder(progress: 0.0, decrypting: false).
+    loader.retry();
+    assert_eq!(
+        loader.render_state(),
+        AssetRenderState::Placeholder {
+            kind: placeholder,
+            progress: 0.0,
+            decrypting: false,
+        }
+    );
+
+    // 3. Inject expired license -> transitions to Failed(LicenseUnavailable).
+    loader.on_stream_chunk(&published.serialized_blob);
+    let err = loader.on_stream_complete_encrypted(FetchSource::Origin, &envelope, BASE_TIME + 120);
+    assert!(matches!(err, Err(AssetError::EnvelopeExpired { .. })));
+    assert_eq!(
+        loader.render_state(),
+        AssetRenderState::Failed {
+            kind: placeholder,
+            reason: AssetFailureReason::LicenseUnavailable,
+            retryable: true,
+        }
+    );
+
+    // 4. Retry and supply valid bytes + unexpired license -> succeeds!
+    loader.retry();
+    loader.on_stream_chunk(&published.serialized_blob);
+    loader
+        .on_stream_complete_encrypted(FetchSource::Origin, &envelope, BASE_TIME + 10)
+        .unwrap();
+    assert!(matches!(
+        loader.render_state(),
+        AssetRenderState::BlendingIn { .. }
+    ));
+    loader.tick_transition(200);
+    assert_eq!(loader.render_state(), AssetRenderState::Ready);
+
+    // 5. Inject invalid creator signature on a fresh loader -> Failed(UnverifiedCreator).
+    let mut forged = EncryptedAssetBlob::from_bytes(&published.serialized_blob).unwrap();
+    forged.creator_signature[0] ^= 0xAA;
+    let forged_bytes = forged.to_bytes().unwrap();
+    let forged_hash = AssetHash::compute(&forged_bytes);
+    authority.register_asset(forged_hash, published.content_encryption_key.clone());
+    let session2 = ViewerSessionKeypair::generate();
+    let (forged_env, _) = authority
+        .issue_envelope(
+            &forged_hash,
+            &viewer.did(),
+            &session2.public_key_bytes(),
+            None,
+            BASE_TIME,
+        )
+        .unwrap();
+    let mut sig_loader = EncryptedAssetLoader::spawn_for_asset(
+        forged_hash,
+        placeholder,
+        forged_bytes.len(),
+        viewer.did(),
+        session2,
+        None,
+    );
+    sig_loader.on_stream_chunk(&forged_bytes);
+    let sig_err =
+        sig_loader.on_stream_complete_encrypted(FetchSource::Origin, &forged_env, BASE_TIME + 5);
+    assert!(matches!(sig_err, Err(AssetError::InvalidCreatorSignature)));
+    assert_eq!(
+        sig_loader.render_state(),
+        AssetRenderState::Failed {
+            kind: placeholder,
+            reason: AssetFailureReason::UnverifiedCreator,
+            retryable: false,
+        }
+    );
+
+    // 6. Inject malformed .glb payload inside a validly signed encrypted blob -> Failed(UnsupportedModelFormat).
+    let valid_blob = EncryptedAssetBlob::from_bytes(&published.serialized_blob).unwrap();
+    let header_bytes = bincode::serialize(&valid_blob.header).unwrap();
+    let cipher = <chacha20poly1305::ChaCha20Poly1305 as chacha20poly1305::KeyInit>::new(
+        chacha20poly1305::Key::from_slice(&*published.content_encryption_key),
+    );
+    let bad_glb_ciphertext = chacha20poly1305::aead::Aead::encrypt(
+        &cipher,
+        chacha20poly1305::Nonce::from_slice(&valid_blob.header.aead_nonce),
+        chacha20poly1305::aead::Payload {
+            msg: b"glTF\x02\x00\x00\x00not-a-valid-glb",
+            aad: &header_bytes,
+        },
+    )
+    .unwrap();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"linkpoint-worlds:encrypted-base-blob:v1");
+    hasher.update(&(header_bytes.len() as u64).to_le_bytes());
+    hasher.update(&header_bytes);
+    hasher.update(&(bad_glb_ciphertext.len() as u64).to_le_bytes());
+    hasher.update(&bad_glb_ciphertext);
+    let bad_glb_sig = creator.sign(hasher.finalize().as_bytes());
+    let bad_glb_blob = EncryptedAssetBlob {
+        header: valid_blob.header,
+        ciphertext: bad_glb_ciphertext,
+        creator_signature: bad_glb_sig,
+    };
+    let bad_glb_bytes = bad_glb_blob.to_bytes().unwrap();
+    let bad_glb_hash = AssetHash::compute(&bad_glb_bytes);
+    authority.register_asset(bad_glb_hash, published.content_encryption_key.clone());
+    let session3 = ViewerSessionKeypair::generate();
+    let (bad_glb_env, _) = authority
+        .issue_envelope(
+            &bad_glb_hash,
+            &viewer.did(),
+            &session3.public_key_bytes(),
+            None,
+            BASE_TIME,
+        )
+        .unwrap();
+    let mut glb_loader = EncryptedAssetLoader::spawn_for_asset(
+        bad_glb_hash,
+        placeholder,
+        bad_glb_bytes.len(),
+        viewer.did(),
+        session3,
+        None,
+    );
+    glb_loader.on_stream_chunk(&bad_glb_bytes);
+    let glb_err =
+        glb_loader.on_stream_complete_encrypted(FetchSource::Origin, &bad_glb_env, BASE_TIME + 5);
+    assert!(matches!(glb_err, Err(AssetError::InvalidFormat(_))));
+    assert_eq!(
+        glb_loader.render_state(),
+        AssetRenderState::Failed {
+            kind: placeholder,
+            reason: AssetFailureReason::UnsupportedModelFormat,
+            retryable: false,
+        }
+    );
+}
+
+#[test]
+fn pluggable_blob_source_loads_through_unified_loader() {
+    struct CustomBlobSource {
+        blob: Arc<[u8]>,
+        hash: AssetHash,
+        calls: usize,
+    }
+
+    impl BlobSource for CustomBlobSource {
+        fn fetch_blob(
+            &mut self,
+            _peer_id: &str,
+            hash: &AssetHash,
+        ) -> Result<(Arc<[u8]>, FetchSource), AssetError> {
+            self.calls += 1;
+            if hash == &self.hash {
+                Ok((
+                    self.blob.clone(),
+                    FetchSource::Peer("custom-transport".into()),
+                ))
+            } else {
+                Err(AssetError::BlobNotFound(hash.to_hex()))
+            }
+        }
+    }
+
+    let creator = IdentityKeypair::from_seed([0xB1; 32]);
+    let authority_id = IdentityKeypair::from_seed([0xB2; 32]);
+    let viewer = IdentityKeypair::from_seed([0xB3; 32]);
+
+    let mesh = VolatileMesh::generate_sphere_mesh(128, 64);
+    let glb = mesh.to_glb_bytes().unwrap();
+    let published = CreatorUploadPipeline::publish_glb(&creator, &glb, BASE_TIME).unwrap();
+
+    let mut authority = LicenseAuthority::new(authority_id, 300);
+    authority.register_asset(
+        published.asset_hash,
+        published.content_encryption_key.clone(),
+    );
+    let session = ViewerSessionKeypair::generate();
+    let (envelope, _) = authority
+        .issue_envelope(
+            &published.asset_hash,
+            &viewer.did(),
+            &session.public_key_bytes(),
+            None,
+            BASE_TIME,
+        )
+        .unwrap();
+
+    let mut source = CustomBlobSource {
+        blob: Arc::from(published.serialized_blob.clone()),
+        hash: published.asset_hash,
+        calls: 0,
+    };
+
+    let placeholder = PlaceholderKind::BoundingBox {
+        half_extents: Vec3d::new(1.0, 1.0, 1.0),
+    };
+    let mut loader = EncryptedAssetLoader::spawn_for_asset(
+        published.asset_hash,
+        placeholder,
+        published.serialized_blob.len(),
+        viewer.did(),
+        session,
+        None,
+    );
+
+    let loaded = loader
+        .load_from_swarm(&mut source, &envelope, BASE_TIME + 5)
+        .unwrap();
+    assert_eq!(source.calls, 1);
+    assert_eq!(
+        loaded.fetch_source,
+        FetchSource::Peer("custom-transport".into())
+    );
+    assert!(matches!(
+        loader.render_state(),
+        AssetRenderState::BlendingIn { .. }
+    ));
 }
 
 #[test]

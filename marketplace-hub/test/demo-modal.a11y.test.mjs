@@ -251,7 +251,7 @@ test('Demo modal native <dialog> accessibility: dialog name, focus lifecycle, Es
 
     assert.equal(openState.activeElementId, 'closeDemoBtn');
     assert.equal(openState.display, 'grid');
-    assert.ok(openState.title.startsWith('RAM Try-On Demo — '));
+    assert.ok(openState.title.startsWith('Try-On Preview — '));
     assert.ok(openState.meta.length > 0);
     assert.equal(openState.canvasRole, 'img');
     assert.ok(openState.canvasAriaLabel.includes('Interactive 3D wireframe preview of '));

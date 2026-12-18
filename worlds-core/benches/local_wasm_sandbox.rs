@@ -1,35 +1,20 @@
 //! Release benchmark comparing uncached `LocalWasmSandbox::execute_verified`
-//! against cached `LocalWasmSandbox::execute_compiled` and
-//! `HybridScriptRuntime::execute_action` across 330 B, 16 KiB, 64 KiB, and
-//! 256 KiB WASM modules, plus a 10-item 64 KiB per-frame workload.
+//! against cached `LocalWasmSandbox::execute_compiled` and the unified
+//! `InteractiveItemRuntime::execute_escrow_action` (creator-retired escrow
+//! sandbox) across 330 B, 16 KiB, 64 KiB, and 256 KiB WASM modules, plus a
+//! 10-item 64 KiB per-frame workload.
 
-use std::sync::Arc;
 use std::time::Instant;
 
-use worlds_core::identity::{DidKeypair, InteractiveItemPackage, WasmModuleKind};
-use worlds_core::protocol::{ProtocolError, ScriptRpcTransport};
-use worlds_core::runtime::{Clock, HybridScriptRuntime, ScriptRuntimeConfig};
+use worlds_core::abi::{HudStateDescriptor, VehicleKinematicParams};
+use worlds_core::identity::{DidKeypair, EscrowBundle, WasmModuleKind};
+use worlds_core::manifest::{
+    build_signed_manifest, LocalBehaviorDescriptor, LocalBehaviorKind, PhysicsModule,
+    RemoteWasmEndpoint, Sha256KeyedVerifier,
+};
+use worlds_core::manifold::SphereManifold;
 use worlds_core::sandbox::{LocalWasmSandbox, SandboxLimits};
-
-struct FixedClock;
-
-impl Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        1_000_000
-    }
-}
-
-struct OfflineTransport;
-
-impl ScriptRpcTransport for OfflineTransport {
-    async fn exchange_frame(
-        &self,
-        _endpoint_id: &str,
-        _frame_bytes: Vec<u8>,
-    ) -> Result<Vec<u8>, ProtocolError> {
-        Err(ProtocolError::Transport("offline".into()))
-    }
-}
+use worlds_core::InteractiveItemRuntime;
 
 /// Builds a valid vehicle steering WASM module padded with `extra_funcs`
 /// helper functions so compiled bytecode reaches the requested target size.
@@ -75,13 +60,64 @@ fn build_vehicle_wasm(extra_funcs: usize) -> Vec<u8> {
     wat::parse_str(&wat).expect("valid padded vehicle WAT")
 }
 
-fn main() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
+fn make_escrow_runtime(
+    numeric_id: u64,
+    item_id: &str,
+    creator: &DidKeypair,
+    buyer: &DidKeypair,
+    wasm_bytes: Vec<u8>,
+) -> InteractiveItemRuntime {
+    let manifest = build_signed_manifest(
+        numeric_id,
+        [42u8; 32],
+        [7u8; 32],
+        LocalBehaviorDescriptor {
+            kind: LocalBehaviorKind::Vehicle,
+            tick_rate_hz: 60,
+            physics_module: PhysicsModule::AnalyticManifold,
+            vehicle: VehicleKinematicParams::default(),
+            hud: HudStateDescriptor::default(),
+        },
+        RemoteWasmEndpoint::default_for("iroh:creator-retired", [0xAA; 32]),
+    );
+    let mut rt = InteractiveItemRuntime::load(
+        manifest,
+        &Sha256KeyedVerifier,
+        &[7u8; 32],
+        1_000_000,
+        SphereManifold::new(64.0),
+        100,
+    )
+    .expect("valid manifest");
 
+    let receipt = creator.sign_ownership_receipt(item_id, buyer.did(), 900_000);
+    let archival = creator.sign_wasm_module(item_id, WasmModuleKind::EscrowArchival, 1, wasm_bytes);
+    let grant = creator.sign_retirement_grant(
+        item_id,
+        archival.blake3_hash,
+        Some(buyer.did().to_string()),
+        950_000,
+        "Creator retired",
+    );
+    let bundle = EscrowBundle {
+        archival_module: archival,
+        retirement_grant: grant,
+    };
+    rt.activate_escrow_bundle(
+        item_id,
+        creator.did(),
+        &bundle,
+        Some(&receipt),
+        SandboxLimits::default(),
+        1_000_000,
+    )
+    .expect("valid escrow bundle");
+    rt
+}
+
+fn main() {
     let creator = DidKeypair::from_secret_bytes([42u8; 32]);
+    let buyer = DidKeypair::from_secret_bytes([7u8; 32]);
     let sandbox = LocalWasmSandbox::new(SandboxLimits::default());
 
     // Target module sizes: ~330 B, ~16 KiB, ~64 KiB, ~256 KiB.
@@ -92,7 +128,7 @@ fn main() {
         ("256 KiB", 8_900, 20, 1_000),
     ];
 
-    println!("=== LocalWasmSandbox & HybridScriptRuntime Per-Tick Benchmark ===");
+    println!("=== LocalWasmSandbox & InteractiveItemRuntime Escrow Per-Tick Benchmark ===");
     println!(
         "{:<10} {:>10} {:>14} {:>14} {:>14} {:>10}",
         "Profile", "WASM Bytes", "Uncached(us)", "Compiled(us)", "Runtime(us)", "Speedup"
@@ -100,14 +136,18 @@ fn main() {
 
     let mut wasm_64k = Vec::new();
 
-    for &(label, extra_funcs, uncached_iters, cached_iters) in cases {
+    for (idx, &(label, extra_funcs, uncached_iters, cached_iters)) in cases.iter().enumerate() {
         let wasm_bytes = build_vehicle_wasm(extra_funcs);
         if label == "64 KiB" {
             wasm_64k = wasm_bytes.clone();
         }
         let item_id = format!("bench-item-{extra_funcs}");
-        let signed =
-            creator.sign_wasm_module(&item_id, WasmModuleKind::LocalFallback, 1, wasm_bytes);
+        let signed = creator.sign_wasm_module(
+            &item_id,
+            WasmModuleKind::EscrowArchival,
+            1,
+            wasm_bytes.clone(),
+        );
 
         // 1. Uncached execute_verified
         let mut state = 0i32.to_le_bytes().to_vec();
@@ -118,7 +158,7 @@ fn main() {
                     &signed,
                     &item_id,
                     creator.did(),
-                    WasmModuleKind::LocalFallback,
+                    WasmModuleKind::EscrowArchival,
                     b"steer:\x01",
                     &state,
                 )
@@ -133,7 +173,7 @@ fn main() {
                 &signed,
                 &item_id,
                 creator.did(),
-                WasmModuleKind::LocalFallback,
+                WasmModuleKind::EscrowArchival,
             )
             .unwrap();
         let mut state = 0i32.to_le_bytes().to_vec();
@@ -146,36 +186,19 @@ fn main() {
         }
         let compiled_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / cached_iters as f64;
 
-        // 3. Cached HybridScriptRuntime::execute_action in LocalFallback mode
-        let mut runtime = HybridScriptRuntime::new(
-            ScriptRuntimeConfig::default(),
-            Arc::new(OfflineTransport),
-            Arc::new(FixedClock),
-        );
-        runtime
-            .register_item(InteractiveItemPackage {
-                item_id: item_id.clone(),
-                display_name: "Bench Rover".into(),
-                creator_did: creator.did().to_string(),
-                remote_endpoint_id: None,
-                fallback_module: Some(signed.clone()),
-                ownership_receipt: None,
-                escrow_bundle: None,
-            })
-            .unwrap();
+        // 3. Cached InteractiveItemRuntime::execute_escrow_action
+        let mut runtime =
+            make_escrow_runtime(100 + idx as u64, &item_id, &creator, &buyer, wasm_bytes);
+        let initial_writes = runtime.escrow_state().unwrap().checkpoints.total_writes();
 
         let t2 = Instant::now();
-        rt.block_on(async {
-            for _ in 0..cached_iters {
-                let _ = runtime
-                    .execute_action(&item_id, "steer", &[1])
-                    .await
-                    .unwrap();
-            }
-        });
+        for _ in 0..cached_iters {
+            let _ = runtime.execute_escrow_action("steer", &[1]).unwrap();
+        }
         let runtime_us = t2.elapsed().as_secs_f64() * 1_000_000.0 / cached_iters as f64;
-        assert_eq!(runtime.sandbox().compile_count(), 1);
-        assert_eq!(runtime.checkpoint_store().total_writes(), 0);
+        let escrow = runtime.escrow_state().unwrap();
+        assert_eq!(escrow.sandbox.compile_count(), 1);
+        assert_eq!(escrow.checkpoints.total_writes(), initial_writes);
 
         let speedup = uncached_us / runtime_us;
         println!(
@@ -189,47 +212,37 @@ fn main() {
         );
     }
 
-    // 10 active 64 KiB items executing one tick per frame.
-    let mut runtime = HybridScriptRuntime::new(
-        ScriptRuntimeConfig::default(),
-        Arc::new(OfflineTransport),
-        Arc::new(FixedClock),
-    );
-    let item_ids: Vec<String> = (0..10).map(|i| format!("frame-item-{i}")).collect();
-    for id in &item_ids {
-        let signed =
-            creator.sign_wasm_module(id, WasmModuleKind::LocalFallback, 1, wasm_64k.clone());
-        runtime
-            .register_item(InteractiveItemPackage {
-                item_id: id.clone(),
-                display_name: format!("Rover {id}"),
-                creator_did: creator.did().to_string(),
-                remote_endpoint_id: None,
-                fallback_module: Some(signed),
-                ownership_receipt: None,
-                escrow_bundle: None,
-            })
-            .unwrap();
-    }
+    // 10 active 64 KiB escrow items executing one tick per frame.
+    let mut runtimes: Vec<InteractiveItemRuntime> = (0..10)
+        .map(|i| {
+            let id = format!("frame-item-{i}");
+            make_escrow_runtime(200 + i as u64, &id, &creator, &buyer, wasm_64k.clone())
+        })
+        .collect();
+    let initial_writes: Vec<u64> = runtimes
+        .iter()
+        .map(|r| r.escrow_state().unwrap().checkpoints.total_writes())
+        .collect();
 
     let frames = 200;
     let t_frame = Instant::now();
-    rt.block_on(async {
-        for _ in 0..frames {
-            for id in &item_ids {
-                let _ = runtime.execute_action(id, "steer", &[1]).await.unwrap();
-            }
+    for _ in 0..frames {
+        for rt in &mut runtimes {
+            let _ = rt.execute_escrow_action("steer", &[1]).unwrap();
         }
-    });
+    }
     let frame_ms = t_frame.elapsed().as_secs_f64() * 1_000.0 / frames as f64;
     let budget_pct = (frame_ms / 16.67) * 100.0;
     println!();
     println!(
-        "10 active {} B items (1 tick/frame): {:.3} ms/frame ({:.2}% of 16.67 ms 60 Hz budget)",
+        "10 active {} B escrow items (1 tick/frame): {:.3} ms/frame ({:.2}% of 16.67 ms 60 Hz budget)",
         wasm_64k.len(),
         frame_ms,
         budget_pct
     );
-    assert_eq!(runtime.sandbox().compile_count(), 10);
-    assert_eq!(runtime.checkpoint_store().total_writes(), 0);
+    for (rt, &w0) in runtimes.iter().zip(initial_writes.iter()) {
+        let escrow = rt.escrow_state().unwrap();
+        assert_eq!(escrow.sandbox.compile_count(), 1);
+        assert_eq!(escrow.checkpoints.total_writes(), w0);
+    }
 }

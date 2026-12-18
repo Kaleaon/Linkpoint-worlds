@@ -1,6 +1,7 @@
 //! `worlds-lobby`: Built-in Starter Lobby HTTP server, single-instance IPC launcher,
 //! persistent identity & history manager, real `iroh` world host, managed 3D client
-//! launcher, and OS `linkpoint://join` custom URI handler for Linkpoint Worlds.
+//! launcher, OS `linkpoint://join` custom URI handler, and P2P DID-signed social graph
+//! (`friends.json`, `iroh` presence beacons, Join Friend, Request Invite).
 
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -10,18 +11,21 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
 use worlds_core::crypto::{hex_encode, Keypair};
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
-use worlds_core::identity::Identity;
+use worlds_core::identity::{Identity, SAFETY_FILE};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::json::{self, obj, JsonValue};
 use worlds_core::manifold::Manifold;
 use worlds_core::net::{bind_host_with_key, bind_local_with_key, HostSession, MAX_PEERS};
+use worlds_core::safety::PeerSafetyStore;
 use worlds_core::signed_invite::{
     parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE, RAW_TICKET_PREFIX,
 };
+use worlds_core::social::{PresenceStatus, SocialNode};
 use worlds_core::terrain::PlanetParams;
-use worlds_core::transport::join_world_from_input;
+use worlds_core::transport::{join_world_from_input, WorldHost};
 use worlds_core::world::{ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS};
 use worlds_core::world_doc::WorldDoc as LoroWorldDoc;
 
@@ -100,9 +104,8 @@ impl Drop for ManagedClient {
 
 enum ActiveSession {
     Hosting {
-        config: WorldConfig,
+        host: Arc<WorldHost>,
         host_session: Option<HostSession>,
-        ticket: String,
         invite: Box<InvitePayload>,
         client: ManagedClient,
     },
@@ -125,39 +128,69 @@ struct LobbyState {
     runtime: Arc<tokio::runtime::Runtime>,
     identity: Identity,
     keypair: Keypair,
+    display_name: String,
     https_fallback_base: String,
     client_bin: Option<PathBuf>,
     launch_client: bool,
     session: Option<ActiveSession>,
     pending_deep_link: Option<PendingDeepLink>,
     history: WorldHistoryStore,
+    social: Arc<SocialNode>,
 }
 
 impl LobbyState {
     fn new(
         state_dir: PathBuf,
+        display_name: Option<String>,
         history_path: PathBuf,
         https_fallback_base: String,
         client_bin: Option<PathBuf>,
         launch_client: bool,
+        local_social: bool,
     ) -> Result<Self, String> {
-        let identity = Identity::load_or_create(&state_dir, None)
+        let identity = Identity::load_or_create(&state_dir, display_name.as_deref())
             .map_err(|e| format!("failed to load persistent identity: {e}"))?;
-        let keypair = Keypair::from_secret(identity.secret_key().to_bytes());
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to initialize async network runtime: {e}"))?;
+        let keypair = identity.to_crypto_keypair();
+        let resolved_name = identity.display_name.clone();
+
+        let safety_path = state_dir.join(SAFETY_FILE);
+        let safety = if safety_path.exists() {
+            PeerSafetyStore::load_from_federated_vault(&safety_path)
+                .unwrap_or_else(|_| PeerSafetyStore::new())
+        } else {
+            PeerSafetyStore::new()
+        };
+        let safety = Arc::new(safety);
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(2)
+                .build()
+                .map_err(|e| format!("failed to initialize async network runtime: {e}"))?,
+        );
+
+        let social = runtime
+            .block_on(SocialNode::start_default(
+                &identity,
+                &state_dir,
+                Arc::clone(&safety),
+                local_social,
+            ))
+            .map_err(|e| format!("failed to start iroh social node: {e}"))?;
+
         Ok(Self {
-            runtime: Arc::new(runtime),
+            runtime,
             identity,
             keypair,
+            display_name: resolved_name,
             https_fallback_base,
             client_bin,
             launch_client,
             session: None,
             pending_deep_link: None,
             history: WorldHistoryStore::load_or_empty(history_path),
+            social: Arc::new(social),
         })
     }
 
@@ -222,16 +255,16 @@ impl LobbyState {
         }
     }
 
-    fn state_json(&mut self) -> JsonValue {
+    fn state_json_string(&mut self) -> String {
         let fallback_base = self.https_fallback_base.clone();
         let (session_val, invite_val) = match &mut self.session {
             Some(ActiveSession::Hosting {
-                config,
+                host,
                 host_session,
                 invite,
                 client,
-                ..
             }) => {
+                let config = host.current_config();
                 let peer_count = host_session
                     .as_ref()
                     .map(|hs| self.runtime.block_on(hs.peer_count()))
@@ -298,7 +331,7 @@ impl LobbyState {
             None => JsonValue::Null,
         };
 
-        obj(vec![
+        let base_str = obj(vec![
             (
                 "identity_fingerprint",
                 JsonValue::String(self.keypair.fingerprint()),
@@ -312,6 +345,54 @@ impl LobbyState {
             ("pending_deep_link", pending_val),
             ("history", self.history.to_json()),
         ])
+        .to_json_string();
+
+        let mut merged: serde_json::Value =
+            serde_json::from_str(&base_str).unwrap_or_else(|_| serde_json::json!({}));
+        let social_snap = self.social.snapshot();
+        if let Some(map) = merged.as_object_mut() {
+            map.insert(
+                "did".into(),
+                serde_json::Value::String(social_snap.did.clone()),
+            );
+            map.insert(
+                "display_name".into(),
+                serde_json::Value::String(social_snap.display_name.clone()),
+            );
+            map.insert(
+                "friend_code".into(),
+                serde_json::Value::String(social_snap.friend_code.clone()),
+            );
+            map.insert(
+                "presence_status".into(),
+                serde_json::to_value(social_snap.presence_status)
+                    .unwrap_or(serde_json::Value::String("online".into())),
+            );
+            map.insert(
+                "friends".into(),
+                serde_json::to_value(&social_snap.friends).unwrap_or(serde_json::json!([])),
+            );
+            map.insert(
+                "pending_friend_requests".into(),
+                serde_json::to_value(&social_snap.pending_friend_requests)
+                    .unwrap_or(serde_json::json!([])),
+            );
+            map.insert(
+                "pending_invite_requests".into(),
+                serde_json::to_value(&social_snap.pending_invite_requests)
+                    .unwrap_or(serde_json::json!([])),
+            );
+            map.insert(
+                "received_invites".into(),
+                serde_json::to_value(&social_snap.received_invites)
+                    .unwrap_or(serde_json::json!([])),
+            );
+            map.insert(
+                "blocked_peers".into(),
+                serde_json::to_value(&social_snap.blocked_peers).unwrap_or(serde_json::json!([])),
+            );
+        }
+        serde_json::to_string(&merged).unwrap_or(base_str)
     }
 }
 
@@ -320,12 +401,14 @@ struct CliOptions {
     port: u16,
     ipc_socket: PathBuf,
     state_dir: PathBuf,
+    display_name: Option<String>,
     history_file: PathBuf,
     fallback_base: String,
     incoming_uri: Option<String>,
     register_uri_mode: bool,
     client_bin: Option<PathBuf>,
     launch_client: bool,
+    local_social: bool,
 }
 
 /// Returns a persistent, user-scoped OS application data directory (never `env::temp_dir()`).
@@ -379,17 +462,20 @@ where
     let mut port: u16 = 7878;
     let mut ipc_socket = default_ipc_socket_path();
     let mut state_dir = default_data_dir();
+    let mut display_name: Option<String> = None;
     let mut history_file_override: Option<PathBuf> = None;
     let mut fallback_base = DEFAULT_HTTPS_FALLBACK_BASE.to_string();
     let mut incoming_uri: Option<String> = None;
     let mut register_uri_mode = false;
     let mut client_bin: Option<PathBuf> = None;
     let mut launch_client = true;
+    let mut local_social = false;
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "register-uri" => register_uri_mode = true,
+            "--local-social" => local_social = true,
             "--port" => {
                 if let Some(p) = args.next().and_then(|s| s.parse::<u16>().ok()) {
                     port = p;
@@ -400,9 +486,14 @@ where
                     ipc_socket = PathBuf::from(p);
                 }
             }
-            "--state-dir" => {
+            "--state-dir" | "--state" => {
                 if let Some(p) = args.next() {
                     state_dir = PathBuf::from(p);
+                }
+            }
+            "--display-name" => {
+                if let Some(n) = args.next() {
+                    display_name = Some(n);
                 }
             }
             "--history-file" => {
@@ -447,12 +538,14 @@ where
         port,
         ipc_socket,
         state_dir,
+        display_name,
         history_file,
         fallback_base,
         incoming_uri,
         register_uri_mode,
         client_bin,
         launch_client,
+        local_social,
     }
 }
 
@@ -554,10 +647,12 @@ fn main() {
 
     let lobby_state = match LobbyState::new(
         opts.state_dir.clone(),
+        opts.display_name,
         opts.history_file.clone(),
         opts.fallback_base,
         opts.client_bin,
         opts.launch_client,
+        opts.local_social,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -582,9 +677,13 @@ fn main() {
     let bind_addr = format!("127.0.0.1:{}", opts.port);
     let listener = TcpListener::bind(&bind_addr).expect("failed to bind lobby HTTP server");
     let local_addr = listener.local_addr().unwrap();
-    println!("Linkpoint Worlds Starter Lobby listening on http://{local_addr}");
-    println!("Data directory: {}", opts.state_dir.display());
-    println!("IPC socket: {}", opts.ipc_socket.display());
+    {
+        let guard = state.lock().unwrap();
+        println!("Linkpoint Worlds Starter Lobby listening on http://{local_addr}");
+        println!("Data directory: {}", opts.state_dir.display());
+        println!("Identity DID: {}", guard.social.did());
+        println!("IPC socket: {}", opts.ipc_socket.display());
+    }
 
     for stream in listener.incoming().flatten() {
         let st = Arc::clone(&state);
@@ -624,7 +723,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0).min(65536);
+                content_length = v.trim().parse().unwrap_or(0).min(262_144);
             }
         }
     }
@@ -644,7 +743,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             INVITE_FALLBACK_HTML,
         ),
         ("GET", "/api/state") => {
-            let payload = state.lock().unwrap().state_json().to_json_string();
+            let payload = state.lock().unwrap().state_json_string();
             send_http(&mut stream, 200, "application/json", &payload);
         }
         ("POST", "/api/host") => {
@@ -668,7 +767,12 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             send_http(&mut stream, 200, "application/json", &resp.to_json_string());
         }
         ("POST", "/api/leave") => {
-            state.lock().unwrap().clear_session();
+            let (social, rt) = {
+                let mut guard = state.lock().unwrap();
+                guard.clear_session();
+                (Arc::clone(&guard.social), Arc::clone(&guard.runtime))
+            };
+            rt.block_on(social.set_hosted_world(None));
             send_http(
                 &mut stream,
                 200,
@@ -693,6 +797,62 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
                 &obj(vec![("ok", JsonValue::Bool(true))]).to_json_string(),
             );
         }
+        ("POST", "/api/social/status") => {
+            let resp = handle_api_social_status(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/friend-request") => {
+            let resp = handle_api_social_friend_request(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/friend-accept") => {
+            let resp = handle_api_social_friend_accept(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/friend-reject") => {
+            let resp = handle_api_social_friend_reject(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/friend-remove") => {
+            let resp = handle_api_social_friend_remove(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/join-friend") => {
+            let resp = handle_api_social_join_friend(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/request-invite") => {
+            let resp = handle_api_social_request_invite(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/invite-respond") => {
+            let resp = handle_api_social_invite_respond(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/accept-received-invite") => {
+            let resp = handle_api_social_accept_received_invite(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/dismiss-received-invite") => {
+            let resp = handle_api_social_dismiss_received_invite(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/block") => {
+            let resp = handle_api_social_block(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/trust") => {
+            let resp = handle_api_social_trust(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/vault/export") => {
+            let resp = handle_api_social_vault_export(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/vault/import") => {
+            let resp = handle_api_social_vault_import(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
         _ => send_http(&mut stream, 404, "text/plain", "Not Found"),
     }
 }
@@ -716,7 +876,7 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         .and_then(JsonValue::as_f64)
         .unwrap_or(DEFAULT_WORLD_RADIUS_METERS);
 
-    let (cfg, secret_key, owner_id, runtime) = {
+    let (cfg, secret_key, owner_id, runtime, social) = {
         let mut guard = state.lock().unwrap();
         let cfg = match WorldConfig::new_random(name, manifold, radius, guard.keypair.public) {
             Ok(c) => c,
@@ -728,6 +888,7 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
             guard.identity.secret_key(),
             guard.identity.id(),
             Arc::clone(&guard.runtime),
+            Arc::clone(&guard.social),
         )
     };
 
@@ -755,61 +916,72 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         runtime.block_on(async { HostSession::start(endpoint, world_doc, MAX_PEERS, None) });
     let ticket = host_session.ticket();
 
-    let mut guard = state.lock().unwrap();
-    let invite = InvitePayload::create_signed_with_ticket(&cfg, &ticket, &guard.keypair, None);
-    let https_url = invite.to_https_url(&guard.https_fallback_base);
-    let custom_uri = invite.to_custom_uri();
-    let raw_ticket = invite.ticket.clone();
+    let (resp, host_for_social) = {
+        let mut guard = state.lock().unwrap();
+        let host = Arc::new(WorldHost::from_iroh_ticket(
+            guard.keypair.clone(),
+            cfg.clone(),
+            ticket,
+        ));
+        let invite = host.create_invite(None);
+        let https_url = invite.to_https_url(&guard.https_fallback_base);
+        let custom_uri = invite.to_custom_uri();
+        let raw_ticket = invite.ticket.clone();
 
-    let client_args = vec![
-        "host".to_string(),
-        "--seed".to_string(),
-        cfg.world_seed.to_string(),
-        "--radius".to_string(),
-        format!("{:.1}", cfg.radius),
-    ];
-    let mut client = ManagedClient::spawn(
-        guard.client_bin.as_deref(),
-        guard.launch_client,
-        &client_args,
-    );
-    let client_status = client.poll_status();
+        let client_args = vec![
+            "host".to_string(),
+            "--seed".to_string(),
+            cfg.world_seed.to_string(),
+            "--radius".to_string(),
+            format!("{:.1}", cfg.radius),
+        ];
+        let mut client = ManagedClient::spawn(
+            guard.client_bin.as_deref(),
+            guard.launch_client,
+            &client_args,
+        );
+        let client_status = client.poll_status();
 
-    let _ = guard.history.record_visit(SavedWorldEntry {
-        id: format!("{}:{}", cfg.owner_fingerprint(), cfg.world_seed),
-        world_name: cfg.world_name.clone(),
-        manifold: cfg.manifold,
-        radius: cfg.radius,
-        world_seed: cfg.world_seed,
-        topic_fingerprint: cfg.topic_fingerprint(),
-        host_fingerprint: cfg.owner_fingerprint(),
-        invite_uri: custom_uri.clone(),
-        last_visited: 0,
-        bookmarked: false,
-        is_hosted_by_me: true,
-    });
+        let _ = guard.history.record_visit(SavedWorldEntry {
+            id: format!("{}:{}", cfg.owner_fingerprint(), cfg.world_seed),
+            world_name: cfg.world_name.clone(),
+            manifold: cfg.manifold,
+            radius: cfg.radius,
+            world_seed: cfg.world_seed,
+            topic_fingerprint: cfg.topic_fingerprint(),
+            host_fingerprint: cfg.owner_fingerprint(),
+            invite_uri: custom_uri.clone(),
+            last_visited: 0,
+            bookmarked: false,
+            is_hosted_by_me: true,
+        });
 
-    guard.session = Some(ActiveSession::Hosting {
-        config: cfg.clone(),
-        host_session: Some(host_session),
-        ticket,
-        invite: Box::new(invite),
-        client,
-    });
+        let host_for_social = Arc::clone(&host);
+        guard.session = Some(ActiveSession::Hosting {
+            host,
+            host_session: Some(host_session),
+            invite: Box::new(invite),
+            client,
+        });
 
-    obj(vec![
-        ("ok", JsonValue::Bool(true)),
-        ("world", cfg.to_json()),
-        ("client_status", JsonValue::String(client_status)),
-        (
-            "invite",
-            obj(vec![
-                ("custom_uri", JsonValue::String(custom_uri)),
-                ("https_url", JsonValue::String(https_url)),
-                ("raw_ticket", JsonValue::String(raw_ticket)),
-            ]),
-        ),
-    ])
+        let resp = obj(vec![
+            ("ok", JsonValue::Bool(true)),
+            ("world", cfg.to_json()),
+            ("client_status", JsonValue::String(client_status)),
+            (
+                "invite",
+                obj(vec![
+                    ("custom_uri", JsonValue::String(custom_uri)),
+                    ("https_url", JsonValue::String(https_url)),
+                    ("raw_ticket", JsonValue::String(raw_ticket)),
+                ]),
+            ),
+        ]);
+        (resp, host_for_social)
+    };
+
+    runtime.block_on(social.set_hosted_world(Some(host_for_social)));
+    resp
 }
 
 fn handle_api_preview(body: &str) -> JsonValue {
@@ -851,10 +1023,12 @@ fn handle_api_join(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         Err(e) => return api_err(&format!("Invalid request: {e}")),
     };
     let input = val.get("input").and_then(JsonValue::as_str).unwrap_or("");
+    let default_name = state.lock().unwrap().display_name.clone();
     let guest_name = val
         .get("guest_name")
         .and_then(JsonValue::as_str)
-        .unwrap_or("Explorer");
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&default_name);
 
     perform_join(state, input, guest_name)
 }
@@ -934,35 +1108,43 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
     };
 
     let cfg = doc.config.clone();
-    let mut guard = state.lock().unwrap();
-    guard.clear_session();
+    let (client_status, social, rt) = {
+        let mut guard = state.lock().unwrap();
+        guard.clear_session();
 
-    let client_args = vec!["join".to_string(), ticket_str];
-    let mut client = ManagedClient::spawn(
-        guard.client_bin.as_deref(),
-        guard.launch_client,
-        &client_args,
-    );
-    let client_status = client.poll_status();
+        let client_args = vec!["join".to_string(), ticket_str];
+        let mut client = ManagedClient::spawn(
+            guard.client_bin.as_deref(),
+            guard.launch_client,
+            &client_args,
+        );
+        let client_status = client.poll_status();
 
-    let _ = guard.history.record_visit(SavedWorldEntry {
-        id: format!("{}:{}", cfg.owner_fingerprint(), cfg.world_seed),
-        world_name: cfg.world_name.clone(),
-        manifold: cfg.manifold,
-        radius: cfg.radius,
-        world_seed: cfg.world_seed,
-        topic_fingerprint: cfg.topic_fingerprint(),
-        host_fingerprint: cfg.owner_fingerprint(),
-        invite_uri: input.trim().to_string(),
-        last_visited: 0,
-        bookmarked: false,
-        is_hosted_by_me: false,
-    });
-    guard.session = Some(ActiveSession::Joined {
-        doc,
-        invite_uri: input.trim().to_string(),
-        client,
-    });
+        let _ = guard.history.record_visit(SavedWorldEntry {
+            id: format!("{}:{}", cfg.owner_fingerprint(), cfg.world_seed),
+            world_name: cfg.world_name.clone(),
+            manifold: cfg.manifold,
+            radius: cfg.radius,
+            world_seed: cfg.world_seed,
+            topic_fingerprint: cfg.topic_fingerprint(),
+            host_fingerprint: cfg.owner_fingerprint(),
+            invite_uri: input.trim().to_string(),
+            last_visited: 0,
+            bookmarked: false,
+            is_hosted_by_me: false,
+        });
+        guard.session = Some(ActiveSession::Joined {
+            doc,
+            invite_uri: input.trim().to_string(),
+            client,
+        });
+        (
+            client_status,
+            Arc::clone(&guard.social),
+            Arc::clone(&guard.runtime),
+        )
+    };
+    rt.block_on(social.set_hosted_world(None));
 
     obj(vec![
         ("ok", JsonValue::Bool(true)),
@@ -974,18 +1156,10 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
 fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
     let mut guard = state.lock().unwrap();
     let fallback_base = guard.https_fallback_base.clone();
-    let keypair = guard.keypair.clone();
-    if let Some(ActiveSession::Hosting {
-        config,
-        ticket,
-        invite,
-        ..
-    }) = &mut guard.session
-    {
-        config.rotate_topic();
-        let next_invite =
-            InvitePayload::create_signed_with_ticket(config, ticket.as_str(), &keypair, None);
-        let cfg = config.clone();
+    if let Some(ActiveSession::Hosting { host, invite, .. }) = &mut guard.session {
+        host.rotate_topic();
+        let next_invite = host.create_invite(None);
+        let cfg = host.current_config();
         let custom_uri = next_invite.to_custom_uri();
         let https_url = next_invite.to_https_url(&fallback_base);
         **invite = next_invite;
@@ -1025,16 +1199,26 @@ fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         .get("locked")
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
-    let mut guard = state.lock().unwrap();
-    if let Some(ActiveSession::Hosting { config, .. }) = &mut guard.session {
-        config.set_locked(locked);
-        obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("locked", JsonValue::Bool(locked)),
-        ])
-    } else {
-        api_err("No hosted world is active.")
+    let (resp, social, rt) = {
+        let mut guard = state.lock().unwrap();
+        if let Some(ActiveSession::Hosting { host, .. }) = &mut guard.session {
+            host.set_locked(locked);
+            (
+                obj(vec![
+                    ("ok", JsonValue::Bool(true)),
+                    ("locked", JsonValue::Bool(locked)),
+                ]),
+                Some(Arc::clone(&guard.social)),
+                Some(Arc::clone(&guard.runtime)),
+            )
+        } else {
+            (api_err("No hosted world is active."), None, None)
+        }
+    };
+    if let (Some(social), Some(rt)) = (social, rt) {
+        rt.block_on(social.broadcast_presence());
     }
+    resp
 }
 
 fn handle_api_bookmark(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
@@ -1055,14 +1239,234 @@ fn handle_api_bookmark(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue 
 }
 
 fn handle_api_ipc_confirm(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
-    let raw_uri = {
+    let (raw_uri, guest_name) = {
         let mut guard = state.lock().unwrap();
+        let name = guard.display_name.clone();
         match guard.pending_deep_link.take() {
-            Some(p) => p.raw_uri,
+            Some(p) => (p.raw_uri, name),
             None => return api_err("No pending invite link to confirm."),
         }
     };
-    perform_join(state, &raw_uri, "Explorer")
+    perform_join(state, &raw_uri, &guest_name)
+}
+
+fn social_handles(
+    state: &Arc<Mutex<LobbyState>>,
+) -> (Arc<SocialNode>, Arc<tokio::runtime::Runtime>, String) {
+    let guard = state.lock().unwrap();
+    (
+        Arc::clone(&guard.social),
+        Arc::clone(&guard.runtime),
+        guard.display_name.clone(),
+    )
+}
+
+fn json_ok(val: serde_json::Value) -> String {
+    serde_json::to_string(&val).unwrap_or_else(|_| r#"{"ok":true}"#.into())
+}
+
+fn json_err(msg: &str) -> String {
+    serde_json::json!({ "ok": false, "error": msg }).to_string()
+}
+
+fn handle_api_social_status(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let Some(status_str) = val.get("status").and_then(|v| v.as_str()) else {
+        return json_err("Missing status");
+    };
+    let Some(status) = PresenceStatus::from_str_loose(status_str) else {
+        return json_err("Unknown presence status");
+    };
+    let (social, rt, _) = social_handles(state);
+    let delivered = rt.block_on(social.set_status(status));
+    json_ok(serde_json::json!({
+        "ok": true,
+        "status": status.as_str(),
+        "beacons_delivered": delivered
+    }))
+}
+
+fn handle_api_social_friend_request(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let input = val.get("input").and_then(|v| v.as_str()).unwrap_or("");
+    let note = val.get("note").and_then(|v| v.as_str()).map(String::from);
+    let (social, rt, _) = social_handles(state);
+    match rt.block_on(social.send_friend_request(input, note)) {
+        Ok(pending) => json_ok(serde_json::json!({ "ok": true, "pending": pending })),
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_friend_accept(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let peer_did = val.get("peer_did").and_then(|v| v.as_str()).unwrap_or("");
+    let trust_peer = val
+        .get("trust_peer")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let (social, rt, _) = social_handles(state);
+    match rt.block_on(social.accept_friend_request(peer_did, trust_peer)) {
+        Ok(friend) => json_ok(serde_json::json!({ "ok": true, "friend": friend })),
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_friend_reject(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let peer_did = val.get("peer_did").and_then(|v| v.as_str()).unwrap_or("");
+    let reason = val.get("reason").and_then(|v| v.as_str()).map(String::from);
+    let (social, rt, _) = social_handles(state);
+    match rt.block_on(social.reject_friend_request(peer_did, reason)) {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true })),
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_friend_remove(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let peer_did = val.get("peer_did").and_then(|v| v.as_str()).unwrap_or("");
+    let (social, rt, _) = social_handles(state);
+    match rt.block_on(social.remove_friend(peer_did)) {
+        Ok(removed) => json_ok(serde_json::json!({ "ok": true, "removed": removed })),
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_join_friend(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let peer_did = val.get("peer_did").and_then(|v| v.as_str()).unwrap_or("");
+    let (social, rt, display_name) = social_handles(state);
+    match rt.block_on(social.join_friend(peer_did)) {
+        Ok(invite) => {
+            let uri = invite.to_custom_uri();
+            perform_join(state, &uri, &display_name).to_json_string()
+        }
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_request_invite(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let peer_did = val.get("peer_did").and_then(|v| v.as_str()).unwrap_or("");
+    let message = val
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let (social, rt, _) = social_handles(state);
+    match rt.block_on(social.request_invite(peer_did, message)) {
+        Ok(request_id) => json_ok(serde_json::json!({ "ok": true, "request_id": request_id })),
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_invite_respond(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let request_id = val.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
+    let approve = val
+        .get("approve")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let (social, rt, _) = social_handles(state);
+    match rt.block_on(social.respond_invite_request(request_id, approve)) {
+        Ok(_) => json_ok(serde_json::json!({ "ok": true, "approved": approve })),
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_accept_received_invite(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let request_id = val.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
+    let (social, _, display_name) = social_handles(state);
+    let Some(received) = social.take_received_invite(request_id) else {
+        return json_err("Approved invite not found.");
+    };
+    perform_join(state, &received.invite_uri, &display_name).to_json_string()
+}
+
+fn handle_api_social_dismiss_received_invite(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let request_id = val.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
+    let (social, _, _) = social_handles(state);
+    let dismissed = social.dismiss_received_invite(request_id);
+    json_ok(serde_json::json!({ "ok": dismissed }))
+}
+
+fn handle_api_social_block(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let peer_did = val.get("peer_did").and_then(|v| v.as_str()).unwrap_or("");
+    let blocked = val.get("blocked").and_then(|v| v.as_bool()).unwrap_or(true);
+    let (social, _, _) = social_handles(state);
+    let res = if blocked {
+        social.block_peer(peer_did)
+    } else {
+        social.unblock_peer(peer_did)
+    };
+    match res {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true, "blocked": blocked })),
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_trust(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let peer_did = val.get("peer_did").and_then(|v| v.as_str()).unwrap_or("");
+    let trusted = val.get("trusted").and_then(|v| v.as_bool()).unwrap_or(true);
+    let (social, _, _) = social_handles(state);
+    match social.set_peer_trusted(peer_did, trusted) {
+        Ok(()) => json_ok(serde_json::json!({ "ok": true, "trusted": trusted })),
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_vault_export(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let passphrase = val.get("passphrase").and_then(|v| v.as_str()).unwrap_or("");
+    let (social, _, _) = social_handles(state);
+    match social.export_vault_base64(passphrase) {
+        Ok(vault_b64) => json_ok(serde_json::json!({ "ok": true, "vault_b64": vault_b64 })),
+        Err(e) => json_err(&e.to_string()),
+    }
+}
+
+fn handle_api_social_vault_import(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let vault_b64 = val.get("vault_b64").and_then(|v| v.as_str()).unwrap_or("");
+    let passphrase = val.get("passphrase").and_then(|v| v.as_str()).unwrap_or("");
+    let (social, _, _) = social_handles(state);
+    match social.import_vault_base64(vault_b64, passphrase) {
+        Ok(restored_count) => {
+            json_ok(serde_json::json!({ "ok": true, "restored_count": restored_count }))
+        }
+        Err(e) => json_err(&e.to_string()),
+    }
 }
 
 fn api_err(message: &str) -> JsonValue {
@@ -1129,10 +1533,12 @@ mod tests {
         let state1 = Arc::new(Mutex::new(
             LobbyState::new(
                 dir.clone(),
+                None,
                 history_path.clone(),
                 DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
                 None,
                 false,
+                true,
             )
             .expect("create lobby state 1"),
         ));
@@ -1162,10 +1568,12 @@ mod tests {
         // Restart lobby against the same state_dir
         let state2 = LobbyState::new(
             dir.clone(),
+            None,
             history_path,
             DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
             None,
             false,
+            true,
         )
         .expect("reload lobby state 2");
         assert_eq!(state2.keypair.fingerprint(), fp1);
@@ -1184,10 +1592,12 @@ mod tests {
         let history_path = dir.join("linkpoint-worlds-history.json");
         let mut lobby = LobbyState::new(
             dir.clone(),
+            None,
             history_path,
             DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
             None,
             false,
+            true,
         )
         .expect("create lobby");
 
@@ -1197,7 +1607,8 @@ mod tests {
                 .to_string();
         lobby.queue_deep_link(ticket);
 
-        let json = lobby.state_json();
+        let state_str = lobby.state_json_string();
+        let json = json::parse(&state_str).expect("parse state json");
         let pdl = json.get("pending_deep_link").expect("pending_deep_link");
         assert_eq!(pdl.get("valid").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(pdl.get("preview"), Some(&JsonValue::Null));

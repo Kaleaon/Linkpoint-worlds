@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use loro::{
-    ExportMode, IdSpan, LoroDoc, LoroEncodeError, LoroValue, Subscription, TreeID, VersionVector,
+    EncodedBlobMode, ExportMode, IdSpan, ImportBlobMetadata, LoroDoc, LoroEncodeError, LoroValue,
+    Subscription, TreeID, VersionVector,
 };
 use tokio::sync::mpsc;
 
@@ -557,15 +558,42 @@ impl WorldDoc {
         if bytes.len() > MAX_DIFF_BYTES {
             return Err(AdmissionError::DiffTooLarge { bytes: bytes.len() });
         }
-        // Validate on a fork first so a hostile diff cannot balloon the
-        // real document before we count entities.
-        let fork = self.doc.fork();
-        fork.import(bytes)
+
+        // Decode and verify the blob header/checksum before touching `self.doc`.
+        let meta = LoroDoc::decode_import_blob_meta(bytes, true)
             .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
-        let count = fork.get_tree("scene").nodes().len();
-        if count > MAX_SCENE_ENTITIES {
-            return Err(AdmissionError::TooManyEntities { count });
+
+        // Fast path: each new `LoroTree` node requires at least one unique
+        // operation ID. When the blob is a non-shallow update or snapshot,
+        // there are no buffered out-of-order pending updates in `self.doc`,
+        // and adding every unseen operation as a new entity still stays within
+        // `MAX_SCENE_ENTITIES`, we can import directly without forking.
+        let max_new_ops = max_new_ops_for_doc(&self.doc.oplog_vv(), &meta);
+        let pending_updates = self.doc.export_pending_updates();
+        let can_skip_fork = matches!(
+            meta.mode,
+            EncodedBlobMode::Updates | EncodedBlobMode::Snapshot
+        ) && matches!(pending_updates, Ok(None))
+            && self.scene_entity_count().saturating_add(max_new_ops) <= MAX_SCENE_ENTITIES;
+
+        if !can_skip_fork {
+            // Validate on a fork first so a hostile diff cannot balloon the
+            // real document before we count entities. `LoroDoc::fork()` does not
+            // copy buffered out-of-order pending updates, so replay them onto
+            // the fork before testing `bytes`.
+            let fork = self.doc.fork();
+            if let Ok(Some(ref pending)) = pending_updates {
+                fork.import(pending)
+                    .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+            }
+            fork.import(bytes)
+                .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+            let count = fork.get_tree("scene").nodes().len();
+            if count > MAX_SCENE_ENTITIES {
+                return Err(AdmissionError::TooManyEntities { count });
+            }
         }
+
         self.doc
             .import(bytes)
             .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
@@ -621,6 +649,25 @@ impl WorldDoc {
         }
         out
     }
+}
+
+fn max_new_ops_for_doc(doc_vv: &VersionVector, meta: &ImportBlobMetadata) -> usize {
+    let mut total = 0usize;
+    for (&peer_id, &end_counter) in meta.partial_end_vv.iter() {
+        let start_counter = meta
+            .partial_start_vv
+            .get(&peer_id)
+            .copied()
+            .unwrap_or(0)
+            .max(0);
+        let known_counter = doc_vv.get(&peer_id).copied().unwrap_or(0).max(0);
+        let lower = start_counter.max(known_counter);
+        if end_counter > lower {
+            let delta = (end_counter as i64 - lower as i64) as usize;
+            total = total.saturating_add(delta);
+        }
+    }
+    total
 }
 
 fn read_meta_string(meta: &loro::LoroMap, key: &str) -> Option<String> {
@@ -1105,5 +1152,42 @@ mod tests {
         }
 
         assert_eq!(doc.get_deep_value(), remote.get_deep_value());
+    }
+
+    #[test]
+    fn shallow_snapshot_always_uses_fork_fallback_and_enforces_entity_cap() {
+        let big_doc = LoroDoc::new();
+        {
+            let tree = big_doc.get_tree("scene");
+            for _ in 0..=MAX_SCENE_ENTITIES {
+                tree.create(None).unwrap();
+            }
+            big_doc.commit();
+        }
+        let frontiers = big_doc.oplog_frontiers();
+        let shallow_bytes = big_doc
+            .export(ExportMode::shallow_snapshot(&frontiers))
+            .expect("shallow snapshot export");
+
+        let meta = LoroDoc::decode_import_blob_meta(&shallow_bytes, true).unwrap();
+        assert_eq!(meta.mode, EncodedBlobMode::ShallowSnapshot);
+
+        // Fresh empty LoroDoc owned by "owner-key" so importing the shallow
+        // snapshot would materialize all MAX_SCENE_ENTITIES + 1 nodes if not forked.
+        let host = WorldDoc {
+            doc: LoroDoc::new(),
+            owner: "owner-key".to_string(),
+            editors: HashSet::new(),
+        };
+        let err = host
+            .import_diff("owner-key", &shallow_bytes)
+            .expect_err("shallow snapshot exceeding MAX_SCENE_ENTITIES must be rejected");
+        assert_eq!(
+            err,
+            AdmissionError::TooManyEntities {
+                count: MAX_SCENE_ENTITIES + 1
+            }
+        );
+        assert_eq!(host.scene_entity_count(), 0);
     }
 }
