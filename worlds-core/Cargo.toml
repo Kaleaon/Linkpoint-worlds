@@ -50,6 +50,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 uniffi = { workspace = true, optional = true }
 wasmi = "0.40"
+worlds-identity = { path = "../worlds-identity" }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
 

@@ -73,6 +73,18 @@ pub enum AssetError {
     #[error("serialization error: {0}")]
     Serialization(String),
 
+    #[error("refused to write plaintext .glb/.fbx mesh to encrypted disk cache")]
+    PlaintextMeshRejected,
+
+    #[error("encrypted blob ({entry_bytes} bytes) exceeds disk cache cap ({max_bytes} bytes)")]
+    EntryExceedsCacheCap {
+        entry_bytes: usize,
+        max_bytes: usize,
+    },
+
+    #[error("loader was not initialized with viewer DID and session credentials")]
+    MissingViewerCredentials,
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

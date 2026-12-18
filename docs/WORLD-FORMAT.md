@@ -597,9 +597,8 @@ execution from an untrusted `.lpworld`, same posture as §11.5.
 - **Track A (classic)**: a program emits `LLMesh` under the §6.2 caps
   (8 materials/part, 65,534 verts/face, <256 parts) instead of storing
   the mesh in the bundle.
-- **Inverse compiler**: an offline tool fits primitives to a
-  creator-owned glTF/OBJ and emits the program plus a measured
-  size/error/loss report (lossless-or-explicit, as with `.oar`).
+- **Inverse compiler**: v0 implemented (§12.6); glTF input and
+  rotated/tapered fitting are later upgrades.
 - **Avatar program**: RIG chunk (DFS parent indices + delta offsets),
   skin weights derived at load by a geodesic prior plus sparse
   residuals, CLOTH as 2D sewing panels, ANIM as error-bounded curves.
@@ -618,3 +617,51 @@ execution from an untrusted `.lpworld`, same posture as §11.5.
   cosmetic/out of CRDT truth until a deterministic settle exists.
 - No Second Life assets in Worlds (D7). Programs cover Worlds-native
   assets and imports the creator owns.
+
+### 12.6 Inverse compiler v0 (mesh → primitive program)
+
+`worlds-core/src/inverse_compiler.rs` fits a program to a
+creator-owned triangle mesh without ML. Input is an indexed mesh
+(`InputMesh`, convertible from `ProceduralMesh`) or OBJ text (`v`/`f`
+lines only, polygons fan-triangulated); **glTF input is out of scope
+for v0**. The mesh is sampled into a bounded occupancy grid
+(ray-parity point-in-mesh at cell centres; longest axis
+`8..=64` cells, one padding cell per side, winding-independent so a
+nested shell reads as a cavity). Signed primitives are then added
+greedily in the spirit of ResFit/DualPrim: each step considers
+candidates from the residual (uncovered target) and false-positive
+connected components and their recursive half-splits — positive
+unions and, when enabled, negative carves — picks the one that most
+improves occupancy IoU on the grid, and refines its
+position/scale/rounding by deterministic coordinate descent. Fitting
+stops at the primitive budget (default 64, cap 512), the target IoU
+(default 0.98), or when no candidate improves IoU.
+
+Determinism: candidate generation order and tie-breaking are fixed,
+no hash-map iteration affects output, so the same mesh + options
+compile to identical encoded bytes (asserted in tests).
+
+Every compile returns a measured `CompileReport`: input
+vertices/triangles and raw-buffer byte estimate (12 B/vertex +
+4 B/index, excluding normals/UVs/textures), positive/negative
+primitive counts, encoded bytes via the §12.2 codec, occupancy IoU
+on the sampling grid, mean |program SDF| at input vertices (surface
+error, metres), grid dimensions and cell size, and explicit
+`loss_notes`. Loss is never silent (the `.oar` rule): v0 emits
+axis-aligned rounded boxes only (identity rotation,
+taper/bulge/onion = 0), a single material slot, and does not
+represent materials/UVs/textures, rig, skin weights, clothing, or
+animation; detail below the grid cell size is lost. Neural fitters
+(SuperFit-class) and rotated primitives are upgrade paths, not
+dependencies. Measured synthetic-case results are asserted in the
+`inverse_compiler` tests; no size or error claim ships without a
+measured encode. Sampling is O(cells × triangles) in v0, so very
+large meshes should be decimated before import.
+
+Measured synthetic cases (default options, 32-cell grid, asserted in
+tests): box 2×1×1 m → 1 positive, IoU 1.000, 75 B (raw 240 B);
+two-box union and L-shape → 2 positives, IoU 1.000, 106 B (raw
+480 B); hollow 3 m cube with 1 m cavity → 1 positive + 1 negative,
+IoU 1.000, 106 B (positives-only reaches IoU 0.970); UV sphere
+r = 1 m (800 vertices / 1,536 triangles) → 1 positive, IoU 0.991,
+75 B (raw 28,032 B), mean surface error 0.0027 m.

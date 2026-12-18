@@ -34,14 +34,15 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use zeroize::Zeroize;
 
 use crate::acl::{current_unix_secs, AclState, CapabilityToken, Role};
+use crate::chat::{sanitize_chat_body, ChatChannel};
 use crate::identity::{
     encode_did_key, load_guest_world, load_hosted_world, save_guest_world, save_hosted_world,
-    Identity, IDENTITY_FILE,
+    HostedWorldPersister, Identity, IDENTITY_FILE,
 };
 use crate::manifold::{Manifold, Quatd, Vec3d};
 use crate::net::{
     bind_host_with_key, bind_local_join_with_key, bind_local_with_key, bind_relay_with_key,
-    sanitize_chat_body, HostSession, PeerSession, AVATAR_CHANNEL_CAPACITY, MAX_PEERS,
+    HostSession, PeerSession, AVATAR_CHANNEL_CAPACITY, MAX_PEERS,
 };
 use crate::packet::{flags, AvatarPacket};
 use crate::procedural::ProceduralEngine;
@@ -677,18 +678,18 @@ impl SessionCore {
 
         let world_doc = Arc::new(AsyncMutex::new(doc));
         let persist_dir = state_dir.clone();
-        let on_change = Arc::new(move |w: &WorldDoc| {
-            let _ = save_hosted_world(&persist_dir, w);
-        });
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let host_doc = Arc::clone(&world_doc);
         let ticket = rt.block_on(async {
+            let persister = HostedWorldPersister::spawn(persist_dir, Arc::clone(&host_doc));
+            let on_change = persister.on_change_callback();
             let session = HostSession::start(endpoint, host_doc, max_peers, Some(on_change));
             let ticket = session.ticket();
             tokio::spawn(async move {
                 let _ = shutdown_rx.await;
                 session.shutdown().await;
+                let _ = persister.flush().await;
             });
             ticket
         });
@@ -870,7 +871,7 @@ impl SessionCore {
                         }
                     }
                     Some(body) = chat_rx.recv() => {
-                        if let Err(e) = peer_session.send_chat(&body).await {
+                        if let Err(e) = peer_session.send_chat(ChatChannel::Say, None, &body).await {
                             hot_bg.write().push_event(CoreSessionEvent::Error {
                                 code: -3,
                                 message: e.to_string(),
@@ -899,7 +900,8 @@ impl SessionCore {
                             });
                         }
                     }
-                    Ok((sender_id, timestamp_ms, body)) = incoming_chat.recv() => {
+                    Ok(incoming) = incoming_chat.recv() => {
+                        let sender_id = incoming.sender.to_string();
                         let mut hot = hot_bg.write();
                         let display_name = hot.peers.get(&sender_id)
                             .map(|p| p.display_name.clone())
@@ -907,8 +909,8 @@ impl SessionCore {
                         hot.push_event(CoreSessionEvent::ChatReceived(ChatMessage {
                             sender_id,
                             display_name,
-                            body,
-                            timestamp_ms,
+                            body: incoming.text,
+                            timestamp_ms: incoming.timestamp_ms,
                             local_echo: false,
                         }));
                     }
@@ -1471,7 +1473,7 @@ impl SessionCore {
 
     /// Send an ephemeral chat message (`TAG_CHAT = 0x08`).
     pub fn send_chat(&self, body: &str) -> Result<ChatSendResult, SessionCoreError> {
-        let Some(sanitized) = sanitize_chat_body(body) else {
+        let Ok(sanitized) = sanitize_chat_body(body) else {
             return Ok(ChatSendResult {
                 accepted: false,
                 timestamp_ms: now_unix_ms(),
