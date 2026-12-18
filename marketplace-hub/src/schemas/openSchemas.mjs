@@ -13,6 +13,7 @@ export const SCHEMA_IDS = Object.freeze({
   PROVENANCE_MANIFEST: 'linkpoint.worlds/provenance/v1',
   DID_LICENSE_RECEIPT: 'linkpoint.worlds/license/v1',
   REVOCATION_LIST: 'linkpoint.worlds/revocation-list/v1',
+  REVOCATION_DELTA: 'linkpoint.worlds/revocation-delta/v1',
   DEMO_SESSION_TOKEN: 'linkpoint.worlds/demo-token/v1',
 });
 
@@ -183,6 +184,62 @@ export function verifyRevocationList(crl, expectedHubDid = null) {
     return { valid: false, reason: 'Malformed revocation list version or entries' };
   }
   return verifyObject(crl, crl.issuerHubDid);
+}
+
+/**
+ * Builds and signs a Cryptographic Revocation List (CRL) delta containing
+ * only entries added after `sinceVersion` up through `version`.
+ */
+export function createSignedRevocationDelta({
+  hubIdentity,
+  sinceVersion,
+  version,
+  entries,
+  updatedAt = new Date().toISOString(),
+}) {
+  const payload = {
+    schema: SCHEMA_IDS.REVOCATION_DELTA,
+    issuerHubDid: hubIdentity.did,
+    sinceVersion,
+    version,
+    updatedAt,
+    entries: entries.map((e) => ({
+      licenseId: e.licenseId,
+      assetHash: e.assetHash,
+      buyerDid: e.buyerDid,
+      reason: e.reason,
+      revokedAt: e.revokedAt,
+    })),
+  };
+  return signObject(payload, hubIdentity);
+}
+
+/**
+ * Verifies a Signed CRL Delta offline.
+ */
+export function verifyRevocationDelta(delta, expectedHubDid = null) {
+  if (!delta || typeof delta !== 'object') {
+    return { valid: false, reason: 'Revocation delta is missing' };
+  }
+  if (delta.schema !== SCHEMA_IDS.REVOCATION_DELTA) {
+    return { valid: false, reason: `Invalid revocation delta schema: ${delta.schema}` };
+  }
+  if (!isValidDidKey(delta.issuerHubDid)) {
+    return { valid: false, reason: 'Invalid issuerHubDid in revocation delta' };
+  }
+  if (expectedHubDid && delta.issuerHubDid !== expectedHubDid) {
+    return { valid: false, reason: 'Revocation delta issuerHubDid mismatch' };
+  }
+  if (
+    !Number.isInteger(delta.sinceVersion) ||
+    delta.sinceVersion < 0 ||
+    !Number.isInteger(delta.version) ||
+    delta.version < delta.sinceVersion ||
+    !Array.isArray(delta.entries)
+  ) {
+    return { valid: false, reason: 'Malformed revocation delta versions or entries' };
+  }
+  return verifyObject(delta, delta.issuerHubDid);
 }
 
 /**

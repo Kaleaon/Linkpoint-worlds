@@ -139,6 +139,8 @@ pub mod permissions;
 #[cfg(feature = "extras")]
 pub mod prediction;
 #[cfg(feature = "extras")]
+pub mod primitive_program;
+#[cfg(feature = "extras")]
 pub mod procedural;
 #[cfg(feature = "extras")]
 pub mod protocol;
@@ -234,6 +236,10 @@ pub use p2p_blobs::{
 pub use permissions::{
     ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
     WorldPolicy, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY, PERM_NONE, PERM_TRANSFER,
+};
+#[cfg(feature = "extras")]
+pub use primitive_program::{
+    PrimitiveProgram, PrimitiveProgramError, PrimitiveProgramLimits, PrimitiveSign, SignedPrimitive,
 };
 #[cfg(feature = "extras")]
 pub use procedural::{

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use std::collections::HashMap;
 
-use iroh::endpoint::{presets, Connection, SendStream};
+use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -174,6 +174,101 @@ pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, Ve
     Ok((tag, buf))
 }
 
+async fn host_handshake(
+    conn: &Connection,
+    world: &Mutex<WorldDoc>,
+) -> Result<(SendStream, RecvStream), BoxError> {
+    // Host opens the stream: a QUIC bi-stream is invisible to the peer
+    // until data flows, so joiner-open + host-accept deadlocks on snapshot.
+    let (mut send, mut recv) = conn.open_bi().await?;
+
+    write_frame(&mut send, TAG_HELLO, &[]).await?;
+    // Read the joiner's version vector (bounded wait; a peer that sends
+    // nothing gets a snapshot, never a hang).
+    let peer_vv = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
+        Ok(Ok((TAG_VV, bytes))) => Some(bytes),
+        _ => None,
+    };
+    {
+        let w = world.lock().await;
+        match peer_vv.as_deref().and_then(|vv| w.export_updates_since(vv)) {
+            Some(delta) => write_frame(&mut send, TAG_DELTA, &delta).await?,
+            None => write_frame(&mut send, TAG_SNAPSHOT, &w.export_snapshot()).await?,
+        }
+    }
+    Ok((send, recv))
+}
+
+struct JoinHandshake {
+    conn: Connection,
+    host: String,
+    send: SendStream,
+    recv: RecvStream,
+    delta: bool,
+    initial_bytes: usize,
+    snapshot_entities: usize,
+}
+
+async fn join_handshake(
+    endpoint: &Endpoint,
+    ticket: &str,
+    doc: &WorldDoc,
+) -> Result<JoinHandshake, BoxError> {
+    let ticket = EndpointTicket::from_str(ticket)?;
+    let conn = endpoint
+        .connect(ticket.endpoint_addr().clone(), ALPN)
+        .await?;
+    let host = conn.remote_id().to_string();
+    let (mut send, mut recv) = conn.accept_bi().await?;
+
+    let (tag, _) = read_frame(&mut recv).await?;
+    if tag != TAG_HELLO {
+        return Err(format!("expected hello frame, got tag {tag}").into());
+    }
+    write_frame(&mut send, TAG_VV, &doc.version_vector()).await?;
+    let (tag, initial) = read_frame(&mut recv).await?;
+    if tag != TAG_SNAPSHOT && tag != TAG_DELTA {
+        return Err(format!("expected snapshot/delta frame, got tag {tag}").into());
+    }
+    let delta = tag == TAG_DELTA;
+    let initial_bytes = initial.len();
+    doc.import_snapshot_as_guest(&initial)?;
+    let snapshot_entities = doc.scene_entity_count();
+
+    Ok(JoinHandshake {
+        conn,
+        host,
+        send,
+        recv,
+        delta,
+        initial_bytes,
+        snapshot_entities,
+    })
+}
+
+/// Stream 30 circular-orbit [`AvatarPacket`] datagrams at ~30 Hz (33 ms interval),
+/// passing each packet to `send` and returning the number of successful sends.
+pub async fn send_circular_avatar_loop<E>(
+    mut send: impl FnMut(&AvatarPacket) -> Result<(), E>,
+) -> usize {
+    let mut sent = 0usize;
+    for tick in 1..=30u32 {
+        let angle = tick as f32 * 0.05;
+        let pkt = AvatarPacket {
+            pos: [angle.cos() * 64.0, angle.sin() * 64.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            vel: [0.0, 6.0, 0.0],
+            tick,
+            flags: flags::GROUNDED,
+        };
+        if send(&pkt).is_ok() {
+            sent += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    sent
+}
+
 #[derive(Debug, Default)]
 pub struct HostReport {
     pub peer: String,
@@ -193,24 +288,7 @@ pub async fn host_once(
     let incoming = endpoint.accept().await.ok_or("endpoint closed")?;
     let conn: Connection = incoming.await?;
     let peer = conn.remote_id().to_string();
-    // Host opens the stream: a QUIC bi-stream is invisible to the peer
-    // until data flows, so joiner-open + host-accept deadlocks on snapshot.
-    let (mut send, mut recv) = conn.open_bi().await?;
-
-    write_frame(&mut send, TAG_HELLO, &[]).await?;
-    // Read the joiner's version vector (bounded wait; a peer that sends
-    // nothing gets a snapshot, never a hang).
-    let peer_vv = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
-        Ok(Ok((TAG_VV, bytes))) => Some(bytes),
-        _ => None,
-    };
-    {
-        let w = world.lock().await;
-        match peer_vv.as_deref().and_then(|vv| w.export_updates_since(vv)) {
-            Some(delta) => write_frame(&mut send, TAG_DELTA, &delta).await?,
-            None => write_frame(&mut send, TAG_SNAPSHOT, &w.export_snapshot()).await?,
-        }
-    }
+    let (mut send, mut recv) = host_handshake(&conn, &world).await?;
 
     // Collect datagrams concurrently while waiting for the diff frame.
     let dgram_conn = conn.clone();
@@ -296,49 +374,25 @@ pub async fn join_with_endpoint(
     ticket: &str,
     edit_diff: Option<Vec<u8>>,
 ) -> Result<JoinReport, BoxError> {
-    let ticket = EndpointTicket::from_str(ticket)?;
-    let conn = endpoint
-        .connect(ticket.endpoint_addr().clone(), ALPN)
-        .await?;
-    let host = conn.remote_id().to_string();
-    let (mut send, mut recv) = conn.accept_bi().await?;
-
     // Fresh guest doc: its (empty) version vector tells the host to send
     // a snapshot. A persisted doc (B2 identity/world cache) sends its
     // real vector here and receives only the delta.
     let guest = WorldDoc::from_doc(loro::LoroDoc::new());
-    let (tag, _) = read_frame(&mut recv).await?;
-    if tag != TAG_HELLO {
-        return Err(format!("expected hello frame, got tag {tag}").into());
-    }
-    write_frame(&mut send, TAG_VV, &guest.version_vector()).await?;
-    let (tag, snapshot) = read_frame(&mut recv).await?;
-    if tag != TAG_SNAPSHOT && tag != TAG_DELTA {
-        return Err(format!("expected snapshot/delta frame, got tag {tag}").into());
-    }
-    let delta = tag == TAG_DELTA;
-    guest.import_snapshot_as_guest(&snapshot)?;
-    let snapshot_entities = guest.scene_entity_count();
+    let JoinHandshake {
+        conn,
+        host,
+        mut send,
+        mut recv,
+        delta,
+        initial_bytes: _,
+        snapshot_entities,
+    } = join_handshake(endpoint, ticket, &guest).await?;
 
     // 30 Hz avatar datagrams for ~1 s.
-    let mut sent = 0usize;
-    for tick in 1..=30u32 {
-        let angle = tick as f32 * 0.05;
-        let pkt = AvatarPacket {
-            pos: [angle.cos() * 64.0, angle.sin() * 64.0, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            vel: [0.0, 6.0, 0.0],
-            tick,
-            flags: flags::GROUNDED,
-        };
-        if conn
-            .send_datagram(bytes::Bytes::copy_from_slice(&pkt.encode()))
-            .is_ok()
-        {
-            sent += 1;
-        }
-        tokio::time::sleep(Duration::from_millis(33)).await;
-    }
+    let sent = send_circular_avatar_loop(|pkt| {
+        conn.send_datagram(bytes::Bytes::copy_from_slice(&pkt.encode()))
+    })
+    .await;
 
     let mut diff_status = "no edit attempted".to_string();
     if let Some(diff) = edit_diff {
@@ -521,26 +575,9 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
         conn.close(1u32.into(), b"world full");
         return;
     }
-    let Ok((mut send, mut recv)) = conn.open_bi().await else {
+    let Ok((send, mut recv)) = host_handshake(&conn, &state.world).await else {
         return;
     };
-    if write_frame(&mut send, TAG_HELLO, &[]).await.is_err() {
-        return;
-    }
-    let peer_vv = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
-        Ok(Ok((TAG_VV, bytes))) => Some(bytes),
-        _ => None,
-    };
-    {
-        let w = state.world.lock().await;
-        let (tag, payload) = match peer_vv.as_deref().and_then(|vv| w.export_updates_since(vv)) {
-            Some(delta) => (TAG_DELTA, delta),
-            None => (TAG_SNAPSHOT, w.export_snapshot()),
-        };
-        if write_frame(&mut send, tag, &payload).await.is_err() {
-            return;
-        }
-    }
     let send = Arc::new(Mutex::new(send));
     state.peers.lock().await.insert(
         peer.clone(),
@@ -660,25 +697,15 @@ impl PeerSession {
         display_name: Option<&str>,
         safety: Option<Arc<crate::safety::PeerSafetyStore>>,
     ) -> Result<Self, BoxError> {
-        let ticket = EndpointTicket::from_str(ticket)?;
-        let conn = endpoint
-            .connect(ticket.endpoint_addr().clone(), ALPN)
-            .await?;
-        let host = conn.remote_id().to_string();
-        let (mut send, mut recv) = conn.accept_bi().await?;
-        let (tag, _) = read_frame(&mut recv).await?;
-        if tag != TAG_HELLO {
-            return Err(format!("expected hello frame, got tag {tag}").into());
-        }
-        write_frame(&mut send, TAG_VV, &doc.version_vector()).await?;
-        let (tag, initial) = read_frame(&mut recv).await?;
-        if tag != TAG_SNAPSHOT && tag != TAG_DELTA {
-            return Err(format!("expected snapshot/delta frame, got tag {tag}").into());
-        }
-        let delta = tag == TAG_DELTA;
-        let initial_bytes = initial.len();
-        doc.import_snapshot_as_guest(&initial)?;
-        let snapshot_entities = doc.scene_entity_count();
+        let JoinHandshake {
+            conn,
+            host,
+            mut send,
+            mut recv,
+            delta,
+            initial_bytes,
+            snapshot_entities,
+        } = join_handshake(endpoint, ticket, &doc).await?;
         // Re-wrap so owner reflects the imported document.
         let doc = Arc::new(Mutex::new(WorldDoc::from_doc(doc.doc().clone())));
         if let Some(name) = display_name {
@@ -809,5 +836,51 @@ impl PeerSession {
             let _ = send.finish();
         }
         self.conn.close(0u32.into(), b"done");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn circular_avatar_loop_emits_30_packets_along_circle() {
+        let mut packets = Vec::new();
+        let sent = send_circular_avatar_loop(|pkt| -> Result<(), ()> {
+            packets.push(*pkt);
+            Ok(())
+        })
+        .await;
+
+        assert_eq!(sent, 30);
+        assert_eq!(packets.len(), 30);
+        for (idx, pkt) in packets.iter().enumerate() {
+            let tick = (idx + 1) as u32;
+            let angle = tick as f32 * 0.05;
+            assert_eq!(pkt.tick, tick);
+            assert!((pkt.pos[0] - angle.cos() * 64.0).abs() < 1e-5);
+            assert!((pkt.pos[1] - angle.sin() * 64.0).abs() < 1e-5);
+            assert_eq!(pkt.pos[2], 0.0);
+            assert_eq!(pkt.rot, [0.0, 0.0, 0.0, 1.0]);
+            assert_eq!(pkt.vel, [0.0, 6.0, 0.0]);
+            assert_eq!(pkt.flags, flags::GROUNDED);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn circular_avatar_loop_counts_only_successful_sends() {
+        let mut calls = 0usize;
+        let sent = send_circular_avatar_loop(|pkt| {
+            calls += 1;
+            if pkt.tick % 2 == 0 {
+                Ok(())
+            } else {
+                Err("send failed")
+            }
+        })
+        .await;
+
+        assert_eq!(calls, 30);
+        assert_eq!(sent, 15);
     }
 }
