@@ -185,6 +185,19 @@
   (event-driven + <= 1–2 Hz batched heartbeats) with deterministic rollback,
   visual smoothing, and safe `OfflineLocal` degradation.
 
+- **D22. Primitive programs as the Worlds asset layer (Dec 18, 2026).**
+  Joe's inverse-procedural-compilation research is adopted in stages:
+  signed analytic primitives (8 shape params + transform + CSG sign +
+  material slot) in a canonical SoA binary container (WORLD-FORMAT
+  §12), complementing the forward-authored §11 `procedural` recipes.
+  Slice 1 lands the Rust `worlds-core` core (SDF, bounded meshing,
+  codec, budgets; measured 31 B/primitive + 44 B fixed). Kotlin mirror
+  and manifest wiring, the offline inverse compiler, and avatar chunks
+  (RIG/SKIN/CLOTH/ANIM) follow, each gated on a measured byte budget.
+  The research's ~16 KB character figure is illustrative/unverified;
+  no size claim ships without a measured encode. D7 still holds: no
+  Second Life assets, creator-owned imports only.
+
 ## Open questions for Joe
 
 > Q1–Q3 remain open for Joe's final sign-off; each carries a **Recommended Default** used by [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) so implementation is unblocked until Joe confirms or overrides. Q4 and Q5 were answered on Dec 14, 2026 (D17 and D15).

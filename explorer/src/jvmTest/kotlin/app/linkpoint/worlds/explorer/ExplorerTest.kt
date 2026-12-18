@@ -8,14 +8,22 @@ import app.linkpoint.worlds.directory.PackageRef
 import app.linkpoint.worlds.format.Author
 import app.linkpoint.worlds.format.ClassicSpec
 import app.linkpoint.worlds.format.LpWorldPackage
+import app.linkpoint.worlds.format.ManifoldShape
+import app.linkpoint.worlds.format.ManifoldSpec
+import app.linkpoint.worlds.format.MaturityRating
 import app.linkpoint.worlds.format.OarImporter
+import app.linkpoint.worlds.format.PlatformTierBadge
 import app.linkpoint.worlds.format.Spawn
+import app.linkpoint.worlds.format.TextureHeaderReader
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.format.WorldManifest
 import app.linkpoint.worlds.format.WorldObject
 import app.linkpoint.worlds.format.WorldScene
+import app.linkpoint.worlds.format.WorldSeeds
 import com.sun.net.httpserver.HttpServer
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.PrintStream
 import java.net.InetSocketAddress
 import java.nio.file.Files
 
@@ -59,20 +67,160 @@ fun main() {
 
         // -- add .lpworld ------------------------------------------------------
         val lpFile = File(tmp, "world.lpworld").apply { writeBytes(syntheticWorld().toBytes()) }
-        val (added, _) = homeA.add(lpFile)
+        val (added, lpNote) = homeA.add(lpFile)
         check("add .lpworld catalogs it", added.entryKind == EntryKind.LPWORLD_PACKAGE)
+        check("add .lpworld prints user-facing readiness and budget",
+            "Platform readiness:" in lpNote && PlatformTierBadge.FLIP_PHONE_READY.label in lpNote,
+            "note=$lpNote")
+        check("add .lpworld populates tierBadge and validationSummary",
+            added.platformSupport.tierBadge == PlatformTierBadge.FLIP_PHONE_READY &&
+                added.verification.validationSummary?.ok == true)
         check("package copied into library", homeA.packageFile(added).isFile)
         check("catalog lists it", homeA.load().entries.size == 1)
         check("search finds it", homeA.load().search("explorer").size == 1)
+        check("world with real warnings saves validationStatus=warnings",
+            added.verification.validationStatus == "warnings",
+            "got ${added.verification.validationStatus}")
+
+        // -- validationStatus for clean ("ok") and invalid ("errors") worlds ---
+        val statusHome = ExplorerHome(File(tmp, "status-home"))
+        val cleanWorld = LpWorldPackage(
+            manifest = WorldManifest(
+                id = "clean-explorer-world",
+                kind = WorldKind.CLASSIC,
+                title = "Clean Explorer World",
+                description = "Clean world with license, maturity, and map tile",
+                license = "CC-BY-4.0",
+                maturity = MaturityRating.G,
+                author = Author(name = "Tester"),
+                spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
+                classic = ClassicSpec(),
+            ),
+            scene = WorldScene(
+                objects = listOf(
+                    WorldObject(id = "obj-1", name = "Cube", position = listOf(128.0, 128.0, 24.0)),
+                ),
+            ),
+            entries = mapOf("map.png" to byteArrayOf(1)),
+        )
+        val cleanFile = File(tmp, "clean.lpworld").apply { writeBytes(cleanWorld.toBytes()) }
+        val (cleanEntry, cleanNote) = statusHome.add(cleanFile)
+        check("clean .lpworld saves validationStatus=ok",
+            cleanEntry.verification.validationStatus == "ok" &&
+                statusHome.load().find(cleanEntry.entryId)?.verification?.validationStatus == "ok",
+            "got ${cleanEntry.verification.validationStatus}, note=$cleanNote")
+
+        val brokenWorld = cleanWorld.let {
+            LpWorldPackage(
+                manifest = it.manifest.copy(id = "broken-explorer-world", title = ""),
+                scene = it.scene,
+                entries = it.entries,
+            )
+        }
+        val brokenFile = File(tmp, "broken.lpworld").apply { writeBytes(brokenWorld.toBytes()) }
+        val (brokenEntry, _) = statusHome.add(brokenFile, allowErrors = true)
+        check("invalid .lpworld saves validationStatus=errors",
+            brokenEntry.verification.validationStatus == "errors" &&
+                statusHome.load().find(brokenEntry.entryId)?.verification?.validationStatus == "errors",
+            "got ${brokenEntry.verification.validationStatus}")
 
         // -- add .oar (synthetic export; real OpenSim .oar still owed) ---------
         val (oarBytes, _) = OarImporter.exportOar(syntheticWorld())
         val oarFile = File(tmp, "imported_world.oar").apply { writeBytes(oarBytes) }
         val (oarEntry, oarNote) = homeA.add(oarFile)
         check("add .oar converts and catalogs", oarEntry.entryKind == EntryKind.LPWORLD_PACKAGE)
-        check(".oar import reports losses explicitly", "loss report" in oarNote)
+        check(
+            ".oar import uses user-facing loss and validation output",
+            ("Import/export notes" in oarNote || "carried over cleanly" in oarNote) &&
+                "Platform readiness:" in oarNote &&
+                "loss report" !in oarNote,
+            "note=$oarNote",
+        )
         check("bad extension refused",
             runCatching { homeA.add(File(tmp, "nope.txt").apply { writeText("x") }) }.isFailure)
+
+        // -- invalid package import guard and --allow-errors -------------------
+        val invalidPkg = LpWorldPackage(
+            manifest = WorldManifest(
+                id = "broken-world",
+                kind = WorldKind.CLASSIC,
+                title = "",
+                spawn = Spawn(listOf(999.0, 999.0, 25.0), listOf(129.0, 128.0, 25.0)),
+                classic = ClassicSpec(),
+            ),
+        )
+        val invalidFile = File(tmp, "broken.lpworld").apply { writeBytes(invalidPkg.toBytes()) }
+        val rejected = runCatching { homeA.add(invalidFile) }
+        check("invalid package refused by default", rejected.isFailure)
+        val rejectedMsg = rejected.exceptionOrNull()?.message.orEmpty()
+        check(
+            "rejected import shows plain-language errors and next steps",
+            "Next step:" in rejectedMsg && "--allow-errors" in rejectedMsg,
+            "msg=$rejectedMsg",
+        )
+        check("rejected package not saved to catalog", homeA.load().find("world:broken-world") == null)
+        check("rejected package file not written to worlds/", !File(homeA.worldsDir, "broken-world.lpworld").exists())
+
+        val (forcedEntry, forcedNote) = homeA.add(invalidFile, allowErrors = true)
+        check("invalid package saved when allowErrors=true", homeA.load().find("world:broken-world") != null)
+        check(
+            "allowErrors entry flagged with NEEDS_FIXES and error summary",
+            forcedEntry.platformSupport.tierBadge == PlatformTierBadge.NEEDS_FIXES &&
+                forcedEntry.verification.validationSummary?.ok == false &&
+                forcedEntry.verification.hasErrors,
+        )
+        check(
+            "allowErrors prints warning banner and user-facing report",
+            "WARNING:" in forcedNote && "Platform readiness: Needs fixes" in forcedNote,
+            "note=$forcedNote",
+        )
+        val hostBroken = runCatching { homeA.host(forcedEntry.entryId, inviteCode = "code") }
+        check(
+            "host refuses package saved with validation errors",
+            hostBroken.isFailure && "validation errors" in hostBroken.exceptionOrNull()?.message.orEmpty(),
+            "err=${hostBroken.exceptionOrNull()?.message}",
+        )
+        homeA.remove(forcedEntry.entryId)
+
+        // -- jargon-free usage, manifold host error, and catalog formatting ----
+        val usageText = usage()
+        check("usage omits internal A4 CLI seed jargon", "A4 CLI seed" !in usageText)
+        check("usage documents --allow-errors", "--allow-errors" in usageText)
+
+        val manifoldPkg = LpWorldPackage(
+            manifest = WorldManifest(
+                id = "manifold-test",
+                kind = WorldKind.MANIFOLD,
+                title = "Tiny Manifold",
+                spawn = Spawn(listOf(0.0, 0.0, 65.0), listOf(1.0, 0.0, 65.0)),
+                manifold = ManifoldSpec(shape = ManifoldShape.SPHERE, seed = "42", radius = 64.0),
+            ),
+        )
+        val manifoldFile = File(tmp, "manifold.lpworld").apply { writeBytes(manifoldPkg.toBytes()) }
+        val (manifoldEntry, _) = homeA.add(manifoldFile)
+        val hostManifold = runCatching { homeA.host(manifoldEntry.entryId, inviteCode = null) }
+        val manifoldErr = hostManifold.exceptionOrNull()?.message.orEmpty()
+        check(
+            "host refuses manifold world without internal jargon",
+            hostManifold.isFailure &&
+                "Manifold host" in manifoldErr &&
+                "Track B" !in manifoldErr &&
+                "worlds-core" !in manifoldErr &&
+                "world-host" !in manifoldErr,
+            "err=$manifoldErr",
+        )
+        homeA.remove(manifoldEntry.entryId)
+
+        val formattedAdded = formatCatalogEntry(added)
+        check(
+            "catalog formatting uses plain-language labels instead of raw wire strings",
+            "[Local World]" in formattedAdded &&
+                "lpworld_package" !in formattedAdded &&
+                "validation:" !in formattedAdded &&
+                PlatformTierBadge.FLIP_PHONE_READY.label in formattedAdded &&
+                added.verification.summaryHeadline() in formattedAdded,
+            "formatted=$formattedAdded",
+        )
 
         // -- grid bookmark beside local worlds ---------------------------------
         val grid = homeA.addGrid("OSgrid", "http://login.osgrid.org/", "Wright Plaza")
@@ -237,6 +385,160 @@ fun main() {
         freshHome.remove(symlinkEntry.entryId)
         check("remove drops catalog entry for escaping symlink", freshHome.load().find(symlinkEntry.entryId) == null)
         check("canary file survives escaping symlink removal", canaryFile.exists())
+
+        // -- starter world generator (deterministic Classic + Manifold) --------
+        val genA = StarterWorldGenerator.generate(StarterTemplate.CLASSIC_HOME, "Linkpoint Home", "starter-classic-home")
+        val genB = StarterWorldGenerator.generate(StarterTemplate.CLASSIC_HOME, "Linkpoint Home", "starter-classic-home")
+        check("classic starter generation is deterministic",
+            genA.manifest == genB.manifest &&
+                genA.scene == genB.scene &&
+                genA.entries["map.png"]!!.contentEquals(genB.entries["map.png"]!!))
+        check("classic starter validates cleanly", genA.validate().ok)
+        check("classic starter has procedural spec", genA.manifest.procedural?.outputs?.hasAny() == true)
+        check("classic starter has starter scene objects", genA.scene.objects.size >= 3)
+        check("classic starter map.png has valid PNG header",
+            TextureHeaderReader.readDimensions(genA.entries["map.png"]!!) == (16 to 16))
+
+        val sandboxPkg = StarterWorldGenerator.generate(StarterTemplate.CLASSIC_SANDBOX, "My Deck")
+        check("classic-sandbox template validates cleanly", sandboxPkg.validate().ok)
+
+        val starterManifoldPkg = StarterWorldGenerator.generate(StarterTemplate.MY_WORLD, "My World")
+        check("manifold starter validates cleanly", starterManifoldPkg.validate().ok)
+        check("manifold starter has valid u64 seed",
+            starterManifoldPkg.manifest.manifold?.seed?.let(WorldSeeds::isValid) == true)
+        check("manifold starter has procedural spec", starterManifoldPkg.manifest.procedural != null)
+
+        // Helper to invoke runCli and capture stdout/stderr
+        fun execCli(vararg args: String): Triple<Int, String, String> {
+            val outBuf = ByteArrayOutputStream()
+            val errBuf = ByteArrayOutputStream()
+            val code = runCli(
+                args.toList().toTypedArray(),
+                out = PrintStream(outBuf, true, Charsets.UTF_8),
+                err = PrintStream(errBuf, true, Charsets.UTF_8),
+            )
+            return Triple(code, outBuf.toString(Charsets.UTF_8), errBuf.toString(Charsets.UTF_8))
+        }
+
+        // -- usage documents create, init, and --no-seed -----------------------
+        val (helpCode, helpOut, _) = execCli("--help")
+        check("help exits 0", helpCode == 0)
+        check("usage documents create, init, and --no-seed",
+            "create" in helpOut && "init" in helpOut && "--no-seed" in helpOut)
+
+        // -- auto-seed on fresh home via list ----------------------------------
+        val seededDir = File(tmp, "seeded-home")
+        val (listCode, listOut, listErr) = execCli("--home", seededDir.absolutePath, "list")
+        check("fresh list exits 0", listCode == 0, "err=$listErr")
+        check("fresh list creates directory.json and starter .lpworld",
+            File(seededDir, "directory.json").isFile &&
+                File(seededDir, "worlds/${StarterWorldGenerator.DEFAULT_STARTER_WORLD_ID}.lpworld").isFile)
+        val seededDoc = ExplorerHome(seededDir).load()
+        check("fresh list seeds starter world with validationStatus ok",
+            seededDoc.find(StarterWorldGenerator.DEFAULT_STARTER_ENTRY_ID)?.let {
+                it.entryKind == EntryKind.LPWORLD_PACKAGE && it.verification.validationStatus == "ok"
+            } == true)
+        val seededIds = seededDoc.entries.map { it.entryId }.toSet()
+        check("fresh list seeds Agni, Aditi, OSgrid, and Kitely presets",
+            setOf("grid:agni", "grid:aditi", "grid:osgrid", "grid:kitely").all { it in seededIds })
+        check("fresh list output includes starter and presets",
+            "Linkpoint Home" in listOut && "Agni" in listOut && "Aditi" in listOut &&
+                "OSgrid" in listOut && "Kitely" in listOut)
+        val seededJson = File(seededDir, "directory.json").readText()
+        check("seeded presets store no credentials",
+            "password" !in seededJson.lowercase() && "token" !in seededJson.lowercase())
+
+        // -- host seeded starter world cleanly ---------------------------------
+        val (hostCliCode, hostCliOut, hostCliErr) = execCli(
+            "--home", seededDir.absolutePath, "host", "Linkpoint Home", "--seconds", "0",
+        )
+        check("hosting seeded starter via CLI exits 0", hostCliCode == 0, "err=$hostCliErr")
+        check("hosting seeded starter prints invite link",
+            "hosting 'Linkpoint Home'" in hostCliOut && "linkpoint-world://join/127.0.0.1:18805" in hostCliOut)
+
+        val seededHome = ExplorerHome(seededDir)
+        val (starterHost, starterLink) = seededHome.host("Linkpoint Home", inviteCode = null)
+        try {
+            val guestHome = ExplorerHome(File(tmp, "starter-guest"))
+            val joinStarter = guestHome.join(InviteLink.parse(starterLink.render()))
+            check("guest can join hosted seeded starter world", joinStarter is JoinResult.Accepted)
+        } finally {
+            starterHost.close()
+        }
+
+        // -- explorer create (Classic + Manifold + collision + errors) ---------
+        val createDir = File(tmp, "create-home")
+        val (createCode, createOut, createErr) = execCli(
+            "--home", createDir.absolutePath, "create", "My Sandbox",
+        )
+        check("create classic world exits 0", createCode == 0, "err=$createErr")
+        val createHome = ExplorerHome(createDir)
+        val sandboxEntry = createHome.load().find("My Sandbox")
+        check("create writes lpworld_package with validationStatus ok",
+            sandboxEntry != null &&
+                sandboxEntry.entryKind == EntryKind.LPWORLD_PACKAGE &&
+                sandboxEntry.verification.validationStatus == "ok" &&
+                createHome.packageFile(sandboxEntry).isFile)
+        check("create output confirms validation ok", "validation: ok" in createOut)
+
+        val (dupCode, _, _) = execCli("--home", createDir.absolutePath, "create", "My Sandbox")
+        check("create duplicate title succeeds without clobbering",
+            dupCode == 0 && createHome.load().entries.count { it.title == "My Sandbox" } == 2)
+
+        val (manifoldCode, _, createdManifoldErr) = execCli(
+            "--home", createDir.absolutePath, "create", "Orbit Outpost", "--kind", "manifold",
+        )
+        check("create manifold world exits 0", manifoldCode == 0, "err=$createdManifoldErr")
+        val createdManifoldEntry = createHome.load().find("Orbit Outpost")
+        check("create manifold world catalogs valid u64 seed and package",
+            createdManifoldEntry != null &&
+                createdManifoldEntry.entryKind == EntryKind.MANIFOLD_TICKET &&
+                createdManifoldEntry.manifold?.seed?.let(WorldSeeds::isValid) == true &&
+                createHome.packageFile(createdManifoldEntry).isFile)
+
+        val (badTplCode, _, _) = execCli(
+            "--home", createDir.absolutePath, "create", "Bad", "--template", "does-not-exist",
+        )
+        check("create rejects unknown template", badTplCode != 0)
+
+        val (conflictCode, _, _) = execCli(
+            "--home", createDir.absolutePath, "create", "Mismatch", "--template", "my-world", "--kind", "classic",
+        )
+        check("create rejects conflicting template and kind", conflictCode != 0)
+
+        // -- explorer init idempotency & non-destructive restore ---------------
+        val initDir = File(tmp, "init-home")
+        val (init1Code, _, _) = execCli("--home", initDir.absolutePath, "init")
+        val initHome = ExplorerHome(initDir)
+        val countAfterFirstInit = initHome.load().entries.size
+        val (init2Code, init2Out, _) = execCli("--home", initDir.absolutePath, "init")
+        check("init twice exits 0 and does not duplicate entries",
+            init1Code == 0 && init2Code == 0 &&
+                initHome.load().entries.size == countAfterFirstInit &&
+                "already initialized" in init2Out)
+
+        initHome.rename(StarterWorldGenerator.DEFAULT_STARTER_ENTRY_ID, "Renamed Starter")
+        initHome.create("User Custom World")
+        initHome.remove("grid:kitely")
+        val (init3Code, _, _) = execCli("--home", initDir.absolutePath, "init")
+        val afterRestore = initHome.load()
+        check("init preserves renamed starter world",
+            init3Code == 0 &&
+                afterRestore.find(StarterWorldGenerator.DEFAULT_STARTER_ENTRY_ID)?.title == "Renamed Starter")
+        check("init preserves user-created world", afterRestore.find("User Custom World") != null)
+        check("init restores removed preset grid", afterRestore.find("grid:kitely") != null)
+
+        // -- --no-seed keeps fresh home empty and prints guidance --------------
+        val noSeedDir = File(tmp, "no-seed-home")
+        val (noSeedCode, noSeedOut, noSeedErr) = execCli("--home", noSeedDir.absolutePath, "--no-seed", "list")
+        check("--no-seed list exits 0", noSeedCode == 0, "err=$noSeedErr")
+        check("--no-seed list leaves directory.json absent and catalog empty",
+            !File(noSeedDir, "directory.json").exists() && ExplorerHome(noSeedDir).load().entries.isEmpty())
+        check("--no-seed list prints guidance for init, create, add, and add-grid",
+            "explorer init" in noSeedOut &&
+                "explorer create" in noSeedOut &&
+                "explorer add" in noSeedOut &&
+                "explorer add-grid" in noSeedOut)
     } finally {
         tmp.deleteRecursively()
     }

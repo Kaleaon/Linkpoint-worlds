@@ -7,6 +7,7 @@
  */
 
 import crypto from 'node:crypto';
+import { codedError } from '../errors.mjs';
 
 const FORBIDDEN_CARD_FIELDS = [
   'cardNumber',
@@ -25,11 +26,10 @@ export function assertNoRawCardData(payload) {
   if (!payload || typeof payload !== 'object') return;
   for (const key of Object.keys(payload)) {
     if (FORBIDDEN_CARD_FIELDS.includes(key)) {
-      const err = new Error(
+      throw codedError(
+        'RAW_CARD_DATA_REJECTED',
         `PCI Guardrail Violation: raw card field '${key}' rejected; card custody must be delegated to the compliant payment processor via tokenized payment methods`,
       );
-      err.code = 'RAW_CARD_DATA_REJECTED';
-      throw err;
     }
     if (payload[key] && typeof payload[key] === 'object') {
       assertNoRawCardData(payload[key]);
@@ -78,17 +78,14 @@ export class DelegatedPaymentGateway {
     if (rawPayload) assertNoRawCardData(rawPayload);
 
     if (typeof paymentMethodToken !== 'string' || !paymentMethodToken.startsWith('pm_tok_')) {
-      const err = new Error(
+      throw codedError(
+        'INVALID_PAYMENT_TOKEN',
         'Invalid paymentMethodToken: must be a processor-issued token (pm_tok_*)',
       );
-      err.code = 'INVALID_PAYMENT_TOKEN';
-      throw err;
     }
 
     if (paymentMethodToken.startsWith('pm_tok_decline')) {
-      const err = new Error('Fiat payment declined by issuing bank');
-      err.code = 'PAYMENT_DECLINED';
-      throw err;
+      throw codedError('PAYMENT_DECLINED', 'Fiat payment declined by issuing bank');
     }
 
     const settlementRef = `ch_${crypto.randomBytes(8).toString('hex')}`;
@@ -111,9 +108,7 @@ export class DelegatedPaymentGateway {
   refundPayment({ settlementRef, amountCents, reason = 'buyer_refund' }) {
     const charge = this.charges.get(settlementRef);
     if (!charge) {
-      const err = new Error(`Charge not found: ${settlementRef}`);
-      err.code = 'CHARGE_NOT_FOUND';
-      throw err;
+      throw codedError('CHARGE_NOT_FOUND', `Charge not found: ${settlementRef}`);
     }
     const refundId = `re_${crypto.randomBytes(6).toString('hex')}`;
     const refund = {
@@ -133,9 +128,10 @@ export class DelegatedPaymentGateway {
   executeCreatorPayout({ creatorDid, amountCents, currency = 'USD', ledgerEntryIds }) {
     const account = this.getConnectedAccount(creatorDid);
     if (!account.payoutsEnabled) {
-      const err = new Error(`Creator account ${creatorDid} is not enabled for payouts`);
-      err.code = 'PAYOUTS_DISABLED';
-      throw err;
+      throw codedError(
+        'PAYOUTS_DISABLED',
+        `Creator account ${creatorDid} is not enabled for payouts`,
+      );
     }
     const payoutId = `po_${crypto.randomBytes(6).toString('hex')}`;
     const payout = {
