@@ -1,6 +1,7 @@
 package app.linkpoint.worlds.host
 
 import app.linkpoint.worlds.format.WorldObject
+import app.linkpoint.worlds.format.XmlEscape
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -29,7 +30,6 @@ import kotlin.math.roundToInt
 object PacketFlags {
     const val ZEROCODE = 0x80
     const val RELIABLE = 0x40
-    const val RESENT = 0x20
     const val ACK = 0x10
 }
 
@@ -47,7 +47,6 @@ object Msg {
     val AgentSit = high(7)
     val LayerData = high(11)
     val ObjectUpdate = high(12)
-    val ObjectUpdateCompressed = high(13)
     val ImprovedTerseObjectUpdate = high(15)
     val KillObject = high(16)
     val AvatarSitResponse = high(21)
@@ -62,7 +61,6 @@ object Msg {
     val ChatFromViewer = low(80)
     val AgentThrottle = low(81)
     val ObjectSelect = low(110)
-    val ObjectDeselect = low(111)
     val ChatFromSimulator = low(139)
     val RegionHandshake = low(148)
     val RegionHandshakeReply = low(149)
@@ -195,7 +193,6 @@ class WireReader(bytes: ByteArray) {
     fun u8() = guard(1) { buf.get().toInt() and 0xFF }
     fun u16() = guard(2) { buf.short.toInt() and 0xFFFF }
     fun u32() = guard(4) { buf.int.toLong() and 0xFFFFFFFFL }
-    fun s32() = guard(4) { buf.int }
     fun u64() = guard(8) { buf.long }
     fun f32() = guard(4) { buf.float }
     fun uuid(): UUID = guard(16) {
@@ -645,7 +642,5 @@ object LlsdXml {
         }
     }
 
-    fun escape(s: String): String = s
-        .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        .replace("\"", "&quot;")
+    fun escape(s: String): String = XmlEscape.escape(s)
 }

@@ -273,10 +273,7 @@ object LlsdBinary {
 /** LLSD XML envelope writer for GltfMaterial assets per docs/WORLD-FORMAT.md §6.1. */
 object LlsdXml {
     fun encodeGltfMaterial(gltfJson: String): ByteArray {
-        val escaped = gltfJson
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
+        val escaped = XmlEscape.escape(gltfJson)
         return ("<llsd><map>" +
             "<key>version</key><string>1.1</string>" +
             "<key>type</key><string>GLTF 2.0</string>" +
