@@ -8,8 +8,9 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use loro::{ExportMode, LoroDoc, LoroValue};
 use planet_gossip_mvp::{
-    init_host_doc, run_planet_swarm, spawn_gossip_and_router, sync_with_peer, write_sync_frame,
-    AvatarFrame, SwarmConfig, SwarmMetrics, MAX_SYNC_FRAME_BYTES, PLANET_SYNC_ALPN,
+    init_host_doc, read_sync_frame, run_planet_swarm, spawn_gossip_and_router, sync_with_peer,
+    write_sync_frame, AvatarFrame, SwarmConfig, SwarmMetrics, MAX_SYNC_FRAME_BYTES,
+    PLANET_SYNC_ALPN,
 };
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
@@ -531,5 +532,131 @@ async fn oversized_and_malformed_sync_frames_rejected_without_panicking() {
     );
 
     bad_ep.close().await;
+    let _ = host.router.shutdown().await;
+}
+
+#[tokio::test]
+async fn responder_handles_empty_and_malformed_peer_deltas() {
+    let config = SwarmConfig {
+        enable_avatar_sim: false,
+        enable_edit_sim: false,
+        ..Default::default()
+    };
+
+    let host_doc = init_host_doc().unwrap();
+    host_doc
+        .get_map("props")
+        .insert("responder_ok", 99_i64)
+        .unwrap();
+    host_doc.commit();
+    let host = create_test_peer(host_doc, &config).await;
+    let host_addr = host.endpoint.addr();
+
+    let client_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+
+    // 1. Send valid VersionVector followed by an empty delta (no-op).
+    let empty_vv = LoroDoc::new().oplog_vv().encode();
+    let conn_empty = client_ep
+        .connect(host_addr.clone(), PLANET_SYNC_ALPN)
+        .await
+        .unwrap();
+    let (mut send_empty, mut recv_empty) = conn_empty.open_bi().await.unwrap();
+    write_sync_frame(&mut send_empty, &empty_vv, MAX_SYNC_FRAME_BYTES)
+        .await
+        .unwrap();
+    let _host_vv = read_sync_frame(&mut recv_empty, MAX_SYNC_FRAME_BYTES)
+        .await
+        .unwrap();
+    let _host_delta = read_sync_frame(&mut recv_empty, MAX_SYNC_FRAME_BYTES)
+        .await
+        .unwrap();
+    write_sync_frame(&mut send_empty, &[], MAX_SYNC_FRAME_BYTES)
+        .await
+        .unwrap();
+    let _ = send_empty.finish();
+    let _ = recv_empty.read_to_end(0).await;
+    conn_empty.close(0u32.into(), b"empty-delta-done");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while host.metrics.unicast_syncs_served.load(Ordering::Relaxed) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        host.metrics.unicast_syncs_served.load(Ordering::Relaxed),
+        1,
+        "empty delta should be accepted as a no-op"
+    );
+    assert_eq!(
+        host.metrics.sync_import_errors.load(Ordering::Relaxed),
+        0,
+        "empty delta should not record an import error"
+    );
+
+    // 2. Send valid VersionVector followed by malformed delta bytes.
+    let conn_bad = client_ep
+        .connect(host_addr.clone(), PLANET_SYNC_ALPN)
+        .await
+        .unwrap();
+    let (mut send_bad, mut recv_bad) = conn_bad.open_bi().await.unwrap();
+    write_sync_frame(&mut send_bad, &empty_vv, MAX_SYNC_FRAME_BYTES)
+        .await
+        .unwrap();
+    let _host_vv = read_sync_frame(&mut recv_bad, MAX_SYNC_FRAME_BYTES)
+        .await
+        .unwrap();
+    let _host_delta = read_sync_frame(&mut recv_bad, MAX_SYNC_FRAME_BYTES)
+        .await
+        .unwrap();
+    write_sync_frame(
+        &mut send_bad,
+        &[0xDE, 0xAD, 0xBE, 0xEF],
+        MAX_SYNC_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    let _ = send_bad.finish();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while host.metrics.sync_import_errors.load(Ordering::Relaxed) == 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        host.metrics.sync_import_errors.load(Ordering::Relaxed),
+        1,
+        "malformed peer delta should increment sync_import_errors"
+    );
+    assert_eq!(
+        host.metrics.unicast_syncs_served.load(Ordering::Relaxed),
+        1,
+        "malformed peer delta should not increment unicast_syncs_served"
+    );
+    conn_bad.close(0u32.into(), b"bad-delta-done");
+
+    // 3. Subsequent legitimate unicast sync still succeeds.
+    let good_doc = LoroDoc::new();
+    let good_metrics = SwarmMetrics::default();
+    sync_with_peer(
+        &client_ep,
+        host_addr,
+        &good_doc,
+        MAX_SYNC_FRAME_BYTES,
+        &good_metrics,
+    )
+    .await
+    .expect("legitimate unicast sync should succeed after malformed delta");
+    assert!(
+        wait_for_prop(&good_doc, "responder_ok", 99, Duration::from_secs(2)).await,
+        "legitimate peer should receive host state"
+    );
+
+    client_ep.close().await;
     let _ = host.router.shutdown().await;
 }

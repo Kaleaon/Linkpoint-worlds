@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
@@ -36,6 +36,9 @@ pub const MAX_SYNC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default capacity for the bounded outbound CRDT diff channel.
 pub const DEFAULT_DIFF_CHANNEL_CAPACITY: usize = 64;
+
+const SYNC_STOP_CODE_FRAME_ERROR: u32 = 1;
+const SYNC_STOP_CODE_IMPORT_ERROR: u32 = 2;
 
 /// Error returned when a framed sync message exceeds the configured byte cap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +187,78 @@ pub async fn read_sync_frame<R: AsyncReadExt + Unpin>(
     Ok(buf)
 }
 
+async fn read_checked_sync_frame(
+    recv: &mut RecvStream,
+    max_frame_bytes: usize,
+    metrics: &SwarmMetrics,
+) -> Result<Vec<u8>> {
+    match read_sync_frame(recv, max_frame_bytes).await {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => {
+            if e.downcast_ref::<SyncFrameError>().is_some() {
+                metrics
+                    .sync_oversized_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = recv.stop(SYNC_STOP_CODE_FRAME_ERROR.into());
+            Err(e)
+        }
+    }
+}
+
+fn decode_sync_version_vector(
+    bytes: &[u8],
+    recv: &mut RecvStream,
+    metrics: &SwarmMetrics,
+    label: &str,
+) -> Result<VersionVector> {
+    match VersionVector::decode(bytes) {
+        Ok(vv) => Ok(vv),
+        Err(e) => {
+            metrics.sync_import_errors.fetch_add(1, Ordering::Relaxed);
+            let _ = recv.stop(SYNC_STOP_CODE_IMPORT_ERROR.into());
+            Err(anyhow!("invalid {label} VersionVector: {e}"))
+        }
+    }
+}
+
+fn import_sync_delta(
+    doc: &LoroDoc,
+    delta: &[u8],
+    recv: &mut RecvStream,
+    metrics: &SwarmMetrics,
+) -> Result<()> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    if let Err(e) = doc.import(delta) {
+        metrics.sync_import_errors.fetch_add(1, Ordering::Relaxed);
+        let _ = recv.stop(SYNC_STOP_CODE_IMPORT_ERROR.into());
+        return Err(anyhow!("failed to import peer delta: {e}"));
+    }
+    Ok(())
+}
+
+async fn attempt_peer_sync(
+    endpoint: &Endpoint,
+    peer_id: EndpointId,
+    doc: &LoroDoc,
+    max_frame_bytes: usize,
+    metrics: &SwarmMetrics,
+    label: &str,
+) -> bool {
+    match sync_with_peer(endpoint, peer_id, doc, max_frame_bytes, metrics).await {
+        Ok(()) => true,
+        Err(e) => {
+            metrics
+                .unicast_sync_failures
+                .fetch_add(1, Ordering::Relaxed);
+            eprintln!("[SYNC] {label} sync with {peer_id} failed: {e}");
+            false
+        }
+    }
+}
+
 /// Protocol handler registered on `Router` alongside `iroh_gossip::ALPN` to
 /// serve unicast bidirectional version-vector CRDT delta syncs.
 #[derive(Debug, Clone)]
@@ -206,29 +281,10 @@ impl PlanetSyncHandler {
         let (mut send, mut recv) = conn.accept_bi().await?;
 
         // 1. Read initiator's version vector.
-        let remote_vv_bytes = match read_sync_frame(&mut recv, self.max_frame_bytes).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                if e.downcast_ref::<SyncFrameError>().is_some() {
-                    self.metrics
-                        .sync_oversized_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                let _ = recv.stop(1u32.into());
-                return Err(e);
-            }
-        };
-
-        let remote_vv = match VersionVector::decode(&remote_vv_bytes) {
-            Ok(vv) => vv,
-            Err(e) => {
-                self.metrics
-                    .sync_import_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                let _ = recv.stop(2u32.into());
-                return Err(anyhow!("invalid remote VersionVector: {e}"));
-            }
-        };
+        let remote_vv_bytes =
+            read_checked_sync_frame(&mut recv, self.max_frame_bytes, &self.metrics).await?;
+        let remote_vv =
+            decode_sync_version_vector(&remote_vv_bytes, &mut recv, &self.metrics, "remote")?;
 
         // 2. Send responder's version vector + missing updates delta for initiator.
         let local_vv_bytes = self.doc.oplog_vv().encode();
@@ -238,28 +294,9 @@ impl PlanetSyncHandler {
         write_sync_frame(&mut send, &delta_for_remote, self.max_frame_bytes).await?;
 
         // 3. Read initiator's delta for responder and import.
-        let delta_from_remote = match read_sync_frame(&mut recv, self.max_frame_bytes).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                if e.downcast_ref::<SyncFrameError>().is_some() {
-                    self.metrics
-                        .sync_oversized_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                let _ = recv.stop(1u32.into());
-                return Err(e);
-            }
-        };
-
-        if !delta_from_remote.is_empty() {
-            if let Err(e) = self.doc.import(&delta_from_remote) {
-                self.metrics
-                    .sync_import_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                let _ = recv.stop(2u32.into());
-                return Err(anyhow!("failed to import peer delta: {e}"));
-            }
-        }
+        let delta_from_remote =
+            read_checked_sync_frame(&mut recv, self.max_frame_bytes, &self.metrics).await?;
+        import_sync_delta(&self.doc, &delta_from_remote, &mut recv, &self.metrics)?;
 
         self.metrics
             .unicast_syncs_served
@@ -298,47 +335,12 @@ pub async fn sync_with_peer(
     write_sync_frame(&mut send, &local_vv_bytes, max_frame_bytes).await?;
 
     // 2. Read peer's version vector.
-    let peer_vv_bytes = match read_sync_frame(&mut recv, max_frame_bytes).await {
-        Ok(b) => b,
-        Err(e) => {
-            if e.downcast_ref::<SyncFrameError>().is_some() {
-                metrics
-                    .sync_oversized_rejected
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            let _ = recv.stop(1u32.into());
-            return Err(e);
-        }
-    };
-    let peer_vv = match VersionVector::decode(&peer_vv_bytes) {
-        Ok(vv) => vv,
-        Err(e) => {
-            metrics.sync_import_errors.fetch_add(1, Ordering::Relaxed);
-            let _ = recv.stop(2u32.into());
-            return Err(anyhow!("invalid peer VersionVector: {e}"));
-        }
-    };
+    let peer_vv_bytes = read_checked_sync_frame(&mut recv, max_frame_bytes, metrics).await?;
+    let peer_vv = decode_sync_version_vector(&peer_vv_bytes, &mut recv, metrics, "peer")?;
 
     // 3. Read peer's delta for us and import.
-    let delta_from_peer = match read_sync_frame(&mut recv, max_frame_bytes).await {
-        Ok(b) => b,
-        Err(e) => {
-            if e.downcast_ref::<SyncFrameError>().is_some() {
-                metrics
-                    .sync_oversized_rejected
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            let _ = recv.stop(1u32.into());
-            return Err(e);
-        }
-    };
-    if !delta_from_peer.is_empty() {
-        if let Err(e) = doc.import(&delta_from_peer) {
-            metrics.sync_import_errors.fetch_add(1, Ordering::Relaxed);
-            let _ = recv.stop(2u32.into());
-            return Err(anyhow!("failed to import peer delta: {e}"));
-        }
-    }
+    let delta_from_peer = read_checked_sync_frame(&mut recv, max_frame_bytes, metrics).await?;
+    import_sync_delta(doc, &delta_from_peer, &mut recv, metrics)?;
 
     // 4. Send our missing delta for peer.
     let delta_for_peer = doc.export(ExportMode::updates(&peer_vv))?;
@@ -611,26 +613,18 @@ pub async fn run_planet_swarm(
                     Ok(Event::NeighborUp(peer_id)) => {
                         if peer_id != my_id {
                             active_neighbors.insert(peer_id);
-                            if initial_sync_pending {
-                                match sync_with_peer(
+                            if initial_sync_pending
+                                && attempt_peer_sync(
                                     &endpoint,
                                     peer_id,
                                     &doc,
                                     config.max_sync_frame_bytes,
                                     &metrics,
+                                    "fallback",
                                 )
                                 .await
-                                {
-                                    Ok(()) => {
-                                        initial_sync_pending = false;
-                                    }
-                                    Err(e) => {
-                                        metrics
-                                            .unicast_sync_failures
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        eprintln!("[SYNC] fallback sync with {peer_id} failed: {e}");
-                                    }
-                                }
+                            {
+                                initial_sync_pending = false;
                             }
                         }
                     }
@@ -641,22 +635,17 @@ pub async fn run_planet_swarm(
                         metrics.lagged_events.fetch_add(1, Ordering::Relaxed);
                         eprintln!("[GOSSIP] receiver lagged; running unicast version-vector reconciliation");
                         if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
-                            match sync_with_peer(
+                            if attempt_peer_sync(
                                 &endpoint,
                                 peer_id,
                                 &doc,
                                 config.max_sync_frame_bytes,
                                 &metrics,
+                                "lag recovery",
                             )
                             .await
                             {
-                                Ok(()) => {
-                                    metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(e) => {
-                                    metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
-                                    eprintln!("[SYNC] lag recovery sync with {peer_id} failed: {e}");
-                                }
+                                metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -669,47 +658,38 @@ pub async fn run_planet_swarm(
             }
             _ = anti_entropy_timer.tick() => {
                 if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
-                    match sync_with_peer(
+                    if attempt_peer_sync(
                         &endpoint,
                         peer_id,
                         &doc,
                         config.max_sync_frame_bytes,
                         &metrics,
+                        "anti-entropy",
                     )
                     .await
                     {
-                        Ok(()) => {
-                            metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
-                            initial_sync_pending = false;
-                        }
-                        Err(e) => {
-                            metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("[SYNC] anti-entropy sync with {peer_id} failed: {e}");
-                        }
+                        metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
+                        initial_sync_pending = false;
                     }
                 }
             }
             _ = &mut retry_sleep, if initial_sync_pending => {
                 if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
-                    match sync_with_peer(
+                    if attempt_peer_sync(
                         &endpoint,
                         peer_id,
                         &doc,
                         config.max_sync_frame_bytes,
                         &metrics,
+                        "retry",
                     )
                     .await
                     {
-                        Ok(()) => {
-                            initial_sync_pending = false;
-                            current_retry_backoff = config.sync_retry_backoff;
-                        }
-                        Err(e) => {
-                            metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("[SYNC] retry sync with {peer_id} failed: {e}");
-                            current_retry_backoff =
-                                (current_retry_backoff * 2).min(max_retry_backoff);
-                        }
+                        initial_sync_pending = false;
+                        current_retry_backoff = config.sync_retry_backoff;
+                    } else {
+                        current_retry_backoff =
+                            (current_retry_backoff * 2).min(max_retry_backoff);
                     }
                 } else {
                     current_retry_backoff = (current_retry_backoff * 2).min(max_retry_backoff);
@@ -718,22 +698,17 @@ pub async fn run_planet_swarm(
             }
             _ = sync_notify.notified() => {
                 if let Some(peer_id) = pick_neighbor(&active_neighbors, &mut neighbor_cursor) {
-                    match sync_with_peer(
+                    if attempt_peer_sync(
                         &endpoint,
                         peer_id,
                         &doc,
                         config.max_sync_frame_bytes,
                         &metrics,
+                        "backpressure/error recovery",
                     )
                     .await
                     {
-                        Ok(()) => {
-                            metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            metrics.unicast_sync_failures.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("[SYNC] backpressure/error recovery sync with {peer_id} failed: {e}");
-                        }
+                        metrics.anti_entropy_syncs.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
