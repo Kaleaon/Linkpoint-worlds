@@ -27,7 +27,7 @@ enforces three explicit round-trip / silence thresholds:
 
 ### State Transitions
 
-```
+```text
                    RTT > 150 ms
    ┌──────────┐ ─────────────────► ┌─────────────────┐
    │ Healthy  │ ◄───────────────── │ DegradedLatency │

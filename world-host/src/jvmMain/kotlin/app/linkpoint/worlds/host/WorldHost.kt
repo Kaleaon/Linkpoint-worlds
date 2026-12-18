@@ -4,6 +4,7 @@ import app.linkpoint.worlds.format.Json
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.format.WorldObject
+import app.linkpoint.worlds.format.XmlEscape
 import app.linkpoint.worlds.format.json
 import app.linkpoint.worlds.format.jsonArr
 import app.linkpoint.worlds.format.jsonObj
@@ -19,7 +20,10 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -33,8 +37,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Deliberate v1 limits, stated rather than hidden: interest list is the
  * whole region (no culling — which also satisfies the blueprint rule to
- * defer culling until the first post-spawn AgentUpdate; the host records
- * that moment per client), no economy (balance is honestly 0), no
+ * defer culling until the first post-spawn AgentUpdate), no economy
+ * (balance is honestly 0), no
  * inventory contents, no scripting, no physics/movement authority (the
  * viewer's own avatar object is echoed at spawn; other agents are shown
  * at their spawn), varregions cropped to 256x256 m for LayerData.
@@ -110,22 +114,26 @@ class WorldHost(
         val firstName: String,
         val lastName: String,
         val avatarLocalId: Long,
+        val capToken: String,
     ) {
         @Volatile var address: SocketAddress? = null
         @Volatile var scenarioSent: Boolean = false
-        /** Blueprint quirk guard: culling (none in v1) must not start before this. */
-        @Volatile var sawPostSpawnAgentUpdate: Boolean = false
-        @Volatile var eqPolls: Int = 0
+        private val eqPollCounter = AtomicInteger(0)
+        val eqPolls: Int get() = eqPollCounter.get()
+        fun nextEqPoll(): Int = eqPollCounter.incrementAndGet()
         val name: String get() = "$firstName $lastName"
     }
 
     private val clientsByCircuit = ConcurrentHashMap<Int, Client>()
     private val clientsByAgent = ConcurrentHashMap<UUID, Client>()
+    private val clientsByCapToken = ConcurrentHashMap<String, Client>()
     private val seq = AtomicInteger(0)
     private val random = SecureRandom()
+    private val shutdownLatch = CountDownLatch(1)
     @Volatile private var running = true
 
     private lateinit var http: HttpServer
+    private var httpExecutor: ExecutorService? = null
     private lateinit var udp: DatagramSocket
     val httpPort: Int get() = http.address.port
     val udpPort: Int get() = udp.localPort
@@ -140,11 +148,15 @@ class WorldHost(
      * drive [handlePacketBytes] in-process and assert on this capture.
      */
     val sentPackets = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, ByteArray>>()
+    /** Per-recipient capture (agentId, messageId, body), bounded, for multi-client tests. */
+    val sentPacketsTo = java.util.concurrent.CopyOnWriteArrayList<Triple<UUID, Int, ByteArray>>()
 
     fun start(): WorldHost {
         val bind = java.net.InetAddress.getByName(config.bindAddress)
         http = HttpServer.create(InetSocketAddress(bind, config.port), 0)
-        http.executor = Executors.newCachedThreadPool { r -> Thread(r, "world-host-http").apply { isDaemon = true } }
+        val executor = Executors.newCachedThreadPool { r -> Thread(r, "world-host-http").apply { isDaemon = true } }
+        httpExecutor = executor
+        http.executor = executor
         http.createContext("/login") { ex -> handleLogin(ex) }
         // A4 LAN directory (ARCHITECTURE §4.1): announce + invite join on
         // the same fixed port. The entry shape is the world-directory
@@ -157,34 +169,50 @@ class WorldHost(
         http.createContext("/directory/join") { ex -> handleDirectoryJoin(ex) }
         http.createContext("/get_grid_info") { ex -> reply(ex, 200, "application/xml", gridInfoXml().toByteArray()) }
         http.createContext("/seed") { ex ->
+            val client = authenticateCap(ex, "/seed") ?: return@createContext
             ex.requestBody.readBytes()
             val base = config.baseUrl()
+            val token = client.capToken
             val caps = linkedMapOf(
-                "EventQueueGet" to "$base/eq",
-                "GetTexture" to "$base/tex",
-                "GetMesh2" to "$base/mesh",
-                "ViewerAsset" to "$base/asset",
-                "ExtEnvironment" to "$base/env",
-                "FetchInventoryDescendents2" to "$base/inv",
+                "EventQueueGet" to "$base/eq/$token",
+                "GetTexture" to "$base/tex/$token",
+                "GetMesh2" to "$base/mesh/$token",
+                "ViewerAsset" to "$base/asset/$token",
+                "ExtEnvironment" to "$base/env/$token",
+                "FetchInventoryDescendents2" to "$base/inv/$token",
             )
             reply(ex, 200, "application/llsd+xml", LlsdXml.render(caps).toByteArray())
         }
-        http.createContext("/eq") { ex -> handleEventQueue(ex) }
-        http.createContext("/env") { ex -> reply(ex, 200, "application/llsd+xml", LlsdXml.render(environmentBody()).toByteArray()) }
+        http.createContext("/eq") { ex ->
+            val client = authenticateCap(ex, "/eq") ?: return@createContext
+            handleEventQueue(ex, client)
+        }
+        http.createContext("/env") { ex ->
+            authenticateCap(ex, "/env") ?: return@createContext
+            reply(ex, 200, "application/llsd+xml", LlsdXml.render(environmentBody()).toByteArray())
+        }
         http.createContext("/inv") { ex ->
+            authenticateCap(ex, "/inv") ?: return@createContext
             ex.requestBody.readBytes()
             reply(ex, 200, "application/llsd+xml", LlsdXml.render(mapOf("folders" to emptyList<Any>())).toByteArray())
         }
-        http.createContext("/tex") { ex -> serveAsset(ex, queryParam(ex, "texture_id"), "image/x-j2c") }
-        http.createContext("/mesh") { ex -> serveAsset(ex, queryParam(ex, "mesh_id"), "application/vnd.ll.mesh") }
+        http.createContext("/tex") { ex ->
+            authenticateCap(ex, "/tex") ?: return@createContext
+            serveAsset(ex, queryParam(ex, "texture_id"), "image/x-j2c")
+        }
+        http.createContext("/mesh") { ex ->
+            authenticateCap(ex, "/mesh") ?: return@createContext
+            serveAsset(ex, queryParam(ex, "mesh_id"), "application/vnd.ll.mesh")
+        }
         http.createContext("/asset") { ex ->
+            authenticateCap(ex, "/asset") ?: return@createContext
             val id = queryParam(ex, "sound_id") ?: queryParam(ex, "notecard_id")
                 ?: queryParam(ex, "texture_id") ?: queryParam(ex, "mesh_id")
             serveAsset(ex, id, "application/octet-stream")
         }
         http.createContext("/") { ex ->
             if (ex.requestURI.path == "/" || ex.requestURI.path == "/welcome") {
-                reply(ex, 200, "text/html", welcomeHtml().toByteArray())
+                reply(ex, 200, "text/html; charset=utf-8", welcomeHtml().toByteArray(Charsets.UTF_8))
             } else {
                 reply(ex, 404, "text/plain", "not found".toByteArray())
             }
@@ -218,13 +246,37 @@ class WorldHost(
             firstName = first,
             lastName = last,
             avatarLocalId = 1_000_000L + (agentId.leastSignificantBits and 0xFFFFF),
+            capToken = mintCapToken(),
         )
         clientsByAgent.compute(agentId) { _, prior ->
-            if (prior != null) clientsByCircuit.remove(prior.circuitCode, prior)
+            if (prior != null) {
+                clientsByCircuit.remove(prior.circuitCode, prior)
+                clientsByCapToken.remove(prior.capToken, prior)
+            }
             clientsByCircuit[client.circuitCode] = client
+            clientsByCapToken[client.capToken] = client
             client
         }
         reply(ex, 200, "text/xml", loginSuccessXml(client).toByteArray())
+    }
+
+    private fun mintCapToken(): String {
+        val buf = ByteArray(24)
+        random.nextBytes(buf)
+        return buf.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun authenticateCap(ex: HttpExchange, prefix: String): Client? {
+        val path = ex.requestURI.path ?: ""
+        val expectedPrefix = "$prefix/"
+        val token = if (path.startsWith(expectedPrefix)) path.removePrefix(expectedPrefix) else ""
+        val client = if (token.isNotEmpty() && '/' !in token) clientsByCapToken[token] else null
+        if (client == null) {
+            runCatching { ex.requestBody.readBytes() }
+            reply(ex, 403, "text/plain", "forbidden".toByteArray())
+            return null
+        }
+        return client
     }
 
     private fun inviteAccepted(passwd: String): Boolean {
@@ -323,7 +375,7 @@ class WorldHost(
             ${memberInt("circuit_code", c.circuitCode)}
             ${member("sim_ip", config.advertisedHost)}
             ${memberInt("sim_port", udpPort)}
-            ${member("seed_capability", config.baseUrl() + "/seed")}
+            ${member("seed_capability", "${config.baseUrl()}/seed/${c.capToken}")}
             ${member("first_name", "\"${c.firstName}\"")}
             ${member("last_name", c.lastName)}
             ${memberInt("region_x", 256000)}
@@ -362,21 +414,28 @@ class WorldHost(
             </gridinfo>"""
     }
 
-    private fun welcomeHtml(): String =
-        "<!doctype html><title>${LlsdXml.escape(regionName)}</title>" +
+    private fun welcomeHtml(): String {
+        val description = pkg.manifest.description.takeIf { it.isNotBlank() }
+            ?.let { "<p>${LlsdXml.escape(it)}</p>" }
+            .orEmpty()
+        return "<!doctype html><html lang=\"en\"><head>" +
+            "<meta charset=\"utf-8\">" +
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+            "<title>${LlsdXml.escape(regionName)}</title>" +
+            "<style>code { overflow-wrap: break-word; overflow-wrap: anywhere; }</style>" +
+            "</head><body><main>" +
             "<h1>${LlsdXml.escape(regionName)}</h1>" +
-            "<p>${LlsdXml.escape(pkg.manifest.description)}</p>" +
+            description +
             "<p>A Linkpoint World served by world-host. Login URI: <code>${LlsdXml.escape(loginUrl)}</code></p>" +
             "<p>Access: ${LlsdXml.escape(config.authModeLabel)}. " +
-            "This host never asks for or forwards Second Life credentials.</p>"
+            "This host never asks for or forwards Second Life credentials.</p>" +
+            "</main></body></html>"
+    }
 
-    private fun handleEventQueue(ex: HttpExchange) {
+    private fun handleEventQueue(ex: HttpExchange, client: Client) {
         ex.requestBody.readBytes()
-        // First poll from anyone carries arrival events (parcel properties);
-        // later polls long-poll empty. Per-client poll counting needs the
-        // seed-capability session binding v1 doesn't do — documented gap.
-        val first = synchronized(eqLock) { eqFirstPoll.also { eqFirstPoll = false } }
-        if (first) {
+        val pollNum = client.nextEqPoll()
+        if (pollNum == 1) {
             val parcel = pkg.scene.parcels.firstOrNull()
             val events = listOf(
                 mapOf(
@@ -396,17 +455,23 @@ class WorldHost(
                     ),
                 ),
             )
-            reply(ex, 200, "application/llsd+xml", LlsdXml.render(mapOf("id" to 1, "events" to events)).toByteArray())
+            reply(ex, 200, "application/llsd+xml", LlsdXml.render(mapOf("id" to pollNum, "events" to events)).toByteArray())
         } else {
-            try { Thread.sleep(config.eventQueueTimeoutMs) } catch (_: InterruptedException) { }
+            try {
+                shutdownLatch.await(config.eventQueueTimeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            if (!running) {
+                runCatching { ex.close() }
+                return
+            }
             reply(
                 ex, 200, "application/llsd+xml",
-                LlsdXml.render(mapOf("id" to 2, "events" to emptyList<Any>())).toByteArray(),
+                LlsdXml.render(mapOf("id" to pollNum, "events" to emptyList<Any>())).toByteArray(),
             )
         }
     }
-    private val eqLock = Any()
-    @Volatile private var eqFirstPoll = true
 
     private fun environmentBody(): Map<String, Any> = mapOf(
         "environment" to mapOf(
@@ -462,6 +527,7 @@ class WorldHost(
 
     private fun send(client: Client, messageId: Int, body: ByteArray, reliable: Boolean = false) {
         if (sentPackets.size < 10000) sentPackets += messageId to body
+        if (sentPacketsTo.size < 10000) sentPacketsTo += Triple(client.agentId, messageId, body)
         val addr = client.address ?: return
         val bytes = PacketCodec.encode(
             seq.incrementAndGet(),
@@ -557,14 +623,7 @@ class WorldHost(
             }
             Msg.RegionHandshakeReply -> Unit
             Msg.AgentThrottle -> Unit
-            Msg.AgentUpdate -> {
-                val r = WireReader(packet.body)
-                if (!matchesAgentData(r, client)) return
-                // Record the first post-spawn AgentUpdate. Interest culling
-                // is whole-region in v1, so nothing is culled before or
-                // after it — the blueprint's empty-world trap cannot occur.
-                if (client.scenarioSent) client.sawPostSpawnAgentUpdate = true
-            }
+            Msg.AgentUpdate -> Unit
             Msg.ChatFromViewer -> {
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
@@ -624,6 +683,17 @@ class WorldHost(
                 )
                 clientsByCircuit.remove(client.circuitCode, client)
                 clientsByAgent.remove(client.agentId, client)
+                clientsByCapToken.remove(client.capToken, client)
+                val remaining = clientsByCircuit.values.filter { it.address != null }
+                if (remaining.isNotEmpty()) {
+                    val kill = WireWriter().u8(1).u32(client.avatarLocalId).toByteArray()
+                    val spawnZ = maxOf(spawn[2], terrain.heightAt(spawn[0], spawn[1]) + 1f)
+                    val coarse = buildCoarseLocation(remaining, spawnZ)
+                    for (other in remaining) {
+                        send(other, Msg.KillObject, kill, reliable = true)
+                        send(other, Msg.CoarseLocationUpdate, coarse)
+                    }
+                }
             }
         }
     }
@@ -659,31 +729,45 @@ class WorldHost(
         }
 
         for (obj in sceneObjects) {
+            if (!running) return
             val localId = localIdByObjectId[obj.id] ?: continue
             val parentLocalId = if (obj.parentId.isEmpty()) 0L else (localIdByObjectId[obj.parentId] ?: 0L)
-            send(client, Msg.ObjectUpdate, ObjectUpdateEncoder.fromWorldObject(obj, localId, parentLocalId))
+            val update = runCatching { ObjectUpdateEncoder.fromWorldObject(obj, localId, parentLocalId) }.getOrNull()
+                ?: continue
+            send(client, Msg.ObjectUpdate, update)
             sleep(1)
         }
-        // Own avatar, then any other connected agents at their spawn.
+        // Own avatar, existing agents to newcomer, and newcomer to existing agents.
         sendAvatar(client, client, spawnZ)
-        for (other in clientsByCircuit.values) {
-            if (other !== client && other.address != null) sendAvatar(client, other, spawnZ)
+        val others = clientsByCircuit.values.filter { it !== client && it.address != null }
+        for (other in others) {
+            sendAvatar(client, other, spawnZ)
+            sendAvatar(other, client, spawnZ)
         }
         val agents = clientsByCircuit.values.filter { it.address != null }
-        val coarse = WireWriter().u8(agents.size.coerceAtMost(255))
-        for (a in agents.take(255)) {
-            coarse.u8(spawn[0].toInt().coerceIn(0, 255)).u8(spawn[1].toInt().coerceIn(0, 255))
-                .u8((spawnZ / 4).toInt().coerceIn(0, 255))
+        val coarse = buildCoarseLocation(agents, spawnZ)
+        for (agent in agents) {
+            send(agent, Msg.CoarseLocationUpdate, coarse)
         }
-        coarse.u16(0).u16(0xFFFF).u8(agents.size.coerceAtMost(255))
-        for (a in agents.take(255)) coarse.uuid(a.agentId)
-        send(client, Msg.CoarseLocationUpdate, coarse.toByteArray())
         send(
             client, Msg.ChatFromSimulator,
             WireWriter().str1(regionName).uuid(UUID(0, 0)).uuid(UUID(0, 0)).u8(1).u8(1).u8(1)
                 .vec3(spawn[0], spawn[1], spawnZ)
                 .str2("Welcome to $regionName (${sceneObjects.size} objects).").toByteArray(),
         )
+    }
+
+    private fun buildCoarseLocation(agents: List<Client>, spawnZ: Float): ByteArray {
+        val capped = agents.take(255)
+        val coarse = WireWriter().u8(capped.size)
+        for (a in capped) {
+            coarse.u8(spawn[0].toInt().coerceIn(0, 255))
+                .u8(spawn[1].toInt().coerceIn(0, 255))
+                .u8((spawnZ / 4).toInt().coerceIn(0, 255))
+        }
+        coarse.u16(0).u16(0xFFFF).u8(capped.size)
+        for (a in capped) coarse.uuid(a.agentId)
+        return coarse.toByteArray()
     }
 
     private fun sendAvatar(to: Client, who: Client, spawnZ: Float) {
@@ -723,8 +807,17 @@ class WorldHost(
 
     override fun close() {
         running = false
+        shutdownLatch.countDown()
+        clientsByCapToken.clear()
+        clientsByCircuit.clear()
+        clientsByAgent.clear()
         runCatching { udp.close() }
         runCatching { http.stop(0) }
+        httpExecutor?.let { exec ->
+            exec.shutdownNow()
+            runCatching { exec.awaitTermination(1, TimeUnit.SECONDS) }
+        }
+        httpExecutor = null
     }
 
     companion object {
@@ -738,10 +831,9 @@ class WorldHost(
                 "<name>${Regex.escape(name)}</name>\\s*<value>\\s*(?:<string>)?(.*?)(?:</string>)?\\s*</value>",
                 RegexOption.DOT_MATCHES_ALL,
             ).find(xml) ?: return null
-            return m.groupValues[1]
-                .replace(Regex("<[^>]+>"), "")
-                .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
-                .trim()
+            return XmlEscape.unescape(
+                m.groupValues[1].replace(Regex("<[^>]+>"), ""),
+            ).trim()
         }
     }
 }

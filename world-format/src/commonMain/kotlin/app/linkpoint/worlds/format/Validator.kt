@@ -16,7 +16,12 @@ enum class PlatformTier(val label: String, val maxPackageBytes: Long) {
     DESKTOP("Desktop", WorldValidator.DESKTOP_PACKAGE_BUDGET_BYTES),
 }
 
-data class UnverifiedCheck(val code: String, val reason: String)
+data class UnverifiedCheck(
+    val code: String,
+    val reason: String,
+    val userMessage: String = reason,
+    val actionHint: String = "",
+)
 
 enum class TierStatus(val label: String) {
     COMPATIBLE("Compatible"),
@@ -98,6 +103,15 @@ data class ValidationReport(
                 }
             }
         }
+        if (unverifiedChecks.isNotEmpty()) {
+            append("\nNot verified (${unverifiedChecks.size} check(s)):")
+            for (check in unverifiedChecks) {
+                append("\n  - ${check.userMessage}")
+                if (check.actionHint.isNotBlank()) {
+                    append("\n    Note: ${check.actionHint}")
+                }
+            }
+        }
     }
 
     /** Compact summary suitable for listing packages in the unified picker. */
@@ -147,6 +161,8 @@ data class PackageContents(
     val terrainSamples: Int? = null,
     /** Image texture dimensions (width to height) by package path, when known. */
     val textureDimensions: Map<String, Pair<Int, Int>> = emptyMap(),
+    /** Whether texture asset headers were inspected (e.g. via [TextureHeaderReader]). */
+    val textureHeadersInspected: Boolean = false,
 )
 
 /**
@@ -183,7 +199,7 @@ object WorldValidator {
 
     fun classifyTiers(totalPackageBytes: Long, issues: List<ValidationIssue>): PlatformTierSummary {
         val errorCount = issues.count { it.severity == Severity.ERROR }
-        val warningCount = issues.count { it.severity == Severity.WARNING && it.code != "unverified" }
+        val warningCount = issues.count { it.severity == Severity.WARNING }
         val statuses = PlatformTier.entries.map { tier ->
             val budget = tier.maxPackageBytes
             val budgetLabel = formatBytes(budget)
@@ -229,8 +245,7 @@ object WorldValidator {
             issues += ValidationIssue(Severity.WARNING, code, msg, userMsg, hint)
         }
         fun unverifiedCheck(code: String, reason: String, userMsg: String, hint: String) {
-            unverified += UnverifiedCheck(code, reason)
-            warn("unverified", "$code: $reason", userMsg, hint)
+            unverified += UnverifiedCheck(code, reason, userMsg, hint)
         }
         val m = pkg.manifest
 
@@ -403,12 +418,14 @@ object WorldValidator {
             )
         }
         // Binary-only viewer limits cannot be verified from metadata-only PackageContents.
-        unverifiedCheck(
-            "texture-bounds",
-            "MAX_TEXTURE_DIMENSION (${ViewerLimits.MAX_TEXTURE_DIMENSION} px) not verified: PackageContents lacks decoded asset bytes",
-            "Texture pixel dimensions were not checked during metadata-only validation.",
-            "Keep textures at or below ${ViewerLimits.MAX_TEXTURE_DIMENSION}x${ViewerLimits.MAX_TEXTURE_DIMENSION} px or run binary asset inspection.",
-        )
+        if (!pkg.textureHeadersInspected && pkg.textureDimensions.isEmpty()) {
+            unverifiedCheck(
+                "texture-bounds",
+                "MAX_TEXTURE_DIMENSION (${ViewerLimits.MAX_TEXTURE_DIMENSION} px) not verified: PackageContents lacks decoded asset bytes",
+                "Texture pixel dimensions were not checked during metadata-only validation.",
+                "Keep textures at or below ${ViewerLimits.MAX_TEXTURE_DIMENSION}x${ViewerLimits.MAX_TEXTURE_DIMENSION} px or run binary asset inspection.",
+            )
+        }
         unverifiedCheck(
             "llmesh-skin",
             "MAX_JOINT_WEIGHTS_PER_VERTEX (${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX}) not verified: PackageContents lacks decoded asset bytes",
@@ -1370,12 +1387,27 @@ object TextureHeaderReader {
         0xAB.toByte(), 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB.toByte(), 0x0D, 0x0A, 0x1A, 0x0A,
     )
 
+    internal const val MAGIC_PEEK_BYTES: Int = 12
+
     fun readDimensions(bytes: ByteArray): Pair<Int, Int>? = when {
-        hasPrefix(bytes, PNG_MAGIC) -> readPng(bytes)
-        hasPrefix(bytes, JP2_MAGIC) -> readJp2(bytes)
-        hasPrefix(bytes, J2C_MAGIC) -> readJ2c(bytes, 0)
-        hasPrefix(bytes, KTX2_MAGIC) -> readKtx2(bytes)
+        hasPrefix(bytes, bytes.size, PNG_MAGIC) -> readPng(bytes)
+        hasPrefix(bytes, bytes.size, JP2_MAGIC) -> readJp2(bytes)
+        hasPrefix(bytes, bytes.size, J2C_MAGIC) -> readJ2c(bytes, 0)
+        hasPrefix(bytes, bytes.size, KTX2_MAGIC) -> readKtx2(bytes)
         else -> null
+    }
+
+    /**
+     * Returns the maximum number of header bytes needed to parse dimensions
+     * given the first [length] bytes of an asset, or 0 if the prefix does not
+     * match any supported texture format.
+     */
+    internal fun headerBytesNeeded(prefix: ByteArray, length: Int, maxBytes: Int): Int = when {
+        hasPrefix(prefix, length, PNG_MAGIC) -> minOf(24, maxBytes)
+        hasPrefix(prefix, length, J2C_MAGIC) -> minOf(24, maxBytes)
+        hasPrefix(prefix, length, KTX2_MAGIC) -> minOf(28, maxBytes)
+        hasPrefix(prefix, length, JP2_MAGIC) -> maxBytes
+        else -> 0
     }
 
     private fun readPng(bytes: ByteArray): Pair<Int, Int>? {
@@ -1486,8 +1518,8 @@ object TextureHeaderReader {
         return w to h
     }
 
-    private fun hasPrefix(bytes: ByteArray, prefix: ByteArray): Boolean {
-        if (bytes.size < prefix.size) return false
+    private fun hasPrefix(bytes: ByteArray, length: Int, prefix: ByteArray): Boolean {
+        if (length < prefix.size || bytes.size < prefix.size) return false
         for (i in prefix.indices) {
             if (bytes[i] != prefix[i]) return false
         }

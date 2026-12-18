@@ -359,10 +359,20 @@ impl KeyStateView {
 }
 
 /// Verified, append-only key-state log for a single Root DID.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct KeyStateLog {
     entries: Vec<KeyStateEntry>,
+    entry_hashes: Vec<[u8; 32]>,
+    view: KeyStateView,
 }
+
+impl PartialEq for KeyStateLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for KeyStateLog {}
 
 impl KeyStateLog {
     /// Create a new log with a Root-signed `Genesis` entry authorizing the initial device.
@@ -372,20 +382,40 @@ impl KeyStateLog {
         timestamp: u64,
     ) -> Self {
         let root_did = root.to_did_key();
+        let root_pubkey = root.public_key();
         let mut entry = KeyStateEntry {
             seq: 0,
             prev_hash: [0u8; 32],
-            root_did,
+            root_did: root_did.clone(),
             timestamp,
             event: KeyStateEvent::Genesis {
-                root_pubkey: root.public_key(),
-                initial_device,
+                root_pubkey,
+                initial_device: initial_device.clone(),
             },
             root_signature: [0u8; 64],
         };
-        entry.root_signature = root.sign(&entry.canonical_unsigned_bytes());
+        let mut full_bytes = entry.canonical_unsigned_bytes();
+        entry.root_signature = root.sign(&full_bytes);
+        full_bytes.extend_from_slice(&entry.root_signature);
+        let genesis_hash = blake3_hash(&full_bytes);
+
+        let mut active_devices = HashMap::new();
+        active_devices.insert(initial_device.endpoint_id, initial_device);
+
+        let view = KeyStateView {
+            root_did,
+            root_pubkey,
+            head_seq: 0,
+            head_hash: genesis_hash,
+            active_devices,
+            revoked_devices: HashSet::new(),
+            creator_keys: HashMap::new(),
+        };
+
         Self {
             entries: vec![entry],
+            entry_hashes: vec![genesis_hash],
+            view,
         }
     }
 
@@ -394,15 +424,15 @@ impl KeyStateLog {
     }
 
     pub fn root_did(&self) -> &str {
-        &self.entries[0].root_did
+        &self.view.root_did
     }
 
     pub fn head_seq(&self) -> u64 {
-        self.entries.last().expect("non-empty log").seq
+        self.view.head_seq
     }
 
     pub fn head_hash(&self) -> [u8; 32] {
-        self.entries.last().expect("non-empty log").entry_hash()
+        self.view.head_hash
     }
 
     /// Sign and append a new event using the Root DID keypair.
@@ -428,11 +458,10 @@ impl KeyStateLog {
         event: KeyStateEvent,
         timestamp: u64,
     ) -> KeyStateEntry {
-        let last = self.entries.last().expect("non-empty log");
         let mut entry = KeyStateEntry {
-            seq: last.seq + 1,
-            prev_hash: last.entry_hash(),
-            root_did: last.root_did.clone(),
+            seq: self.view.head_seq + 1,
+            prev_hash: self.view.head_hash,
+            root_did: self.view.root_did.clone(),
             timestamp,
             event,
             root_signature: [0u8; 64],
@@ -443,17 +472,20 @@ impl KeyStateLog {
 
     /// Verify and append an externally received entry.
     pub fn verify_and_push(&mut self, entry: KeyStateEntry) -> Result<(), KeyLogError> {
-        let mut candidate = self.entries.clone();
-        candidate.push(entry);
-        let _view = Self::verify_chain(&candidate)?;
-        self.entries = candidate;
+        let entry_hash = Self::apply_verified_entry(&mut self.view, &entry)?;
+        self.entries.push(entry);
+        self.entry_hashes.push(entry_hash);
         Ok(())
     }
 
     /// Reconstruct and verify a full log from a sequence of entries.
     pub fn from_entries(entries: Vec<KeyStateEntry>) -> Result<Self, KeyLogError> {
-        Self::verify_chain(&entries)?;
-        Ok(Self { entries })
+        let (view, entry_hashes) = Self::verify_chain(&entries)?;
+        Ok(Self {
+            entries,
+            entry_hashes,
+            view,
+        })
     }
 
     /// Merge a newer log for the same Root DID, rejecting equivocation/forks.
@@ -461,25 +493,90 @@ impl KeyStateLog {
         if self.root_did() != other.root_did() {
             return Err(KeyLogError::RootDidMismatch);
         }
-        Self::verify_chain(&other.entries)?;
-        let common = self.entries.len().min(other.entries.len());
-        for i in 0..common {
-            if self.entries[i].entry_hash() != other.entries[i].entry_hash() {
-                return Err(KeyLogError::EquivocationDetected { seq: i as u64 });
+        for (seq, (lhs, rhs)) in self
+            .entry_hashes
+            .iter()
+            .zip(other.entry_hashes.iter())
+            .enumerate()
+        {
+            if lhs != rhs {
+                return Err(KeyLogError::EquivocationDetected { seq: seq as u64 });
             }
         }
         if other.entries.len() > self.entries.len() {
-            let added = other.entries.len() - self.entries.len();
-            self.entries = other.entries.clone();
+            let common = self.entries.len();
+            let added = other.entries.len() - common;
+            self.entries.extend_from_slice(&other.entries[common..]);
+            self.entry_hashes
+                .extend_from_slice(&other.entry_hashes[common..]);
+            self.view = other.view.clone();
             Ok(added)
         } else {
             Ok(0)
         }
     }
 
+    /// Decode an `LPKL` v1 log blob, check prefix equivalence for forks without
+    /// re-running Ed25519 verification on already-verified entries, and verify
+    /// only new suffix entries.
+    pub fn merge_from_bytes(&mut self, bytes: &[u8]) -> Result<usize, KeyLogError> {
+        let slices = decode_raw_entry_slices(bytes)?;
+        if slices.is_empty() {
+            return Err(KeyLogError::EmptyLog);
+        }
+
+        for (seq, (existing_hash, raw_slice)) in
+            self.entry_hashes.iter().zip(slices.iter()).enumerate()
+        {
+            if blake3_hash(raw_slice) != *existing_hash {
+                let entry = KeyStateEntry::from_bytes(raw_slice)?;
+                if seq == 0 && entry.root_did != self.view.root_did {
+                    return Err(KeyLogError::RootDidMismatch);
+                }
+                return Err(KeyLogError::EquivocationDetected { seq: seq as u64 });
+            }
+        }
+
+        let common = self.entries.len();
+        if slices.len() <= common {
+            return Ok(0);
+        }
+
+        let suffix_slices = &slices[common..];
+        let added = suffix_slices.len();
+
+        if added == 1 {
+            let entry = KeyStateEntry::from_bytes(suffix_slices[0])?;
+            let entry_hash = Self::apply_verified_entry(&mut self.view, &entry)?;
+            self.entries.push(entry);
+            self.entry_hashes.push(entry_hash);
+            return Ok(1);
+        }
+
+        let mut staged_view = self.view.clone();
+        let mut staged_entries = Vec::with_capacity(added);
+        let mut staged_hashes = Vec::with_capacity(added);
+        for raw_slice in suffix_slices {
+            let entry = KeyStateEntry::from_bytes(raw_slice)?;
+            let entry_hash = Self::apply_verified_entry(&mut staged_view, &entry)?;
+            staged_entries.push(entry);
+            staged_hashes.push(entry_hash);
+        }
+
+        self.view = staged_view;
+        self.entries.extend(staged_entries);
+        self.entry_hashes.extend(staged_hashes);
+        Ok(added)
+    }
+
     /// Project the current verified [`KeyStateView`].
     pub fn view(&self) -> KeyStateView {
-        Self::verify_chain(&self.entries).expect("KeyStateLog invariant holds")
+        self.view.clone()
+    }
+
+    /// Borrow the current verified [`KeyStateView`] without cloning.
+    pub fn view_ref(&self) -> &KeyStateView {
+        &self.view
     }
 
     /// Serialize the entire log into a portable byte blob for `iroh-blobs`.
@@ -498,24 +595,125 @@ impl KeyStateLog {
 
     /// Deserialize and cryptographically verify a log blob from `iroh-blobs`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, KeyLogError> {
-        if bytes.len() < 9 || &bytes[0..4] != b"LPKL" || bytes[4] != 1 {
-            return Err(KeyLogError::MalformedEntry);
-        }
-        let mut c = Cursor::new(&bytes[5..]);
-        let count = c.read_u32()? as usize;
-        let mut entries = Vec::with_capacity(count.min(1024));
-        for _ in 0..count {
-            let len = c.read_u32()? as usize;
-            let slice = c.read_exact(len)?;
+        let slices = decode_raw_entry_slices(bytes)?;
+        let mut entries = Vec::with_capacity(slices.len());
+        for slice in slices {
             entries.push(KeyStateEntry::from_bytes(slice)?);
-        }
-        if !c.is_empty() {
-            return Err(KeyLogError::MalformedEntry);
         }
         Self::from_entries(entries)
     }
 
-    fn verify_chain(entries: &[KeyStateEntry]) -> Result<KeyStateView, KeyLogError> {
+    /// Verify a single candidate entry against `view` and apply its state transition
+    /// atomically. If any check fails, `view` is left unmodified.
+    fn apply_verified_entry(
+        view: &mut KeyStateView,
+        entry: &KeyStateEntry,
+    ) -> Result<[u8; 32], KeyLogError> {
+        let expected_seq = view
+            .head_seq
+            .checked_add(1)
+            .ok_or(KeyLogError::SequenceMismatch {
+                expected: u64::MAX,
+                found: entry.seq,
+            })?;
+        if entry.seq != expected_seq {
+            return Err(KeyLogError::SequenceMismatch {
+                expected: expected_seq,
+                found: entry.seq,
+            });
+        }
+        if entry.root_did != view.root_did {
+            return Err(KeyLogError::RootDidMismatch);
+        }
+        if entry.prev_hash != view.head_hash {
+            return Err(KeyLogError::PrevHashMismatch);
+        }
+
+        let mut full_bytes = entry.canonical_unsigned_bytes();
+        if !ed25519_verify(&view.root_pubkey, &full_bytes, &entry.root_signature) {
+            return Err(KeyLogError::InvalidRootSignature);
+        }
+
+        // Validate all event invariants before mutating `view` so failures are atomic.
+        match &entry.event {
+            KeyStateEvent::Genesis { .. } => return Err(KeyLogError::InvalidGenesis),
+            KeyStateEvent::AuthorizeDevice { device } => {
+                if view.revoked_devices.contains(&device.endpoint_id) {
+                    return Err(KeyLogError::KeyAlreadyRevoked);
+                }
+                view.active_devices
+                    .insert(device.endpoint_id, device.clone());
+            }
+            KeyStateEvent::RevokeDevice { endpoint_id, .. } => {
+                view.active_devices.remove(endpoint_id);
+                view.revoked_devices.insert(*endpoint_id);
+            }
+            KeyStateEvent::AuthorizeCreatorKey { creator_key } => {
+                if let Some(existing) = view.creator_keys.get(&creator_key.signing_pubkey) {
+                    if existing.revoked_at_seq.is_some() {
+                        return Err(KeyLogError::KeyAlreadyRevoked);
+                    }
+                }
+                view.creator_keys.insert(
+                    creator_key.signing_pubkey,
+                    CreatorKeyWindow {
+                        grant: creator_key.clone(),
+                        authorized_at_seq: entry.seq,
+                        authorized_at_ts: entry.timestamp,
+                        revoked_at_seq: None,
+                        revoked_at_ts: None,
+                    },
+                );
+            }
+            KeyStateEvent::RotateCreatorKey {
+                old_pubkey,
+                new_key,
+                ..
+            } => {
+                let Some(old_window) = view.creator_keys.get(old_pubkey) else {
+                    return Err(KeyLogError::UnknownKeyToRotate);
+                };
+                if old_window.revoked_at_seq.is_some() {
+                    return Err(KeyLogError::UnknownKeyToRotate);
+                }
+                if old_pubkey == &new_key.signing_pubkey {
+                    return Err(KeyLogError::KeyAlreadyRevoked);
+                }
+                if let Some(existing_new) = view.creator_keys.get(&new_key.signing_pubkey) {
+                    if existing_new.revoked_at_seq.is_some() {
+                        return Err(KeyLogError::KeyAlreadyRevoked);
+                    }
+                }
+
+                let old_window = view
+                    .creator_keys
+                    .get_mut(old_pubkey)
+                    .expect("old_pubkey verified active above");
+                old_window.revoked_at_seq = Some(entry.seq);
+                old_window.revoked_at_ts = Some(entry.timestamp);
+                view.creator_keys.insert(
+                    new_key.signing_pubkey,
+                    CreatorKeyWindow {
+                        grant: new_key.clone(),
+                        authorized_at_seq: entry.seq,
+                        authorized_at_ts: entry.timestamp,
+                        revoked_at_seq: None,
+                        revoked_at_ts: None,
+                    },
+                );
+            }
+        }
+
+        full_bytes.extend_from_slice(&entry.root_signature);
+        let entry_hash = blake3_hash(&full_bytes);
+        view.head_hash = entry_hash;
+        view.head_seq = entry.seq;
+        Ok(entry_hash)
+    }
+
+    fn verify_chain(
+        entries: &[KeyStateEntry],
+    ) -> Result<(KeyStateView, Vec<[u8; 32]>), KeyLogError> {
         let genesis = entries.first().ok_or(KeyLogError::EmptyLog)?;
         if genesis.seq != 0 || genesis.prev_hash != [0u8; 32] {
             return Err(KeyLogError::InvalidGenesis);
@@ -536,119 +734,53 @@ impl KeyStateLog {
         {
             return Err(KeyLogError::InvalidGenesis);
         }
-        if !ed25519_verify(
-            &root_pubkey,
-            &genesis.canonical_unsigned_bytes(),
-            &genesis.root_signature,
-        ) {
+        let mut genesis_bytes = genesis.canonical_unsigned_bytes();
+        if !ed25519_verify(&root_pubkey, &genesis_bytes, &genesis.root_signature) {
             return Err(KeyLogError::InvalidRootSignature);
         }
+        genesis_bytes.extend_from_slice(&genesis.root_signature);
+        let genesis_hash = blake3_hash(&genesis_bytes);
 
         let mut active_devices = HashMap::new();
-        let mut revoked_devices = HashSet::new();
-        let mut creator_keys: HashMap<[u8; 32], CreatorKeyWindow> = HashMap::new();
         active_devices.insert(initial_device.endpoint_id, initial_device);
 
-        let mut prev_hash = genesis.entry_hash();
-        let mut head_seq = 0u64;
-
-        for (idx, entry) in entries.iter().enumerate().skip(1) {
-            let expected_seq = idx as u64;
-            if entry.seq != expected_seq {
-                return Err(KeyLogError::SequenceMismatch {
-                    expected: expected_seq,
-                    found: entry.seq,
-                });
-            }
-            if entry.root_did != expected_did {
-                return Err(KeyLogError::RootDidMismatch);
-            }
-            if entry.prev_hash != prev_hash {
-                return Err(KeyLogError::PrevHashMismatch);
-            }
-            if !ed25519_verify(
-                &root_pubkey,
-                &entry.canonical_unsigned_bytes(),
-                &entry.root_signature,
-            ) {
-                return Err(KeyLogError::InvalidRootSignature);
-            }
-
-            match &entry.event {
-                KeyStateEvent::Genesis { .. } => return Err(KeyLogError::InvalidGenesis),
-                KeyStateEvent::AuthorizeDevice { device } => {
-                    if revoked_devices.contains(&device.endpoint_id) {
-                        return Err(KeyLogError::KeyAlreadyRevoked);
-                    }
-                    active_devices.insert(device.endpoint_id, device.clone());
-                }
-                KeyStateEvent::RevokeDevice { endpoint_id, .. } => {
-                    active_devices.remove(endpoint_id);
-                    revoked_devices.insert(*endpoint_id);
-                }
-                KeyStateEvent::AuthorizeCreatorKey { creator_key } => {
-                    if let Some(existing) = creator_keys.get(&creator_key.signing_pubkey) {
-                        if existing.revoked_at_seq.is_some() {
-                            return Err(KeyLogError::KeyAlreadyRevoked);
-                        }
-                    }
-                    creator_keys.insert(
-                        creator_key.signing_pubkey,
-                        CreatorKeyWindow {
-                            grant: creator_key.clone(),
-                            authorized_at_seq: entry.seq,
-                            authorized_at_ts: entry.timestamp,
-                            revoked_at_seq: None,
-                            revoked_at_ts: None,
-                        },
-                    );
-                }
-                KeyStateEvent::RotateCreatorKey {
-                    old_pubkey,
-                    new_key,
-                    ..
-                } => {
-                    let old_window = creator_keys
-                        .get_mut(old_pubkey)
-                        .ok_or(KeyLogError::UnknownKeyToRotate)?;
-                    if old_window.revoked_at_seq.is_some() {
-                        return Err(KeyLogError::UnknownKeyToRotate);
-                    }
-                    old_window.revoked_at_seq = Some(entry.seq);
-                    old_window.revoked_at_ts = Some(entry.timestamp);
-
-                    if let Some(existing_new) = creator_keys.get(&new_key.signing_pubkey) {
-                        if existing_new.revoked_at_seq.is_some() {
-                            return Err(KeyLogError::KeyAlreadyRevoked);
-                        }
-                    }
-                    creator_keys.insert(
-                        new_key.signing_pubkey,
-                        CreatorKeyWindow {
-                            grant: new_key.clone(),
-                            authorized_at_seq: entry.seq,
-                            authorized_at_ts: entry.timestamp,
-                            revoked_at_seq: None,
-                            revoked_at_ts: None,
-                        },
-                    );
-                }
-            }
-
-            prev_hash = entry.entry_hash();
-            head_seq = entry.seq;
-        }
-
-        Ok(KeyStateView {
+        let mut view = KeyStateView {
             root_did: expected_did,
             root_pubkey,
-            head_seq,
-            head_hash: prev_hash,
+            head_seq: 0,
+            head_hash: genesis_hash,
             active_devices,
-            revoked_devices,
-            creator_keys,
-        })
+            revoked_devices: HashSet::new(),
+            creator_keys: HashMap::new(),
+        };
+
+        let mut entry_hashes = Vec::with_capacity(entries.len());
+        entry_hashes.push(genesis_hash);
+
+        for entry in entries.iter().skip(1) {
+            let entry_hash = Self::apply_verified_entry(&mut view, entry)?;
+            entry_hashes.push(entry_hash);
+        }
+
+        Ok((view, entry_hashes))
     }
+}
+
+fn decode_raw_entry_slices(bytes: &[u8]) -> Result<Vec<&[u8]>, KeyLogError> {
+    if bytes.len() < 9 || &bytes[0..4] != b"LPKL" || bytes[4] != 1 {
+        return Err(KeyLogError::MalformedEntry);
+    }
+    let mut c = Cursor::new(&bytes[5..]);
+    let count = c.read_u32()? as usize;
+    let mut slices = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let len = c.read_u32()? as usize;
+        slices.push(c.read_exact(len)?);
+    }
+    if !c.is_empty() {
+        return Err(KeyLogError::MalformedEntry);
+    }
+    Ok(slices)
 }
 
 fn encode_device_grant(buf: &mut Vec<u8>, d: &DeviceGrant) {
@@ -781,5 +913,584 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, KeyLogError::InvalidRootSignature);
         assert!(log.view().is_device_active(&desktop.public_key()));
+    }
+
+    fn assert_matches_fresh_replay(log: &KeyStateLog) {
+        let replayed = KeyStateLog::from_entries(log.entries().to_vec())
+            .expect("verified log must replay cleanly");
+        assert_eq!(log.view(), replayed.view());
+        assert_eq!(log.view_ref(), replayed.view_ref());
+        assert_eq!(log.head_seq(), replayed.head_seq());
+        assert_eq!(log.head_hash(), replayed.head_hash());
+        assert_eq!(
+            log.head_hash(),
+            log.entries().last().expect("non-empty log").entry_hash()
+        );
+        assert_eq!(log, &replayed);
+    }
+
+    #[test]
+    fn cached_view_matches_fresh_replay_across_all_transitions_and_merges() {
+        let root = Ed25519Keypair::from_seed([10u8; 32]);
+        let dev1 = Ed25519Keypair::from_seed([11u8; 32]);
+        let dev2 = Ed25519Keypair::from_seed([12u8; 32]);
+        let dev3 = Ed25519Keypair::from_seed([13u8; 32]);
+        let creator1 = Ed25519Keypair::from_seed([14u8; 32]);
+        let creator2 = Ed25519Keypair::from_seed([15u8; 32]);
+
+        let mut log = KeyStateLog::create_genesis(
+            &root,
+            DeviceGrant {
+                endpoint_id: dev1.public_key(),
+                label: "Desktop".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            1000,
+        );
+        assert_matches_fresh_replay(&log);
+
+        // Clone a lagging replica at genesis before appending more entries.
+        let mut replica_merge = log.clone();
+        let mut replica_bytes = log.clone();
+
+        log.append_signed(
+            &root,
+            KeyStateEvent::AuthorizeDevice {
+                device: DeviceGrant {
+                    endpoint_id: dev2.public_key(),
+                    label: "Phone".to_string(),
+                    platform: DevicePlatform::Android,
+                },
+            },
+            1010,
+        )
+        .unwrap();
+        assert_matches_fresh_replay(&log);
+
+        // 1-entry suffix merge_from_bytes fast path.
+        assert_eq!(replica_bytes.merge_from_bytes(&log.to_bytes()).unwrap(), 1);
+        assert_matches_fresh_replay(&replica_bytes);
+        assert_eq!(replica_bytes, log);
+
+        log.append_signed(
+            &root,
+            KeyStateEvent::RevokeDevice {
+                endpoint_id: dev2.public_key(),
+                reason: RevocationReason::LostOrStolen,
+            },
+            1020,
+        )
+        .unwrap();
+        assert_matches_fresh_replay(&log);
+
+        log.append_signed(
+            &root,
+            KeyStateEvent::AuthorizeCreatorKey {
+                creator_key: CreatorKeyGrant {
+                    signing_pubkey: creator1.public_key(),
+                    label: "Creator-v1".to_string(),
+                },
+            },
+            1030,
+        )
+        .unwrap();
+        assert_matches_fresh_replay(&log);
+
+        log.append_signed(
+            &root,
+            KeyStateEvent::RotateCreatorKey {
+                old_pubkey: creator1.public_key(),
+                new_key: CreatorKeyGrant {
+                    signing_pubkey: creator2.public_key(),
+                    label: "Creator-v2".to_string(),
+                },
+                reason: RevocationReason::ScheduledRotation,
+            },
+            1040,
+        )
+        .unwrap();
+        assert_matches_fresh_replay(&log);
+
+        // Failed push must not diverge cached view from fresh replay.
+        let err = log
+            .append_signed(
+                &dev1,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev3.public_key(),
+                        label: "Unauthorized".to_string(),
+                        platform: DevicePlatform::Ios,
+                    },
+                },
+                1050,
+            )
+            .unwrap_err();
+        assert_eq!(err, KeyLogError::InvalidRootSignature);
+        assert_matches_fresh_replay(&log);
+
+        // Multi-entry merge_from and merge_from_bytes.
+        assert_eq!(replica_merge.merge_from(&log).unwrap(), 4);
+        assert_matches_fresh_replay(&replica_merge);
+        assert_eq!(replica_merge, log);
+
+        assert_eq!(replica_bytes.merge_from_bytes(&log.to_bytes()).unwrap(), 3);
+        assert_matches_fresh_replay(&replica_bytes);
+        assert_eq!(replica_bytes, log);
+
+        // Re-merging equal or shorter logs is a no-op.
+        assert_eq!(replica_merge.merge_from(&log).unwrap(), 0);
+        assert_eq!(replica_bytes.merge_from_bytes(&log.to_bytes()).unwrap(), 0);
+        let shorter = KeyStateLog::from_entries(log.entries()[..2].to_vec()).unwrap();
+        assert_eq!(replica_merge.merge_from(&shorter).unwrap(), 0);
+        assert_eq!(
+            replica_bytes.merge_from_bytes(&shorter.to_bytes()).unwrap(),
+            0
+        );
+        assert_matches_fresh_replay(&replica_merge);
+        assert_matches_fresh_replay(&replica_bytes);
+    }
+
+    #[test]
+    fn verify_and_push_is_atomic_on_all_validation_failures() {
+        let root = Ed25519Keypair::from_seed([20u8; 32]);
+        let other_root = Ed25519Keypair::from_seed([21u8; 32]);
+        let dev1 = Ed25519Keypair::from_seed([22u8; 32]);
+        let dev2 = Ed25519Keypair::from_seed([23u8; 32]);
+        let creator1 = Ed25519Keypair::from_seed([24u8; 32]);
+        let creator2 = Ed25519Keypair::from_seed([25u8; 32]);
+        let creator3 = Ed25519Keypair::from_seed([26u8; 32]);
+
+        let mut log = KeyStateLog::create_genesis(
+            &root,
+            DeviceGrant {
+                endpoint_id: dev1.public_key(),
+                label: "Desktop".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            2000,
+        );
+        log.append_signed(
+            &root,
+            KeyStateEvent::AuthorizeDevice {
+                device: DeviceGrant {
+                    endpoint_id: dev2.public_key(),
+                    label: "Phone".to_string(),
+                    platform: DevicePlatform::Android,
+                },
+            },
+            2010,
+        )
+        .unwrap();
+        log.append_signed(
+            &root,
+            KeyStateEvent::RevokeDevice {
+                endpoint_id: dev2.public_key(),
+                reason: RevocationReason::LostOrStolen,
+            },
+            2020,
+        )
+        .unwrap();
+        log.append_signed(
+            &root,
+            KeyStateEvent::AuthorizeCreatorKey {
+                creator_key: CreatorKeyGrant {
+                    signing_pubkey: creator1.public_key(),
+                    label: "C1".to_string(),
+                },
+            },
+            2030,
+        )
+        .unwrap();
+        log.append_signed(
+            &root,
+            KeyStateEvent::RotateCreatorKey {
+                old_pubkey: creator1.public_key(),
+                new_key: CreatorKeyGrant {
+                    signing_pubkey: creator2.public_key(),
+                    label: "C2".to_string(),
+                },
+                reason: RevocationReason::ScheduledRotation,
+            },
+            2040,
+        )
+        .unwrap();
+
+        let snapshot_view = log.view();
+        let snapshot_entries = log.entries().to_vec();
+
+        // 1. Invalid signature
+        let bad_sig = log.build_signed_entry(
+            &dev1,
+            KeyStateEvent::RevokeDevice {
+                endpoint_id: dev1.public_key(),
+                reason: RevocationReason::DeviceRetired,
+            },
+            2050,
+        );
+        assert_eq!(
+            log.verify_and_push(bad_sig),
+            Err(KeyLogError::InvalidRootSignature)
+        );
+        assert_eq!(log.view(), snapshot_view);
+        assert_eq!(log.entries(), snapshot_entries.as_slice());
+
+        // 2. Wrong prev_hash
+        let mut bad_prev = KeyStateEntry {
+            seq: log.head_seq() + 1,
+            prev_hash: [0xAB; 32],
+            root_did: log.root_did().to_string(),
+            timestamp: 2051,
+            event: KeyStateEvent::RevokeDevice {
+                endpoint_id: dev1.public_key(),
+                reason: RevocationReason::DeviceRetired,
+            },
+            root_signature: [0u8; 64],
+        };
+        bad_prev.root_signature = root.sign(&bad_prev.canonical_unsigned_bytes());
+        assert_eq!(
+            log.verify_and_push(bad_prev),
+            Err(KeyLogError::PrevHashMismatch)
+        );
+        assert_eq!(log.view(), snapshot_view);
+        assert_eq!(log.entries(), snapshot_entries.as_slice());
+
+        // 3. Wrong seq
+        let mut bad_seq = KeyStateEntry {
+            seq: log.head_seq() + 2,
+            prev_hash: log.head_hash(),
+            root_did: log.root_did().to_string(),
+            timestamp: 2052,
+            event: KeyStateEvent::RevokeDevice {
+                endpoint_id: dev1.public_key(),
+                reason: RevocationReason::DeviceRetired,
+            },
+            root_signature: [0u8; 64],
+        };
+        bad_seq.root_signature = root.sign(&bad_seq.canonical_unsigned_bytes());
+        assert_eq!(
+            log.verify_and_push(bad_seq),
+            Err(KeyLogError::SequenceMismatch {
+                expected: log.head_seq() + 1,
+                found: log.head_seq() + 2,
+            })
+        );
+        assert_eq!(log.view(), snapshot_view);
+        assert_eq!(log.entries(), snapshot_entries.as_slice());
+
+        // 4. Wrong root_did
+        let mut bad_did = KeyStateEntry {
+            seq: log.head_seq() + 1,
+            prev_hash: log.head_hash(),
+            root_did: other_root.to_did_key(),
+            timestamp: 2053,
+            event: KeyStateEvent::RevokeDevice {
+                endpoint_id: dev1.public_key(),
+                reason: RevocationReason::DeviceRetired,
+            },
+            root_signature: [0u8; 64],
+        };
+        bad_did.root_signature = root.sign(&bad_did.canonical_unsigned_bytes());
+        assert_eq!(
+            log.verify_and_push(bad_did),
+            Err(KeyLogError::RootDidMismatch)
+        );
+        assert_eq!(log.view(), snapshot_view);
+        assert_eq!(log.entries(), snapshot_entries.as_slice());
+
+        // 5. Re-authorizing a revoked device
+        let reauth_dev = log.build_signed_entry(
+            &root,
+            KeyStateEvent::AuthorizeDevice {
+                device: DeviceGrant {
+                    endpoint_id: dev2.public_key(),
+                    label: "Phone-Reauth".to_string(),
+                    platform: DevicePlatform::Android,
+                },
+            },
+            2054,
+        );
+        assert_eq!(
+            log.verify_and_push(reauth_dev),
+            Err(KeyLogError::KeyAlreadyRevoked)
+        );
+        assert_eq!(log.view(), snapshot_view);
+        assert_eq!(log.entries(), snapshot_entries.as_slice());
+
+        // 6. RotateCreatorKey targeting an already-revoked new_key (creator1) MUST NOT revoke creator2!
+        let rotate_to_revoked = log.build_signed_entry(
+            &root,
+            KeyStateEvent::RotateCreatorKey {
+                old_pubkey: creator2.public_key(),
+                new_key: CreatorKeyGrant {
+                    signing_pubkey: creator1.public_key(),
+                    label: "C1-Reused".to_string(),
+                },
+                reason: RevocationReason::ScheduledRotation,
+            },
+            2055,
+        );
+        assert_eq!(
+            log.verify_and_push(rotate_to_revoked),
+            Err(KeyLogError::KeyAlreadyRevoked)
+        );
+        assert!(log.view_ref().is_creator_key_active(&creator2.public_key()));
+        assert_eq!(log.view(), snapshot_view);
+        assert_eq!(log.entries(), snapshot_entries.as_slice());
+
+        // 7. RotateCreatorKey rotating an active key onto itself MUST NOT revoke creator2!
+        let rotate_self = log.build_signed_entry(
+            &root,
+            KeyStateEvent::RotateCreatorKey {
+                old_pubkey: creator2.public_key(),
+                new_key: CreatorKeyGrant {
+                    signing_pubkey: creator2.public_key(),
+                    label: "C2-Self".to_string(),
+                },
+                reason: RevocationReason::ScheduledRotation,
+            },
+            2056,
+        );
+        assert_eq!(
+            log.verify_and_push(rotate_self),
+            Err(KeyLogError::KeyAlreadyRevoked)
+        );
+        assert!(log.view_ref().is_creator_key_active(&creator2.public_key()));
+        assert_eq!(log.view(), snapshot_view);
+        assert_eq!(log.entries(), snapshot_entries.as_slice());
+
+        // 8. RotateCreatorKey with unknown old_pubkey
+        let rotate_unknown = log.build_signed_entry(
+            &root,
+            KeyStateEvent::RotateCreatorKey {
+                old_pubkey: creator3.public_key(),
+                new_key: CreatorKeyGrant {
+                    signing_pubkey: creator3.public_key(),
+                    label: "C3".to_string(),
+                },
+                reason: RevocationReason::ScheduledRotation,
+            },
+            2057,
+        );
+        assert_eq!(
+            log.verify_and_push(rotate_unknown),
+            Err(KeyLogError::UnknownKeyToRotate)
+        );
+        assert_eq!(log.view(), snapshot_view);
+        assert_eq!(log.entries(), snapshot_entries.as_slice());
+        assert_matches_fresh_replay(&log);
+    }
+
+    #[test]
+    fn merge_from_bytes_is_atomic_when_later_suffix_entry_fails() {
+        let root = Ed25519Keypair::from_seed([30u8; 32]);
+        let dev1 = Ed25519Keypair::from_seed([31u8; 32]);
+        let dev2 = Ed25519Keypair::from_seed([32u8; 32]);
+        let dev3 = Ed25519Keypair::from_seed([33u8; 32]);
+
+        let mut base = KeyStateLog::create_genesis(
+            &root,
+            DeviceGrant {
+                endpoint_id: dev1.public_key(),
+                label: "Desktop".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            3000,
+        );
+        let snapshot_view = base.view();
+        let snapshot_entries = base.entries().to_vec();
+
+        // Build a valid entry at seq 1, followed by an unauthorized entry at seq 2.
+        let mut extended = base.clone();
+        extended
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev2.public_key(),
+                        label: "Valid-Phone".to_string(),
+                        platform: DevicePlatform::Android,
+                    },
+                },
+                3010,
+            )
+            .unwrap();
+        let bad_entry_2 = extended.build_signed_entry(
+            &dev1, // NOT root!
+            KeyStateEvent::AuthorizeDevice {
+                device: DeviceGrant {
+                    endpoint_id: dev3.public_key(),
+                    label: "Forged-Device".to_string(),
+                    platform: DevicePlatform::Ios,
+                },
+            },
+            3020,
+        );
+
+        let mut raw_entries = extended.entries().to_vec();
+        raw_entries.push(bad_entry_2);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"LPKL");
+        blob.push(1);
+        blob.extend_from_slice(&(raw_entries.len() as u32).to_le_bytes());
+        for e in &raw_entries {
+            let eb = e.to_bytes();
+            blob.extend_from_slice(&(eb.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&eb);
+        }
+
+        assert_eq!(
+            base.merge_from_bytes(&blob),
+            Err(KeyLogError::InvalidRootSignature)
+        );
+        // Entry 1 MUST NOT have been committed.
+        assert_eq!(base.entries(), snapshot_entries.as_slice());
+        assert_eq!(base.view(), snapshot_view);
+        assert!(!base.view_ref().is_device_active(&dev2.public_key()));
+    }
+
+    #[test]
+    fn merge_from_and_merge_from_bytes_detect_forks_for_shorter_equal_and_longer_logs() {
+        let root = Ed25519Keypair::from_seed([40u8; 32]);
+        let dev0 = Ed25519Keypair::from_seed([41u8; 32]);
+        let dev1 = Ed25519Keypair::from_seed([42u8; 32]);
+        let dev2a = Ed25519Keypair::from_seed([43u8; 32]);
+        let dev2b = Ed25519Keypair::from_seed([44u8; 32]);
+        let dev3 = Ed25519Keypair::from_seed([45u8; 32]);
+        let dev4 = Ed25519Keypair::from_seed([46u8; 32]);
+
+        let mut common_prefix = KeyStateLog::create_genesis(
+            &root,
+            DeviceGrant {
+                endpoint_id: dev0.public_key(),
+                label: "Desktop".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            4000,
+        );
+        common_prefix
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev1.public_key(),
+                        label: "Laptop".to_string(),
+                        platform: DevicePlatform::Desktop,
+                    },
+                },
+                4010,
+            )
+            .unwrap();
+
+        // Main branch has 4 entries (seqs 0, 1, 2, 3), diverging at seq 2.
+        let mut main_log = common_prefix.clone();
+        main_log
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev2a.public_key(),
+                        label: "BranchA-Seq2".to_string(),
+                        platform: DevicePlatform::Android,
+                    },
+                },
+                4020,
+            )
+            .unwrap();
+        main_log
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev3.public_key(),
+                        label: "BranchA-Seq3".to_string(),
+                        platform: DevicePlatform::Ios,
+                    },
+                },
+                4030,
+            )
+            .unwrap();
+
+        // Shorter forked log (len 3: seqs 0, 1, 2b)
+        let mut fork_shorter = common_prefix.clone();
+        fork_shorter
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev2b.public_key(),
+                        label: "BranchB-Seq2".to_string(),
+                        platform: DevicePlatform::Xr,
+                    },
+                },
+                4021,
+            )
+            .unwrap();
+
+        // Equal-length forked log (len 4: seqs 0, 1, 2b, 3b)
+        let mut fork_equal = fork_shorter.clone();
+        fork_equal
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev3.public_key(),
+                        label: "BranchB-Seq3".to_string(),
+                        platform: DevicePlatform::Ios,
+                    },
+                },
+                4031,
+            )
+            .unwrap();
+
+        // Longer forked log (len 5: seqs 0, 1, 2b, 3b, 4b)
+        let mut fork_longer = fork_equal.clone();
+        fork_longer
+            .append_signed(
+                &root,
+                KeyStateEvent::AuthorizeDevice {
+                    device: DeviceGrant {
+                        endpoint_id: dev4.public_key(),
+                        label: "BranchB-Seq4".to_string(),
+                        platform: DevicePlatform::HeadlessHost,
+                    },
+                },
+                4041,
+            )
+            .unwrap();
+
+        for forked in [&fork_shorter, &fork_equal, &fork_longer] {
+            let mut target_merge = main_log.clone();
+            assert_eq!(
+                target_merge.merge_from(forked),
+                Err(KeyLogError::EquivocationDetected { seq: 2 })
+            );
+            assert_eq!(target_merge, main_log);
+
+            let mut target_bytes = main_log.clone();
+            assert_eq!(
+                target_bytes.merge_from_bytes(&forked.to_bytes()),
+                Err(KeyLogError::EquivocationDetected { seq: 2 })
+            );
+            assert_eq!(target_bytes, main_log);
+        }
+
+        // Fork at seq 0 (same root DID, different genesis)
+        let fork_genesis = KeyStateLog::create_genesis(
+            &root,
+            DeviceGrant {
+                endpoint_id: dev0.public_key(),
+                label: "Different-Genesis".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            4999,
+        );
+        assert_eq!(
+            main_log.clone().merge_from(&fork_genesis),
+            Err(KeyLogError::EquivocationDetected { seq: 0 })
+        );
+        assert_eq!(
+            main_log.clone().merge_from_bytes(&fork_genesis.to_bytes()),
+            Err(KeyLogError::EquivocationDetected { seq: 0 })
+        );
     }
 }

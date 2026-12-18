@@ -17,8 +17,13 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import javax.imageio.ImageIO
 import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilder
 import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.stream.XMLInputFactory
 import javax.xml.stream.XMLOutputFactory
+import javax.xml.stream.XMLStreamConstants
+import javax.xml.stream.XMLStreamException
+import javax.xml.stream.XMLStreamReader
 import javax.xml.stream.XMLStreamWriter
 import org.w3c.dom.Document
 import org.w3c.dom.Element
@@ -934,9 +939,15 @@ object OarImporter {
         }
     }
 
-    // --- SceneObjectGroup XML (DOM with XXE protections) ---
+    // --- Cached thread-safe XML factories/builders (XXE-hardened) ---
 
-    internal fun parseXml(xml: String): Document {
+    private val STRICT_ERROR_HANDLER = object : ErrorHandler {
+        override fun warning(e: SAXParseException) {}
+        override fun error(e: SAXParseException) { throw e }
+        override fun fatalError(e: SAXParseException) { throw e }
+    }
+
+    private val documentBuilderLocal: ThreadLocal<DocumentBuilder> = ThreadLocal.withInitial {
         val factory = DocumentBuilderFactory.newInstance()
         factory.isNamespaceAware = false
         factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
@@ -946,12 +957,26 @@ object OarImporter {
         factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
         factory.isXIncludeAware = false
         factory.isExpandEntityReferences = false
-        val builder = factory.newDocumentBuilder()
-        builder.setErrorHandler(object : ErrorHandler {
-            override fun warning(e: SAXParseException) {}
-            override fun error(e: SAXParseException) { throw e }
-            override fun fatalError(e: SAXParseException) { throw e }
-        })
+        factory.newDocumentBuilder()
+    }
+
+    private val xmlInputFactoryLocal: ThreadLocal<XMLInputFactory> = ThreadLocal.withInitial {
+        val factory = XMLInputFactory.newInstance()
+        factory.setProperty(XMLInputFactory.SUPPORT_DTD, false)
+        factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false)
+        factory.setProperty(XMLInputFactory.IS_REPLACING_ENTITY_REFERENCES, false)
+        factory.setProperty(XMLInputFactory.IS_NAMESPACE_AWARE, false)
+        factory
+    }
+
+    private val xmlOutputFactoryLocal: ThreadLocal<XMLOutputFactory> = ThreadLocal.withInitial {
+        XMLOutputFactory.newInstance()
+    }
+
+    internal fun parseXml(xml: String): Document {
+        val builder = documentBuilderLocal.get()
+        builder.reset()
+        builder.setErrorHandler(STRICT_ERROR_HANDLER)
         val cleaned = xml.removePrefix("\uFEFF")
         return builder.parse(InputSource(StringReader(cleaned)))
     }
@@ -967,8 +992,482 @@ object OarImporter {
         return data.decodeToString()
     }
 
+    // --- SceneObjectGroup XML (single-pass StAX with XXE protections) ---
+
+    private class UnmappedShapeCandidate(val tagName: String, val isLightDefaultOne: Boolean)
+
+    private class ParsedShape {
+        var seenProfileCurve = false; var profileCurve: Int? = null
+        var seenPathCurve = false; var pathCurve: Int? = null
+        var seenPathBegin = false; var pathBegin: Int? = null
+        var seenPathEnd = false; var pathEnd: Int? = null
+        var seenPathScaleX = false; var pathScaleX: Int? = null
+        var seenPathScaleY = false; var pathScaleY: Int? = null
+        var seenPathShearX = false; var pathShearX: Int? = null
+        var seenPathShearY = false; var pathShearY: Int? = null
+        var seenPathTwist = false; var pathTwist: Int? = null
+        var seenPathTwistBegin = false; var pathTwistBegin: Int? = null
+        var seenPathTaperX = false; var pathTaperX: Int? = null
+        var seenPathTaperY = false; var pathTaperY: Int? = null
+        var seenPathRevolutions = false; var pathRevolutions: Int? = null
+        var seenPathRadiusOffset = false; var pathRadiusOffset: Int? = null
+        var seenPathSkew = false; var pathSkew: Int? = null
+        var seenProfileBegin = false; var profileBegin: Int? = null
+        var seenProfileEnd = false; var profileEnd: Int? = null
+        var seenProfileHollow = false; var profileHollow: Int? = null
+        var seenHollowShape = false; var hollowShape: String? = null
+        var seenPCode = false; var pCode: Int? = null
+        var seenSculptTexture = false; var sculptTexture: String? = null
+        var seenSculptType = false; var sculptType: Int? = null
+        var seenTextureEntry = false; var textureEntry: String? = null
+        var seenExtraParams = false; var extraParams: String? = null
+        var seenScale = false; var scale: List<Double>? = null
+        var seenLightEntry = false; var lightEnabled = false
+        val unmappedCandidates = mutableListOf<UnmappedShapeCandidate>()
+    }
+
+    private class ParsedTaskInventory(
+        val items: List<TaskInventoryItem>,
+        val hasUnmappedText: Boolean,
+        val unmappedTags: List<String>,
+    )
+
+    private class ParsedPart(val isRoot: Boolean) {
+        var seenUuid = false; var uuid: String? = null
+        var seenName = false; var name: String? = null
+        var seenGroupPosition = false; var groupPosition: List<Double>? = null
+        var seenOffsetPosition = false; var offsetPosition: List<Double>? = null
+        var seenRotationOffset = false; var rotationOffset: List<Double>? = null
+        var seenScale = false; var scale: List<Double>? = null
+        var seenLinkNum = false; var linkNum: Int? = null
+        var seenShape = false; var shape: ParsedShape? = null
+        var seenText = false; var text: String? = null
+        var seenParticleSystem = false; var particleSystem: String? = null
+        var seenSoundId = false; var soundId: String? = null
+        var seenFlags = false; var flags: String? = null
+        var seenTaskInventory = false; var taskInventory: ParsedTaskInventory? = null
+        var seenFallbackSculptTexture = false; var fallbackSculptTexture: String? = null
+        val unmappedPartTags = mutableListOf<String>()
+    }
+
+    private class ElementAudit(val tag: String, val isDefault: Boolean, val text: String)
+
+    private fun nextSafeEvent(reader: XMLStreamReader): Int {
+        val event = reader.next()
+        when (event) {
+            XMLStreamConstants.DTD -> throw XMLStreamException("DOCTYPE is disallowed")
+            XMLStreamConstants.ENTITY_REFERENCE ->
+                throw XMLStreamException("Entity reference is disallowed: &${reader.localName};")
+        }
+        return event
+    }
+
+    private fun skipElement(reader: XMLStreamReader) {
+        var depth = 1
+        while (depth > 0) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> depth++
+                XMLStreamConstants.END_ELEMENT -> depth--
+            }
+        }
+    }
+
+    private fun readElementText(reader: XMLStreamReader): String {
+        var firstChunk: String? = null
+        var sb: StringBuilder? = null
+        var depth = 1
+        while (depth > 0) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> depth++
+                XMLStreamConstants.END_ELEMENT -> depth--
+                XMLStreamConstants.CHARACTERS, XMLStreamConstants.CDATA, XMLStreamConstants.SPACE -> {
+                    val chunk = reader.text
+                    if (chunk.isNotEmpty()) {
+                        if (sb != null) {
+                            sb.append(chunk)
+                        } else if (firstChunk == null) {
+                            firstChunk = chunk
+                        } else {
+                            sb = StringBuilder(firstChunk.length + chunk.length).append(firstChunk).append(chunk)
+                        }
+                    }
+                }
+            }
+        }
+        return sb?.toString() ?: firstChunk ?: ""
+    }
+
+    private fun readGuid(reader: XMLStreamReader): String? {
+        var guidText: String? = null
+        var seenGuid = false
+        var directText: StringBuilder? = null
+        var firstDirect: String? = null
+        while (true) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> {
+                    val tag = reader.localName
+                    val childText = readElementText(reader)
+                    if (tag == "Guid" && !seenGuid) {
+                        seenGuid = true
+                        guidText = childText
+                    }
+                    if (!seenGuid && childText.isNotEmpty()) {
+                        if (directText != null) {
+                            directText.append(childText)
+                        } else if (firstDirect == null) {
+                            firstDirect = childText
+                        } else {
+                            directText = StringBuilder(firstDirect.length + childText.length)
+                                .append(firstDirect).append(childText)
+                        }
+                    }
+                }
+                XMLStreamConstants.CHARACTERS, XMLStreamConstants.CDATA, XMLStreamConstants.SPACE -> {
+                    if (!seenGuid) {
+                        val chunk = reader.text
+                        if (chunk.isNotEmpty()) {
+                            if (directText != null) {
+                                directText.append(chunk)
+                            } else if (firstDirect == null) {
+                                firstDirect = chunk
+                            } else {
+                                directText = StringBuilder(firstDirect.length + chunk.length)
+                                    .append(firstDirect).append(chunk)
+                            }
+                        }
+                    }
+                }
+                XMLStreamConstants.END_ELEMENT -> break
+            }
+        }
+        val raw = (if (seenGuid) guidText else (directText?.toString() ?: firstDirect))?.trim()
+        return raw?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun readCoords(reader: XMLStreamReader, isQuat: Boolean): List<Double>? {
+        var seenX = false; var x: Double? = null
+        var seenY = false; var y: Double? = null
+        var seenZ = false; var z: Double? = null
+        var seenW = false; var w: Double? = null
+        while (true) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> {
+                    when (reader.localName) {
+                        "X" -> if (!seenX) { seenX = true; x = readElementText(reader).trim().toDoubleOrNull() } else skipElement(reader)
+                        "Y" -> if (!seenY) { seenY = true; y = readElementText(reader).trim().toDoubleOrNull() } else skipElement(reader)
+                        "Z" -> if (!seenZ) { seenZ = true; z = readElementText(reader).trim().toDoubleOrNull() } else skipElement(reader)
+                        "W" -> if (isQuat && !seenW) { seenW = true; w = readElementText(reader).trim().toDoubleOrNull() } else skipElement(reader)
+                        else -> skipElement(reader)
+                    }
+                }
+                XMLStreamConstants.END_ELEMENT -> break
+            }
+        }
+        return if (isQuat) {
+            if (x != null && y != null && z != null && w != null) listOf(x, y, z, w) else null
+        } else {
+            if (x != null && y != null && z != null) listOf(x, y, z) else null
+        }
+    }
+
+    private fun hasNonEmptyContentStax(reader: XMLStreamReader): Boolean {
+        var hasContent = false
+        var depth = 1
+        while (depth > 0) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> {
+                    hasContent = true
+                    depth++
+                }
+                XMLStreamConstants.END_ELEMENT -> depth--
+                XMLStreamConstants.CHARACTERS, XMLStreamConstants.CDATA, XMLStreamConstants.SPACE -> {
+                    if (!hasContent && reader.text.isNotBlank()) hasContent = true
+                }
+            }
+        }
+        return hasContent
+    }
+
+    private fun readElementDefaultCheck(reader: XMLStreamReader, tag: String): ElementAudit {
+        var firstChunk: String? = null
+        var sb: StringBuilder? = null
+        var kids: MutableList<ElementAudit>? = null
+        while (true) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> {
+                    val childTag = reader.localName
+                    val childAudit = readElementDefaultCheck(reader, childTag)
+                    if (kids == null) kids = mutableListOf()
+                    kids.add(childAudit)
+                    if (childAudit.text.isNotEmpty()) {
+                        if (sb != null) {
+                            sb.append(childAudit.text)
+                        } else if (firstChunk == null) {
+                            firstChunk = childAudit.text
+                        } else {
+                            sb = StringBuilder(firstChunk.length + childAudit.text.length)
+                                .append(firstChunk).append(childAudit.text)
+                        }
+                    }
+                }
+                XMLStreamConstants.CHARACTERS, XMLStreamConstants.CDATA, XMLStreamConstants.SPACE -> {
+                    val chunk = reader.text
+                    if (chunk.isNotEmpty()) {
+                        if (sb != null) {
+                            sb.append(chunk)
+                        } else if (firstChunk == null) {
+                            firstChunk = chunk
+                        } else {
+                            sb = StringBuilder(firstChunk.length + chunk.length).append(firstChunk).append(chunk)
+                        }
+                    }
+                }
+                XMLStreamConstants.END_ELEMENT -> break
+            }
+        }
+        val text = sb?.toString() ?: firstChunk ?: ""
+        val isDefault = if (kids == null) {
+            isDefaultLeafText(text.trim())
+        } else if (kids.size == 1 && kids[0].tag == "Guid") {
+            val g = kids[0].text.trim()
+            g.isEmpty() || g == WorldValidator.ZERO_UUID
+        } else {
+            val names = HashSet<String>(kids.size)
+            for (k in kids) names.add(k.tag)
+            when {
+                names.size == 3 && names.contains("X") && names.contains("Y") && names.contains("Z") ->
+                    kids.all { it.text.trim().toDoubleOrNull() == 0.0 }
+                names.size == 4 && names.contains("X") && names.contains("Y") && names.contains("Z") && names.contains("W") -> {
+                    val map = HashMap<String, Double?>(4)
+                    for (k in kids) map[k.tag] = k.text.trim().toDoubleOrNull()
+                    map["X"] == 0.0 && map["Y"] == 0.0 && map["Z"] == 0.0 && (map["W"] == 1.0 || map["W"] == 0.0)
+                }
+                else -> kids.all { it.isDefault }
+            }
+        }
+        return ElementAudit(tag, isDefault, text)
+    }
+
+    private fun parseShapeStax(reader: XMLStreamReader): ParsedShape {
+        val s = ParsedShape()
+        while (true) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> {
+                    when (val tag = reader.localName) {
+                        "ProfileCurve" -> if (!s.seenProfileCurve) { s.seenProfileCurve = true; s.profileCurve = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "ProfileShape" -> skipElement(reader)
+                        "PathCurve" -> if (!s.seenPathCurve) { s.seenPathCurve = true; s.pathCurve = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathBegin" -> if (!s.seenPathBegin) { s.seenPathBegin = true; s.pathBegin = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathEnd" -> if (!s.seenPathEnd) { s.seenPathEnd = true; s.pathEnd = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathScaleX" -> if (!s.seenPathScaleX) { s.seenPathScaleX = true; s.pathScaleX = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathScaleY" -> if (!s.seenPathScaleY) { s.seenPathScaleY = true; s.pathScaleY = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathShearX" -> if (!s.seenPathShearX) { s.seenPathShearX = true; s.pathShearX = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathShearY" -> if (!s.seenPathShearY) { s.seenPathShearY = true; s.pathShearY = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathTwist" -> if (!s.seenPathTwist) { s.seenPathTwist = true; s.pathTwist = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathTwistBegin" -> if (!s.seenPathTwistBegin) { s.seenPathTwistBegin = true; s.pathTwistBegin = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathTaperX" -> if (!s.seenPathTaperX) { s.seenPathTaperX = true; s.pathTaperX = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathTaperY" -> if (!s.seenPathTaperY) { s.seenPathTaperY = true; s.pathTaperY = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathRevolutions" -> if (!s.seenPathRevolutions) { s.seenPathRevolutions = true; s.pathRevolutions = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathRadiusOffset" -> if (!s.seenPathRadiusOffset) { s.seenPathRadiusOffset = true; s.pathRadiusOffset = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "PathSkew" -> if (!s.seenPathSkew) { s.seenPathSkew = true; s.pathSkew = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "ProfileBegin" -> if (!s.seenProfileBegin) { s.seenProfileBegin = true; s.profileBegin = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "ProfileEnd" -> if (!s.seenProfileEnd) { s.seenProfileEnd = true; s.profileEnd = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "ProfileHollow" -> if (!s.seenProfileHollow) { s.seenProfileHollow = true; s.profileHollow = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "HollowShape" -> if (!s.seenHollowShape) { s.seenHollowShape = true; s.hollowShape = readElementText(reader).trim().ifEmpty { "Same" } } else skipElement(reader)
+                        "PCode" -> if (!s.seenPCode) { s.seenPCode = true; s.pCode = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "SculptTexture" -> if (!s.seenSculptTexture) { s.seenSculptTexture = true; s.sculptTexture = readGuid(reader) } else skipElement(reader)
+                        "SculptType" -> if (!s.seenSculptType) { s.seenSculptType = true; s.sculptType = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "TextureEntry" -> if (!s.seenTextureEntry) { s.seenTextureEntry = true; s.textureEntry = readElementText(reader).trim() } else skipElement(reader)
+                        "ExtraParams" -> if (!s.seenExtraParams) { s.seenExtraParams = true; s.extraParams = readElementText(reader).trim() } else skipElement(reader)
+                        "Scale" -> if (!s.seenScale) { s.seenScale = true; s.scale = readCoords(reader, isQuat = false) } else skipElement(reader)
+                        else -> {
+                            val audit = readElementDefaultCheck(reader, tag)
+                            if (tag == "LightEntry" && !s.seenLightEntry) {
+                                s.seenLightEntry = true
+                                s.lightEnabled = audit.text.equals("true", ignoreCase = true)
+                            }
+                            if (tag !in MAPPED_SHAPE_TAGS && !audit.isDefault) {
+                                val isLightOne = (tag == "LightColorA" || tag == "LightIntensity") &&
+                                    audit.text.trim().toDoubleOrNull() == 1.0
+                                s.unmappedCandidates += UnmappedShapeCandidate(tag, isLightOne)
+                            }
+                        }
+                    }
+                }
+                XMLStreamConstants.END_ELEMENT -> break
+            }
+        }
+        return s
+    }
+
+    private fun parseTaskInventoryItemStax(reader: XMLStreamReader): TaskInventoryItem {
+        var seenItemId = false; var itemId: String? = null
+        var seenAssetId = false; var assetId: String? = null
+        var seenName = false; var name: String? = null
+        var seenDescription = false; var description: String? = null
+        var seenType = false; var type: Int? = null
+        var seenInvType = false; var invType: Int? = null
+        var seenCreatorId = false; var creatorId: String? = null
+        var seenOwnerId = false; var ownerId: String? = null
+        var seenBasePerms = false; var basePerms: Long? = null
+        var seenCurrPerms = false; var currPerms: Long? = null
+        var seenEveryonePerms = false; var everyonePerms: Long? = null
+        var seenGroupPerms = false; var groupPerms: Long? = null
+        var seenNextPerms = false; var nextPerms: Long? = null
+        var seenFlags = false; var flags: Int? = null
+        var seenCreationDate = false; var creationDate: Long? = null
+        while (true) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> {
+                    when (reader.localName) {
+                        "ItemID" -> if (!seenItemId) { seenItemId = true; itemId = readGuid(reader) } else skipElement(reader)
+                        "AssetID" -> if (!seenAssetId) { seenAssetId = true; assetId = readGuid(reader) } else skipElement(reader)
+                        "Name" -> if (!seenName) { seenName = true; name = readElementText(reader) } else skipElement(reader)
+                        "Description" -> if (!seenDescription) { seenDescription = true; description = readElementText(reader) } else skipElement(reader)
+                        "Type" -> if (!seenType) { seenType = true; type = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "InvType" -> if (!seenInvType) { seenInvType = true; invType = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "CreatorID" -> if (!seenCreatorId) { seenCreatorId = true; creatorId = readGuid(reader) } else skipElement(reader)
+                        "OwnerID" -> if (!seenOwnerId) { seenOwnerId = true; ownerId = readGuid(reader) } else skipElement(reader)
+                        "BasePermissions" -> if (!seenBasePerms) { seenBasePerms = true; basePerms = readElementText(reader).trim().toLongOrNull() } else skipElement(reader)
+                        "CurrentPermissions" -> if (!seenCurrPerms) { seenCurrPerms = true; currPerms = readElementText(reader).trim().toLongOrNull() } else skipElement(reader)
+                        "EveryonePermissions" -> if (!seenEveryonePerms) { seenEveryonePerms = true; everyonePerms = readElementText(reader).trim().toLongOrNull() } else skipElement(reader)
+                        "GroupPermissions" -> if (!seenGroupPerms) { seenGroupPerms = true; groupPerms = readElementText(reader).trim().toLongOrNull() } else skipElement(reader)
+                        "NextPermissions" -> if (!seenNextPerms) { seenNextPerms = true; nextPerms = readElementText(reader).trim().toLongOrNull() } else skipElement(reader)
+                        "Flags" -> if (!seenFlags) { seenFlags = true; flags = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+                        "CreationDate" -> if (!seenCreationDate) { seenCreationDate = true; creationDate = readElementText(reader).trim().toLongOrNull() } else skipElement(reader)
+                        else -> skipElement(reader)
+                    }
+                }
+                XMLStreamConstants.END_ELEMENT -> break
+            }
+        }
+        return TaskInventoryItem(
+            itemId = itemId ?: UUID.randomUUID().toString(),
+            assetId = assetId ?: "",
+            name = name ?: "",
+            description = description ?: "",
+            type = type ?: 10,
+            invType = invType ?: 10,
+            creatorId = creatorId ?: "",
+            ownerId = ownerId ?: "",
+            basePermissions = basePerms ?: 0L,
+            currentPermissions = currPerms ?: 0L,
+            everyonePermissions = everyonePerms ?: 0L,
+            groupPermissions = groupPerms ?: 0L,
+            nextPermissions = nextPerms ?: 0L,
+            flags = flags ?: 0,
+            creationDate = creationDate ?: 0L,
+        )
+    }
+
+    private fun parseTaskInventoryStax(reader: XMLStreamReader): ParsedTaskInventory {
+        var hasChildElement = false
+        var hasNonBlankText = false
+        var items: MutableList<TaskInventoryItem>? = null
+        var unmappedTags: MutableList<String>? = null
+        while (true) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> {
+                    hasChildElement = true
+                    val childName = reader.localName
+                    if (childName == "TaskInventoryItem") {
+                        if (items == null) items = mutableListOf()
+                        items.add(parseTaskInventoryItemStax(reader))
+                    } else if (hasNonEmptyContentStax(reader)) {
+                        if (unmappedTags == null) unmappedTags = mutableListOf()
+                        unmappedTags.add(childName)
+                    }
+                }
+                XMLStreamConstants.CHARACTERS, XMLStreamConstants.CDATA, XMLStreamConstants.SPACE -> {
+                    if (!hasChildElement && !hasNonBlankText && reader.text.isNotBlank()) {
+                        hasNonBlankText = true
+                    }
+                }
+                XMLStreamConstants.END_ELEMENT -> break
+            }
+        }
+        return ParsedTaskInventory(
+            items = items ?: emptyList(),
+            hasUnmappedText = !hasChildElement && hasNonBlankText,
+            unmappedTags = unmappedTags ?: emptyList(),
+        )
+    }
+
+    private fun handlePartChildStax(reader: XMLStreamReader, tag: String, part: ParsedPart) {
+        when (tag) {
+            "UUID" -> if (!part.seenUuid) { part.seenUuid = true; part.uuid = readGuid(reader) } else skipElement(reader)
+            "Name" -> if (!part.seenName) { part.seenName = true; part.name = readElementText(reader) } else skipElement(reader)
+            "GroupPosition" -> if (!part.seenGroupPosition) { part.seenGroupPosition = true; part.groupPosition = readCoords(reader, isQuat = false) } else skipElement(reader)
+            "OffsetPosition" -> if (!part.seenOffsetPosition) { part.seenOffsetPosition = true; part.offsetPosition = readCoords(reader, isQuat = false) } else skipElement(reader)
+            "RotationOffset" -> if (!part.seenRotationOffset) { part.seenRotationOffset = true; part.rotationOffset = readCoords(reader, isQuat = true) } else skipElement(reader)
+            "Scale" -> if (!part.seenScale) { part.seenScale = true; part.scale = readCoords(reader, isQuat = false) } else skipElement(reader)
+            "LinkNum" -> if (!part.seenLinkNum) { part.seenLinkNum = true; part.linkNum = readElementText(reader).trim().toIntOrNull() } else skipElement(reader)
+            "Shape" -> if (!part.seenShape) { part.seenShape = true; part.shape = parseShapeStax(reader) } else skipElement(reader)
+            "Text" -> if (!part.seenText) { part.seenText = true; part.text = readElementText(reader) } else skipElement(reader)
+            "ParticleSystem" -> if (!part.seenParticleSystem) { part.seenParticleSystem = true; part.particleSystem = readElementText(reader).trim() } else skipElement(reader)
+            "SoundID" -> if (!part.seenSoundId) { part.seenSoundId = true; part.soundId = readGuid(reader) } else skipElement(reader)
+            "Flags" -> if (!part.seenFlags) {
+                part.seenFlags = true
+                val raw = readElementText(reader).trim()
+                part.flags = if (raw.equals("None", ignoreCase = true)) "" else raw
+            } else {
+                skipElement(reader)
+            }
+            "TaskInventory" -> if (!part.seenTaskInventory) { part.seenTaskInventory = true; part.taskInventory = parseTaskInventoryStax(reader) } else skipElement(reader)
+            "SculptTexture" -> {
+                val audit = readElementDefaultCheck(reader, tag)
+                if (!part.seenFallbackSculptTexture) {
+                    part.seenFallbackSculptTexture = true
+                    part.fallbackSculptTexture = audit.text.trim().takeIf { it.isNotEmpty() }
+                }
+                if (!audit.isDefault) part.unmappedPartTags += tag
+            }
+            else -> {
+                val audit = readElementDefaultCheck(reader, tag)
+                if (tag !in MAPPED_PART_TAGS && !audit.isDefault) part.unmappedPartTags += tag
+            }
+        }
+    }
+
+    private fun parsePartElementStax(reader: XMLStreamReader, isRoot: Boolean): ParsedPart {
+        val part = ParsedPart(isRoot)
+        while (true) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> handlePartChildStax(reader, reader.localName, part)
+                XMLStreamConstants.END_ELEMENT -> break
+            }
+        }
+        return part
+    }
+
+    private fun parsePartContainerStax(reader: XMLStreamReader, isRoot: Boolean): ParsedPart {
+        var directPart: ParsedPart? = null
+        while (true) {
+            when (nextSafeEvent(reader)) {
+                XMLStreamConstants.START_ELEMENT -> {
+                    val tag = reader.localName
+                    if (tag == "SceneObjectPart") {
+                        val nested = parsePartElementStax(reader, isRoot)
+                        skipElement(reader)
+                        return nested
+                    }
+                    if (directPart == null) directPart = ParsedPart(isRoot)
+                    handlePartChildStax(reader, tag, directPart)
+                }
+                XMLStreamConstants.END_ELEMENT -> return directPart ?: ParsedPart(isRoot)
+            }
+        }
+    }
+
     private fun parseObjectGroup(xml: String, path: String, loss: MutableList<LossEntry>): List<WorldObject> {
-        val doc = runCatching { parseXml(xml) }.getOrElse { e ->
+        val cleaned = xml.removePrefix("\uFEFF")
+        val parsedParts = mutableListOf<ParsedPart>()
+        var rootPart: ParsedPart? = null
+        val otherParts = mutableListOf<ParsedPart>()
+
+        val reader = try {
+            xmlInputFactoryLocal.get().createXMLStreamReader(StringReader(cleaned))
+        } catch (e: Exception) {
             loss += LossEntry(
                 category = LossCategory.OBJECT_PARSE,
                 subject = path,
@@ -978,40 +1477,94 @@ object OarImporter {
             )
             return emptyList()
         }
-        val root = doc.documentElement
-        val parts = mutableListOf<Pair<Element, Boolean>>() // element, isRoot
 
-        if (root.tagName == "SceneObjectPart") {
-            parts += root to true
-        } else {
-            val rootPartContainer = firstChild(root, "RootPart")
-            if (rootPartContainer != null) {
-                val rootPart = firstChild(rootPartContainer, "SceneObjectPart") ?: rootPartContainer
-                parts += rootPart to true
+        try {
+            var rootTag: String? = null
+            while (reader.hasNext()) {
+                val event = nextSafeEvent(reader)
+                if (event == XMLStreamConstants.START_ELEMENT) {
+                    rootTag = reader.localName
+                    break
+                }
             }
-            val otherParts = firstChild(root, "OtherParts")
-            if (otherParts != null) {
-                for (child in childElements(otherParts)) {
-                    when (child.tagName) {
-                        "Part" -> {
-                            require(parts.size < MAX_PARTS_PER_GROUP) {
-                                "$path: object group exceeds maximum of $MAX_PARTS_PER_GROUP parts"
+            if (rootTag == null) {
+                throw XMLStreamException("Premature end of file.")
+            }
+
+            if (rootTag == "SceneObjectPart") {
+                rootPart = parsePartElementStax(reader, isRoot = true)
+            } else {
+                var seenRootPart = false
+                var seenOtherParts = false
+                while (true) {
+                    when (nextSafeEvent(reader)) {
+                        XMLStreamConstants.START_ELEMENT -> {
+                            when (reader.localName) {
+                                "RootPart" -> if (!seenRootPart) {
+                                    seenRootPart = true
+                                    require((if (rootPart != null) 1 else 0) + otherParts.size < MAX_PARTS_PER_GROUP) {
+                                        "$path: object group exceeds maximum of $MAX_PARTS_PER_GROUP parts"
+                                    }
+                                    rootPart = parsePartContainerStax(reader, isRoot = true)
+                                } else {
+                                    skipElement(reader)
+                                }
+                                "OtherParts" -> if (!seenOtherParts) {
+                                    seenOtherParts = true
+                                    while (true) {
+                                        when (nextSafeEvent(reader)) {
+                                            XMLStreamConstants.START_ELEMENT -> {
+                                                when (reader.localName) {
+                                                    "Part" -> {
+                                                        require((if (rootPart != null) 1 else 0) + otherParts.size < MAX_PARTS_PER_GROUP) {
+                                                            "$path: object group exceeds maximum of $MAX_PARTS_PER_GROUP parts"
+                                                        }
+                                                        otherParts += parsePartContainerStax(reader, isRoot = false)
+                                                    }
+                                                    "SceneObjectPart" -> {
+                                                        require((if (rootPart != null) 1 else 0) + otherParts.size < MAX_PARTS_PER_GROUP) {
+                                                            "$path: object group exceeds maximum of $MAX_PARTS_PER_GROUP parts"
+                                                        }
+                                                        otherParts += parsePartElementStax(reader, isRoot = false)
+                                                    }
+                                                    else -> skipElement(reader)
+                                                }
+                                            }
+                                            XMLStreamConstants.END_ELEMENT -> break
+                                        }
+                                    }
+                                } else {
+                                    skipElement(reader)
+                                }
+                                else -> skipElement(reader)
                             }
-                            val partEl = firstChild(child, "SceneObjectPart") ?: child
-                            parts += partEl to false
                         }
-                        "SceneObjectPart" -> {
-                            require(parts.size < MAX_PARTS_PER_GROUP) {
-                                "$path: object group exceeds maximum of $MAX_PARTS_PER_GROUP parts"
-                            }
-                            parts += child to false
-                        }
+                        XMLStreamConstants.END_ELEMENT -> break
                     }
                 }
             }
+            while (reader.hasNext()) {
+                nextSafeEvent(reader)
+            }
+        } catch (e: IllegalArgumentException) {
+            throw e
+        } catch (e: Exception) {
+            loss += LossEntry(
+                category = LossCategory.OBJECT_PARSE,
+                subject = path,
+                userMessage = "Object file '$path' could not be parsed as valid XML and was skipped.",
+                guidance = "Inspect the source .oar archive if an expected object is missing from the scene.",
+                technicalDetail = "$path: failed to parse XML (${e.message}); object not imported",
+            )
+            return emptyList()
+        } finally {
+            runCatching { reader.close() }
         }
 
-        if (parts.isEmpty()) {
+        if (rootPart != null) parsedParts += rootPart
+        parsedParts += otherParts
+
+        if (parsedParts.isEmpty()) {
             loss += LossEntry(
                 category = LossCategory.OBJECT_PARSE,
                 subject = path,
@@ -1022,74 +1575,79 @@ object OarImporter {
             return emptyList()
         }
 
-        val rootId = guid(parts.first().first, "UUID") ?: ""
-        return parts.map { (part, isRoot) ->
-            val name = childText(part, "Name") ?: ""
+        val rootId = parsedParts.first().uuid ?: ""
+        return parsedParts.map { part ->
+            val isRoot = part.isRoot
+            val name = part.name ?: ""
             val displayName = name.ifBlank { path }
-            val shape = firstChild(part, "Shape")
-            val taskInventory = parseTaskInventory(part, displayName, loss)
-
-            // Audit unmapped non-default fields on SceneObjectPart (no silent drops).
-            for (child in childElements(part)) {
-                val tagName = child.tagName
-                if (tagName !in MAPPED_PART_TAGS) {
-                    if (!isDefaultElement(child)) {
-                        loss += LossEntry(
-                            category = LossCategory.OBJECT_PARSE,
-                            subject = displayName,
-                            userMessage = "Object '$displayName' had an unsupported field 'SceneObjectPart.$tagName' that is not carried into .lpworld v1.",
-                            guidance = "Preview the imported object to verify its appearance.",
-                            technicalDetail = "object '$name': SceneObjectPart.$tagName not carried into .lpworld v1",
-                        )
-                    }
+            val shape = part.shape
+            val parsedInv = part.taskInventory
+            if (parsedInv != null) {
+                if (parsedInv.hasUnmappedText) {
+                    loss += LossEntry(
+                        category = LossCategory.TASK_INVENTORY,
+                        subject = displayName,
+                        userMessage = "Unmapped text in object '$displayName' scripts and stored contents is not carried into .lpworld v1.",
+                        guidance = "Standard TaskInventoryItem entries are imported, but raw text inside TaskInventory is skipped.",
+                        technicalDetail = "object '$displayName': unmapped TaskInventory text",
+                    )
+                }
+                for (childName in parsedInv.unmappedTags) {
+                    loss += LossEntry(
+                        category = LossCategory.TASK_INVENTORY,
+                        subject = displayName,
+                        userMessage = "Unmapped tag '<$childName>' in object '$displayName' scripts and stored contents is not carried into .lpworld v1.",
+                        guidance = "Standard task inventory items were imported, but custom '<$childName>' entries are skipped.",
+                        technicalDetail = "object '$displayName': unmapped TaskInventory tag '<$childName>'",
+                    )
                 }
             }
-            // Audit unmapped non-default fields on Shape (no silent drops).
+            for (tagName in part.unmappedPartTags) {
+                loss += LossEntry(
+                    category = LossCategory.OBJECT_PARSE,
+                    subject = displayName,
+                    userMessage = "Object '$displayName' had an unsupported field 'SceneObjectPart.$tagName' that is not carried into .lpworld v1.",
+                    guidance = "Preview the imported object to verify its appearance.",
+                    technicalDetail = "object '$name': SceneObjectPart.$tagName not carried into .lpworld v1",
+                )
+            }
             if (shape != null) {
-                val lightEnabled = childText(shape, "LightEntry")?.equals("true", ignoreCase = true) == true
-                for (child in childElements(shape)) {
-                    val tagName = child.tagName
-                    if (tagName in MAPPED_SHAPE_TAGS) continue
-                    if (!lightEnabled && tagName in setOf("LightColorA", "LightIntensity") &&
-                        child.textContent.trim().toDoubleOrNull() == 1.0
-                    ) {
-                        continue
-                    }
-                    if (!isDefaultElement(child)) {
-                        loss += LossEntry(
-                            category = LossCategory.OBJECT_PARSE,
-                            subject = displayName,
-                            userMessage = "Object '$displayName' had an unsupported field 'Shape.$tagName' that is not carried into .lpworld v1.",
-                            guidance = "Preview the imported object to verify its appearance.",
-                            technicalDetail = "object '$name': Shape.$tagName not carried into .lpworld v1",
-                        )
-                    }
+                val lightEnabled = shape.lightEnabled
+                for (candidate in shape.unmappedCandidates) {
+                    if (!lightEnabled && candidate.isLightDefaultOne) continue
+                    val tagName = candidate.tagName
+                    loss += LossEntry(
+                        category = LossCategory.OBJECT_PARSE,
+                        subject = displayName,
+                        userMessage = "Object '$displayName' had an unsupported field 'Shape.$tagName' that is not carried into .lpworld v1.",
+                        guidance = "Preview the imported object to verify its appearance.",
+                        technicalDetail = "object '$name': Shape.$tagName not carried into .lpworld v1",
+                    )
                 }
             }
 
-            val sculptTex = (shape?.let { guid(it, "SculptTexture") } ?: guid(part, "SculptTexture")).orEmpty()
-            val sculptType = shape?.let { childInt(it, "SculptType") } ?: 0
-            val sound = guid(part, "SoundID") ?: ""
-            val rawFlags = childText(part, "Flags")?.trim() ?: ""
-            val flags = if (rawFlags.equals("None", ignoreCase = true)) "" else rawFlags
+            val sculptTex = (shape?.sculptTexture ?: part.fallbackSculptTexture).orEmpty()
+            val sculptType = shape?.sculptType ?: 0
+            val sound = part.soundId ?: ""
+            val flags = part.flags ?: ""
 
-            val partScale = coordsOrNull(part, "Scale", VEC3_AXES)
-                ?: shape?.let { coordsOrNull(it, "Scale", VEC3_AXES) }
+            val partScale = part.scale
+                ?: shape?.scale
                 ?: listOf(1.0, 1.0, 1.0)
-            val profileCurve = shape?.let { childInt(it, "ProfileCurve") } ?: 1
-            val pathCurve = shape?.let { childInt(it, "PathCurve") } ?: 16
-            val pathBegin = shape?.let { childInt(it, "PathBegin") } ?: 0
-            val pathEnd = shape?.let { childInt(it, "PathEnd") } ?: 0
-            val pathScaleX = shape?.let { childInt(it, "PathScaleX") } ?: 100
-            val pathScaleY = shape?.let { childInt(it, "PathScaleY") } ?: 100
-            val pathShearX = shape?.let { childInt(it, "PathShearX") } ?: 0
-            val pathShearY = shape?.let { childInt(it, "PathShearY") } ?: 0
-            val pathTaperX = shape?.let { childInt(it, "PathTaperX") } ?: 0
-            val pathTaperY = shape?.let { childInt(it, "PathTaperY") } ?: 0
-            val profileBegin = shape?.let { childInt(it, "ProfileBegin") } ?: 0
-            val profileEnd = shape?.let { childInt(it, "ProfileEnd") } ?: 0
-            val profileHollow = shape?.let { childInt(it, "ProfileHollow") } ?: 0
-            val textureEntry = shape?.let { childText(it, "TextureEntry")?.trim() } ?: ""
+            val profileCurve = shape?.profileCurve ?: 1
+            val pathCurve = shape?.pathCurve ?: 16
+            val pathBegin = shape?.pathBegin ?: 0
+            val pathEnd = shape?.pathEnd ?: 0
+            val pathScaleX = shape?.pathScaleX ?: 100
+            val pathScaleY = shape?.pathScaleY ?: 100
+            val pathShearX = shape?.pathShearX ?: 0
+            val pathShearY = shape?.pathShearY ?: 0
+            val pathTaperX = shape?.pathTaperX ?: 0
+            val pathTaperY = shape?.pathTaperY ?: 0
+            val profileBegin = shape?.profileBegin ?: 0
+            val profileEnd = shape?.profileEnd ?: 0
+            val profileHollow = shape?.profileHollow ?: 0
+            val textureEntry = shape?.textureEntry ?: ""
 
             val refs = WorldObject.extractFieldAssetRefs(sculptTex, sound).toMutableList()
             if (textureEntry.isNotBlank()) {
@@ -1114,12 +1672,12 @@ object OarImporter {
                 profileEnd = profileEnd,
             )
             WorldObject(
-                id = guid(part, "UUID") ?: UUID.randomUUID().toString(),
+                id = part.uuid ?: UUID.randomUUID().toString(),
                 name = name,
-                position = coords(part, if (isRoot) "GroupPosition" else "OffsetPosition", VEC3_AXES, listOf(0.0, 0.0, 0.0)),
-                rotation = coords(part, "RotationOffset", QUAT_AXES, listOf(0.0, 0.0, 0.0, 1.0)),
+                position = (if (isRoot) part.groupPosition else part.offsetPosition) ?: listOf(0.0, 0.0, 0.0),
+                rotation = part.rotationOffset ?: listOf(0.0, 0.0, 0.0, 1.0),
                 scale = partScale,
-                linkNum = childInt(part, "LinkNum") ?: 0,
+                linkNum = part.linkNum ?: 0,
                 parentId = if (isRoot) "" else rootId,
                 profileCurve = profileCurve,
                 pathCurve = pathCurve,
@@ -1128,80 +1686,29 @@ object OarImporter {
                 pathEnd = pathEnd,
                 pathScale = listOf(pathScaleX, pathScaleY),
                 pathShear = listOf(pathShearX, pathShearY),
-                pathTwist = shape?.let { childInt(it, "PathTwist") } ?: 0,
-                pathTwistBegin = shape?.let { childInt(it, "PathTwistBegin") } ?: 0,
+                pathTwist = shape?.pathTwist ?: 0,
+                pathTwistBegin = shape?.pathTwistBegin ?: 0,
                 pathTaper = listOf(pathTaperX, pathTaperY),
-                pathRevolutions = shape?.let { childInt(it, "PathRevolutions") } ?: 0,
-                pathRadiusOffset = shape?.let { childInt(it, "PathRadiusOffset") } ?: 0,
-                pathSkew = shape?.let { childInt(it, "PathSkew") } ?: 0,
+                pathRevolutions = shape?.pathRevolutions ?: 0,
+                pathRadiusOffset = shape?.pathRadiusOffset ?: 0,
+                pathSkew = shape?.pathSkew ?: 0,
                 profileBegin = profileBegin,
                 profileEnd = profileEnd,
                 profileHollow = profileHollow,
-                hollowShape = shape?.let { childText(it, "HollowShape")?.trim()?.ifEmpty { "Same" } } ?: "Same",
-                pCode = shape?.let { childInt(it, "PCode") } ?: 9,
+                hollowShape = shape?.hollowShape ?: "Same",
+                pCode = shape?.pCode ?: 9,
                 flags = flags,
                 sculptTexture = sculptTex,
                 sculptType = sculptType,
                 textureEntry = textureEntry,
-                extraParams = shape?.let { childText(it, "ExtraParams")?.trim() } ?: "",
-                particleSystem = childText(part, "ParticleSystem")?.trim() ?: "",
-                text = childText(part, "Text") ?: "",
+                extraParams = shape?.extraParams ?: "",
+                particleSystem = part.particleSystem ?: "",
+                text = part.text ?: "",
                 soundId = sound,
                 assetRefs = refs,
-                taskInventory = taskInventory,
+                taskInventory = parsedInv?.items ?: emptyList(),
             )
         }
-    }
-
-    private fun parseTaskInventory(part: Element, objectName: String, loss: MutableList<LossEntry>): List<TaskInventoryItem> {
-        val invEl = firstChild(part, "TaskInventory") ?: return emptyList()
-        val children = childElements(invEl)
-        if (children.isEmpty()) {
-            if (invEl.textContent.isNotBlank()) {
-                loss += LossEntry(
-                    category = LossCategory.TASK_INVENTORY,
-                    subject = objectName,
-                    userMessage = "Unmapped text in object '$objectName' scripts and stored contents is not carried into .lpworld v1.",
-                    guidance = "Standard TaskInventoryItem entries are imported, but raw text inside TaskInventory is skipped.",
-                    technicalDetail = "object '$objectName': unmapped TaskInventory text",
-                )
-            }
-            return emptyList()
-        }
-        val items = mutableListOf<TaskInventoryItem>()
-        for (child in children) {
-            val childName = child.tagName
-            if (childName != "TaskInventoryItem") {
-                if (hasNonEmptyContent(child)) {
-                    loss += LossEntry(
-                        category = LossCategory.TASK_INVENTORY,
-                        subject = objectName,
-                        userMessage = "Unmapped tag '<$childName>' in object '$objectName' scripts and stored contents is not carried into .lpworld v1.",
-                        guidance = "Standard task inventory items were imported, but custom '<$childName>' entries are skipped.",
-                        technicalDetail = "object '$objectName': unmapped TaskInventory tag '<$childName>'",
-                    )
-                }
-                continue
-            }
-            items += TaskInventoryItem(
-                itemId = guid(child, "ItemID") ?: UUID.randomUUID().toString(),
-                assetId = guid(child, "AssetID") ?: "",
-                name = childText(child, "Name") ?: "",
-                description = childText(child, "Description") ?: "",
-                type = childInt(child, "Type") ?: 10,
-                invType = childInt(child, "InvType") ?: 10,
-                creatorId = guid(child, "CreatorID") ?: "",
-                ownerId = guid(child, "OwnerID") ?: "",
-                basePermissions = childLong(child, "BasePermissions") ?: 0L,
-                currentPermissions = childLong(child, "CurrentPermissions") ?: 0L,
-                everyonePermissions = childLong(child, "EveryonePermissions") ?: 0L,
-                groupPermissions = childLong(child, "GroupPermissions") ?: 0L,
-                nextPermissions = childLong(child, "NextPermissions") ?: 0L,
-                flags = childInt(child, "Flags") ?: 0,
-                creationDate = childLong(child, "CreationDate") ?: 0L,
-            )
-        }
-        return items
     }
 
     private fun XMLStreamWriter.writePartXml(o: WorldObject, isRoot: Boolean, groupPosition: List<Double>) {
@@ -1279,7 +1786,7 @@ object OarImporter {
         block: XMLStreamWriter.() -> Unit,
     ): ByteArray {
         val out = ByteArrayOutputStream()
-        val writer = XMLOutputFactory.newInstance().createXMLStreamWriter(out, "UTF-8")
+        val writer = xmlOutputFactoryLocal.get().createXMLStreamWriter(out, "UTF-8")
         try {
             if (includeDeclaration) {
                 writer.writeStartDocument("utf-8", "1.0")
@@ -1343,9 +1850,6 @@ object OarImporter {
         return result
     }
 
-    private fun childLong(parent: Element, name: String): Long? =
-        childText(parent, name)?.trim()?.toLongOrNull()
-
     private fun firstChild(parent: Element, name: String): Element? {
         var node: Node? = parent.firstChild
         while (node != null) {
@@ -1361,35 +1865,19 @@ object OarImporter {
     private fun childText(parent: Element, name: String): String? =
         firstChild(parent, name)?.textContent
 
-    private fun childInt(parent: Element, name: String): Int? =
-        childText(parent, name)?.trim()?.toIntOrNull()
-
-    private fun guid(parent: Element, name: String): String? {
-        val el = firstChild(parent, name) ?: return null
-        val guidChild = firstChild(el, "Guid")
-        val raw = (guidChild ?: el).textContent?.trim()
-        return raw?.takeIf { it.isNotEmpty() }
+    private fun isDefaultLeafText(trimmed: String): Boolean {
+        if (trimmed.isEmpty()) return true
+        if (trimmed.equals("false", ignoreCase = true) || trimmed.equals("none", ignoreCase = true)) return true
+        if (trimmed == WorldValidator.ZERO_UUID) return true
+        val num = trimmed.toDoubleOrNull()
+        return num != null && num == 0.0
     }
-
-    private fun coordsOrNull(parent: Element, name: String, axes: List<String>): List<Double>? {
-        val el = firstChild(parent, name) ?: return null
-        return axes.map { axis -> childText(el, axis)?.trim()?.toDoubleOrNull() ?: return null }
-    }
-
-    private fun coords(parent: Element, name: String, axes: List<String>, fallback: List<Double>): List<Double> =
-        coordsOrNull(parent, name, axes) ?: fallback
 
     /** Returns true when an unmapped XML element holds only an empty or OpenSim default value. */
     private fun isDefaultElement(el: Element): Boolean {
         val kids = childElements(el)
         if (kids.isEmpty()) {
-            val t = el.textContent.trim()
-            if (t.isEmpty()) return true
-            if (t.equals("false", ignoreCase = true) || t.equals("none", ignoreCase = true)) return true
-            if (t == WorldValidator.ZERO_UUID) return true
-            val num = t.toDoubleOrNull()
-            if (num != null && num == 0.0) return true
-            return false
+            return isDefaultLeafText(el.textContent.trim())
         }
         val names = kids.map { it.tagName }.toSet()
         // <Guid>00000000-0000-0000-0000-000000000000</Guid>

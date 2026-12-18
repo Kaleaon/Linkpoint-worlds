@@ -68,6 +68,7 @@ pub mod glb;
 pub mod health;
 pub mod history;
 pub mod identity;
+pub mod inverse_compiler;
 pub mod invite;
 pub mod ipc;
 pub mod json;
@@ -80,6 +81,7 @@ pub mod p2p_blobs;
 pub mod packet;
 pub mod permissions;
 pub mod prediction;
+pub mod primitive_program;
 pub mod procedural;
 pub mod protocol;
 pub mod report;
@@ -135,6 +137,10 @@ pub use identity::{
     decode_did_key, did_to_verifying_key, encode_did_key, verify_did_signature, verify_domain,
     verifying_key_to_did, BuyerReceipt, IdentityError, IdentityKeypair, ViewerSessionKeypair,
 };
+pub use inverse_compiler::{
+    compile_mesh, parse_obj, CompileReport, CompiledProgram, InputMesh, InverseCompileError,
+    InverseCompileOptions, InverseCompilerLimits,
+};
 pub use loader::{ClientAssetLoader, LoadedAsset};
 pub use mesh::{
     AvatarMeshNode, LocalAvatarState, MeshConfig, MeshStats, MeshStatsSnapshot, RemoteAvatarState,
@@ -150,6 +156,9 @@ pub use p2p_blobs::{
 pub use permissions::{
     ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
     WorldPolicy, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY, PERM_NONE, PERM_TRANSFER,
+};
+pub use primitive_program::{
+    PrimitiveProgram, PrimitiveProgramError, PrimitiveProgramLimits, PrimitiveSign, SignedPrimitive,
 };
 pub use procedural::{
     derive_node_seed, lookup_operator, lookup_operator_by_name, DeterministicRng, EffectiveBudgets,
