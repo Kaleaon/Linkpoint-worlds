@@ -1578,6 +1578,26 @@ fun main() {
     }
     check("curated directory queue rejects tampered report", tamperedRejected)
 
+    // 8e. OarImporter maps OpenSim RegionSettings.maturityRating (0->G, 1->M, 2->A) onto WorldManifest.maturity.
+    for ((rawRating, expectedMaturity) in listOf(0 to MaturityRating.G, 1 to MaturityRating.M, 2 to MaturityRating.A)) {
+        val oarPkg = LpWorldPackage(
+            manifest = WorldManifest(
+                id = "oar-maturity-$rawRating",
+                kind = WorldKind.CLASSIC,
+                title = "OAR Maturity $rawRating",
+                classic = ClassicSpec(regionSettings = RegionSettings(maturityRating = rawRating)),
+            ),
+            scene = WorldScene(),
+        )
+        val (oarBytes, _) = OarImporter.exportOar(oarPkg)
+        val reimported = OarImporter.importOar(oarBytes, "OAR Maturity $rawRating")
+        check(
+            "OAR import maps MaturityRating $rawRating to $expectedMaturity",
+            reimported.pkg.manifest.maturity == expectedMaturity,
+            "got ${reimported.pkg.manifest.maturity}",
+        )
+    }
+
     // 16. Shared field asset ref extraction (sculptTexture / soundId) in helper, validation, and OAR import.
     val sculptId = UUID.randomUUID().toString()
     val soundId = UUID.randomUUID().toString()

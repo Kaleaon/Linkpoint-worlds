@@ -17,4 +17,7 @@ double-precision = ["godot/double-precision", "godot/api-custom"]
 [dependencies]
 glam.workspace = true
 godot.workspace = true
+iroh.workspace = true
 linkpoint-core.workspace = true
+tokio.workspace = true
+worlds-core.workspace = true

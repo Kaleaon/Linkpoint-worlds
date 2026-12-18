@@ -319,11 +319,18 @@ object OarImporter {
         }
 
         val spawnZ = if (waterHeight >= 25.0) waterHeight + 5.0 else 25.0
+        val maturity = when (regionSettings?.maturityRating) {
+            0 -> MaturityRating.G
+            1 -> MaturityRating.M
+            2 -> MaturityRating.A
+            else -> null
+        }
         val manifest = WorldManifest(
             id = id,
             kind = WorldKind.CLASSIC,
             title = title,
             description = "Imported from OpenSim .oar",
+            maturity = maturity,
             spawn = Spawn(
                 listOf(regionSize[0] / 2.0, regionSize[1] / 2.0, spawnZ),
                 listOf(regionSize[0] / 2.0 + 1.0, regionSize[1] / 2.0, spawnZ),

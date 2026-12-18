@@ -164,14 +164,17 @@ pub use protocol::{
     SignedDiffEnvelope as HostSignedDiffEnvelope, SignedIntentEnvelope, VoxelEdit,
     MAX_DIFF_PAYLOAD_BYTES, MSG_BUILD_INTENT, MSG_INTENT_RESULT, MSG_RETURN_NOTICE,
 };
-pub use report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+pub use report::{
+    deliver_report_http, deliver_report_https, deliver_report_https_with_root_certs,
+    ReportCategory, ReportTargetType, SignedAbuseReport,
+};
 pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
 pub use session::{
     read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
     DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionStats, SwarmMessage,
-    VoiceFrame, WorldSession,
+    VoiceFrame, WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
 };
 pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
