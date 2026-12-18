@@ -63,6 +63,60 @@ Or run the self-contained Gradle build and `verifyFormat` task (JDK 21):
 (cd world-format && ./gradlew check)
 ```
 
+## UniFFI Kotlin and Android ARM64 verification
+
+Matches the `uniffi-kotlin-and-android` job in `.github/workflows/ci.yml`.
+
+### 1. Generate and compile UniFFI Kotlin bindings
+
+Requires `kotlinc` on `PATH` and a JNA JAR (`net.java.dev.jna:jna`, version `5.12.0` or newer; CI pins `5.16.0`):
+
+```bash
+set -euo pipefail
+
+cargo build -p worlds-core --features "bindgen-cli c-abi"
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c worlds-core/include/worlds_core.h
+cargo run -p worlds-core --features bindgen-cli --bin uniffi-bindgen -- \
+  generate --library target/debug/libworlds_core.so \
+  --language kotlin --out-dir target/uniffi-kotlin
+
+JNA_VERSION="5.16.0"
+JNA_JAR="${HOME}/.cache/linkpoint-uniffi-kotlin/jna-${JNA_VERSION}.jar"
+mkdir -p "$(dirname "${JNA_JAR}")"
+if [[ ! -f "${JNA_JAR}" ]]; then
+  curl -fsSL \
+    "https://repo1.maven.org/maven2/net/java/dev/jna/jna/${JNA_VERSION}/jna-${JNA_VERSION}.jar" \
+    -o "${JNA_JAR}"
+fi
+
+kotlinc \
+  -cp "${JNA_JAR}" \
+  -d target/uniffi-kotlin/worlds_core.jar \
+  target/uniffi-kotlin/uniffi/worlds_core/worlds_core.kt
+test -s target/uniffi-kotlin/worlds_core.jar
+```
+
+### 2. Cross-compile Android ARM64 shared library
+
+Requires the `aarch64-linux-android` Rust target (`rustup target add aarch64-linux-android`) and Android NDK (`ANDROID_NDK_LATEST_HOME` or `ANDROID_NDK_HOME`):
+
+```bash
+set -euo pipefail
+
+NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+test -d "${NDK_HOME}"
+NDK_TOOLCHAIN="${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+test -x "${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+test -x "${NDK_TOOLCHAIN}/llvm-ar"
+
+export CC_aarch64_linux_android="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+export AR_aarch64_linux_android="${NDK_TOOLCHAIN}/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
+
+cargo build -p worlds-core --features uniffi --target aarch64-linux-android
+test -s target/aarch64-linux-android/debug/libworlds_core.so
+```
+
 ## CI Parity Checks
 
 The repository CI workflow lives in `.github/workflows/ci.yml` and runs on every pull request targeting `main` and every push to `main`. Before pushing changes, run the matching local checks below.
@@ -122,7 +176,7 @@ Releases are managed by `.github/workflows/release.yml` via three isolated per-p
 
 - **`worlds-core-linux-x86_64`** (`build-worlds-core`): runs `cargo test --locked` and `cargo build --release --locked` in `worlds-core/`, packaging `bin/worlds-host`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-worlds-core-linux-x86_64-<version>.tar.gz`.
 - **`world-format-jvm`** (`build-world-format`): runs `world-format/verify.sh` on JDK 21 + pinned `kotlinc`, compiles `commonMain` and `jvmMain` into a reproducible `lib/world-format-<version>.jar` (excluding `jvmTest`), and packages `lib/world-format-<version>.jar`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-world-format-jvm-<version>.tar.gz`.
-- **`crate`** (`build-linkpoint-worlds-crate`): runs `cargo test --locked -p linkpoint-worlds` and `cargo package --locked -p linkpoint-worlds` at the repository root, packaging `crate/linkpoint-worlds-<crate-version>.crate`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-crate-<version>.tar.gz`.
+- **`crate`** (`build-linkpoint-worlds-crate`): runs `cargo test --locked -p worlds-core --lib` and `cargo package --locked -p worlds-core` at the repository root, packaging `crate/worlds-core-<crate-version>.crate`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-crate-<version>.tar.gz`.
 
 Security and reliability guardrails:
 
@@ -148,9 +202,10 @@ JAVA_HOME="$JAVA_HOME" KOTLINC="$KOTLINC" bash world-format/verify.sh
 jar --create --file /tmp/world-format.jar --date "$(date -u -d "@$(git log -1 --format=%ct)" +%Y-%m-%dT%H:%M:%SZ)" -C /tmp/world-format-classes .
 jar tf /tmp/world-format.jar | grep '^app/linkpoint/worlds/format/.*\.class$'
 
-# 3. linkpoint-worlds Rust crate
-cargo test --locked -p linkpoint-worlds
-cargo package --locked -p linkpoint-worlds
+# 3. worlds-core Rust crate
+cargo test --locked -p worlds-core --lib
+cargo package --locked -p worlds-core --list
+cargo package --locked -p worlds-core
 ```
 
 ## Verifying Published Releases Locally
