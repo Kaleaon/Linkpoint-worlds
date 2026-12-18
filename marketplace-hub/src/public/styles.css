@@ -560,3 +560,7 @@ details summary:hover {
   .modal { padding: 12px; }
   .modal-card { padding: 14px; }
 }
+
+.mt-8 { margin-top: 8px; }
+.mt-12 { margin-top: 12px; }
+.mt-14 { margin-top: 14px; }
