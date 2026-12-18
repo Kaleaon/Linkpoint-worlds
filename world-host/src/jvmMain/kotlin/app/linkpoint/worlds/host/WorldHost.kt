@@ -68,6 +68,17 @@ class WorldHost(
     private val localIdByObjectId: Map<String, Long> =
         pkg.scene.objects.mapIndexed { i, o -> o.id to (i + 1L) }.toMap()
 
+    private val preEncodedTerrainPackets: List<ByteArray> by lazy {
+        terrain.patchChunks().map { chunk ->
+            WireWriter().u8(TerrainCodec.LAYER_LAND)
+                .bin2(TerrainCodec.encodeLayer(chunk)).toByteArray()
+        }
+    }
+
+    private val preEncodedSceneObjectPackets: List<ByteArray> by lazy {
+        ObjectUpdateEncoder.batchFromWorldObjects(pkg.scene.objects, localIdByObjectId)
+    }
+
     class Client(
         val agentId: UUID,
         val sessionId: UUID,
@@ -615,20 +626,21 @@ class WorldHost(
         send(client, Msg.RegionHandshake, w.toByteArray(), reliable = true)
         send(client, Msg.OnlineNotification, WireWriter().u8(0).toByteArray())
         sleep(30)
+        if (!running) return
 
-        for (chunk in terrain.patchChunks()) {
-            val body = WireWriter().u8(TerrainCodec.LAYER_LAND)
-                .bin2(TerrainCodec.encodeLayer(chunk)).toByteArray()
+        var burstCount = 0
+        for (body in preEncodedTerrainPackets) {
+            if (!running) return
             send(client, Msg.LayerData, body)
-            sleep(2)
+            if (++burstCount % SCENARIO_BURST_SIZE == 0) sleep(SCENARIO_BURST_PAUSE_MS)
         }
 
-        for (obj in pkg.scene.objects) {
-            val localId = localIdByObjectId[obj.id] ?: continue
-            val parentLocalId = if (obj.parentId.isEmpty()) 0L else (localIdByObjectId[obj.parentId] ?: 0L)
-            send(client, Msg.ObjectUpdate, ObjectUpdateEncoder.fromWorldObject(obj, localId, parentLocalId))
-            sleep(1)
+        for (body in preEncodedSceneObjectPackets) {
+            if (!running) return
+            send(client, Msg.ObjectUpdate, body)
+            if (++burstCount % SCENARIO_BURST_SIZE == 0) sleep(SCENARIO_BURST_PAUSE_MS)
         }
+        if (!running) return
         // Own avatar, then any other connected agents at their spawn.
         sendAvatar(client, client, spawnZ)
         for (other in clientsByCircuit.values) {
@@ -693,6 +705,9 @@ class WorldHost(
     }
 
     companion object {
+        private const val SCENARIO_BURST_SIZE = 16
+        private const val SCENARIO_BURST_PAUSE_MS = 1L
+
         fun md5Hex(s: String): String =
             MessageDigest.getInstance("MD5").digest(s.toByteArray())
                 .joinToString("") { "%02x".format(it) }
