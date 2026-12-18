@@ -1,10 +1,11 @@
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};
 use std::thread;
 use std::time::Duration;
-use worlds_core::crypto::{random_u64, Keypair};
-use worlds_core::json::{self, JsonValue};
 use worlds_core::transport::WorldHost;
 use worlds_core::world::{ManifoldKind, WorldConfig};
 
@@ -50,7 +51,7 @@ impl Drop for ChildGuard {
 fn end_to_end_lobby_host_join_and_single_instance_ipc() {
     let bin = env!("CARGO_BIN_EXE_worlds-lobby");
     let port = free_port();
-    let id = random_u64();
+    let id = rand::random::<u64>();
     let sock = std::env::temp_dir().join(format!("lp_e2e_ipc_{id}.sock"));
     let hist = std::env::temp_dir().join(format!("lp_e2e_hist_{id}.json"));
 
@@ -82,25 +83,22 @@ fn end_to_end_lobby_host_join_and_single_instance_ipc() {
         "/api/host",
         Some(r#"{"world_name":"Helios Ring","manifold":"ring","radius":96}"#),
     );
-    let host_json = json::parse(&host_resp).unwrap();
-    assert_eq!(host_json.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let host_json: Value = serde_json::from_str(&host_resp).unwrap();
+    assert_eq!(host_json.get("ok").and_then(Value::as_bool), Some(true));
     let https_url = host_json
         .get("invite")
         .and_then(|i| i.get("https_url"))
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .unwrap()
         .to_string();
     assert!(https_url.contains('#'));
 
     // 2. Start a second remote world host and send its linkpoint:// URI via single-instance IPC
-    let remote_kp = Keypair::generate();
-    let remote_cfg = WorldConfig::new_random(
-        "Nebula Sphere",
-        ManifoldKind::Sphere,
-        48.0,
-        remote_kp.public,
-    )
-    .unwrap();
+    let remote_kp = SigningKey::generate(&mut OsRng);
+    let remote_pubkey = remote_kp.verifying_key().to_bytes();
+    let remote_cfg =
+        WorldConfig::new_random("Nebula Sphere", ManifoldKind::Sphere, 48.0, remote_pubkey)
+            .unwrap();
     let remote_host = WorldHost::start(remote_kp, remote_cfg, "127.0.0.1:0").unwrap();
     let remote_uri = remote_host.create_invite(Some(3600)).to_custom_uri();
 
@@ -115,13 +113,13 @@ fn end_to_end_lobby_host_join_and_single_instance_ipc() {
     let mut found_pending = false;
     for _ in 0..20 {
         let state_str = http_request(port, "GET", "/api/state", None);
-        let state_json = json::parse(&state_str).unwrap();
+        let state_json: Value = serde_json::from_str(&state_str).unwrap();
         if let Some(pdl) = state_json.get("pending_deep_link") {
-            if pdl.get("valid").and_then(JsonValue::as_bool) == Some(true) {
+            if pdl.get("valid").and_then(Value::as_bool) == Some(true) {
                 assert_eq!(
                     pdl.get("preview")
                         .and_then(|p| p.get("world_name"))
-                        .and_then(JsonValue::as_str),
+                        .and_then(Value::as_str),
                     Some("Nebula Sphere")
                 );
                 found_pending = true;
@@ -134,16 +132,13 @@ fn end_to_end_lobby_host_join_and_single_instance_ipc() {
 
     // 3. Confirm the deep link switch in the running instance
     let confirm_resp = http_request(port, "POST", "/api/ipc/confirm", Some("{}"));
-    let confirm_json = json::parse(&confirm_resp).unwrap();
-    assert_eq!(
-        confirm_json.get("ok").and_then(JsonValue::as_bool),
-        Some(true)
-    );
+    let confirm_json: Value = serde_json::from_str(&confirm_resp).unwrap();
+    assert_eq!(confirm_json.get("ok").and_then(Value::as_bool), Some(true));
     assert_eq!(
         confirm_json
             .get("world")
             .and_then(|w| w.get("world_name"))
-            .and_then(JsonValue::as_str),
+            .and_then(Value::as_str),
         Some("Nebula Sphere")
     );
 

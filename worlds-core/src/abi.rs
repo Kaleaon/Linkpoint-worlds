@@ -3,6 +3,8 @@
 //!
 //! See `docs/LOCAL-PREDICTION-ASYNC-WASM.md` §3 for the canonical specification.
 
+use serde::{Deserialize, Serialize};
+
 /// Snapshot status flags packed into `LocalSimSnapshot::flags` and
 /// `ItemTransformDatagram::flags`.
 pub const FLAG_GROUNDED: u32 = 1 << 0;
@@ -134,7 +136,7 @@ pub struct LocalSimSnapshot {
 
 /// Low-frequency asynchronous remote WASM RPC categories.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WasmRpcKind {
     HeartbeatOwnership = 1,
     ConsumeFuel = 2,
@@ -165,11 +167,21 @@ impl WasmRpcKind {
             Self::UnlockBoost | Self::AuthorizeDrop | Self::SpendCurrency
         )
     }
+
+    /// Maps commerce or progression RPC kinds to a user-facing [`crate::health::BlockedActionKind`].
+    pub fn to_blocked_action_kind(self) -> Option<crate::health::BlockedActionKind> {
+        match self {
+            Self::UnlockBoost => Some(crate::health::BlockedActionKind::UnlockBoost),
+            Self::AuthorizeDrop => Some(crate::health::BlockedActionKind::AuthorizeDrop),
+            Self::SpendCurrency => Some(crate::health::BlockedActionKind::SpendCurrency),
+            _ => None,
+        }
+    }
 }
 
 /// Outbound asynchronous RPC envelope sent to the creator's remote WASM node.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AsyncWasmRpcEnvelope {
     pub request_id: u64,
     pub item_id: u64,
@@ -182,7 +194,7 @@ pub struct AsyncWasmRpcEnvelope {
 
 /// Authoritative decision returned asynchronously by the creator WASM node.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WasmAuthDecision {
     Approved = 0,
     Rejected = 1,
@@ -202,7 +214,7 @@ impl WasmAuthDecision {
 
 /// Inbound asynchronous response from the creator's remote WASM container.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AsyncWasmResponse {
     pub request_id: u64,
     pub item_id: u64,
@@ -215,7 +227,7 @@ pub struct AsyncWasmResponse {
 
 /// Operational mode of an interactive item with respect to its creator node.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ItemDegradationMode {
     Online = 0,
     OfflineLocal = 1,
