@@ -35,6 +35,7 @@ const ROOT_KEY_REL_PATH: &str = "federated/root.key";
 const DEVICE_KEY_FILE: &str = "identity.key";
 
 static ACTIVE_ENDPOINTS: OnceLock<Mutex<HashSet<[u8; 32]>>> = OnceLock::new();
+static IDENTITY_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 struct ActiveEndpointLease {
     key_bytes: [u8; 32],
@@ -46,8 +47,9 @@ impl ActiveEndpointLease {
     /// Normal single-instance launches and restarts always receive the exact
     /// persisted `base_secret`. If another live endpoint in the same process
     /// already holds that key (e.g. parallel integration tests or local
-    /// loopback peers), derives a deterministic non-colliding subkey until the
-    /// lease is dropped.
+    /// loopback peers), generates a fresh non-colliding ephemeral key until the
+    /// lease is dropped so fallback endpoints never reuse an `EndpointId`
+    /// recently registered on the relay by another host or joiner.
     fn acquire(base_secret: SecretKey) -> (SecretKey, Self) {
         let set = ACTIVE_ENDPOINTS.get_or_init(|| Mutex::new(HashSet::new()));
         let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
@@ -60,17 +62,18 @@ impl ActiveEndpointLease {
                 },
             );
         }
-        for slot in 1u32.. {
-            let mut derived = base_bytes;
-            let salt = slot.to_le_bytes();
-            for (i, b) in derived.iter_mut().enumerate() {
-                *b ^= salt[i % 4].wrapping_add((i as u8).wrapping_mul(31));
-            }
-            if guard.insert(derived) {
-                return (SecretKey::from_bytes(&derived), Self { key_bytes: derived });
+        loop {
+            let fresh = SecretKey::generate();
+            let fresh_bytes = fresh.to_bytes();
+            if guard.insert(fresh_bytes) {
+                return (
+                    fresh,
+                    Self {
+                        key_bytes: fresh_bytes,
+                    },
+                );
             }
         }
-        unreachable!("u32 slot space exhausted");
     }
 }
 
@@ -102,6 +105,10 @@ impl PersistentNetIdentity {
     /// `state_dir`, creating and persisting them with owner-only (`0600`)
     /// permissions on first launch.
     pub fn load_or_create(state_dir: &Path, device_label: &str) -> Result<Self> {
+        let _io_guard = IDENTITY_IO_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::fs::create_dir_all(state_dir).context("create identity state directory")?;
 
         let root_path = state_dir.join(ROOT_KEY_REL_PATH);
@@ -216,6 +223,20 @@ fn default_net_state_dir() -> PathBuf {
 }
 
 fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("identity"),
+        std::process::id(),
+        unique
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -225,15 +246,23 @@ fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<()> {
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(path)?;
+            .open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        set_owner_only(path)?;
+        set_owner_only(&tmp_path)?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, bytes)?;
+        std::fs::write(&tmp_path, bytes)?;
     }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if !path.exists() {
+            return Err(err.into());
+        }
+    }
+    set_owner_only(path)?;
     Ok(())
 }
 
@@ -941,13 +970,9 @@ async fn run_join(
     let ticket = EndpointTicket::from_str(ticket_str.trim()).context("parse EndpointTicket")?;
     let join_secret = if ticket.endpoint_addr().id == identity.device_secret_key().public() {
         // Joining a host running with the same local state_dir on the same machine:
-        // derive a deterministic persistent loopback device subkey so iroh does not
-        // reject a self-EndpointId dial.
-        let mut derived = identity.device_secret_key().to_bytes();
-        for (i, b) in derived.iter_mut().enumerate() {
-            *b ^= 0xA5u8.wrapping_add(i as u8);
-        }
-        SecretKey::from_bytes(&derived)
+        // use a fresh non-colliding loopback device key so iroh does not reject a
+        // self-EndpointId dial or collide with a recently disconnected peer on the relay.
+        SecretKey::generate()
     } else {
         identity.device_secret_key()
     };
@@ -1196,6 +1221,40 @@ mod tests {
                 & 0o777;
             assert_eq!(root_mode, 0o600, "federated/root.key must be 0600");
             assert_eq!(device_mode, 0o600, "identity.key must be 0600");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_net_identity_concurrent_first_launch_converges_without_race() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "linkpoint-worlds-net-identity-concurrent-{}-{unique}",
+            std::process::id()
+        ));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let dir_clone = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                PersistentNetIdentity::load_or_create(&dir_clone, "test-desktop")
+                    .expect("concurrent load_or_create must succeed")
+            }));
+        }
+
+        let results: Vec<PersistentNetIdentity> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .collect();
+        let first_did = results[0].root_did().to_string();
+        let first_ep = results[0].endpoint_id().to_string();
+        for item in &results[1..] {
+            assert_eq!(item.root_did(), first_did);
+            assert_eq!(item.endpoint_id(), first_ep);
         }
 
         let _ = fs::remove_dir_all(&dir);
