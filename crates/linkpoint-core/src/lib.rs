@@ -4,12 +4,18 @@
 //! ephemeral 32-byte avatar movement packets, versioned `Linkpoint-Android` compatibility
 //! contracts, and `iroh` P2P QUIC networking.
 
+pub mod chat;
 pub mod compat;
 pub mod crdt;
 pub mod manifold;
 pub mod net;
 pub mod packet;
 
+pub use chat::{
+    decode_chat_delivery, encode_chat_delivery, encode_chat_request, sanitize_chat_body,
+    ChatChannel, ChatError, ChatMessage, ChatSessionState, AVATAR_FLAG_TYPING, CHAT_INBOX_CAPACITY,
+    CHAT_PAYLOAD_VERSION, MAX_CHAT_BODY_BYTES, TAG_CHAT,
+};
 pub use compat::{
     AvatarManifest, AvatarRigProfile, CompatError, IdentityMapping, InventoryReceipt,
     LicensePermissions, LinkpointIdentityClaim, WorldInviteLink, SCHEMA_VERSION,

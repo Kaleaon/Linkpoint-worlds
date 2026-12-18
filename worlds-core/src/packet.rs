@@ -23,6 +23,21 @@ pub struct AvatarPacket {
 }
 
 impl AvatarPacket {
+    /// Returns `true` if `flags::TYPING` is set on this packet.
+    pub fn is_typing(&self) -> bool {
+        (self.flags & flags::TYPING) != 0
+    }
+
+    /// Returns a copy of this packet with `flags::TYPING` set or cleared.
+    pub fn with_typing(mut self, typing: bool) -> Self {
+        if typing {
+            self.flags |= flags::TYPING;
+        } else {
+            self.flags &= !flags::TYPING;
+        }
+        self
+    }
+
     pub fn encode(&self) -> [u8; AVATAR_PACKET_LEN] {
         let mut buf = [0u8; AVATAR_PACKET_LEN];
         let mut off = 0;

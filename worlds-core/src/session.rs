@@ -32,6 +32,7 @@ use crate::backup::{
     restore_from_recovery_phrase, BackupError, PasskeyBackupEnvelope, PlayerAssetState,
     RecoveryKitFile, VerifiedRestore,
 };
+use crate::chat::{ChatChannel, ChatMessage, CHAT_INBOX_CAPACITY};
 use crate::crdt_worker::{CrdtHandle, CrdtWorker};
 use crate::datagram::{ItemTransformDatagram, WorldHostReconciler};
 use crate::health::{BlockedActionNotice, ItemStatusBadge};
@@ -450,7 +451,7 @@ pub struct WorldSession {
     pub safety: Arc<PeerSafetyStore>,
     pub world: Arc<WorldDoc>,
     avatars: RwLock<HashMap<EndpointId, PeerAvatarRecord>>,
-    chat_inbox: RwLock<Vec<ChatFrame>>,
+    chat_inbox: RwLock<VecDeque<ChatMessage>>,
     voice_inbox: RwLock<Vec<VoiceFrame>>,
     report_endpoint: Option<(SocketAddr, String)>,
     interactive_items: RwLock<HashMap<u64, InteractiveItemRuntime>>,
@@ -474,7 +475,7 @@ impl WorldSession {
             safety,
             world,
             avatars: RwLock::new(HashMap::new()),
-            chat_inbox: RwLock::new(Vec::new()),
+            chat_inbox: RwLock::new(VecDeque::with_capacity(CHAT_INBOX_CAPACITY)),
             voice_inbox: RwLock::new(Vec::new()),
             report_endpoint: None,
             interactive_items: RwLock::new(HashMap::new()),
@@ -651,11 +652,31 @@ impl WorldSession {
     }
 
     /// Ingress boundary for chat messages. Returns `false` if suppressed due to mute or block.
+    ///
+    /// Bounded to [`CHAT_INBOX_CAPACITY`] (256) entries with drop-oldest backpressure.
     pub fn ingest_chat(&self, msg: ChatFrame) -> bool {
+        self.ingest_chat_message(ChatMessage {
+            channel: ChatChannel::Say,
+            sender: msg.sender,
+            recipient: None,
+            timestamp_ms: msg.timestamp_ms,
+            text: msg.text,
+        })
+    }
+
+    /// Ingress boundary for full channel-scoped `TAG_CHAT` messages.
+    /// Returns `false` if suppressed due to mute or block.
+    ///
+    /// Bounded to [`CHAT_INBOX_CAPACITY`] (256) entries with drop-oldest backpressure.
+    pub fn ingest_chat_message(&self, msg: ChatMessage) -> bool {
         if self.safety.is_chat_or_voice_suppressed(msg.sender) {
             return false;
         }
-        self.chat_inbox.write().unwrap().push(msg);
+        let mut inbox = self.chat_inbox.write().unwrap();
+        if inbox.len() >= CHAT_INBOX_CAPACITY {
+            inbox.pop_front();
+        }
+        inbox.push_back(msg);
         true
     }
 
@@ -696,7 +717,21 @@ impl WorldSession {
     }
 
     pub fn drain_chat(&self) -> Vec<ChatFrame> {
-        std::mem::take(&mut *self.chat_inbox.write().unwrap())
+        self.chat_inbox
+            .write()
+            .unwrap()
+            .drain(..)
+            .map(|msg| ChatFrame {
+                sender: msg.sender,
+                timestamp_ms: msg.timestamp_ms,
+                text: msg.text,
+            })
+            .collect()
+    }
+
+    /// Drains all buffered `TAG_CHAT` messages (with channel and optional recipient) without blocking.
+    pub fn drain_chat_messages(&self) -> Vec<ChatMessage> {
+        self.chat_inbox.write().unwrap().drain(..).collect()
     }
 
     pub fn drain_voice(&self) -> Vec<VoiceFrame> {
