@@ -1,5 +1,12 @@
-/// Exact wire size of an ephemeral avatar movement packet (32 bytes, little-endian).
-pub const AVATAR_PACKET_SIZE: usize = 32;
+//! Ephemeral 20–30 Hz avatar movement datagrams.
+//!
+//! Delegates directly to the canonical validated 48-byte [`worlds_core::packet::AvatarPacket`]
+//! codec (which enforces finite coordinates and unit quaternion norms on decode) and
+//! wrap-safe monotonic tick ordering ([`worlds_core::packet::is_newer_tick`]).
+
+pub use worlds_core::packet::{
+    is_newer_tick, AvatarPacket, AVATAR_PACKET_LEN as AVATAR_PACKET_SIZE,
+};
 
 /// Exact wire size of a length-tagged ephemeral emote datagram (8 bytes, little-endian).
 pub const EMOTE_PACKET_SIZE: usize = 8;
@@ -48,7 +55,7 @@ impl EmoteKind {
 /// Length-tagged 8-byte ephemeral emote & presence-flag datagram.
 ///
 /// Kept strictly separate from persistent `LoroDoc` world state and distinct in
-/// length from 32-byte [`AvatarPacket`] so older v1 clients safely ignore it.
+/// length from 48-byte [`AvatarPacket`] so older v1 clients safely ignore it.
 ///
 /// Wire layout (8 bytes, little-endian):
 /// - byte  `0`:    `tag: u8` (`0xE1`)
@@ -145,75 +152,28 @@ pub enum WorldDatagram {
 impl WorldDatagram {
     pub fn decode(buf: &[u8]) -> Option<Self> {
         match buf.len() {
-            AVATAR_PACKET_SIZE => AvatarPacket::from_bytes(buf).map(Self::Avatar),
+            AVATAR_PACKET_SIZE => AvatarPacket::decode(buf).map(Self::Avatar),
             EMOTE_PACKET_SIZE => EmotePacket::from_bytes(buf).map(Self::Emote),
             _ => None,
         }
     }
 }
 
-/// Ephemeral 20–30 Hz avatar movement datagram.
-///
-/// Kept strictly separate from persistent `LoroDoc` world state.
-/// Wire layout (32 bytes, little-endian):
-/// - bytes `0..12`: `pos: [f32; 3]`
-/// - bytes `12..28`: `rot: [f32; 4]` (quaternion `x, y, z, w`)
-/// - bytes `28..32`: `tick: u32`
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AvatarPacket {
-    pub pos: [f32; 3],
-    pub rot: [f32; 4],
-    pub tick: u32,
-}
-
-impl AvatarPacket {
-    pub fn new(pos: [f32; 3], rot: [f32; 4], tick: u32) -> Self {
-        Self { pos, rot, tick }
-    }
-
-    pub fn to_bytes(&self) -> [u8; AVATAR_PACKET_SIZE] {
-        let mut buf = [0u8; AVATAR_PACKET_SIZE];
-        for (i, v) in self.pos.iter().enumerate() {
-            buf[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (i, v) in self.rot.iter().enumerate() {
-            buf[12 + i * 4..12 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        buf[28..32].copy_from_slice(&self.tick.to_le_bytes());
-        buf
-    }
-
-    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
-        if buf.len() != AVATAR_PACKET_SIZE {
-            return None;
-        }
-        let read_f32 = |offset: usize| -> f32 {
-            f32::from_le_bytes(buf[offset..offset + 4].try_into().expect("4 bytes"))
-        };
-        let tick = u32::from_le_bytes(buf[28..32].try_into().expect("4 bytes"));
-        Some(Self {
-            pos: [read_f32(0), read_f32(4), read_f32(8)],
-            rot: [read_f32(12), read_f32(16), read_f32(20), read_f32(24)],
-            tick,
-        })
-    }
-}
-
-/// Filters out-of-order ephemeral avatar packets by monotonic tick number.
+/// Filters out-of-order ephemeral avatar packets using wrap-safe monotonic tick ordering.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AvatarPacketFilter {
-    last_tick: u32,
+    last_tick: Option<u32>,
 }
 
 impl AvatarPacketFilter {
     pub fn new() -> Self {
-        Self { last_tick: 0 }
+        Self { last_tick: None }
     }
 
-    /// Returns `Some(packet)` only if `packet.tick > last_tick`.
+    /// Returns `Some(packet)` only if `packet.tick` is strictly newer than `last_tick`.
     pub fn accept(&mut self, packet: AvatarPacket) -> Option<AvatarPacket> {
-        if packet.tick > self.last_tick {
-            self.last_tick = packet.tick;
+        if is_newer_tick(self.last_tick, packet.tick) {
+            self.last_tick = Some(packet.tick);
             Some(packet)
         } else {
             None
@@ -221,7 +181,7 @@ impl AvatarPacketFilter {
     }
 
     pub fn last_tick(&self) -> u32 {
-        self.last_tick
+        self.last_tick.unwrap_or(0)
     }
 }
 
@@ -230,27 +190,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_32_byte_packet() {
+    fn roundtrip_48_byte_packet() {
         let half_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-        let pkt = AvatarPacket::new([1.5, -2.25, 64.0], [0.0, half_sqrt2, 0.0, half_sqrt2], 42);
-        let bytes = pkt.to_bytes();
-        assert_eq!(bytes.len(), 32);
-        let decoded = AvatarPacket::from_bytes(&bytes).expect("valid 32-byte packet");
+        let pkt =
+            AvatarPacket::from_pose([1.5, -2.25, 64.0], [0.0, half_sqrt2, 0.0, half_sqrt2], 42);
+        let bytes = pkt.encode();
+        assert_eq!(bytes.len(), AVATAR_PACKET_SIZE);
+        assert_eq!(bytes.len(), 48);
+        let decoded = AvatarPacket::decode(&bytes).expect("valid 48-byte packet");
         assert_eq!(decoded, pkt);
     }
 
     #[test]
-    fn rejects_invalid_length() {
-        assert!(AvatarPacket::from_bytes(&[0u8; 31]).is_none());
-        assert!(AvatarPacket::from_bytes(&[0u8; 33]).is_none());
+    fn rejects_invalid_length_and_malformed_pose() {
+        assert!(AvatarPacket::decode(&[0u8; 32]).is_none());
+        assert!(AvatarPacket::decode(&[0u8; 47]).is_none());
+        assert!(AvatarPacket::decode(&[0u8; 49]).is_none());
+
+        // Non-finite position and zero quaternion must be rejected by canonical decode.
+        let nan_pkt = AvatarPacket::from_pose([f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 1);
+        assert!(AvatarPacket::decode(&nan_pkt.encode()).is_none());
+
+        let zero_q = AvatarPacket::from_pose([0.0; 3], [0.0; 4], 2);
+        assert!(AvatarPacket::decode(&zero_q.encode()).is_none());
     }
 
     #[test]
     fn filter_drops_stale_ticks() {
         let mut filter = AvatarPacketFilter::new();
-        let p5 = AvatarPacket::new([0.0; 3], [0.0, 0.0, 0.0, 1.0], 5);
-        let p3 = AvatarPacket::new([1.0; 3], [0.0, 0.0, 0.0, 1.0], 3);
-        let p6 = AvatarPacket::new([2.0; 3], [0.0, 0.0, 0.0, 1.0], 6);
+        let p5 = AvatarPacket::from_pose([0.0; 3], [0.0, 0.0, 0.0, 1.0], 5);
+        let p3 = AvatarPacket::from_pose([1.0; 3], [0.0, 0.0, 0.0, 1.0], 3);
+        let p6 = AvatarPacket::from_pose([2.0; 3], [0.0, 0.0, 0.0, 1.0], 6);
 
         assert_eq!(filter.accept(p5), Some(p5));
         assert_eq!(filter.accept(p3), None);
@@ -264,8 +234,8 @@ mod tests {
         let emote = EmotePacket::new(EmoteKind::Wave.as_u8(), 2, EMOTE_FLAG_VOICE_ACTIVE, 15);
         let bytes = emote.to_bytes();
         assert_eq!(bytes.len(), EMOTE_PACKET_SIZE);
-        // Must never decode as a 32-byte AvatarPacket.
-        assert!(AvatarPacket::from_bytes(&bytes).is_none());
+        // Must never decode as a 48-byte AvatarPacket.
+        assert!(AvatarPacket::decode(&bytes).is_none());
 
         let decoded = EmotePacket::from_bytes(&bytes).expect("valid 8-byte emote packet");
         assert_eq!(decoded, emote);

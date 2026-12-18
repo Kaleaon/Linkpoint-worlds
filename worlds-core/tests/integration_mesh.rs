@@ -19,46 +19,26 @@ use worlds_core::sim::{run_bandwidth_benchmark, simulate_lossy_link, LossyLinkPa
 #[test]
 fn ac1_avatar_packet_codec_and_monotonic_tick_filter() {
     const {
-        assert!(AvatarPacket::SIZE == 32);
+        assert!(AvatarPacket::SIZE == 48);
         assert!(AvatarPacket::SIZE < QUIC_MIN_MTU);
     }
 
     let mut filter = TickFilter::new();
     let packets = [
-        AvatarPacket {
-            pos: [1.0, 2.0, 3.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick: 10,
-        },
-        AvatarPacket {
-            pos: [2.0, 2.0, 3.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick: 12,
-        },
+        AvatarPacket::from_pose([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], 10),
+        AvatarPacket::from_pose([2.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], 12),
         // Out-of-order delayed packet (tick 11 <= 12) must be dropped
-        AvatarPacket {
-            pos: [1.5, 2.0, 3.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick: 11,
-        },
+        AvatarPacket::from_pose([1.5, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], 11),
         // Duplicate packet (tick 12 <= 12) must be dropped
-        AvatarPacket {
-            pos: [2.0, 2.0, 3.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick: 12,
-        },
+        AvatarPacket::from_pose([2.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], 12),
         // Newer packet (tick 13 > 12) must be accepted immediately
-        AvatarPacket {
-            pos: [3.0, 2.0, 3.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick: 13,
-        },
+        AvatarPacket::from_pose([3.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0], 13),
     ];
 
     let mut accepted_ticks = Vec::new();
     for pkt in &packets {
-        let raw = pkt.to_bytes();
-        let decoded = AvatarPacket::from_bytes(&raw).expect("valid 32-byte AvatarPacket");
+        let raw = pkt.encode();
+        let decoded = AvatarPacket::decode(&raw).expect("valid 48-byte AvatarPacket");
         assert_eq!(decoded, *pkt);
         if filter.accept(&decoded) {
             accepted_ticks.push(decoded.tick);

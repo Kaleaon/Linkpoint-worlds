@@ -7,8 +7,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::str::FromStr;
 
-use iroh::EndpointId;
 use thiserror::Error;
+use worlds_core::iroh::EndpointId;
 
 /// Framed QUIC stream tag for ephemeral in-world chat (`docs/SUBSYSTEM-SPECS.md` §1.4).
 pub const TAG_CHAT: u8 = 0x08;
@@ -356,7 +356,7 @@ impl ChatSessionState {
 
 #[cfg(test)]
 mod tests {
-    use iroh::SecretKey;
+    use worlds_core::iroh::SecretKey;
 
     use super::*;
 

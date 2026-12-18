@@ -417,23 +417,17 @@ fn revoke_builder_and_restore_checkpoint_blocks_griefer_and_rolls_back_world() {
 
 #[test]
 fn avatar_codecs_roundtrip_without_capability_overhead() {
-    let pkt = AvatarPacket {
-        pos: [1.5, 50.0, -2.25],
-        rot: [0.0, 0.707, 0.0, 0.707],
-        tick: 120,
-    };
-    let bytes = pkt.to_bytes();
-    assert_eq!(bytes.len(), 32);
-    assert_eq!(AvatarPacket::from_bytes(&bytes), Some(pkt));
+    let pkt = AvatarPacket::from_pose([1.5, 50.0, -2.25], [0.0, 0.707, 0.0, 0.707], 120);
+    let bytes = pkt.encode();
+    assert_eq!(bytes.len(), AvatarPacket::SIZE);
+    assert_eq!(AvatarPacket::decode(&bytes), Some(pkt));
 
     let sk = SecretKey::generate();
-    let frame = AvatarFrame {
-        origin: sk.public(),
-        pos: [3.0, 4.0, 5.0],
-        rot: [0.0, 0.0, 0.0, 1.0],
-        tick: 99,
-    };
+    let frame = AvatarFrame::new(
+        sk.public(),
+        AvatarPacket::from_pose([3.0, 4.0, 5.0], [0.0, 0.0, 0.0, 1.0], 99),
+    );
     let encoded = frame.encode();
-    assert_eq!(encoded.len(), 65); // 1 tag byte + 64B payload
+    assert_eq!(encoded.len(), 1 + AvatarFrame::PAYLOAD_LEN); // 1 tag byte + 80B payload
     assert_eq!(AvatarFrame::decode(&encoded[1..]), Some(frame));
 }

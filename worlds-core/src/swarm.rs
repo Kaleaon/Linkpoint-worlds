@@ -35,6 +35,7 @@ pub const MSG_SYNC_RESP: u8 = 0x04;
 static SYNC_REPLY_NONCE: AtomicU64 = AtomicU64::new(1);
 
 pub use crate::avatar::AvatarFrame;
+use crate::packet::AvatarPacket;
 
 /// Wire payload for `MSG_SYNC_REQ`:
 /// `[32B requester EndpointId][4B attempt u32 LE][4B vv_len u32 LE][vv_len B VersionVector]`.
@@ -659,12 +660,14 @@ where
                 _ = avatar_token.cancelled() => return Ok(()),
                 _ = interval.tick() => {
                     let angle = tick as f32 * 0.05;
-                    let frame = AvatarFrame {
-                        origin: my_id,
-                        pos: [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
-                        rot: [0.0, 0.0, 0.0, 1.0],
-                        tick,
-                    };
+                    let frame = AvatarFrame::new(
+                        my_id,
+                        AvatarPacket::from_pose(
+                            [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                            tick,
+                        ),
+                    );
                     if let Err(e) = avatar_sender.broadcast(frame.encode()).await {
                         let err_str = e.to_string();
                         emit_status(
@@ -817,14 +820,14 @@ where
                     MSG_AVATAR_POS => {
                         if let Some(frame) = AvatarFrame::decode(payload) {
                             let entry = last_ticks.entry(frame.origin).or_insert(0);
-                            if frame.tick > *entry {
-                                *entry = frame.tick;
-                                if frame.tick % 15 == 0 {
+                            if frame.packet.tick > *entry {
+                                *entry = frame.packet.tick;
+                                if frame.packet.tick % 15 == 0 {
                                     println!(
                                         "[AVATAR {} tick={}] pos={:?}",
                                         &frame.origin.to_string()[..6],
-                                        frame.tick,
-                                        frame.pos
+                                        frame.packet.tick,
+                                        frame.packet.pos
                                     );
                                 }
                             }
@@ -947,18 +950,16 @@ mod tests {
     }
 
     #[test]
-    fn avatar_frame_roundtrip_64_byte_payload() {
+    fn avatar_frame_roundtrip_80_byte_payload() {
         let id = random_id(1);
-        let frame = AvatarFrame {
-            origin: id,
-            pos: [10.0, 20.0, 30.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick: 99,
-        };
+        let frame = AvatarFrame::new(
+            id,
+            AvatarPacket::from_pose([10.0, 20.0, 30.0], [0.0, 0.0, 0.0, 1.0], 99),
+        );
         let encoded = frame.encode();
-        assert_eq!(encoded.len(), 65);
+        assert_eq!(encoded.len(), 1 + AvatarFrame::PAYLOAD_LEN);
         assert_eq!(encoded[0], MSG_AVATAR_POS);
-        let decoded = AvatarFrame::decode(&encoded[1..]).expect("valid 64-byte frame");
+        let decoded = AvatarFrame::decode(&encoded[1..]).expect("valid 80-byte frame");
         assert_eq!(decoded, frame);
     }
 

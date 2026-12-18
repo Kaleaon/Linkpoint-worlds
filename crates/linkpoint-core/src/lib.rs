@@ -1,8 +1,9 @@
 //! Shared Rust core for Linkpoint Worlds.
 //!
-//! Packages deterministic manifold math (`glam`), persistent world state (`loro` CRDT),
-//! ephemeral 32-byte avatar movement packets, versioned `Linkpoint-Android` compatibility
-//! contracts, and `iroh` P2P QUIC networking.
+//! Packages deterministic manifold math (`glam`), versioned `Linkpoint-Android`
+//! compatibility contracts, and thin delegates over `worlds-core` for persistent
+//! `LoroDoc` world state with D5 host-side admission, validated 48-byte avatar
+//! movement packets, and canonical `iroh` P2P QUIC networking (`linkpoint-worlds/1`).
 
 pub mod chat;
 pub mod compat;

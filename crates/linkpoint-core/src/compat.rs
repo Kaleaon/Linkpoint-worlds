@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 use std::str::FromStr;
 
-use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use worlds_core::iroh_tickets::endpoint::EndpointTicket;
 
 use crate::manifold::ManifoldKind;
 

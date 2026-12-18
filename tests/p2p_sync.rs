@@ -131,17 +131,9 @@ fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
     assert_eq!(p1_moved.pos, moved_pos);
     assert_eq!(p1_moved.rot, moved_rot);
 
-    // Exchange 32-byte AvatarPacket updates over unreliable QUIC datagrams.
-    let host_pkt = AvatarPacket {
-        pos: [1.0, 37.5, 2.0],
-        rot: [0.0, 0.0, 0.0, 1.0],
-        tick: 42,
-    };
-    let peer1_pkt = AvatarPacket {
-        pos: [-3.0, 37.5, 4.0],
-        rot: [0.0, 1.0, 0.0, 0.0],
-        tick: 99,
-    };
+    // Exchange canonical 48-byte AvatarPacket updates over unreliable QUIC datagrams.
+    let host_pkt = AvatarPacket::from_pose([1.0, 37.5, 2.0], [0.0, 0.0, 0.0, 1.0], 42);
+    let peer1_pkt = AvatarPacket::from_pose([-3.0, 37.5, 4.0], [0.0, 1.0, 0.0, 0.0], 99);
     host.publish_local_avatar(host_pkt);
     peer1.publish_local_avatar(peer1_pkt);
 
@@ -349,11 +341,7 @@ fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
     // Publish local avatar with TYPING flag set from peer1 to host.
     let mut tick = 10u32;
     host.publish_local_avatar_with_flags(
-        AvatarPacket {
-            pos: [2.0, 36.0, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick,
-        },
+        AvatarPacket::from_pose([2.0, 36.0, 0.0], [0.0, 0.0, 0.0, 1.0], tick),
         0,
     );
 
@@ -362,11 +350,7 @@ fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
         wait_until(Duration::from_secs(10), || {
             tick += 1;
             peer1.publish_local_avatar_with_flags(
-                AvatarPacket {
-                    pos: [0.0, 36.0, 0.0],
-                    rot: [0.0, 0.0, 0.0, 1.0],
-                    tick,
-                },
+                AvatarPacket::from_pose([0.0, 36.0, 0.0], [0.0, 0.0, 0.0, 1.0], tick),
                 flags::TYPING,
             );
             for ev in host.drain_events() {

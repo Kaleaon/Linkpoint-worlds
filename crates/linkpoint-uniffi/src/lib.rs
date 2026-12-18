@@ -22,7 +22,7 @@ pub enum LinkpointFfiError {
     Compat { reason: String },
     #[error("crdt error: {reason}")]
     Crdt { reason: String },
-    #[error("invalid packet bytes (expected 32 bytes)")]
+    #[error("invalid packet bytes (expected valid 48-byte canonical AvatarPacket)")]
     InvalidPacket,
     #[error("json serialization error: {reason}")]
     Json { reason: String },
@@ -157,21 +157,21 @@ pub fn compatibility_schema_version() -> u32 {
     SCHEMA_VERSION
 }
 
-/// Encodes an `FfiAvatarPacket` into its exact 32-byte little-endian datagram payload.
+/// Encodes an `FfiAvatarPacket` into its canonical 48-byte little-endian datagram payload.
 #[uniffi::export]
 pub fn encode_avatar_packet(packet: FfiAvatarPacket) -> Vec<u8> {
-    let core = AvatarPacket::new(
+    let core = AvatarPacket::from_pose(
         [packet.pos.x, packet.pos.y, packet.pos.z],
         [packet.rot.x, packet.rot.y, packet.rot.z, packet.rot.w],
         packet.tick,
     );
-    core.to_bytes().to_vec()
+    core.encode().to_vec()
 }
 
-/// Decodes a 32-byte little-endian datagram payload into an `FfiAvatarPacket`.
+/// Decodes and validates a canonical 48-byte little-endian datagram payload into an `FfiAvatarPacket`.
 #[uniffi::export]
 pub fn decode_avatar_packet(bytes: Vec<u8>) -> Result<FfiAvatarPacket, LinkpointFfiError> {
-    let pkt = AvatarPacket::from_bytes(&bytes).ok_or(LinkpointFfiError::InvalidPacket)?;
+    let pkt = AvatarPacket::decode(&bytes).ok_or(LinkpointFfiError::InvalidPacket)?;
     Ok(FfiAvatarPacket {
         pos: FfiVec3 {
             x: pkt.pos[0],
@@ -653,7 +653,7 @@ mod tests {
             tick: 7,
         };
         let bytes = encode_avatar_packet(pkt);
-        assert_eq!(bytes.len(), 32);
+        assert_eq!(bytes.len(), 48);
         let decoded = decode_avatar_packet(bytes).unwrap();
         assert_eq!(decoded.tick, 7);
 

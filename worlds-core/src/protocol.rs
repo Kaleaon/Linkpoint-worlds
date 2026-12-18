@@ -6,7 +6,6 @@
 //! `MSG_INTENT_RESULT`), bulk object return notices (`MSG_RETURN_NOTICE`),
 //! and sync requests (`MSG_SYNC_REQ`).
 
-use bytes::Bytes;
 use loro::TreeID;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -58,49 +57,8 @@ pub enum ProtocolError {
     Transport(String),
 }
 
-pub use crate::avatar::AvatarPacket;
-
-/// Ephemeral 64-byte avatar frame for gossip swarms:
-/// `[32B origin public key][12B pos][16B rot][4B tick]`.
-/// Kept strictly outside `WorldCrdt` and outside intent signing.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AvatarFrame {
-    pub origin: [u8; 32],
-    pub pos: [f32; 3],
-    pub rot: [f32; 4],
-    pub tick: u32,
-}
-
-impl AvatarFrame {
-    pub const PAYLOAD_LEN: usize = 64;
-
-    pub fn encode(&self) -> Bytes {
-        let pkt = AvatarPacket {
-            pos: self.pos,
-            rot: self.rot,
-            tick: self.tick,
-        };
-        let mut buf = Vec::with_capacity(1 + Self::PAYLOAD_LEN);
-        buf.push(MSG_AVATAR_POS);
-        buf.extend_from_slice(&self.origin);
-        buf.extend_from_slice(&pkt.to_bytes());
-        Bytes::from(buf)
-    }
-
-    pub fn decode(payload: &[u8]) -> Option<Self> {
-        if payload.len() != Self::PAYLOAD_LEN {
-            return None;
-        }
-        let origin: [u8; 32] = payload[0..32].try_into().ok()?;
-        let pkt = AvatarPacket::from_bytes(&payload[32..64])?;
-        Some(Self {
-            origin,
-            pos: pkt.pos,
-            rot: pkt.rot,
-            tick: pkt.tick,
-        })
-    }
-}
+pub use crate::avatar::AvatarFrame;
+pub use crate::packet::AvatarPacket;
 
 /// Serializable representation of a `loro::TreeID`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -831,31 +789,31 @@ pub trait CreatorRpcTransport: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::SecretKey;
 
     #[test]
     fn avatar_frame_round_trip_and_rejects_non_finite_floats() {
-        let frame = AvatarFrame {
-            origin: [0xAB; 32],
-            pos: [1.5, -2.25, 42.0],
-            rot: [0.0, 0.70710677, 0.0, 0.70710677],
-            tick: 123,
-        };
+        let origin = SecretKey::from_bytes(&[0xAB; 32]).public();
+        let frame = AvatarFrame::new(
+            origin,
+            AvatarPacket::from_pose([1.5, -2.25, 42.0], [0.0, 0.70710677, 0.0, 0.70710677], 123),
+        );
         let encoded = frame.encode();
         assert_eq!(encoded.len(), 1 + AvatarFrame::PAYLOAD_LEN);
         assert_eq!(encoded[0], MSG_AVATAR_POS);
         assert_eq!(AvatarFrame::decode(&encoded[1..]), Some(frame));
-        assert!(AvatarFrame::decode(&encoded[1..64]).is_none());
-        assert!(AvatarFrame::decode(&[0u8; 65]).is_none());
+        assert!(AvatarFrame::decode(&encoded[1..80]).is_none());
+        assert!(AvatarFrame::decode(&[0u8; 81]).is_none());
 
         for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             for i in 0..3 {
                 let mut bad = frame;
-                bad.pos[i] = non_finite;
+                bad.packet.pos[i] = non_finite;
                 assert!(AvatarFrame::decode(&bad.encode()[1..]).is_none());
             }
             for i in 0..4 {
                 let mut bad = frame;
-                bad.rot[i] = non_finite;
+                bad.packet.rot[i] = non_finite;
                 assert!(AvatarFrame::decode(&bad.encode()[1..]).is_none());
             }
         }
@@ -863,16 +821,11 @@ mod tests {
 
     #[test]
     fn reexported_avatar_packet_rejects_non_finite_floats() {
-        assert_eq!(AvatarPacket::WIRE_LEN, 32);
-        assert_eq!(AvatarPacket::SIZE, 32);
+        assert_eq!(AvatarPacket::SIZE, 48);
 
         for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let pkt = AvatarPacket {
-                pos: [non_finite, 0.0, 0.0],
-                rot: [0.0, 0.0, 0.0, 1.0],
-                tick: 1,
-            };
-            assert!(AvatarPacket::from_bytes(&pkt.to_bytes()).is_none());
+            let pkt = AvatarPacket::from_pose([non_finite, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 1);
+            assert!(AvatarPacket::decode(&pkt.encode()).is_none());
         }
     }
 }

@@ -45,80 +45,22 @@
 //! - HTTPS invite URLs place encoded payloads strictly in the URL fragment (`#...`).
 //! - User-facing errors and prompts use plain language without protocol jargon.
 
-pub mod acl;
-pub mod aoi;
-pub mod asset_loader;
-pub mod authority;
-pub mod avatar;
-pub mod backup;
-pub mod blob;
+// Core canonical modules (always enabled, even with `default-features = false`).
 pub mod chat;
-pub mod checkpoint;
 pub mod controller;
-pub mod crdt;
-pub mod crdt_worker;
-pub mod datagram;
-pub mod deeplink;
-pub mod direct;
-pub mod encrypted_cache;
-pub mod envelope;
-pub mod error;
-pub mod glb;
-pub mod health;
-pub mod history;
-pub mod identity;
-pub mod inverse_compiler;
-pub mod invite;
-pub mod ipc;
-pub mod loader;
 pub mod manifold;
-pub mod mesh;
-pub mod mesh_packet;
 pub mod net;
-pub mod p2p_blobs;
 pub mod packet;
-pub mod permissions;
-pub mod prediction;
-pub mod primitive_program;
-pub mod procedural;
-pub mod protocol;
-pub mod report;
-pub mod runtime;
 pub mod safety;
-pub mod sandbox;
-pub mod session;
-pub mod session_keys;
-pub mod signed_invite;
-pub mod sim;
-pub mod social;
-pub mod swarm;
 pub mod terrain;
-pub mod transport;
-pub mod undo;
-pub mod verify;
-pub mod voice;
-pub mod wasm_session;
-pub mod watermark;
-pub mod world;
 pub mod world_doc;
 
-pub mod abi;
-pub mod manifest;
-pub mod remote_wasm;
+// Re-export pinned canonical dependencies so downstream crates share exact versions.
+pub use iroh;
+pub use iroh_tickets;
+pub use loro;
 
-pub use acl::{AclState, CapabilityToken, Role};
-pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
-pub use asset_loader::{
-    AssetFailureReason, AssetRenderState, EncryptedAssetLoader, LoadedAsset, PlaceholderKind,
-};
-pub use authority::{
-    DiffVerifier, HostAuthority, ObjectReturnOutcome, VerifyError, SFU_ESCALATION_THRESHOLD,
-};
-pub use avatar::{AvatarFrame, AvatarPacket};
-pub use blob::{
-    AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
-    PublishedAsset,
-};
+// Canonical networking, packet, chat, and world-doc re-exports.
 pub use chat::{
     decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
     sanitize_chat_body, within_chat_range, ChatChannel, ChatError, ChatMessage, ChatRateLimiter,
@@ -126,78 +68,227 @@ pub use chat::{
     SHOUT_RANGE_METERS, STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED,
     STATUS_CHAT_RECIPIENT_NOT_FOUND, TAG_CHAT, WHISPER_RANGE_METERS,
 };
+pub use net::ALPN;
+pub use packet::{AvatarPacket, AVATAR_PACKET_LEN};
+pub use safety::{
+    format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
+};
+pub use world_doc::{PeerProfile, SceneProp};
+
+// Optional feature-gated subsystems.
+#[cfg(feature = "extras")]
+pub mod abi;
+#[cfg(feature = "extras")]
+pub mod acl;
+#[cfg(feature = "extras")]
+pub mod acl_session;
+#[cfg(feature = "gossip")]
+pub mod acl_swarm;
+#[cfg(feature = "extras")]
+pub mod aoi;
+#[cfg(feature = "extras")]
+pub mod asset_loader;
+#[cfg(feature = "extras")]
+pub mod authority;
+#[cfg(feature = "extras")]
+pub mod avatar;
+#[cfg(feature = "backup")]
+pub mod backup;
+#[cfg(feature = "extras")]
+pub mod blob;
+#[cfg(feature = "extras")]
+pub mod checkpoint;
+#[cfg(feature = "extras")]
+pub mod crdt;
+#[cfg(feature = "extras")]
+pub mod crdt_worker;
+#[cfg(feature = "extras")]
+pub mod datagram;
+#[cfg(feature = "extras")]
+pub mod deeplink;
+#[cfg(feature = "extras")]
+pub mod direct;
+#[cfg(feature = "extras")]
+pub mod encrypted_cache;
+#[cfg(feature = "extras")]
+pub mod envelope;
+#[cfg(feature = "extras")]
+pub mod error;
+#[cfg(feature = "extras")]
+pub mod glb;
+#[cfg(feature = "extras")]
+pub mod health;
+#[cfg(feature = "extras")]
+pub mod history;
+#[cfg(feature = "extras")]
+pub mod identity;
+#[cfg(feature = "extras")]
+pub mod inverse_compiler;
+#[cfg(feature = "extras")]
+pub mod invite;
+#[cfg(feature = "extras")]
+pub mod ipc;
+#[cfg(feature = "extras")]
+pub mod loader;
+#[cfg(feature = "extras")]
+pub mod manifest;
+#[cfg(feature = "gossip")]
+pub mod mesh;
+#[cfg(feature = "gossip")]
+pub mod mesh_packet;
+#[cfg(feature = "extras")]
+pub mod p2p_blobs;
+#[cfg(feature = "extras")]
+pub mod permissions;
+#[cfg(feature = "extras")]
+pub mod prediction;
+#[cfg(feature = "extras")]
+pub mod primitive_program;
+#[cfg(feature = "extras")]
+pub mod procedural;
+#[cfg(feature = "extras")]
+pub mod protocol;
+#[cfg(feature = "extras")]
+pub mod remote_wasm;
+#[cfg(feature = "extras")]
+pub mod report;
+#[cfg(feature = "wasm")]
+pub mod runtime;
+#[cfg(feature = "wasm")]
+pub mod sandbox;
+#[cfg(feature = "gossip")]
+pub mod session;
+#[cfg(feature = "extras")]
+pub mod session_keys;
+#[cfg(feature = "extras")]
+pub mod signed_invite;
+#[cfg(feature = "gossip")]
+pub mod sim;
+#[cfg(feature = "extras")]
+pub mod social;
+#[cfg(feature = "gossip")]
+pub mod swarm;
+#[cfg(feature = "extras")]
+pub mod transport;
+#[cfg(feature = "extras")]
+pub mod undo;
+#[cfg(feature = "extras")]
+pub mod verify;
+#[cfg(feature = "extras")]
+pub mod voice;
+#[cfg(feature = "wasm")]
+pub mod wasm_session;
+#[cfg(feature = "extras")]
+pub mod watermark;
+#[cfg(feature = "extras")]
+pub mod world;
+
+#[cfg(feature = "extras")]
+pub use acl::{AclState, CapabilityToken, Role};
+#[cfg(feature = "extras")]
+pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
+#[cfg(feature = "extras")]
+pub use asset_loader::{
+    AssetFailureReason, AssetRenderState, EncryptedAssetLoader, LoadedAsset, PlaceholderKind,
+};
+#[cfg(feature = "extras")]
+pub use authority::{
+    DiffVerifier, HostAuthority, ObjectReturnOutcome, VerifyError, SFU_ESCALATION_THRESHOLD,
+};
+#[cfg(feature = "extras")]
+pub use avatar::AvatarFrame;
+#[cfg(feature = "extras")]
+pub use blob::{
+    AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
+    PublishedAsset,
+};
+#[cfg(feature = "extras")]
 pub use crdt::{
     peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, CrdtError,
     IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError, REMOTE_ORIGIN_PREFIX,
 };
+#[cfg(feature = "extras")]
 pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
+#[cfg(feature = "extras")]
 pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
+#[cfg(feature = "extras")]
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
     WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
     MSG_CHECKPOINT_RESTORE, MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
+#[cfg(feature = "extras")]
 pub use error::AssetError;
+#[cfg(feature = "extras")]
 pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
+#[cfg(feature = "extras")]
 pub use health::{
     BadgeSeverity, BlockedActionKind, BlockedActionNotice, HealthStatus, ItemHealthBadge,
     ItemStatusBadge, ReconnectAction,
 };
+#[cfg(feature = "extras")]
 pub use identity::{
     decode_did_key, did_to_verifying_key, encode_did_key, verify_did_signature, verify_domain,
     verifying_key_to_did, BuyerReceipt, IdentityError, IdentityKeypair, ViewerSessionKeypair,
 };
+#[cfg(feature = "extras")]
 pub use inverse_compiler::{
     compile_mesh, parse_obj, CompileReport, CompiledProgram, InputMesh, InverseCompileError,
     InverseCompileOptions, InverseCompilerLimits,
 };
+#[cfg(feature = "extras")]
 pub use loader::ClientAssetLoader;
+#[cfg(feature = "gossip")]
 pub use mesh::{
     AvatarMeshNode, LocalAvatarState, MeshConfig, MeshStats, MeshStatsSnapshot, RemoteAvatarState,
     DEFAULT_PLANET_TOPIC,
 };
-pub use mesh_packet::{
-    AvatarPacket as MeshAvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter,
-    AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
-};
+#[cfg(feature = "gossip")]
+pub use mesh_packet::{GossipMessage, PresenceHeartbeat, TickFilter, MSG_PRESENCE, QUIC_MIN_MTU};
+#[cfg(feature = "extras")]
 pub use p2p_blobs::{
     BlobSource, EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm,
     SwarmMetrics as BlobSwarmMetrics, DEFAULT_MAX_CACHE_BYTES,
 };
+#[cfg(feature = "extras")]
 pub use permissions::{
     ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
     WorldPolicy, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY, PERM_NONE, PERM_TRANSFER,
 };
+#[cfg(feature = "extras")]
 pub use primitive_program::{
     PrimitiveProgram, PrimitiveProgramError, PrimitiveProgramLimits, PrimitiveSign, SignedPrimitive,
 };
+#[cfg(feature = "extras")]
 pub use procedural::{
     derive_node_seed, DeterministicRng, EffectiveBudgets, GeneratedWorld, Heightfield,
     ProceduralBudgets, ProceduralEngine, ProceduralError, ProceduralLimits, ProceduralMaterial,
     ProceduralMesh, ProceduralOperator, ProceduralOperatorKind, ProceduralOutputs, ProceduralParam,
     ProceduralSpec,
 };
+#[cfg(feature = "extras")]
 pub use protocol::{
-    AvatarFrame as IntentAvatarFrame, AvatarPacket as IntentAvatarPacket, BuildIntent,
-    DelegationScope, DelegationToken, IntentResult, ObjectReturnNotice, ProtocolError,
+    BuildIntent, DelegationScope, DelegationToken, IntentResult, ObjectReturnNotice, ProtocolError,
     RejectionReason, ReturnedObjectRecord, SceneNodeId,
     SignedDiffEnvelope as HostSignedDiffEnvelope, SignedIntentEnvelope, VoxelEdit,
     MAX_DIFF_PAYLOAD_BYTES, MSG_BUILD_INTENT, MSG_INTENT_RESULT, MSG_RETURN_NOTICE,
 };
+#[cfg(feature = "extras")]
 pub use protocol::{CreatorRpcTransport, MSG_SCRIPT_RPC};
+#[cfg(feature = "extras")]
 pub use report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+#[cfg(feature = "wasm")]
 pub use runtime::InteractiveItemRuntime;
-pub use safety::{
-    format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
-};
+#[cfg(feature = "gossip")]
 pub use session::{
     read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
     DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionCreatorRpcTransport,
     SessionStats, SwarmMessage, VoiceFrame, WorldSession,
 };
+#[cfg(feature = "extras")]
 pub use social::{
     did_to_endpoint_id, endpoint_id_to_did, FriendCode, FriendRecord, FriendView, FriendsStore,
     Joinability, PeerPresence, PendingFriendRequest, PendingInviteRequest, PresenceStatus,
@@ -205,8 +296,11 @@ pub use social::{
     DEFAULT_PRESENCE_TTL_SECS, FRIEND_CODE_PREFIX, MAX_SOCIAL_FRAME_BYTES, SOCIAL_ALPN,
     SOCIAL_PROTOCOL_VERSION,
 };
+#[cfg(feature = "extras")]
 pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
+#[cfg(feature = "extras")]
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
+#[cfg(feature = "extras")]
 pub use voice::{
     compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
     AdmittedPeers, IncomingVoiceSignal, ListenerPose, LocalMicState, PeerVoiceState,
@@ -214,8 +308,8 @@ pub use voice::{
     VoiceSignalingHandler, VoiceSignalingMetrics, VoiceState, DEFAULT_MAX_SIGNAL_BYTES,
     DEFAULT_MAX_VOICE_PEERS, VOICE_SIGNAL_ALPN,
 };
+#[cfg(feature = "extras")]
 pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
-pub use world_doc::{PeerProfile, SceneProp};

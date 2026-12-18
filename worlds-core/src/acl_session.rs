@@ -7,9 +7,11 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::EndpointId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
-use worlds_core::acl::current_unix_secs;
-use worlds_core::{
-    verify_and_import_envelope, AuthorizedWorldCrdt, AvatarPacket, CapabilityToken, ImportOutcome,
+
+use crate::acl::current_unix_secs;
+use crate::packet::AvatarPacket;
+use crate::{
+    verify_and_import_envelope, AuthorizedWorldCrdt, CapabilityToken, ImportOutcome,
     ModerationEvent, SignedDiffEnvelope, MSG_CAPABILITY_GRANT, MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 
@@ -44,7 +46,7 @@ pub enum SessionCommand {
     Shutdown,
 }
 
-/// Observable events emitted by `run_session` for logging or automated verification.
+/// Observable events emitted by `run_authorized_session` for logging or automated verification.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Imported(ImportOutcome),
@@ -62,8 +64,8 @@ pub enum SessionEvent {
     },
 }
 
-/// Run a 1-to-1 `planet-mvp` session with signed CRDT diff envelopes, capability token
-/// grants, pre-import verification, and fast-path unreliable avatar datagrams.
+/// Run a 1-to-1 session with signed CRDT diff envelopes, capability token
+/// grants, pre-import verification, and fast-path unreliable 48-byte avatar datagrams.
 pub async fn run_authorized_session(
     world: Arc<Mutex<AuthorizedWorldCrdt>>,
     conn: Connection,
@@ -108,7 +110,7 @@ pub async fn run_authorized_session(
     let recv_events = event_tx.clone();
     let crdt_reader = tokio::spawn(async move {
         while let Ok(len) = recv.read_u32().await {
-            if len == 0 || len as usize > worlds_core::envelope::MAX_DIFF_BYTES + 4096 {
+            if len == 0 || len as usize > crate::envelope::MAX_DIFF_BYTES + 4096 {
                 eprintln!("[MODERATION] dropped oversized or empty CRDT frame ({len} bytes)");
                 break;
             }
@@ -148,8 +150,8 @@ pub async fn run_authorized_session(
                         let mod_event = ModerationEvent {
                             author_id: remote_id,
                             acl_epoch: 0,
-                            kind: worlds_core::DiffKind::IncrementalDiff,
-                            reason: worlds_core::ModerationReason::InvalidEnvelopeSignature,
+                            kind: crate::DiffKind::IncrementalDiff,
+                            reason: crate::ModerationReason::InvalidEnvelopeSignature,
                         };
                         eprintln!(
                             "[MODERATION] dropped unsigned or malformed MSG_CRDT_DIFF ({} bytes) before LoroDoc::import",
@@ -337,7 +339,7 @@ pub async fn run_authorized_datagram_loop(
     let recv_task = tokio::spawn(async move {
         let mut last_tick = 0_u32;
         while let Ok(bytes) = recv_conn.read_datagram().await {
-            if let Some(pkt) = AvatarPacket::from_bytes(&bytes) {
+            if let Some(pkt) = AvatarPacket::decode(&bytes) {
                 if pkt.tick > last_tick {
                     last_tick = pkt.tick;
                     if let Some(tx) = &event_tx {
@@ -356,14 +358,14 @@ pub async fn run_authorized_datagram_loop(
     loop {
         interval.tick().await;
         let angle = tick as f32 * 0.05;
-        let pkt = AvatarPacket {
-            pos: [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
+        let pkt = AvatarPacket::from_pose(
+            [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
             tick,
-        };
+        );
 
         if conn
-            .send_datagram(Bytes::copy_from_slice(&pkt.to_bytes()))
+            .send_datagram(Bytes::copy_from_slice(&pkt.encode()))
             .is_err()
         {
             break;

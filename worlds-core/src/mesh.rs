@@ -4,9 +4,9 @@
 //! - `iroh-gossip` (`iroh_gossip::ALPN`): carries only `MSG_CRDT_DIFF` (`LoroDoc`
 //!   deltas), single-responder delta sync (`MSG_SYNC_REQ` / `MSG_SYNC_RESP`), and
 //!   1–2 Hz `MSG_PRESENCE` heartbeats.
-//! - Direct `iroh` QUIC connections (`AVATAR_DATAGRAM_ALPN`): opened on demand
+//! - Direct `iroh` QUIC connections (`crate::net::ALPN`): opened on demand
 //!   for peers within 50 m (capped at `K`, default 6, with deterministic hysteresis),
-//!   sending 32-byte `AvatarPacket` unreliable datagrams at 20–30 Hz (`Close`) or
+//!   sending canonical 48-byte `AvatarPacket` unreliable datagrams at 20–30 Hz (`Close`) or
 //!   10 Hz (`Mid`), and closed after a grace period when peers leave 50 m or disconnect.
 
 use std::collections::{BTreeSet, HashMap};
@@ -27,10 +27,9 @@ use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
-use crate::mesh_packet::{
-    AvatarPacket, GossipMessage, PresenceHeartbeat, SyncRequest, SyncResponse, TickFilter,
-    AVATAR_DATAGRAM_ALPN,
-};
+use crate::mesh_packet::{GossipMessage, PresenceHeartbeat, SyncRequest, SyncResponse, TickFilter};
+use crate::net::ALPN;
+use crate::packet::{AvatarPacket, AVATAR_PACKET_LEN};
 use crate::swarm::elect_sync_responder;
 
 /// Default gossip topic ID for a planetoid swarm.
@@ -155,7 +154,7 @@ impl DirectPeerHandle {
     }
 }
 
-/// Shared inner state accessed by background tasks and the `AVATAR_DATAGRAM_ALPN` handler.
+/// Shared inner state accessed by background tasks and the canonical `ALPN` handler.
 struct MeshInner {
     my_id: EndpointId,
     endpoint: Endpoint,
@@ -215,12 +214,8 @@ impl MeshInner {
                     _ = tokio::time::sleep(interval_dur) => {
                         let state = *send_inner.local_state.read().await;
                         let tick = send_inner.local_tick.fetch_add(1, Ordering::Relaxed) + 1;
-                        let pkt = AvatarPacket {
-                            pos: state.pos,
-                            rot: state.rot,
-                            tick,
-                        };
-                        let bytes = Bytes::copy_from_slice(&pkt.to_bytes());
+                        let pkt = AvatarPacket::from_pose(state.pos, state.rot, tick);
+                        let bytes = Bytes::copy_from_slice(&pkt.encode());
                         if send_conn.send_datagram(bytes).is_err() {
                             break;
                         }
@@ -228,7 +223,7 @@ impl MeshInner {
                         send_inner
                             .stats
                             .datagram_bytes_sent
-                            .fetch_add(AvatarPacket::SIZE as u64, Ordering::Relaxed);
+                            .fetch_add(AVATAR_PACKET_LEN as u64, Ordering::Relaxed);
                     }
                     res = tier_rx.changed() => {
                         if res.is_err() {
@@ -239,13 +234,13 @@ impl MeshInner {
             }
         });
 
-        // Receiver task: reads 32-byte AvatarPackets and applies monotonic TickFilter
+        // Receiver task: reads canonical 48-byte AvatarPackets and applies monotonic TickFilter
         let recv_conn = conn.clone();
         let recv_inner = Arc::clone(self);
         let recv_task = tokio::spawn(async move {
             let mut filter = TickFilter::new();
             while let Ok(datagram) = recv_conn.read_datagram().await {
-                let Some(pkt) = AvatarPacket::from_bytes(&datagram) else {
+                let Some(pkt) = AvatarPacket::decode(&datagram) else {
                     continue;
                 };
                 if filter.accept(&pkt) {
@@ -314,11 +309,7 @@ impl MeshInner {
                 .unwrap_or_else(|| EndpointAddr::new(peer_id))
         };
 
-        if let Ok(conn) = self
-            .endpoint
-            .connect(target_addr, AVATAR_DATAGRAM_ALPN)
-            .await
-        {
+        if let Ok(conn) = self.endpoint.connect(target_addr, ALPN).await {
             self.register_connection(peer_id, conn, tier).await;
         }
     }
@@ -331,7 +322,7 @@ impl MeshInner {
     }
 }
 
-/// `iroh` protocol handler accepting incoming `AVATAR_DATAGRAM_ALPN` connections.
+/// `iroh` protocol handler accepting incoming canonical `ALPN` connections.
 #[derive(Clone)]
 struct AvatarMeshProtocol {
     inner: Arc<MeshInner>,
@@ -375,7 +366,7 @@ pub struct AvatarMeshNode {
 
 impl AvatarMeshNode {
     /// Spawns a new `AvatarMeshNode`, binds an `iroh::Endpoint` + `Router` supporting
-    /// both `iroh_gossip::ALPN` and `AVATAR_DATAGRAM_ALPN`, and joins the gossip topic.
+    /// both `iroh_gossip::ALPN` and canonical `ALPN`, and joins the gossip topic.
     pub async fn spawn(
         config: MeshConfig,
         initial_pos: [f32; 3],
@@ -421,7 +412,7 @@ impl AvatarMeshNode {
         };
         let router = Router::builder(endpoint.clone())
             .accept(iroh_gossip::ALPN, gossip.clone())
-            .accept(AVATAR_DATAGRAM_ALPN, avatar_proto)
+            .accept(ALPN, avatar_proto)
             .spawn();
 
         let mut bootstrap_ids = Vec::with_capacity(bootstrap_addrs.len());

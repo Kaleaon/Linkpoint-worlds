@@ -7,9 +7,10 @@ use iroh::protocol::Router;
 use iroh::{Endpoint, RelayMode, SecretKey};
 use iroh_gossip::Gossip;
 use loro::{ExportMode, LoroDoc};
-use planet_gossip_mvp::{run_authorized_planet_swarm, SwarmCommand, SwarmEvent, PLANET_TOPIC};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+use worlds_core::acl_swarm::{run_authorized_planet_swarm, SwarmCommand, SwarmEvent};
+use worlds_core::swarm::PLANET_TOPIC;
 use worlds_core::{AuthorizedWorldCrdt, ImportOutcome, MSG_CRDT_DIFF};
 
 async fn wait_for_swarm<F>(rx: &mut mpsc::UnboundedReceiver<SwarmEvent>, predicate: F) -> SwarmEvent
@@ -47,7 +48,7 @@ async fn spawn_local_gossip_node(
 }
 
 #[tokio::test]
-async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation_across_swarm() {
+async fn acl_swarm_enforces_host_only_sync_promote_revoke_and_moderation_across_swarm() {
     let host_sk = SecretKey::generate();
     let builder_sk = SecretKey::generate();
     let observer_sk = SecretKey::generate();
@@ -299,7 +300,7 @@ async fn planet_gossip_mvp_enforces_host_only_sync_promote_revoke_and_moderation
     })
     .await;
 
-    // 5. Confirm avatar frames flow across the swarm without capability verification overhead.
+    // 5. Confirm canonical avatar frames flow across the swarm without capability verification overhead.
     wait_for_swarm(&mut host_ev_rx, |e| {
         matches!(e, SwarmEvent::AvatarTick { .. })
     })
