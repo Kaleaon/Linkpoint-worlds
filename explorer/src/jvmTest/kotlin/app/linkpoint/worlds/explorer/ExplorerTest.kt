@@ -8,7 +8,10 @@ import app.linkpoint.worlds.directory.PackageRef
 import app.linkpoint.worlds.format.Author
 import app.linkpoint.worlds.format.ClassicSpec
 import app.linkpoint.worlds.format.LpWorldPackage
+import app.linkpoint.worlds.format.ManifoldShape
+import app.linkpoint.worlds.format.ManifoldSpec
 import app.linkpoint.worlds.format.OarImporter
+import app.linkpoint.worlds.format.PlatformTierBadge
 import app.linkpoint.worlds.format.Spawn
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.format.WorldManifest
@@ -59,8 +62,14 @@ fun main() {
 
         // -- add .lpworld ------------------------------------------------------
         val lpFile = File(tmp, "world.lpworld").apply { writeBytes(syntheticWorld().toBytes()) }
-        val (added, _) = homeA.add(lpFile)
+        val (added, lpNote) = homeA.add(lpFile)
         check("add .lpworld catalogs it", added.entryKind == EntryKind.LPWORLD_PACKAGE)
+        check("add .lpworld prints user-facing readiness and budget",
+            "Platform readiness:" in lpNote && PlatformTierBadge.FLIP_PHONE_READY.label in lpNote,
+            "note=$lpNote")
+        check("add .lpworld populates tierBadge and validationSummary",
+            added.platformSupport.tierBadge == PlatformTierBadge.FLIP_PHONE_READY &&
+                added.verification.validationSummary?.ok == true)
         check("package copied into library", homeA.packageFile(added).isFile)
         check("catalog lists it", homeA.load().entries.size == 1)
         check("search finds it", homeA.load().search("explorer").size == 1)
@@ -70,9 +79,98 @@ fun main() {
         val oarFile = File(tmp, "imported_world.oar").apply { writeBytes(oarBytes) }
         val (oarEntry, oarNote) = homeA.add(oarFile)
         check("add .oar converts and catalogs", oarEntry.entryKind == EntryKind.LPWORLD_PACKAGE)
-        check(".oar import reports losses explicitly", "loss report" in oarNote)
+        check(
+            ".oar import uses user-facing loss and validation output",
+            ("Import/export notes" in oarNote || "carried over cleanly" in oarNote) &&
+                "Platform readiness:" in oarNote &&
+                "loss report" !in oarNote,
+            "note=$oarNote",
+        )
         check("bad extension refused",
             runCatching { homeA.add(File(tmp, "nope.txt").apply { writeText("x") }) }.isFailure)
+
+        // -- invalid package import guard and --allow-errors -------------------
+        val invalidPkg = LpWorldPackage(
+            manifest = WorldManifest(
+                id = "broken-world",
+                kind = WorldKind.CLASSIC,
+                title = "",
+                spawn = Spawn(listOf(999.0, 999.0, 25.0), listOf(129.0, 128.0, 25.0)),
+                classic = ClassicSpec(),
+            ),
+        )
+        val invalidFile = File(tmp, "broken.lpworld").apply { writeBytes(invalidPkg.toBytes()) }
+        val rejected = runCatching { homeA.add(invalidFile) }
+        check("invalid package refused by default", rejected.isFailure)
+        val rejectedMsg = rejected.exceptionOrNull()?.message.orEmpty()
+        check(
+            "rejected import shows plain-language errors and next steps",
+            "Next step:" in rejectedMsg && "--allow-errors" in rejectedMsg,
+            "msg=$rejectedMsg",
+        )
+        check("rejected package not saved to catalog", homeA.load().find("world:broken-world") == null)
+        check("rejected package file not written to worlds/", !File(homeA.worldsDir, "broken-world.lpworld").exists())
+
+        val (forcedEntry, forcedNote) = homeA.add(invalidFile, allowErrors = true)
+        check("invalid package saved when allowErrors=true", homeA.load().find("world:broken-world") != null)
+        check(
+            "allowErrors entry flagged with NEEDS_FIXES and error summary",
+            forcedEntry.platformSupport.tierBadge == PlatformTierBadge.NEEDS_FIXES &&
+                forcedEntry.verification.validationSummary?.ok == false &&
+                forcedEntry.verification.hasErrors,
+        )
+        check(
+            "allowErrors prints warning banner and user-facing report",
+            "WARNING:" in forcedNote && "Platform readiness: Needs fixes" in forcedNote,
+            "note=$forcedNote",
+        )
+        val hostBroken = runCatching { homeA.host(forcedEntry.entryId, inviteCode = "code") }
+        check(
+            "host refuses package saved with validation errors",
+            hostBroken.isFailure && "validation errors" in hostBroken.exceptionOrNull()?.message.orEmpty(),
+            "err=${hostBroken.exceptionOrNull()?.message}",
+        )
+        homeA.remove(forcedEntry.entryId)
+
+        // -- jargon-free usage, manifold host error, and catalog formatting ----
+        val usageText = usage()
+        check("usage omits internal A4 CLI seed jargon", "A4 CLI seed" !in usageText)
+        check("usage documents --allow-errors", "--allow-errors" in usageText)
+
+        val manifoldPkg = LpWorldPackage(
+            manifest = WorldManifest(
+                id = "manifold-test",
+                kind = WorldKind.MANIFOLD,
+                title = "Tiny Manifold",
+                spawn = Spawn(listOf(0.0, 0.0, 65.0), listOf(1.0, 0.0, 65.0)),
+                manifold = ManifoldSpec(shape = ManifoldShape.SPHERE, seed = "42", radius = 64.0),
+            ),
+        )
+        val manifoldFile = File(tmp, "manifold.lpworld").apply { writeBytes(manifoldPkg.toBytes()) }
+        val (manifoldEntry, _) = homeA.add(manifoldFile)
+        val hostManifold = runCatching { homeA.host(manifoldEntry.entryId, inviteCode = null) }
+        val manifoldErr = hostManifold.exceptionOrNull()?.message.orEmpty()
+        check(
+            "host refuses manifold world without internal jargon",
+            hostManifold.isFailure &&
+                "Manifold host" in manifoldErr &&
+                "Track B" !in manifoldErr &&
+                "worlds-core" !in manifoldErr &&
+                "world-host" !in manifoldErr,
+            "err=$manifoldErr",
+        )
+        homeA.remove(manifoldEntry.entryId)
+
+        val formattedAdded = formatCatalogEntry(added)
+        check(
+            "catalog formatting uses plain-language labels instead of raw wire strings",
+            "[Local World]" in formattedAdded &&
+                "lpworld_package" !in formattedAdded &&
+                "validation:" !in formattedAdded &&
+                PlatformTierBadge.FLIP_PHONE_READY.label in formattedAdded &&
+                added.verification.summaryHeadline() in formattedAdded,
+            "formatted=$formattedAdded",
+        )
 
         // -- grid bookmark beside local worlds ---------------------------------
         val grid = homeA.addGrid("OSgrid", "http://login.osgrid.org/", "Wright Plaza")

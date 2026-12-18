@@ -1,0 +1,15 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Classes\linkpoint]
+@="URL:Linkpoint Worlds Invite Protocol"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\linkpoint\DefaultIcon]
+@="\"C:\\Program Files\\Linkpoint Worlds\\worlds-lobby.exe\",0"
+
+[HKEY_CURRENT_USER\Software\Classes\linkpoint\shell]
+
+[HKEY_CURRENT_USER\Software\Classes\linkpoint\shell\open]
+
+[HKEY_CURRENT_USER\Software\Classes\linkpoint\shell\open\command]
+@="\"C:\\Program Files\\Linkpoint Worlds\\worlds-lobby.exe\" \"%1\""

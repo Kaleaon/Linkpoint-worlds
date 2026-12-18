@@ -150,6 +150,12 @@ impl LoroCheckpointStore {
         self.total_writes
     }
 
+    /// Returns `true` if a checkpoint for `reason` is eligible to be persisted
+    /// into `LoroDoc`, or `false` if policy always suppresses it.
+    pub fn should_checkpoint(reason: CheckpointReason) -> bool {
+        reason != CheckpointReason::HighFrequencyTick
+    }
+
     /// Attempts to persist a compact checkpoint into `LoroDoc` item metadata.
     ///
     /// Returns `Ok(true)` if written, or `Ok(false)` if suppressed by policy
@@ -161,7 +167,7 @@ impl LoroCheckpointStore {
         reason: CheckpointReason,
     ) -> Result<bool, CheckpointError> {
         // Hard guardrail: NEVER write 30 Hz ticks into LoroDoc.
-        if reason == CheckpointReason::HighFrequencyTick {
+        if !Self::should_checkpoint(reason) {
             return Ok(false);
         }
 

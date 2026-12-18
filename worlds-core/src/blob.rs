@@ -74,6 +74,13 @@ pub struct EncryptedAssetBlob {
     pub creator_signature: [u8; 64],
 }
 
+/// Proof that an `EncryptedAssetBlob`'s creator DID signature has been verified over its
+/// canonically serialized header and ciphertext, carrying the serialized header bytes for
+/// reuse as AEAD AAD.
+pub(crate) struct VerifiedBlobHeader {
+    header_bytes: Vec<u8>,
+}
+
 /// Output of the creator upload pipeline: one shared encrypted blob, its BLAKE3 `asset_hash`,
 /// and the random 32-byte Content Encryption Key (CEK) retained by the creator / license authority.
 pub struct PublishedAsset {
@@ -111,6 +118,14 @@ impl EncryptedAssetBlob {
     ///
     /// MUST be called before decrypting or rendering any geometry.
     pub fn verify_creator_signature(&self) -> Result<(), AssetError> {
+        self.verify_creator_signature_with_header().map(|_| ())
+    }
+
+    /// Verifies the creator's DID and Ed25519 signature once and returns the canonically
+    /// serialized header bytes for reuse as AEAD AAD during decryption.
+    pub(crate) fn verify_creator_signature_with_header(
+        &self,
+    ) -> Result<VerifiedBlobHeader, AssetError> {
         let header_bytes = bincode::serialize(&self.header)
             .map_err(|e| AssetError::Serialization(e.to_string()))?;
         let digest = Self::signing_digest(&header_bytes, &self.ciphertext);
@@ -119,17 +134,25 @@ impl EncryptedAssetBlob {
             &self.header.creator_public_key,
             &digest,
             &self.creator_signature,
-        )
+        )?;
+        Ok(VerifiedBlobHeader { header_bytes })
     }
 
     /// Decrypts the ciphertext exclusively into a `Zeroizing<Vec<u8>>` buffer in volatile RAM.
     ///
     /// Enforces creator DID signature verification before attempting AEAD decryption.
     pub fn decrypt_in_ram(&self, cek: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, AssetError> {
-        self.verify_creator_signature()?;
+        let verified_header = self.verify_creator_signature_with_header()?;
+        self.decrypt_in_ram_with_verified_header(cek, &verified_header)
+    }
 
-        let aad = bincode::serialize(&self.header)
-            .map_err(|e| AssetError::Serialization(e.to_string()))?;
+    /// Decrypts the ciphertext exclusively into a `Zeroizing<Vec<u8>>` buffer in volatile RAM
+    /// using a header whose creator DID signature was already verified.
+    pub(crate) fn decrypt_in_ram_with_verified_header(
+        &self,
+        cek: &[u8; 32],
+        verified_header: &VerifiedBlobHeader,
+    ) -> Result<Zeroizing<Vec<u8>>, AssetError> {
         let cipher = ChaCha20Poly1305::new(Key::from_slice(cek));
         let nonce = Nonce::from_slice(&self.header.aead_nonce);
         let plaintext = cipher
@@ -137,7 +160,7 @@ impl EncryptedAssetBlob {
                 nonce,
                 Payload {
                     msg: &self.ciphertext,
-                    aad: &aad,
+                    aad: &verified_header.header_bytes,
                 },
             )
             .map_err(|_| AssetError::BlobDecryptionFailed)?;

@@ -236,13 +236,13 @@ impl VolatileMesh {
         })
     }
 
-    /// Converts the watermarked volatile mesh into a GPU upload buffer.
-    pub fn into_gpu_upload_buffer(self, asset_hash: [u8; 32]) -> GpuUploadBuffer {
+    /// Converts the watermarked volatile mesh into a GPU upload buffer by moving its buffers.
+    pub fn into_gpu_upload_buffer(mut self, asset_hash: [u8; 32]) -> GpuUploadBuffer {
         GpuUploadBuffer {
             asset_hash,
-            vertex_positions: self.positions.clone(),
-            uvs: self.uvs.clone(),
-            texture_bytes: self.texture_bytes.clone(),
+            vertex_positions: std::mem::take(&mut self.positions),
+            uvs: std::mem::take(&mut self.uvs),
+            texture_bytes: std::mem::take(&mut self.texture_bytes),
         }
     }
 }

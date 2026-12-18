@@ -73,14 +73,37 @@ impl ClientAssetLoader {
         envelope: &LicenseEnvelope,
         now_unix: u64,
     ) -> Result<LoadedAsset, AssetError> {
+        if let Some(cache) = &self.disk_cache {
+            if let Some(encrypted_bytes) = cache.get_encrypted_blob(asset_hash)? {
+                let blob = EncryptedAssetBlob::from_bytes(&encrypted_bytes)?;
+                drop(encrypted_bytes);
+                let gpu_buffer =
+                    self.decrypt_and_watermark_verified_blob(asset_hash, blob, envelope, now_unix)?;
+                return Ok(LoadedAsset {
+                    asset_hash: *asset_hash,
+                    fetch_source: FetchSource::LocalDiskCache,
+                    gpu_buffer,
+                });
+            }
+        }
+
         let (encrypted_bytes, fetch_source) = swarm.fetch_blob(&self.viewer_did, asset_hash)?;
+
+        // Verify BLAKE3 content hash once before persisting to disk or decrypting.
+        let actual_hash = AssetHash::compute(&encrypted_bytes);
+        if &actual_hash != asset_hash {
+            return Err(AssetError::HashMismatch {
+                expected: asset_hash.to_hex(),
+                actual: actual_hash.to_hex(),
+            });
+        }
 
         // If a local disk cache is configured, persist ONLY the encrypted base blob.
         if let Some(cache) = &self.disk_cache {
-            cache.put_encrypted_blob(asset_hash, &encrypted_bytes)?;
+            cache.put_verified_encrypted_blob(asset_hash, &encrypted_bytes)?;
         }
 
-        let gpu_buffer = self.verify_decrypt_and_watermark_in_ram(
+        let gpu_buffer = self.decrypt_and_watermark_verified_hash(
             asset_hash,
             &encrypted_bytes,
             envelope,
@@ -112,11 +135,38 @@ impl ClientAssetLoader {
             });
         }
 
-        // 2. Deserialize encrypted base blob and verify creator DID signature BEFORE decryption.
-        let blob = EncryptedAssetBlob::from_bytes(encrypted_blob_bytes)?;
-        blob.verify_creator_signature()?;
+        self.decrypt_and_watermark_verified_hash(
+            expected_hash,
+            encrypted_blob_bytes,
+            envelope,
+            now_unix,
+        )
+    }
 
-        // 3. Verify license authority signature, expiry, viewer binding, and unwrap CEK in RAM.
+    /// Decrypts and watermarks an encrypted blob whose BLAKE3 content hash has already been
+    /// verified against `expected_hash`.
+    pub(crate) fn decrypt_and_watermark_verified_hash(
+        &self,
+        expected_hash: &AssetHash,
+        encrypted_blob_bytes: &[u8],
+        envelope: &LicenseEnvelope,
+        now_unix: u64,
+    ) -> Result<GpuUploadBuffer, AssetError> {
+        let blob = EncryptedAssetBlob::from_bytes(encrypted_blob_bytes)?;
+        self.decrypt_and_watermark_verified_blob(expected_hash, blob, envelope, now_unix)
+    }
+
+    fn decrypt_and_watermark_verified_blob(
+        &self,
+        expected_hash: &AssetHash,
+        blob: EncryptedAssetBlob,
+        envelope: &LicenseEnvelope,
+        now_unix: u64,
+    ) -> Result<GpuUploadBuffer, AssetError> {
+        // 1. Verify creator DID signature BEFORE decryption.
+        let verified_header = blob.verify_creator_signature_with_header()?;
+
+        // 2. Verify license authority signature, expiry, viewer binding, and unwrap CEK in RAM.
         let cek = envelope.verify_and_unwrap_cek(
             expected_hash,
             &self.viewer_did,
@@ -124,18 +174,21 @@ impl ClientAssetLoader {
             now_unix,
         )?;
 
-        // 4. Decrypt base blob exclusively in volatile RAM (`Zeroizing<Vec<u8>>`).
-        let plaintext_glb = blob.decrypt_in_ram(&cek)?;
+        // 3. Decrypt base blob exclusively in volatile RAM (`Zeroizing<Vec<u8>>`).
+        let plaintext_glb = blob.decrypt_in_ram_with_verified_header(&cek, &verified_header)?;
+        drop(verified_header);
+        drop(blob);
 
-        // 5. Parse GLB in RAM and apply per-viewer micro-shift watermark before GPU upload.
+        // 4. Parse GLB in RAM and apply per-viewer micro-shift watermark before GPU upload.
         let mut volatile_mesh = VolatileMesh::from_glb_bytes(&plaintext_glb)?;
+        drop(plaintext_glb);
         apply_watermark_in_ram(
             &mut volatile_mesh,
             expected_hash.as_bytes(),
             &envelope.payload.watermark_patch,
         )?;
 
-        // 6. Produce GPU upload buffer; `plaintext_glb`, `cek`, and `volatile_mesh` zeroize on drop.
+        // 5. Produce GPU upload buffer; `cek` and `volatile_mesh` zeroize on drop.
         Ok(volatile_mesh.into_gpu_upload_buffer(*expected_hash.as_bytes()))
     }
 }

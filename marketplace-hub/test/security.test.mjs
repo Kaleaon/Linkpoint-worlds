@@ -255,7 +255,7 @@ test('GET / and static UI assets return a strict Content-Security-Policy header'
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    for (const staticPath of ['/', '/app.js', '/styles.css', '/crypto/blake3.mjs']) {
+    for (const staticPath of ['/', '/app.js', '/announcer.js', '/styles.css', '/crypto/blake3.mjs']) {
       const res = await fetch(`${base}${staticPath}`);
       assert.equal(res.status, 200);
       const csp = res.headers.get('content-security-policy');
@@ -295,6 +295,8 @@ test('Inert HTML canaries submitted via POST /api/listings render safely across 
       document,
       fetch: (url, opts) => fetch(url.startsWith('http') ? url : `${base}${url}`, opts),
       blake3Hex,
+      announceStatus: () => {},
+      announceAlert: () => {},
       crypto: globalThis.crypto,
       btoa: globalThis.btoa,
       TextEncoder,

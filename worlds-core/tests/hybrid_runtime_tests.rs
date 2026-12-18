@@ -885,3 +885,365 @@ async fn creator_permanent_retirement_activates_did_verified_escrow_bundle() {
     assert_eq!(badge.badge_label, "Archived Local Mode");
     assert!(badge.visible);
 }
+
+#[test]
+fn compile_verified_rejects_unsigned_tampered_wrong_item_wrong_kind_and_wrong_did() {
+    let creator = DidKeypair::from_secret_bytes([11u8; 32]);
+    let attacker = DidKeypair::from_secret_bytes([12u8; 32]);
+    let sandbox = LocalWasmSandbox::new(SandboxLimits::default());
+
+    // 1. Unsigned (empty signature)
+    let mut unsigned = creator.sign_wasm_module(
+        "rover-11",
+        WasmModuleKind::LocalFallback,
+        1,
+        vehicle_fallback_wasm(),
+    );
+    unsigned.signature.clear();
+    assert!(matches!(
+        sandbox.compile_verified(
+            &unsigned,
+            "rover-11",
+            creator.did(),
+            WasmModuleKind::LocalFallback,
+        ),
+        Err(SandboxError::VerificationFailed(
+            IdentityError::InvalidSignatureLength(0)
+        ))
+    ));
+
+    // 2. Tampered WASM byte
+    let mut tampered = creator.sign_wasm_module(
+        "rover-11",
+        WasmModuleKind::LocalFallback,
+        1,
+        vehicle_fallback_wasm(),
+    );
+    tampered.wasm_bytes[0] ^= 0xff;
+    assert!(matches!(
+        sandbox.compile_verified(
+            &tampered,
+            "rover-11",
+            creator.did(),
+            WasmModuleKind::LocalFallback,
+        ),
+        Err(SandboxError::VerificationFailed(
+            IdentityError::ContentHashMismatch
+        ))
+    ));
+
+    // 3. Wrong item_id
+    let valid = creator.sign_wasm_module(
+        "rover-11",
+        WasmModuleKind::LocalFallback,
+        1,
+        vehicle_fallback_wasm(),
+    );
+    assert!(matches!(
+        sandbox.compile_verified(
+            &valid,
+            "rover-other",
+            creator.did(),
+            WasmModuleKind::LocalFallback,
+        ),
+        Err(SandboxError::VerificationFailed(
+            IdentityError::ItemIdMismatch { .. }
+        ))
+    ));
+
+    // 4. Wrong WasmModuleKind
+    assert!(matches!(
+        sandbox.compile_verified(
+            &valid,
+            "rover-11",
+            creator.did(),
+            WasmModuleKind::EscrowArchival,
+        ),
+        Err(SandboxError::VerificationFailed(
+            IdentityError::ModuleKindMismatch { .. }
+        ))
+    ));
+
+    // 5. Wrong creator DID
+    let wrong_did = attacker.sign_wasm_module(
+        "rover-11",
+        WasmModuleKind::LocalFallback,
+        1,
+        vehicle_fallback_wasm(),
+    );
+    assert!(matches!(
+        sandbox.compile_verified(
+            &wrong_did,
+            "rover-11",
+            creator.did(),
+            WasmModuleKind::LocalFallback,
+        ),
+        Err(SandboxError::VerificationFailed(
+            IdentityError::CreatorDidMismatch { .. }
+        ))
+    ));
+
+    assert_eq!(sandbox.compile_count(), 0);
+
+    // 6. Valid module compiles once and exposes verified metadata
+    let compiled = sandbox
+        .compile_verified(
+            &valid,
+            "rover-11",
+            creator.did(),
+            WasmModuleKind::LocalFallback,
+        )
+        .unwrap();
+    assert_eq!(sandbox.compile_count(), 1);
+    assert_eq!(compiled.item_id(), "rover-11");
+    assert_eq!(compiled.creator_did(), creator.did());
+    assert_eq!(compiled.kind(), WasmModuleKind::LocalFallback);
+    assert_eq!(compiled.blake3_hash(), &valid.blake3_hash);
+}
+
+#[test]
+fn register_item_and_activate_escrow_reject_invalid_wasm_eagerly() {
+    let creator = DidKeypair::from_secret_bytes([13u8; 32]);
+    let transport = Arc::new(SimulatedIrohTransport::new());
+    let clock = Arc::new(MockClock::new(110_000));
+    let mut runtime = HybridScriptRuntime::new(ScriptRuntimeConfig::default(), transport, clock);
+
+    // Invalid fallback WASM bytes (validly signed) must fail eagerly during register_item.
+    let bad_fallback = creator.sign_wasm_module(
+        "bad-wasm-item",
+        WasmModuleKind::LocalFallback,
+        1,
+        b"not valid wasm bytecode".to_vec(),
+    );
+    let bad_pkg = InteractiveItemPackage {
+        item_id: "bad-wasm-item".to_string(),
+        display_name: "Broken Rover".to_string(),
+        creator_did: creator.did().to_string(),
+        remote_endpoint_id: Some("iroh://creator-node-1".to_string()),
+        fallback_module: Some(bad_fallback),
+        ownership_receipt: None,
+        escrow_bundle: None,
+    };
+    assert!(matches!(
+        runtime.register_item(bad_pkg),
+        Err(RuntimeError::Sandbox(SandboxError::WasmError(_)))
+    ));
+    assert!(matches!(
+        runtime.item_mode("bad-wasm-item"),
+        Err(RuntimeError::ItemNotFound(_))
+    ));
+
+    // Register a valid item, then try activating an escrow bundle with invalid WASM bytecode.
+    runtime
+        .register_item(make_vehicle_package(&creator, "rover-13"))
+        .unwrap();
+    let bad_archival = creator.sign_wasm_module(
+        "rover-13",
+        WasmModuleKind::EscrowArchival,
+        2,
+        b"corrupt archival wasm".to_vec(),
+    );
+    let grant = creator.sign_retirement_grant(
+        "rover-13",
+        bad_archival.blake3_hash,
+        None,
+        100_000,
+        "Creator sunset",
+    );
+    let bad_escrow = EscrowBundle {
+        archival_module: bad_archival,
+        retirement_grant: grant,
+    };
+    assert!(matches!(
+        runtime.activate_escrow_bundle("rover-13", Some(bad_escrow)),
+        Err(RuntimeError::Sandbox(SandboxError::WasmError(_)))
+    ));
+    // Mode must remain unchanged when escrow compilation fails.
+    assert_eq!(
+        runtime.item_mode("rover-13").unwrap(),
+        ExecutionMode::RemoteOnline
+    );
+}
+
+#[test]
+fn execute_compiled_matches_execute_verified_and_isolates_ticks() {
+    let creator = DidKeypair::from_secret_bytes([14u8; 32]);
+    let sandbox = LocalWasmSandbox::new(SandboxLimits::default());
+
+    let signed = creator.sign_wasm_module(
+        "rover-14",
+        WasmModuleKind::LocalFallback,
+        1,
+        vehicle_fallback_wasm(),
+    );
+    let compiled = sandbox
+        .compile_verified(
+            &signed,
+            "rover-14",
+            creator.did(),
+            WasmModuleKind::LocalFallback,
+        )
+        .unwrap();
+
+    let mut verified_state = 0i32.to_le_bytes().to_vec();
+    let mut compiled_state = 0i32.to_le_bytes().to_vec();
+    for delta in [1u8, 2, 3, 255] {
+        let input = [b's', b't', b'e', b'e', b'r', b':', delta];
+        let v_out = sandbox
+            .execute_verified(
+                &signed,
+                "rover-14",
+                creator.did(),
+                WasmModuleKind::LocalFallback,
+                &input,
+                &verified_state,
+            )
+            .unwrap();
+        let c_out = sandbox
+            .execute_compiled(&compiled, &input, &compiled_state)
+            .unwrap();
+        assert_eq!(c_out, v_out);
+        verified_state = v_out.new_state;
+        compiled_state = c_out.new_state;
+    }
+
+    // Verify per-tick store isolation: mutable global and linear memory must reset each tick.
+    let stateful_wasm = wat::parse_str(
+        r#"
+        (module
+          (import "env" "host_write_output" (func $write_output (param i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (global $counter (mut i32) (i32.const 0))
+          (func (export "on_action") (param i32 i32) (result i32)
+            (global.set $counter (i32.add (global.get $counter) (i32.const 1)))
+            (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1)))
+            (i32.store (i32.const 4) (global.get $counter))
+            (drop (call $write_output (i32.const 0) (i32.const 8)))
+            (i32.const 8)
+          )
+        )
+        "#,
+    )
+    .unwrap();
+    let signed_stateful =
+        creator.sign_wasm_module("iso-14", WasmModuleKind::LocalFallback, 1, stateful_wasm);
+    let compiled_stateful = sandbox
+        .compile_verified(
+            &signed_stateful,
+            "iso-14",
+            creator.did(),
+            WasmModuleKind::LocalFallback,
+        )
+        .unwrap();
+
+    let first = sandbox
+        .execute_compiled(&compiled_stateful, b"", b"")
+        .unwrap();
+    let second = sandbox
+        .execute_compiled(&compiled_stateful, b"", b"")
+        .unwrap();
+    let expected: Vec<u8> = [1i32.to_le_bytes(), 1i32.to_le_bytes()].concat();
+    assert_eq!(first.output, expected);
+    assert_eq!(second.output, expected);
+}
+
+#[test]
+fn checkpoint_should_checkpoint_gates_high_frequency_ticks() {
+    assert!(!LoroCheckpointStore::should_checkpoint(
+        CheckpointReason::HighFrequencyTick
+    ));
+    assert!(LoroCheckpointStore::should_checkpoint(
+        CheckpointReason::ModeTransition
+    ));
+    assert!(LoroCheckpointStore::should_checkpoint(
+        CheckpointReason::SessionEscalation
+    ));
+    assert!(LoroCheckpointStore::should_checkpoint(
+        CheckpointReason::SpatialCellHandoff
+    ));
+    assert!(LoroCheckpointStore::should_checkpoint(
+        CheckpointReason::ReconciliationCommit
+    ));
+    assert!(LoroCheckpointStore::should_checkpoint(
+        CheckpointReason::SafeMilestone
+    ));
+
+    let mut store = LoroCheckpointStore::new(CheckpointPolicy::default());
+    let cp = ItemCheckpoint::new("rover-cp", 1, vec![1, 2, 3, 4], "local_fallback", None, 100);
+    assert!(!store
+        .maybe_save_checkpoint(&cp, CheckpointReason::HighFrequencyTick)
+        .unwrap());
+    assert_eq!(store.total_writes(), 0);
+}
+
+#[tokio::test]
+async fn hybrid_runtime_compiles_fallback_and_escrow_modules_once_across_repeated_ticks() {
+    let creator = DidKeypair::from_secret_bytes([15u8; 32]);
+    let buyer = DidKeypair::from_secret_bytes([16u8; 32]);
+    let transport = Arc::new(SimulatedIrohTransport::new());
+    let clock = Arc::new(MockClock::new(120_000));
+
+    let archival = creator.sign_wasm_module(
+        "rover-cache",
+        WasmModuleKind::EscrowArchival,
+        2,
+        vehicle_escrow_archival_wasm(),
+    );
+    let grant = creator.sign_retirement_grant(
+        "rover-cache",
+        archival.blake3_hash,
+        Some(buyer.did().to_string()),
+        100_000,
+        "Creator retired",
+    );
+    let receipt = creator.sign_ownership_receipt("rover-cache", buyer.did(), 50_000);
+
+    let mut pkg = make_vehicle_package(&creator, "rover-cache");
+    pkg.ownership_receipt = Some(receipt);
+    pkg.escrow_bundle = Some(EscrowBundle {
+        archival_module: archival,
+        retirement_grant: grant,
+    });
+
+    let mut runtime = HybridScriptRuntime::new(
+        ScriptRuntimeConfig::default(),
+        transport.clone(),
+        clock.clone(),
+    );
+    runtime.register_item(pkg).unwrap();
+    assert_eq!(runtime.sandbox().compile_count(), 1);
+
+    // Run 30 ticks in LocalFallback mode: fallback module must be compiled only once.
+    transport.set_online(false);
+    for tick in 1..=30 {
+        clock.advance_ms(16);
+        let res = runtime
+            .execute_action("rover-cache", "steer", &[1])
+            .await
+            .unwrap();
+        assert!(res.executed_locally);
+        assert_eq!(i32::from_le_bytes(res.output.try_into().unwrap()), tick * 5);
+    }
+    assert_eq!(runtime.sandbox().compile_count(), 1);
+    assert_eq!(runtime.checkpoint_store().total_writes(), 1);
+
+    // Activate escrow archival bundle: archival module compiles once, then never again.
+    runtime.activate_escrow_bundle("rover-cache", None).unwrap();
+    assert_eq!(runtime.sandbox().compile_count(), 2);
+
+    let base_heading = 30 * 5;
+    for tick in 1..=30 {
+        clock.advance_ms(16);
+        let res = runtime
+            .execute_action("rover-cache", "steer", &[1])
+            .await
+            .unwrap();
+        assert!(res.executed_locally);
+        assert!(matches!(res.mode, ExecutionMode::EscrowArchived { .. }));
+        assert_eq!(
+            i32::from_le_bytes(res.output.try_into().unwrap()),
+            base_heading + tick * 10
+        );
+    }
+    assert_eq!(runtime.sandbox().compile_count(), 2);
+}

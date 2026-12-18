@@ -72,14 +72,16 @@ async fn two_peer_snapshot_datagrams_and_refusal() {
         "My World",
         &owner,
     );
-    world.spawn_object(
-        None,
-        "blake3:aa",
-        [0.0, 65.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-        [1.0; 3],
-        &owner,
-    );
+    world
+        .spawn_object(
+            None,
+            "blake3:aa",
+            [0.0, 65.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            &owner,
+        )
+        .unwrap();
     let world = Arc::new(Mutex::new(world));
     let host_world = world.clone();
     let host = tokio::spawn(async move {
@@ -94,14 +96,16 @@ async fn two_peer_snapshot_datagrams_and_refusal() {
         "My World",
         "guest",
     );
-    guest.spawn_object(
-        None,
-        "blake3:bb",
-        [1.0, 65.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-        [1.0; 3],
-        "guest",
-    );
+    guest
+        .spawn_object(
+            None,
+            "blake3:bb",
+            [1.0, 65.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0; 3],
+            "guest",
+        )
+        .unwrap();
     let edit = guest.export_snapshot();
 
     eprintln!("binding joiner");

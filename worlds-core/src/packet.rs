@@ -63,6 +63,23 @@ impl AvatarPacket {
         {
             return None;
         }
+        // Reject zero or wildly non-unit quaternions.
+        let norm_sq = pkt.rot[0] * pkt.rot[0]
+            + pkt.rot[1] * pkt.rot[1]
+            + pkt.rot[2] * pkt.rot[2]
+            + pkt.rot[3] * pkt.rot[3];
+        if !norm_sq.is_finite() || (norm_sq - 1.0).abs() > 1e-2 {
+            return None;
+        }
         Some(pkt)
+    }
+}
+
+/// Returns `true` if `incoming` is strictly newer than `last_tick` using wraparound-safe
+/// 32-bit sequence comparison, dropping duplicate and out-of-order datagrams.
+pub fn is_newer_tick(last_tick: Option<u32>, incoming: u32) -> bool {
+    match last_tick {
+        None => true,
+        Some(last) => incoming != last && incoming.wrapping_sub(last) < (u32::MAX / 2),
     }
 }
