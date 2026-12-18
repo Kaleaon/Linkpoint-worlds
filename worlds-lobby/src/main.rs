@@ -132,6 +132,7 @@ struct LobbyState {
     https_fallback_base: String,
     client_bin: Option<PathBuf>,
     launch_client: bool,
+    local_social: bool,
     session: Option<ActiveSession>,
     pending_deep_link: Option<PendingDeepLink>,
     history: WorldHistoryStore,
@@ -187,6 +188,7 @@ impl LobbyState {
             https_fallback_base,
             client_bin,
             launch_client,
+            local_social,
             session: None,
             pending_deep_link: None,
             history: WorldHistoryStore::load_or_empty(history_path),
@@ -522,30 +524,37 @@ fn resolve_client_binary(override_path: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Binds a real `iroh` endpoint using the persistent identity key via `bind_host_with_key`,
-/// falling back to a local `iroh` endpoint if external relays are unreachable (e.g. offline/sandbox).
-async fn bind_iroh_host_endpoint(secret: iroh::SecretKey) -> Result<iroh::Endpoint, String> {
-    match tokio::time::timeout(
-        Duration::from_secs(4),
-        bind_host_with_key(Some(secret.clone())),
-    )
-    .await
-    {
-        Ok(Ok(ep)) => Ok(ep),
-        _ => match bind_local_with_key(Some(secret.clone())).await {
-            Ok(ep) => Ok(ep),
-            Err(_) => {
-                // Fallback to an ephemeral localhost port if 18806 is already bound.
-                iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-                    .alpns(vec![worlds_core::net::ALPN.to_vec()])
-                    .relay_mode(iroh::RelayMode::Disabled)
-                    .secret_key(secret)
-                    .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
-                    .map_err(|e| format!("failed to configure local iroh endpoint: {e}"))?
-                    .bind()
-                    .await
-                    .map_err(|e| format!("failed to bind local iroh endpoint: {e}"))
-            }
-        },
+/// falling back to a local `iroh` endpoint if `local_only` is set or external relays are
+/// unreachable (e.g. offline/sandbox/CI).
+async fn bind_iroh_host_endpoint(
+    secret: iroh::SecretKey,
+    local_only: bool,
+) -> Result<iroh::Endpoint, String> {
+    if !local_only {
+        if let Ok(Ok(ep)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            bind_host_with_key(Some(secret.clone())),
+        )
+        .await
+        {
+            return Ok(ep);
+        }
+    }
+
+    match bind_local_with_key(Some(secret.clone())).await {
+        Ok(ep) => Ok(ep),
+        Err(_) => {
+            // Fallback to an ephemeral localhost port if 18806 is already bound.
+            iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .alpns(vec![worlds_core::net::ALPN.to_vec()])
+                .relay_mode(iroh::RelayMode::Disabled)
+                .secret_key(secret)
+                .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+                .map_err(|e| format!("failed to configure local iroh endpoint: {e}"))?
+                .bind()
+                .await
+                .map_err(|e| format!("failed to bind local iroh endpoint: {e}"))
+        }
     }
 }
 
@@ -820,7 +829,7 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         .and_then(Value::as_f64)
         .unwrap_or(DEFAULT_WORLD_RADIUS_METERS);
 
-    let (cfg, secret_key, owner_id, runtime, social) = {
+    let (cfg, secret_key, owner_id, local_only, runtime, social) = {
         let mut guard = state.lock().unwrap();
         let owner_pubkey = guard.signing_key.verifying_key().to_bytes();
         let cfg = match WorldConfig::new_random(name, manifold, radius, owner_pubkey) {
@@ -832,12 +841,13 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
             cfg,
             guard.identity.secret_key(),
             guard.identity.id(),
+            guard.local_social,
             Arc::clone(&guard.runtime),
             Arc::clone(&guard.social),
         )
     };
 
-    let endpoint = match runtime.block_on(bind_iroh_host_endpoint(secret_key)) {
+    let endpoint = match runtime.block_on(bind_iroh_host_endpoint(secret_key, local_only)) {
         Ok(ep) => ep,
         Err(e) => return api_err(&format!("Could not start your world: {e}")),
     };
