@@ -741,7 +741,7 @@ fn topological_sort_kahn(
 
 /// Derives a 32-byte deterministic substream seed from `(version, world_seed, node_id)`.
 pub fn derive_node_seed(version: u32, world_seed: u64, node_id: &str) -> [u8; 32] {
-    let mut hasher = ::blake3::Hasher::new();
+    let mut hasher = blake3::Hasher::new();
     hasher.update(b"linkpoint.procedural.node.v1");
     hasher.update(&version.to_le_bytes());
     hasher.update(&world_seed.to_le_bytes());
@@ -884,7 +884,7 @@ impl Heightfield {
         self.heights.len() * std::mem::size_of::<f32>()
     }
 
-    fn update_hash(&self, hasher: &mut ::blake3::Hasher) {
+    fn update_hash(&self, hasher: &mut blake3::Hasher) {
         hasher.update(b"heightfield");
         hasher.update(&self.width.to_le_bytes());
         hasher.update(&self.height.to_le_bytes());
@@ -911,7 +911,7 @@ impl ProceduralMaterial {
         self.albedo_rgba8.len() + self.roughness_r8.len() + self.normal_rgb8.len()
     }
 
-    fn update_hash(&self, hasher: &mut ::blake3::Hasher) {
+    fn update_hash(&self, hasher: &mut blake3::Hasher) {
         hasher.update(b"material");
         hasher.update(&self.width.to_le_bytes());
         hasher.update(&self.height.to_le_bytes());
@@ -951,7 +951,7 @@ impl ProceduralMesh {
             + self.indices.len() * 4
     }
 
-    fn update_hash(&self, hasher: &mut ::blake3::Hasher) {
+    fn update_hash(&self, hasher: &mut blake3::Hasher) {
         hasher.update(b"mesh");
         hasher.update(&(self.positions.len() as u64).to_le_bytes());
         for p in &self.positions {
@@ -997,7 +997,7 @@ pub struct GeneratedWorld {
 impl GeneratedWorld {
     /// Computes a deterministic 32-byte BLAKE3 hash over all generated outputs.
     pub fn content_hash(&self) -> [u8; 32] {
-        let mut hasher = ::blake3::Hasher::new();
+        let mut hasher = blake3::Hasher::new();
         hasher.update(b"linkpoint.procedural.world.v1");
         if let Some(ref terrain) = self.terrain_heightmap {
             hasher.update(&[1u8]);
@@ -1046,7 +1046,7 @@ impl GeneratedWorld {
 }
 
 #[inline]
-fn hash_f32(hasher: &mut ::blake3::Hasher, v: f32) {
+fn hash_f32(hasher: &mut blake3::Hasher, v: f32) {
     let canonical = if v == 0.0 { 0.0f32 } else { v };
     hasher.update(&canonical.to_bits().to_le_bytes());
 }
@@ -1071,7 +1071,7 @@ impl NodeValue {
     }
 
     fn hash(&self) -> [u8; 32] {
-        let mut hasher = ::blake3::Hasher::new();
+        let mut hasher = blake3::Hasher::new();
         match self {
             Self::Terrain(h) => h.update_hash(&mut hasher),
             Self::Material(m) => m.update_hash(&mut hasher),

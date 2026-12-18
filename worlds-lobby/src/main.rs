@@ -1,16 +1,17 @@
 //! `worlds-lobby`: Built-in Starter Lobby HTTP server, single-instance IPC launcher,
 //! and OS `linkpoint://join` custom URI handler for Linkpoint Worlds.
 
+use ed25519_dalek::SigningKey;
+use rand::rngs::OsRng;
+use serde_json::{json, Value};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use worlds_core::crypto::Keypair;
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
-use worlds_core::json::{self, obj, JsonValue};
 use worlds_core::signed_invite::{
     parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE,
 };
@@ -22,7 +23,7 @@ const INVITE_FALLBACK_HTML: &str = include_str!("../../web/invite/index.html");
 
 enum ActiveSession {
     Hosting {
-        host: WorldHost,
+        host: Box<WorldHost>,
         invite: InvitePayload,
     },
     Joined {
@@ -38,7 +39,7 @@ struct PendingDeepLink {
 }
 
 struct LobbyState {
-    keypair: Keypair,
+    signing_key: SigningKey,
     https_fallback_base: String,
     session: Option<ActiveSession>,
     pending_deep_link: Option<PendingDeepLink>,
@@ -48,7 +49,7 @@ struct LobbyState {
 impl LobbyState {
     fn new(history_path: PathBuf, https_fallback_base: String) -> Self {
         Self {
-            keypair: Keypair::generate(),
+            signing_key: SigningKey::generate(&mut OsRng),
             https_fallback_base,
             session: None,
             pending_deep_link: None,
@@ -82,80 +83,55 @@ impl LobbyState {
         }
     }
 
-    fn state_json(&self) -> JsonValue {
+    fn state_json(&self) -> Value {
         let (session_val, invite_val) = match &self.session {
             Some(ActiveSession::Hosting { host, invite }) => {
                 let doc = host.current_doc();
-                let s = obj(vec![
-                    ("role", JsonValue::String("host".into())),
-                    ("world", doc.config.to_json()),
-                    (
-                        "guests",
-                        JsonValue::Array(
-                            host.connected_guests()
-                                .into_iter()
-                                .map(JsonValue::String)
-                                .collect(),
-                        ),
-                    ),
-                ]);
-                let inv = obj(vec![
-                    ("custom_uri", JsonValue::String(invite.to_custom_uri())),
-                    (
-                        "https_url",
-                        JsonValue::String(invite.to_https_url(&self.https_fallback_base)),
-                    ),
-                    ("raw_ticket", JsonValue::String(invite.ticket.clone())),
-                ]);
+                let s = json!({
+                    "role": "host",
+                    "world": doc.config.to_json(),
+                    "guests": host.connected_guests(),
+                });
+                let inv = json!({
+                    "custom_uri": invite.to_custom_uri(),
+                    "https_url": invite.to_https_url(&self.https_fallback_base),
+                    "raw_ticket": invite.ticket,
+                });
                 (s, inv)
             }
             Some(ActiveSession::Joined { doc, invite_uri }) => {
-                let s = obj(vec![
-                    ("role", JsonValue::String("guest".into())),
-                    ("world", doc.config.to_json()),
-                ]);
-                let inv = obj(vec![
-                    ("custom_uri", JsonValue::String(invite_uri.clone())),
-                    ("https_url", JsonValue::String(invite_uri.clone())),
-                    ("raw_ticket", JsonValue::String(String::new())),
-                ]);
+                let s = json!({
+                    "role": "guest",
+                    "world": doc.config.to_json(),
+                });
+                let inv = json!({
+                    "custom_uri": invite_uri,
+                    "https_url": invite_uri,
+                    "raw_ticket": "",
+                });
                 (s, inv)
             }
-            None => (JsonValue::Null, JsonValue::Null),
+            None => (Value::Null, Value::Null),
         };
 
         let pending_val = match &self.pending_deep_link {
-            Some(p) => obj(vec![
-                ("raw_uri", JsonValue::String(p.raw_uri.clone())),
-                ("valid", JsonValue::Bool(p.error.is_none())),
-                (
-                    "preview",
-                    p.preview
-                        .as_ref()
-                        .map(InvitePayload::to_preview_json)
-                        .unwrap_or(JsonValue::Null),
-                ),
-                (
-                    "error",
-                    p.error
-                        .as_ref()
-                        .map(|e| JsonValue::String(e.clone()))
-                        .unwrap_or(JsonValue::Null),
-                ),
-            ]),
-            None => JsonValue::Null,
+            Some(p) => json!({
+                "raw_uri": p.raw_uri,
+                "valid": p.error.is_none(),
+                "preview": p.preview.as_ref().map(InvitePayload::to_preview_json),
+                "error": p.error,
+            }),
+            None => Value::Null,
         };
 
-        obj(vec![
-            (
-                "identity_fingerprint",
-                JsonValue::String(self.keypair.fingerprint()),
-            ),
-            ("session", session_val),
-            ("invite", invite_val),
-            ("pending_deep_link", pending_val),
-            ("history", self.history.to_json()),
-        ])
+        let fingerprint = hex::encode(&self.signing_key.verifying_key().as_bytes()[..8]);
+        json!({
+            "identity_fingerprint": fingerprint,
+            "session": session_val,
+            "invite": invite_val,
+            "pending_deep_link": pending_val,
+            "history": self.history.to_json(),
+        })
     }
 }
 
@@ -346,28 +322,28 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             INVITE_FALLBACK_HTML,
         ),
         ("GET", "/api/state") => {
-            let payload = state.lock().unwrap().state_json().to_json_string();
+            let payload = state.lock().unwrap().state_json().to_string();
             send_http(&mut stream, 200, "application/json", &payload);
         }
         ("POST", "/api/host") => {
             let resp = handle_api_host(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/preview") => {
             let resp = handle_api_preview(&body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/join") => {
             let resp = handle_api_join(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/rotate-topic") => {
             let resp = handle_api_rotate_topic(&state);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/lock") => {
             let resp = handle_api_lock(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/leave") => {
             state.lock().unwrap().session = None;
@@ -375,16 +351,16 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
                 &mut stream,
                 200,
                 "application/json",
-                &obj(vec![("ok", JsonValue::Bool(true))]).to_json_string(),
+                &json!({ "ok": true }).to_string(),
             );
         }
         ("POST", "/api/bookmark") => {
             let resp = handle_api_bookmark(&state, &body_str);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/ipc/confirm") => {
             let resp = handle_api_ipc_confirm(&state);
-            send_http(&mut stream, 200, "application/json", &resp.to_json_string());
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
         ("POST", "/api/ipc/dismiss") => {
             state.lock().unwrap().pending_deep_link = None;
@@ -392,39 +368,37 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
                 &mut stream,
                 200,
                 "application/json",
-                &obj(vec![("ok", JsonValue::Bool(true))]).to_json_string(),
+                &json!({ "ok": true }).to_string(),
             );
         }
         _ => send_http(&mut stream, 404, "text/plain", "Not Found"),
     }
 }
 
-fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let name = val
-        .get("world_name")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
+    let name = val.get("world_name").and_then(Value::as_str).unwrap_or("");
     let manifold = val
         .get("manifold")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .and_then(ManifoldKind::from_str_loose)
         .unwrap_or(ManifoldKind::Sphere);
     let radius = val
         .get("radius")
-        .and_then(JsonValue::as_f64)
+        .and_then(Value::as_f64)
         .unwrap_or(DEFAULT_WORLD_RADIUS_METERS);
 
     let mut guard = state.lock().unwrap();
-    let cfg = match WorldConfig::new_random(name, manifold, radius, guard.keypair.public) {
+    let owner_pubkey = guard.signing_key.verifying_key().to_bytes();
+    let cfg = match WorldConfig::new_random(name, manifold, radius, owner_pubkey) {
         Ok(c) => c,
         Err(e) => return api_err(&e.to_string()),
     };
 
-    let host = match WorldHost::start(guard.keypair.clone(), cfg.clone(), "127.0.0.1:0") {
+    let host = match WorldHost::start(guard.signing_key.clone(), cfg.clone(), "127.0.0.1:0") {
         Ok(h) => h,
         Err(e) => return api_err(&format!("Could not start world host: {e}")),
     };
@@ -447,65 +421,59 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
         is_hosted_by_me: true,
     });
 
-    guard.session = Some(ActiveSession::Hosting { host, invite });
+    guard.session = Some(ActiveSession::Hosting {
+        host: Box::new(host),
+        invite,
+    });
 
-    obj(vec![
-        ("ok", JsonValue::Bool(true)),
-        ("world", cfg.to_json()),
-        (
-            "invite",
-            obj(vec![
-                ("custom_uri", JsonValue::String(custom_uri)),
-                ("https_url", JsonValue::String(https_url)),
-                ("raw_ticket", JsonValue::String(raw_ticket)),
-            ]),
-        ),
-    ])
+    json!({
+        "ok": true,
+        "world": cfg.to_json(),
+        "invite": {
+            "custom_uri": custom_uri,
+            "https_url": https_url,
+            "raw_ticket": raw_ticket,
+        },
+    })
 }
 
-fn handle_api_preview(body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_preview(body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let input = val.get("input").and_then(JsonValue::as_str).unwrap_or("");
+    let input = val.get("input").and_then(Value::as_str).unwrap_or("");
     match parse_join_input(input) {
-        Ok(JoinInput::Invite(invite)) => obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("kind", JsonValue::String("invite".into())),
-            ("preview", invite.to_preview_json()),
-        ]),
-        Ok(JoinInput::RawTicket(ticket)) => obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("kind", JsonValue::String("raw_ticket".into())),
-            (
-                "host_fingerprint",
-                JsonValue::String(worlds_core::crypto::hex_encode(&ticket.node_id[..8])),
-            ),
-            (
-                "addrs",
-                JsonValue::Array(ticket.addrs.into_iter().map(JsonValue::String).collect()),
-            ),
-        ]),
+        Ok(JoinInput::Invite(invite)) => json!({
+            "ok": true,
+            "kind": "invite",
+            "preview": invite.to_preview_json(),
+        }),
+        Ok(JoinInput::RawTicket(ticket)) => json!({
+            "ok": true,
+            "kind": "raw_ticket",
+            "host_fingerprint": hex::encode(&ticket.node_id[..8]),
+            "addrs": ticket.addrs,
+        }),
         Err(e) => api_err(&e.to_string()),
     }
 }
 
-fn handle_api_join(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_join(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let input = val.get("input").and_then(JsonValue::as_str).unwrap_or("");
+    let input = val.get("input").and_then(Value::as_str).unwrap_or("");
     let guest_name = val
         .get("guest_name")
-        .and_then(JsonValue::as_str)
+        .and_then(Value::as_str)
         .unwrap_or("Explorer");
 
     perform_join(state, input, guest_name)
 }
 
-fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -> JsonValue {
+fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -> Value {
     let doc = match join_world_from_input(input, guest_name) {
         Ok(d) => d,
         Err(e) => return api_err(&e.to_string()),
@@ -531,13 +499,13 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
         invite_uri: input.trim().to_string(),
     });
 
-    obj(vec![
-        ("ok", JsonValue::Bool(true)),
-        ("world", cfg.to_json()),
-    ])
+    json!({
+        "ok": true,
+        "world": cfg.to_json(),
+    })
 }
 
-fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
+fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> Value {
     let mut guard = state.lock().unwrap();
     let fallback_base = guard.https_fallback_base.clone();
     if let Some(ActiveSession::Hosting { host, invite }) = &mut guard.session {
@@ -560,59 +528,53 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
             bookmarked: false,
             is_hosted_by_me: true,
         });
-        obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            (
-                "topic_fingerprint",
-                JsonValue::String(cfg.topic_fingerprint()),
-            ),
-            ("https_url", JsonValue::String(https_url)),
-            ("custom_uri", JsonValue::String(custom_uri)),
-        ])
+        json!({
+            "ok": true,
+            "topic_fingerprint": cfg.topic_fingerprint(),
+            "https_url": https_url,
+            "custom_uri": custom_uri,
+        })
     } else {
         api_err("No hosted world is active.")
     }
 }
 
-fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let locked = val
-        .get("locked")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(true);
+    let locked = val.get("locked").and_then(Value::as_bool).unwrap_or(true);
     let mut guard = state.lock().unwrap();
     if let Some(ActiveSession::Hosting { host, .. }) = &mut guard.session {
         host.set_locked(locked);
-        obj(vec![
-            ("ok", JsonValue::Bool(true)),
-            ("locked", JsonValue::Bool(locked)),
-        ])
+        json!({
+            "ok": true,
+            "locked": locked,
+        })
     } else {
         api_err("No hosted world is active.")
     }
 }
 
-fn handle_api_bookmark(state: &Arc<Mutex<LobbyState>>, body: &str) -> JsonValue {
-    let val = match json::parse(body) {
+fn handle_api_bookmark(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return api_err(&format!("Invalid JSON: {e}")),
     };
-    let id = val.get("id").and_then(JsonValue::as_str).unwrap_or("");
+    let id = val.get("id").and_then(Value::as_str).unwrap_or("");
     let bookmarked = val
         .get("bookmarked")
-        .and_then(JsonValue::as_bool)
+        .and_then(Value::as_bool)
         .unwrap_or(true);
     let mut guard = state.lock().unwrap();
     match guard.history.set_bookmarked(id, bookmarked) {
-        Ok(found) => obj(vec![("ok", JsonValue::Bool(found))]),
+        Ok(found) => json!({ "ok": found }),
         Err(e) => api_err(&e.to_string()),
     }
 }
 
-fn handle_api_ipc_confirm(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
+fn handle_api_ipc_confirm(state: &Arc<Mutex<LobbyState>>) -> Value {
     let raw_uri = {
         let mut guard = state.lock().unwrap();
         match guard.pending_deep_link.take() {
@@ -623,11 +585,11 @@ fn handle_api_ipc_confirm(state: &Arc<Mutex<LobbyState>>) -> JsonValue {
     perform_join(state, &raw_uri, "Explorer")
 }
 
-fn api_err(message: &str) -> JsonValue {
-    obj(vec![
-        ("ok", JsonValue::Bool(false)),
-        ("error", JsonValue::String(message.to_string())),
-    ])
+fn api_err(message: &str) -> Value {
+    json!({
+        "ok": false,
+        "error": message,
+    })
 }
 
 fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {

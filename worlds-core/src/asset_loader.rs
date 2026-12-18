@@ -5,10 +5,10 @@
 //! `iroh-blobs` transfer and RAM decryption run, then smoothly blends into the
 //! RAM-decrypted mesh without writing any raw `.glb`/`.fbx` files to disk.
 
-use crate::blake3::Hash;
 use crate::encrypted_cache::{decrypt_asset_in_ram, CacheError, EncryptedBlobCache, RamMeshBuffer};
 use crate::manifold::Vec3d;
 use crate::session_keys::SessionKeyManager;
+use blake3::Hash;
 
 /// Placeholder geometry rendered immediately (`< 100 ms` / tick 0) on spawn.
 #[derive(Clone, Copy, Debug, PartialEq)]

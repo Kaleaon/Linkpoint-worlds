@@ -7,8 +7,8 @@
 //! executing proprietary WASM locally), exposes non-blocking plain-language
 //! UI status badges, and runs exponential-backoff reconnect + manual retry.
 
-use crate::blake3::{self, Hash};
 use crate::manifold::{ManifoldSurface, Vec3d};
+use blake3::Hash;
 
 /// Explicit latency thresholds for remote WASM Split Execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl LocalShellDescriptor {
             collision_bounds,
             safe_dismount_height_m: safe_dismount_height_m.max(0.5),
             creator_key_id: *creator_key,
-            signature: Hash([0u8; 32]),
+            signature: Hash::from_bytes([0u8; 32]),
         };
         let payload = desc.canonical_payload();
         desc.signature = blake3::keyed_hash(creator_key, &payload);
@@ -120,7 +120,7 @@ impl ShellSignatureVerifier for DefaultShellVerifier {
     fn verify(&self, descriptor: &LocalShellDescriptor) -> bool {
         let expected =
             blake3::keyed_hash(&descriptor.creator_key_id, &descriptor.canonical_payload());
-        expected.ct_eq(&descriptor.signature)
+        expected == descriptor.signature
     }
 }
 
