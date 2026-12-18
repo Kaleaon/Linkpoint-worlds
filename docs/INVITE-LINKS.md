@@ -35,6 +35,7 @@ web server logs.
 ### Pre-Dial Security Validation
 
 Before dialing any peer, `worlds_core::signed_invite::parse_join_input` enforces:
+
 1. Payload size cap (`MAX_INVITE_PAYLOAD_BYTES = 4096`).
 2. Protocol version compatibility (`v == 1`).
 3. Metadata bounds (world title, manifold enum, radius bounds).
