@@ -149,7 +149,7 @@ class WorldHost(
         }
         http.createContext("/") { ex ->
             if (ex.requestURI.path == "/" || ex.requestURI.path == "/welcome") {
-                reply(ex, 200, "text/html", welcomeHtml().toByteArray())
+                reply(ex, 200, "text/html; charset=utf-8", welcomeHtml().toByteArray(Charsets.UTF_8))
             } else {
                 reply(ex, 404, "text/plain", "not found".toByteArray())
             }
@@ -327,13 +327,23 @@ class WorldHost(
             </gridinfo>"""
     }
 
-    private fun welcomeHtml(): String =
-        "<!doctype html><title>${LlsdXml.escape(regionName)}</title>" +
+    private fun welcomeHtml(): String {
+        val description = pkg.manifest.description.takeIf { it.isNotBlank() }
+            ?.let { "<p>${LlsdXml.escape(it)}</p>" }
+            .orEmpty()
+        return "<!doctype html><html lang=\"en\"><head>" +
+            "<meta charset=\"utf-8\">" +
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+            "<title>${LlsdXml.escape(regionName)}</title>" +
+            "<style>code { overflow-wrap: break-word; overflow-wrap: anywhere; }</style>" +
+            "</head><body><main>" +
             "<h1>${LlsdXml.escape(regionName)}</h1>" +
-            "<p>${LlsdXml.escape(pkg.manifest.description)}</p>" +
+            description +
             "<p>A Linkpoint World served by world-host. Login URI: <code>${LlsdXml.escape(loginUrl)}</code></p>" +
             "<p>Access: ${LlsdXml.escape(config.authModeLabel)}. " +
-            "This host never asks for or forwards Second Life credentials.</p>"
+            "This host never asks for or forwards Second Life credentials.</p>" +
+            "</main></body></html>"
+    }
 
     private fun handleEventQueue(ex: HttpExchange) {
         ex.requestBody.readBytes()
