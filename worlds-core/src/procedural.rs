@@ -1690,7 +1690,7 @@ fn collect_output_issues(
 
 /// Derives a 32-byte deterministic substream seed from `(version, world_seed, node_id)`.
 pub fn derive_node_seed(version: u32, world_seed: u64, node_id: &str) -> [u8; 32] {
-    let mut hasher = ::blake3::Hasher::new();
+    let mut hasher = blake3::Hasher::new();
     hasher.update(b"linkpoint.procedural.node.v1");
     hasher.update(&version.to_le_bytes());
     hasher.update(&world_seed.to_le_bytes());
@@ -1833,14 +1833,12 @@ impl Heightfield {
         self.heights.len() * std::mem::size_of::<f32>()
     }
 
-    fn update_hash(&self, hasher: &mut ::blake3::Hasher) {
+    fn update_hash(&self, hasher: &mut blake3::Hasher) {
         hasher.update(b"heightfield");
         hasher.update(&self.width.to_le_bytes());
         hasher.update(&self.height.to_le_bytes());
         hash_f32(hasher, self.cell_size);
-        for &h in &self.heights {
-            hash_f32(hasher, h);
-        }
+        hash_f32_slice(hasher, &self.heights);
     }
 }
 
@@ -1860,7 +1858,7 @@ impl ProceduralMaterial {
         self.albedo_rgba8.len() + self.roughness_r8.len() + self.normal_rgb8.len()
     }
 
-    fn update_hash(&self, hasher: &mut ::blake3::Hasher) {
+    fn update_hash(&self, hasher: &mut blake3::Hasher) {
         hasher.update(b"material");
         hasher.update(&self.width.to_le_bytes());
         hasher.update(&self.height.to_le_bytes());
@@ -1900,27 +1898,14 @@ impl ProceduralMesh {
             + self.indices.len() * 4
     }
 
-    fn update_hash(&self, hasher: &mut ::blake3::Hasher) {
+    fn update_hash(&self, hasher: &mut blake3::Hasher) {
         hasher.update(b"mesh");
         hasher.update(&(self.positions.len() as u64).to_le_bytes());
-        for p in &self.positions {
-            hash_f32(hasher, p[0]);
-            hash_f32(hasher, p[1]);
-            hash_f32(hasher, p[2]);
-        }
-        for n in &self.normals {
-            hash_f32(hasher, n[0]);
-            hash_f32(hasher, n[1]);
-            hash_f32(hasher, n[2]);
-        }
-        for uv in &self.uvs {
-            hash_f32(hasher, uv[0]);
-            hash_f32(hasher, uv[1]);
-        }
+        hash_f32_slice(hasher, self.positions.as_flattened());
+        hash_f32_slice(hasher, self.normals.as_flattened());
+        hash_f32_slice(hasher, self.uvs.as_flattened());
         hasher.update(&(self.indices.len() as u64).to_le_bytes());
-        for &idx in &self.indices {
-            hasher.update(&idx.to_le_bytes());
-        }
+        hash_u32_slice(hasher, &self.indices);
         if let Some(ref slot) = self.material_slot {
             hasher.update(&[1u8]);
             hasher.update(&(slot.len() as u64).to_le_bytes());
@@ -1946,7 +1931,7 @@ pub struct GeneratedWorld {
 impl GeneratedWorld {
     /// Computes a deterministic 32-byte BLAKE3 hash over all generated outputs.
     pub fn content_hash(&self) -> [u8; 32] {
-        let mut hasher = ::blake3::Hasher::new();
+        let mut hasher = blake3::Hasher::new();
         hasher.update(b"linkpoint.procedural.world.v1");
         if let Some(ref terrain) = self.terrain_heightmap {
             hasher.update(&[1u8]);
@@ -1994,10 +1979,37 @@ impl GeneratedWorld {
     }
 }
 
+const HASH_BATCH_BYTES: usize = 4096;
+
 #[inline]
-fn hash_f32(hasher: &mut ::blake3::Hasher, v: f32) {
+fn canonical_f32_le_bytes(v: f32) -> [u8; 4] {
     let canonical = if v == 0.0 { 0.0f32 } else { v };
-    hasher.update(&canonical.to_bits().to_le_bytes());
+    canonical.to_bits().to_le_bytes()
+}
+
+#[inline]
+fn hash_f32(hasher: &mut blake3::Hasher, v: f32) {
+    hasher.update(&canonical_f32_le_bytes(v));
+}
+
+fn hash_f32_slice(hasher: &mut blake3::Hasher, values: &[f32]) {
+    let mut buf = [[0u8; 4]; HASH_BATCH_BYTES / 4];
+    for chunk in values.chunks(buf.len()) {
+        for (dst, &v) in buf.iter_mut().zip(chunk.iter()) {
+            *dst = canonical_f32_le_bytes(v);
+        }
+        hasher.update(buf[..chunk.len()].as_flattened());
+    }
+}
+
+fn hash_u32_slice(hasher: &mut blake3::Hasher, values: &[u32]) {
+    let mut buf = [[0u8; 4]; HASH_BATCH_BYTES / 4];
+    for chunk in values.chunks(buf.len()) {
+        for (dst, &v) in buf.iter_mut().zip(chunk.iter()) {
+            *dst = v.to_le_bytes();
+        }
+        hasher.update(buf[..chunk.len()].as_flattened());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2020,7 +2032,7 @@ impl NodeValue {
     }
 
     fn hash(&self) -> [u8; 32] {
-        let mut hasher = ::blake3::Hasher::new();
+        let mut hasher = blake3::Hasher::new();
         match self {
             Self::Terrain(h) => h.update_hash(&mut hasher),
             Self::Material(m) => m.update_hash(&mut hasher),
@@ -2062,6 +2074,8 @@ impl ProceduralEngine {
         let world_seed = spec.seed_u64()?;
         let budgets = EffectiveBudgets::from_optional(spec.budgets.as_ref());
 
+        let (index_by_id, reachable, mut remaining_uses) = analyze_reachability_and_uses(spec);
+
         let mut material_slot_by_node: HashMap<&str, &str> = HashMap::new();
         for (slot, node_id) in &spec.outputs.materials {
             material_slot_by_node
@@ -2069,12 +2083,16 @@ impl ProceduralEngine {
                 .or_insert(slot.as_str());
         }
 
-        let mut values: HashMap<String, NodeValue> = HashMap::with_capacity(spec.operators.len());
+        let reachable_count = reachable.iter().filter(|&&r| r).count();
+        let mut values: HashMap<String, NodeValue> = HashMap::with_capacity(reachable_count);
         let mut node_hashes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
         let mut used_vertices = 0usize;
         let mut used_instances = 0usize;
 
         for idx in order {
+            if !reachable[idx] {
+                continue;
+            }
             let op = &spec.operators[idx];
             let node_seed = derive_node_seed(spec.version, world_seed, &op.id);
             let mut rng = DeterministicRng::from_seed_bytes(node_seed);
@@ -2090,7 +2108,20 @@ impl ProceduralEngine {
             )?;
 
             node_hashes.insert(op.id.clone(), value.hash());
-            values.insert(op.id.clone(), value);
+
+            // Release upstream intermediate buffers as soon as their last consumer finishes.
+            for input_id in &op.inputs {
+                if let Some(&dep_idx) = index_by_id.get(input_id.as_str()) {
+                    remaining_uses[dep_idx] = remaining_uses[dep_idx].saturating_sub(1);
+                    if remaining_uses[dep_idx] == 0 {
+                        values.remove(input_id.as_str());
+                    }
+                }
+            }
+
+            if remaining_uses[idx] > 0 {
+                values.insert(op.id.clone(), value);
+            }
         }
 
         assemble_world(
@@ -2101,6 +2132,56 @@ impl ProceduralEngine {
             used_instances,
         )
     }
+}
+
+/// Computes backward reachability from `spec.outputs` and the total remaining
+/// downstream consumer + output use count for each reachable operator.
+fn analyze_reachability_and_uses(
+    spec: &ProceduralSpec,
+) -> (HashMap<&str, usize>, Vec<bool>, Vec<usize>) {
+    let n = spec.operators.len();
+    let mut index_by_id = HashMap::with_capacity(n);
+    for (idx, op) in spec.operators.iter().enumerate() {
+        index_by_id.insert(op.id.as_str(), idx);
+    }
+
+    let mut reachable = vec![false; n];
+    let mut remaining_uses = vec![0usize; n];
+    let mut stack = Vec::with_capacity(n);
+
+    let mut mark_output = |id: &str| {
+        if let Some(&idx) = index_by_id.get(id) {
+            remaining_uses[idx] += 1;
+            if !reachable[idx] {
+                reachable[idx] = true;
+                stack.push(idx);
+            }
+        }
+    };
+
+    if let Some(ref terrain_id) = spec.outputs.terrain_heightmap {
+        mark_output(terrain_id);
+    }
+    for mesh_id in &spec.outputs.architecture_meshes {
+        mark_output(mesh_id);
+    }
+    for mat_id in spec.outputs.materials.values() {
+        mark_output(mat_id);
+    }
+
+    while let Some(idx) = stack.pop() {
+        for input_id in &spec.operators[idx].inputs {
+            if let Some(&dep_idx) = index_by_id.get(input_id.as_str()) {
+                remaining_uses[dep_idx] += 1;
+                if !reachable[dep_idx] {
+                    reachable[dep_idx] = true;
+                    stack.push(dep_idx);
+                }
+            }
+        }
+    }
+
+    (index_by_id, reachable, remaining_uses)
 }
 
 fn eval_operator(
@@ -2137,23 +2218,39 @@ fn assemble_world(
     total_vertices: usize,
     total_instances: usize,
 ) -> Result<GeneratedWorld, ProceduralError> {
-    let terrain_heightmap = spec.outputs.terrain_heightmap.as_ref().and_then(|id| {
-        values.get(id).and_then(|v| match v {
-            NodeValue::Terrain(h) => Some(h.clone()),
-            _ => None,
-        })
-    });
+    let terrain_heightmap =
+        spec.outputs
+            .terrain_heightmap
+            .as_ref()
+            .and_then(|id| match values.remove(id) {
+                Some(NodeValue::Terrain(h)) => Some(h),
+                _ => None,
+            });
 
     let mut architecture_meshes = Vec::with_capacity(spec.outputs.architecture_meshes.len());
     for id in &spec.outputs.architecture_meshes {
-        if let Some(NodeValue::Architecture(mesh)) = values.get(id) {
-            architecture_meshes.push((id.clone(), mesh.clone()));
+        if let Some(NodeValue::Architecture(mesh)) = values.remove(id) {
+            architecture_meshes.push((id.clone(), mesh));
         }
+    }
+
+    let mut mat_output_uses: HashMap<&str, usize> =
+        HashMap::with_capacity(spec.outputs.materials.len());
+    for node_id in spec.outputs.materials.values() {
+        *mat_output_uses.entry(node_id.as_str()).or_insert(0) += 1;
     }
 
     let mut materials = BTreeMap::new();
     for (slot, node_id) in &spec.outputs.materials {
-        if let Some(NodeValue::Material(mat)) = values.get(node_id) {
+        let remaining = mat_output_uses
+            .get_mut(node_id.as_str())
+            .expect("material output node counted");
+        *remaining -= 1;
+        if *remaining == 0 {
+            if let Some(NodeValue::Material(mat)) = values.remove(node_id) {
+                materials.insert(slot.clone(), mat);
+            }
+        } else if let Some(NodeValue::Material(mat)) = values.get(node_id) {
             materials.insert(slot.clone(), mat.clone());
         }
     }
@@ -2699,8 +2796,8 @@ fn worley_2d(x: f64, y: f64, period: i64, seed: u64) -> (f64, f64, f64) {
     let cx = x.floor() as i64;
     let cy = y.floor() as i64;
     let p = period.max(1);
-    let mut f1 = f64::INFINITY;
-    let mut f2 = f64::INFINITY;
+    let mut f1_sq = f64::INFINITY;
+    let mut f2_sq = f64::INFINITY;
     let mut best_tone = 0.0;
 
     for dy in -1..=1 {
@@ -2711,17 +2808,19 @@ fn worley_2d(x: f64, y: f64, period: i64, seed: u64) -> (f64, f64, f64) {
             let wy = gy.rem_euclid(p);
             let jx = lattice_hash_2d(seed, wx, wy) * 0.4 + 0.5;
             let jy = lattice_hash_2d(seed ^ 0x517C_C1B7_2722_0A95, wx, wy) * 0.4 + 0.5;
-            let dist = ((gx as f64 + jx - x).powi(2) + (gy as f64 + jy - y).powi(2)).sqrt();
-            if dist < f1 {
-                f2 = f1;
-                f1 = dist;
+            let ox = gx as f64 + jx - x;
+            let oy = gy as f64 + jy - y;
+            let dist_sq = ox * ox + oy * oy;
+            if dist_sq < f1_sq {
+                f2_sq = f1_sq;
+                f1_sq = dist_sq;
                 best_tone = lattice_hash_2d(seed ^ 0x9E37_79B9_7F4A_7C15, wx, wy) * 0.5 + 0.5;
-            } else if dist < f2 {
-                f2 = dist;
+            } else if dist_sq < f2_sq {
+                f2_sq = dist_sq;
             }
         }
     }
-    (f1, f2, best_tone)
+    (f1_sq.sqrt(), f2_sq.sqrt(), best_tone)
 }
 
 fn op_weathered_timber(
@@ -3270,5 +3369,184 @@ mod tests {
         let z_slot = serialized.find("z_slot").unwrap();
         assert!(a_param < z_param);
         assert!(a_slot < z_slot);
+    }
+
+    fn reference_worley_2d_sqrt(x: f64, y: f64, period: i64, seed: u64) -> (f64, f64, f64) {
+        let cx = x.floor() as i64;
+        let cy = y.floor() as i64;
+        let p = period.max(1);
+        let mut f1 = f64::INFINITY;
+        let mut f2 = f64::INFINITY;
+        let mut best_tone = 0.0;
+
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let gx = cx + dx;
+                let gy = cy + dy;
+                let wx = gx.rem_euclid(p);
+                let wy = gy.rem_euclid(p);
+                let jx = lattice_hash_2d(seed, wx, wy) * 0.4 + 0.5;
+                let jy = lattice_hash_2d(seed ^ 0x517C_C1B7_2722_0A95, wx, wy) * 0.4 + 0.5;
+                let dist = ((gx as f64 + jx - x).powi(2) + (gy as f64 + jy - y).powi(2)).sqrt();
+                if dist < f1 {
+                    f2 = f1;
+                    f1 = dist;
+                    best_tone = lattice_hash_2d(seed ^ 0x9E37_79B9_7F4A_7C15, wx, wy) * 0.5 + 0.5;
+                } else if dist < f2 {
+                    f2 = dist;
+                }
+            }
+        }
+        (f1, f2, best_tone)
+    }
+
+    #[test]
+    fn worley_2d_squared_distance_matches_baseline_bit_for_bit() {
+        let coords: &[(f64, f64)] = &[
+            (0.0, 0.0),
+            (-0.0, 0.0),
+            (0.0, -0.0),
+            (-0.0, -0.0),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (-3.25, 7.75),
+            (63.9999, 0.0001),
+            (12.3456789, 98.7654321),
+        ];
+        let periods = [0, 1, 4, 8, 64];
+        let seeds = [0u64, 1, 4_294_967_297, u64::MAX];
+
+        for &seed in &seeds {
+            for &period in &periods {
+                for &(x, y) in coords {
+                    let actual = worley_2d(x, y, period, seed);
+                    let expected = reference_worley_2d_sqrt(x, y, period, seed);
+                    assert_eq!(actual.0.to_bits(), expected.0.to_bits());
+                    assert_eq!(actual.1.to_bits(), expected.1.to_bits());
+                    assert_eq!(actual.2.to_bits(), expected.2.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_4kib_hashing_matches_scalar_baseline_bit_for_bit() {
+        // Test across -0.0, 0.0, subnormals, negative values, and buffers larger than 4 KiB
+        // (1024 floats = 4096 bytes; use 2500+ entries to exercise full chunks and remainders).
+        let heights: Vec<f32> = (0..2507)
+            .map(|i| match i % 7 {
+                0 => -0.0f32,
+                1 => 0.0f32,
+                2 => f32::MIN_POSITIVE,
+                3 => -f32::MIN_POSITIVE,
+                4 => 1.0e-40f32, // subnormal
+                5 => -(i as f32) * 0.125,
+                _ => (i as f32) * 0.375,
+            })
+            .collect();
+        let hf = Heightfield {
+            width: 2507,
+            height: 1,
+            cell_size: -0.0,
+            heights,
+        };
+
+        let mut batched_hf = blake3::Hasher::new();
+        hf.update_hash(&mut batched_hf);
+
+        let mut scalar_hf = blake3::Hasher::new();
+        scalar_hf.update(b"heightfield");
+        scalar_hf.update(&hf.width.to_le_bytes());
+        scalar_hf.update(&hf.height.to_le_bytes());
+        hash_f32(&mut scalar_hf, hf.cell_size);
+        for &h in &hf.heights {
+            hash_f32(&mut scalar_hf, h);
+        }
+        assert_eq!(
+            batched_hf.finalize().as_bytes(),
+            scalar_hf.finalize().as_bytes()
+        );
+
+        // Verify -0.0 and 0.0 produce identical heightfield hashes.
+        let hf_pos_zero = Heightfield {
+            width: 2,
+            height: 1,
+            cell_size: 0.0,
+            heights: vec![0.0, 1.5],
+        };
+        let hf_neg_zero = Heightfield {
+            width: 2,
+            height: 1,
+            cell_size: -0.0,
+            heights: vec![-0.0, 1.5],
+        };
+        let mut h1 = blake3::Hasher::new();
+        hf_pos_zero.update_hash(&mut h1);
+        let mut h2 = blake3::Hasher::new();
+        hf_neg_zero.update_hash(&mut h2);
+        assert_eq!(h1.finalize().as_bytes(), h2.finalize().as_bytes());
+
+        // Verify ProceduralMesh batched hashing across positions (3*f32), normals (3*f32),
+        // uvs (2*f32), and indices (u32) with > 4 KiB per array and non-multiple remainders.
+        let n_verts = 1500usize;
+        let mesh = ProceduralMesh {
+            positions: (0..n_verts)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        [-0.0, 0.0, -(i as f32)]
+                    } else {
+                        [i as f32 * 0.5, -0.0, i as f32 * 0.25]
+                    }
+                })
+                .collect(),
+            normals: (0..n_verts)
+                .map(|i| [0.0, if i % 2 == 0 { 1.0 } else { -1.0 }, -0.0])
+                .collect(),
+            uvs: (0..n_verts)
+                .map(|i| {
+                    [
+                        if i % 3 == 0 { -0.0 } else { 0.5 },
+                        i as f32 / n_verts as f32,
+                    ]
+                })
+                .collect(),
+            indices: (0..3007u32).collect(),
+            material_slot: Some("slot_stone".to_string()),
+            instance_count: 7,
+        };
+
+        let mut batched_mesh = blake3::Hasher::new();
+        mesh.update_hash(&mut batched_mesh);
+
+        let mut scalar_mesh = blake3::Hasher::new();
+        scalar_mesh.update(b"mesh");
+        scalar_mesh.update(&(mesh.positions.len() as u64).to_le_bytes());
+        for p in &mesh.positions {
+            hash_f32(&mut scalar_mesh, p[0]);
+            hash_f32(&mut scalar_mesh, p[1]);
+            hash_f32(&mut scalar_mesh, p[2]);
+        }
+        for n in &mesh.normals {
+            hash_f32(&mut scalar_mesh, n[0]);
+            hash_f32(&mut scalar_mesh, n[1]);
+            hash_f32(&mut scalar_mesh, n[2]);
+        }
+        for uv in &mesh.uvs {
+            hash_f32(&mut scalar_mesh, uv[0]);
+            hash_f32(&mut scalar_mesh, uv[1]);
+        }
+        scalar_mesh.update(&(mesh.indices.len() as u64).to_le_bytes());
+        for &idx in &mesh.indices {
+            scalar_mesh.update(&idx.to_le_bytes());
+        }
+        scalar_mesh.update(&[1u8]);
+        scalar_mesh.update(&("slot_stone".len() as u64).to_le_bytes());
+        scalar_mesh.update(b"slot_stone");
+        scalar_mesh.update(&(mesh.instance_count as u64).to_le_bytes());
+
+        assert_eq!(
+            batched_mesh.finalize().as_bytes(),
+            scalar_mesh.finalize().as_bytes()
+        );
     }
 }

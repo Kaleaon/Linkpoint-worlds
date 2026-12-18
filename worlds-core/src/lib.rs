@@ -51,13 +51,12 @@ pub mod asset_loader;
 pub mod authority;
 pub mod avatar;
 pub mod backup;
-pub mod blake3;
 pub mod blob;
+pub mod chat;
 pub mod checkpoint;
 pub mod controller;
 pub mod crdt;
 pub mod crdt_worker;
-pub mod crypto;
 pub mod datagram;
 pub mod deeplink;
 pub mod direct;
@@ -71,7 +70,6 @@ pub mod identity;
 pub mod inverse_compiler;
 pub mod invite;
 pub mod ipc;
-pub mod json;
 pub mod loader;
 pub mod manifold;
 pub mod mesh;
@@ -92,6 +90,7 @@ pub mod session;
 pub mod session_keys;
 pub mod signed_invite;
 pub mod sim;
+pub mod social;
 pub mod swarm;
 pub mod terrain;
 pub mod transport;
@@ -109,6 +108,9 @@ pub mod remote_wasm;
 
 pub use acl::{AclState, CapabilityToken, Role};
 pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
+pub use asset_loader::{
+    AssetFailureReason, AssetRenderState, EncryptedAssetLoader, LoadedAsset, PlaceholderKind,
+};
 pub use authority::{
     DiffVerifier, HostAuthority, ObjectReturnOutcome, VerifyError, SFU_ESCALATION_THRESHOLD,
 };
@@ -116,6 +118,13 @@ pub use avatar::{AvatarFrame, AvatarPacket};
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
+};
+pub use chat::{
+    decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
+    sanitize_chat_body, within_chat_range, ChatChannel, ChatError, ChatMessage, ChatRateLimiter,
+    ChatRequest, CHAT_INBOX_CAPACITY, CHAT_PAYLOAD_VERSION, MAX_CHAT_BODY_BYTES, SAY_RANGE_METERS,
+    SHOUT_RANGE_METERS, STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED,
+    STATUS_CHAT_RECIPIENT_NOT_FOUND, TAG_CHAT, WHISPER_RANGE_METERS,
 };
 pub use crdt::{
     peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, CrdtError,
@@ -125,7 +134,7 @@ pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
-pub use datagram::{AvatarDatagram, AvatarFlags, AVATAR_DATAGRAM_BYTES};
+pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
     WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
@@ -133,6 +142,10 @@ pub use envelope::{
 };
 pub use error::AssetError;
 pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
+pub use health::{
+    BadgeSeverity, BlockedActionKind, BlockedActionNotice, HealthStatus, ItemHealthBadge,
+    ItemStatusBadge, ReconnectAction,
+};
 pub use identity::{
     decode_did_key, did_to_verifying_key, encode_did_key, verify_did_signature, verify_domain,
     verifying_key_to_did, BuyerReceipt, IdentityError, IdentityKeypair, ViewerSessionKeypair,
@@ -141,7 +154,7 @@ pub use inverse_compiler::{
     compile_mesh, parse_obj, CompileReport, CompiledProgram, InputMesh, InverseCompileError,
     InverseCompileOptions, InverseCompilerLimits,
 };
-pub use loader::{ClientAssetLoader, LoadedAsset};
+pub use loader::ClientAssetLoader;
 pub use mesh::{
     AvatarMeshNode, LocalAvatarState, MeshConfig, MeshStats, MeshStatsSnapshot, RemoteAvatarState,
     DEFAULT_PLANET_TOPIC,
@@ -151,7 +164,8 @@ pub use mesh_packet::{
     AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
 };
 pub use p2p_blobs::{
-    EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm, SwarmMetrics as BlobSwarmMetrics,
+    BlobSource, EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm,
+    SwarmMetrics as BlobSwarmMetrics, DEFAULT_MAX_CACHE_BYTES,
 };
 pub use permissions::{
     ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
@@ -174,14 +188,23 @@ pub use protocol::{
     SignedDiffEnvelope as HostSignedDiffEnvelope, SignedIntentEnvelope, VoxelEdit,
     MAX_DIFF_PAYLOAD_BYTES, MSG_BUILD_INTENT, MSG_INTENT_RESULT, MSG_RETURN_NOTICE,
 };
+pub use protocol::{CreatorRpcTransport, MSG_SCRIPT_RPC};
 pub use report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+pub use runtime::InteractiveItemRuntime;
 pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
 pub use session::{
     read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
-    DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionStats, SwarmMessage,
-    VoiceFrame, WorldSession,
+    DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionCreatorRpcTransport,
+    SessionStats, SwarmMessage, VoiceFrame, WorldSession,
+};
+pub use social::{
+    did_to_endpoint_id, endpoint_id_to_did, FriendCode, FriendRecord, FriendView, FriendsStore,
+    Joinability, PeerPresence, PendingFriendRequest, PendingInviteRequest, PresenceStatus,
+    ReceivedInvite, SignedSocialEnvelope, SocialError, SocialMessage, SocialNode, SocialSnapshot,
+    DEFAULT_PRESENCE_TTL_SECS, FRIEND_CODE_PREFIX, MAX_SOCIAL_FRAME_BYTES, SOCIAL_ALPN,
+    SOCIAL_PROTOCOL_VERSION,
 };
 pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
 pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
@@ -196,110 +219,4 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
-pub use world_doc::SceneProp;
-
-use abi::{LocalSimSnapshot, LocalTickInput};
-use datagram::{sender_key_hash, ItemTransformDatagram, WorldHostReconciler};
-use manifest::{ItemManifest, ManifestError, ProvenanceVerifier};
-use manifold::SphereManifold;
-use prediction::LocalPredictor;
-use remote_wasm::{AsyncWasmClient, SimulatedCreatorNode};
-
-/// End-to-end runtime binding a verified two-layer `ItemManifest` to its
-/// local 30–60 Hz predictor and asynchronous remote WASM RPC client.
-#[derive(Debug)]
-pub struct InteractiveItemRuntime {
-    pub manifest: ItemManifest,
-    pub sender_hash: u64,
-    pub predictor: LocalPredictor,
-    pub wasm_client: AsyncWasmClient,
-}
-
-impl InteractiveItemRuntime {
-    /// Validate Signed Provenance, Federated Licensing, and rate-cap guardrails
-    /// before instantiating the local predictor and async RPC client.
-    pub fn load<V: ProvenanceVerifier>(
-        manifest: ItemManifest,
-        verifier: &V,
-        active_buyer_key: &[u8; 32],
-        now_unix_ms: u64,
-        manifold: SphereManifold,
-        initial_currency: u32,
-    ) -> Result<Self, ManifestError> {
-        manifest.validate(verifier, active_buyer_key, now_unix_ms)?;
-
-        let predictor = LocalPredictor::new(
-            manifest.item_id,
-            manifest.local_behavior.kind,
-            manifold,
-            manifest.local_behavior.vehicle,
-            manifest.local_behavior.hud,
-            initial_currency,
-        );
-        let wasm_client = AsyncWasmClient::new(manifest.item_id, &manifest.remote_wasm);
-        let sender_hash = sender_key_hash(active_buyer_key);
-
-        Ok(Self {
-            manifest,
-            sender_hash,
-            predictor,
-            wasm_client,
-        })
-    }
-
-    /// Execute a single non-blocking 30–60 Hz client tick:
-    /// 1. Drain any ready async remote WASM responses (never blocks).
-    /// 2. If any response rejected/overrode prediction, deterministically roll
-    ///    back, smooth visually, and flag host reconciliation.
-    /// 3. Step local 30–60 Hz vehicle kinematics & HUD visuals.
-    /// 4. Emit an unreliable QUIC transform datagram to the world host.
-    /// 5. Enqueue low-frequency events onto the rate-limited/batched async
-    ///    remote WASM stream.
-    pub fn tick(
-        &mut self,
-        input: LocalTickInput,
-        now_ms: u64,
-        host: &mut WorldHostReconciler,
-        creator_node: &mut SimulatedCreatorNode,
-    ) -> (LocalSimSnapshot, ItemTransformDatagram) {
-        // 1. Non-blocking drain of arrived async remote WASM responses.
-        let mut rolled_back = false;
-        for resp in creator_node.drain_ready(now_ms) {
-            if let Some((r, kind, payload_u32)) = self.wasm_client.on_response(resp) {
-                if self.predictor.apply_async_response(r, kind, payload_u32) {
-                    rolled_back = true;
-                }
-            }
-        }
-
-        // Sync degradation mode from circuit breaker into local predictor.
-        self.predictor.set_mode(self.wasm_client.mode);
-
-        // 2. Execute deterministic local 30–60 Hz tick (zero network blocking).
-        let (mut snap, events) = self.predictor.step(input);
-        if rolled_back {
-            snap.flags |= abi::FLAG_ROLLBACK_CORRECTION;
-        }
-
-        // 3. Reconcile transform with active world host over unreliable QUIC datagram.
-        let dgram = self.predictor.build_datagram(self.sender_hash, rolled_back);
-        let encoded = dgram.encode();
-        let _ = host.ingest_datagram(self.sender_hash, &encoded);
-
-        // 4. Queue low-frequency events and poll rate-limited/batched async RPC flush.
-        for ev in events {
-            self.wasm_client.enqueue_event(ev);
-        }
-        if let Some(batch) = self.wasm_client.poll_outbound(now_ms, input.tick) {
-            creator_node.submit_batch(batch);
-        }
-
-        // Re-sync mode in case poll_outbound detected a timeout on this tick.
-        if self.wasm_client.mode != self.predictor.mode {
-            self.predictor.set_mode(self.wasm_client.mode);
-            snap = self.predictor.snapshot(rolled_back);
-        }
-
-        (snap, dgram)
-    }
-}
+pub use world_doc::{PeerProfile, SceneProp};

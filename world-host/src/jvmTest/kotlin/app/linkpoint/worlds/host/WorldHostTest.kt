@@ -837,6 +837,473 @@ fun main() {
             WorldHost.xmlMember("<member><name>k</name><value><string>&amp;lt;</string></value></member>", "k") == "&lt;",
         )
     }
+
+    runPureSimulationTests(pkg)
+    runMultiClientSimulationTests(pkg)
+
     println("world-host: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
+}
+
+private data class DecodedObjectUpdate(
+    val localId: Long,
+    val fullId: UUID,
+    val pcode: Int,
+    val position: Vec3,
+    val parentLocalId: Long,
+)
+
+private fun decodeObjectUpdate(body: ByteArray): DecodedObjectUpdate {
+    val r = WireReader(body)
+    r.u64() // regionHandle
+    r.u16() // timeDilation
+    r.u8()  // count
+    val localId = r.u32()
+    r.u8() // state
+    val fullId = r.uuid()
+    r.u32() // crc
+    val pcode = r.u8()
+    r.u8(); r.u8() // material, clickAction
+    r.vec3() // scale
+    val objDataLen = r.u8()
+    val dr = WireReader(r.bytes(objDataLen))
+    if (pcode == ObjectUpdateEncoder.PCODE_AVATAR) dr.bytes(16) // collision plane
+    val pos = dr.vec3()
+    val parentLocalId = r.u32()
+    return DecodedObjectUpdate(localId, fullId, pcode, Vec3(pos[0], pos[1], pos[2]), parentLocalId)
+}
+
+private fun agentUpdateBody(
+    agent: UUID,
+    session: UUID,
+    bodyRot: Quat = Quat.IDENTITY,
+    controlFlags: Int = 0,
+    cameraCenter: Vec3 = Vec3.ZERO,
+): ByteArray {
+    val sign = if (bodyRot.w < 0f) -1f else 1f
+    return WireWriter()
+        .uuid(agent).uuid(session)
+        .vec3(bodyRot.x * sign, bodyRot.y * sign, bodyRot.z * sign)
+        .vec3(0f, 0f, 0f)
+        .u8(0)
+        .vec3(cameraCenter.x, cameraCenter.y, cameraCenter.z)
+        .vec3(1f, 0f, 0f).vec3(0f, 1f, 0f).vec3(0f, 0f, 1f)
+        .f32(64f)
+        .u32(controlFlags.toLong() and 0xFFFFFFFFL)
+        .u8(0)
+        .toByteArray()
+}
+
+private fun runPureSimulationTests(pkg: LpWorldPackage) {
+    val terrain = HostTerrain.fromR32(pkg.entries["terrain/heightmap.r32"], 20f)!!
+    val sim = AvatarSimulation(terrain)
+
+    // Walk forward along +X and clamp Z to HostTerrain.heightAt() + AVATAR_HALF_HEIGHT.
+    val avatar = AvatarState(localId = 1_000_001L, position = sim.spawnPosition(floatArrayOf(128f, 128f, 30f)))
+    sim.applyAgentUpdate(avatar, Quat.IDENTITY, AgentControlFlags.AT_POS, 1000L)
+    repeat(20) { sim.stepAvatar(avatar, KinematicConfig.TICK_DT_SEC) }
+    val expectedZ = terrain.heightAt(avatar.position.x, avatar.position.y) + KinematicConfig.AVATAR_HALF_HEIGHT
+    check(
+        "pure sim: walk forward advances +X and clamps ground Z",
+        kotlin.math.abs(avatar.position.x - (128f + KinematicConfig.WALK_SPEED)) < 0.05f &&
+            kotlin.math.abs(avatar.position.y - 128f) < 0.05f &&
+            kotlin.math.abs(avatar.position.z - expectedZ) < 0.01f,
+        "pos=${avatar.position} expectedZ=$expectedZ",
+    )
+
+    // Running is faster than walking.
+    val xBeforeRun = avatar.position.x
+    sim.applyAgentUpdate(avatar, Quat.IDENTITY, AgentControlFlags.AT_POS or AgentControlFlags.FAST_AT, 2000L)
+    repeat(20) { sim.stepAvatar(avatar, KinematicConfig.TICK_DT_SEC) }
+    check(
+        "pure sim: run speed exceeds walk speed",
+        kotlin.math.abs((avatar.position.x - xBeforeRun) - KinematicConfig.RUN_SPEED) < 0.05f,
+        "dx=${avatar.position.x - xBeforeRun}",
+    )
+
+    // Turning rotates yaw; flying ascends Z above terrain.
+    val rotBeforeTurn = avatar.rotation
+    sim.applyAgentUpdate(avatar, Quat.IDENTITY, AgentControlFlags.YAW_POS or AgentControlFlags.FLY or AgentControlFlags.UP_POS, 3000L)
+    val zBeforeFly = avatar.position.z
+    repeat(10) { sim.stepAvatar(avatar, KinematicConfig.TICK_DT_SEC) }
+    check(
+        "pure sim: turning rotates yaw and flying ascends Z",
+        avatar.rotation != rotBeforeTurn && avatar.position.z > zBeforeFly + 2f,
+        "rot=${avatar.rotation} dz=${avatar.position.z - zBeforeFly}",
+    )
+
+    // Region bounds clamp X and Y within [0, 255].
+    val edge = AvatarState(localId = 1_000_002L, position = sim.clampPosition(254.5f, 254.5f, 30f))
+    sim.applyAgentUpdate(edge, Quat.fromYaw((kotlin.math.PI / 4.0).toFloat()), AgentControlFlags.AT_POS or AgentControlFlags.FLY, 4000L)
+    repeat(20) { sim.stepAvatar(edge, KinematicConfig.TICK_DT_SEC) }
+    check(
+        "pure sim: region bounds clamp X/Y to 0..255",
+        edge.position.x <= KinematicConfig.MAX_REGION_COORD && edge.position.y <= KinematicConfig.MAX_REGION_COORD,
+        "pos=${edge.position}",
+    )
+
+    // Sitting suppresses walk motion; stand-up restores standing.
+    sim.sitOnObject(avatar, 1L, Vec3(134f, 126f, 28f), Vec3(0f, 0f, 0.5f), 5000L)
+    sim.applyAgentUpdate(avatar, Quat.IDENTITY, AgentControlFlags.AT_POS, 5100L)
+    val sitStep = sim.stepAvatar(avatar, KinematicConfig.TICK_DT_SEC)
+    check(
+        "pure sim: seated avatar ignores walk input",
+        !sitStep.moved && avatar.isSeated && avatar.parentLocalId == 1L && avatar.position == Vec3(0f, 0f, 0.5f),
+        "step=$sitStep pos=${avatar.position}",
+    )
+    sim.applyAgentUpdate(avatar, Quat.IDENTITY, AgentControlFlags.STAND_UP, 5200L)
+    val standStep = sim.stepAvatar(avatar, KinematicConfig.TICK_DT_SEC)
+    check(
+        "pure sim: stand-up clears parentLocalId and restores world position",
+        standStep.stoodUp && !avatar.isSeated && avatar.parentLocalId == 0L && avatar.position.x > 130f,
+        "step=$standStep pos=${avatar.position}",
+    )
+
+    // ImprovedTerseObjectUpdate round-trip quantization.
+    val sample = TerseObjectUpdateCodec.Entry(
+        localId = 1_000_123L,
+        isAvatar = true,
+        position = Vec3(132.5f, 129.25f, 29.75f),
+        velocity = Vec3(3.2f, -1.5f, 0.0f),
+        rotation = Quat.fromYaw(0.75f),
+    )
+    val decoded = TerseObjectUpdateCodec.decode(TerseObjectUpdateCodec.encode(listOf(sample)))
+    val first = decoded.firstOrNull()
+    check(
+        "TerseObjectUpdateCodec round-trips position, velocity, and rotation",
+        decoded.size == 1 && first != null &&
+            first.localId == sample.localId && first.isAvatar &&
+            kotlin.math.abs(first.position.x - sample.position.x) < 1e-4f &&
+            kotlin.math.abs(first.velocity.x - sample.velocity.x) < 0.02f &&
+            kotlin.math.abs(first.velocity.y - sample.velocity.y) < 0.02f &&
+            kotlin.math.abs(first.rotation.z - sample.rotation.z) < 0.01f &&
+            kotlin.math.abs(first.rotation.w - sample.rotation.w) < 0.01f,
+        "got=$first",
+    )
+}
+
+private fun runMultiClientSimulationTests(pkg: LpWorldPackage) {
+    val config = HostConfig(
+        port = 18805,
+        eventQueueTimeoutMs = 100,
+        tickRateHz = 20,
+        coarseLocationIntervalMs = 200L,
+        clientTimeoutMs = 30_000L,
+    )
+    val host = WorldHost(pkg, config).start()
+    try {
+        val base = "http://127.0.0.1:18805"
+        var seq = 0
+
+        data class TestPeer(
+            val agent: UUID,
+            val session: UUID,
+            val circuit: Int,
+            val addr: InetSocketAddress,
+            val localId: Long,
+        )
+
+        fun loginPeer(first: String, last: String, ip: String): TestPeer {
+            val (_, body) = http("POST", "$base/login", loginXml(first, last, ""))
+            val xml = body.decodeToString()
+            val agent = UUID.fromString(WorldHost.xmlMember(xml, "agent_id")!!)
+            val session = UUID.fromString(WorldHost.xmlMember(xml, "session_id")!!)
+            val circuit = WorldHost.xmlMember(xml, "circuit_code")!!.toInt()
+            val localId = 1_000_000L + (agent.leastSignificantBits and 0xFFFFF)
+            return TestPeer(agent, session, circuit, InetSocketAddress(InetAddress.getByName(ip), 18805), localId)
+        }
+
+        fun sendAs(peer: TestPeer, messageId: Int, body: ByteArray, reliable: Boolean = true) {
+            val bytes = PacketCodec.encode(++seq, if (reliable) PacketFlags.RELIABLE else 0, messageId, body)
+            host.handlePacketBytes(bytes, peer.addr)
+        }
+
+        fun packetsFor(peer: TestPeer, messageId: Int, fromIndex: Int = 0): List<ByteArray> =
+            host.sentPacketsByRecipient.drop(fromIndex)
+                .filter { it.recipientAgentId == peer.agent && it.messageId == messageId }
+                .map { it.body }
+
+        fun waitForWelcome(peer: TestPeer) {
+            val deadline = System.currentTimeMillis() + 10_000
+            while (System.currentTimeMillis() < deadline &&
+                packetsFor(peer, Msg.ChatFromSimulator).none { it.decodeToString().contains("Welcome to") }
+            ) Thread.sleep(25)
+        }
+
+        // 1. Pre-spawn AgentUpdate guard: Client A sends UseCircuitCode + pre-spawn AgentUpdate
+        // with forward flags and zero coords before CompleteAgentMovement -> must stay at spawn.
+        val clientA = loginPeer("Alice", "Walker", "127.0.0.10")
+        val spawnPos = host.simulation.spawnPosition(host.spawn)
+        sendAs(clientA, Msg.UseCircuitCode, WireWriter().u32(clientA.circuit.toLong()).uuid(clientA.session).uuid(clientA.agent).toByteArray())
+        sendAs(clientA, Msg.AgentUpdate, agentUpdateBody(clientA.agent, clientA.session, Quat.IDENTITY, AgentControlFlags.AT_POS), reliable = false)
+        repeat(5) { host.stepSimulation() }
+        val posAfterPreSpawn = host.avatarPosition(clientA.agent)
+        check(
+            "multi-client: pre-spawn AgentUpdate before scenarioSent keeps Client A at spawn",
+            posAfterPreSpawn == spawnPos,
+            "pos=$posAfterPreSpawn spawn=$spawnPos",
+        )
+
+        // Complete Client A handshake and scenario.
+        sendAs(clientA, Msg.CompleteAgentMovement, WireWriter().uuid(clientA.agent).uuid(clientA.session).u32(clientA.circuit.toLong()).toByteArray())
+        waitForWelcome(clientA)
+
+        // 2. Client B joins after Client A completes sendScenario():
+        // Client A receives Client B's ObjectUpdate (PCODE_AVATAR) and Client B receives Client A.
+        val idxBeforeB = host.sentPacketsByRecipient.size
+        val clientB = loginPeer("Bob", "Explorer", "127.0.0.11")
+        sendAs(clientB, Msg.UseCircuitCode, WireWriter().u32(clientB.circuit.toLong()).uuid(clientB.session).uuid(clientB.agent).toByteArray())
+        sendAs(clientB, Msg.CompleteAgentMovement, WireWriter().uuid(clientB.agent).uuid(clientB.session).u32(clientB.circuit.toLong()).toByteArray())
+        waitForWelcome(clientB)
+
+        val aGotB = packetsFor(clientA, Msg.ObjectUpdate, idxBeforeB)
+            .map(::decodeObjectUpdate)
+            .any { it.pcode == ObjectUpdateEncoder.PCODE_AVATAR && it.fullId == clientB.agent }
+        val bGotA = packetsFor(clientB, Msg.ObjectUpdate, idxBeforeB)
+            .map(::decodeObjectUpdate)
+            .any { it.pcode == ObjectUpdateEncoder.PCODE_AVATAR && it.fullId == clientA.agent }
+        check("multi-client: newcomer broadcast delivers ObjectUpdate both ways", aGotB && bGotA, "aGotB=$aGotB bGotA=$bGotA")
+
+        // 3. Post-spawn AgentUpdate with forward flags advances Client A, clamps terrain Z,
+        // and delivers ImprovedTerseObjectUpdate to both Client A and Client B.
+        val idxBeforeMove = host.sentPacketsByRecipient.size
+        sendAs(clientA, Msg.AgentUpdate, agentUpdateBody(clientA.agent, clientA.session, Quat.IDENTITY, AgentControlFlags.AT_POS), reliable = false)
+        // Allow fixed-rate 20 Hz simulation loop to integrate several ticks.
+        Thread.sleep(350)
+        // Stop Client A so position settles cleanly.
+        sendAs(clientA, Msg.AgentUpdate, agentUpdateBody(clientA.agent, clientA.session, Quat.IDENTITY, 0), reliable = false)
+        host.stepSimulation()
+
+        val movedPosA = host.avatarPosition(clientA.agent)!!
+        val expectedGroundZ = host.terrain.heightAt(movedPosA.x, movedPosA.y) + KinematicConfig.AVATAR_HALF_HEIGHT
+        val terseToA = packetsFor(clientA, Msg.ImprovedTerseObjectUpdate, idxBeforeMove).flatMap(TerseObjectUpdateCodec::decode)
+        val terseToB = packetsFor(clientB, Msg.ImprovedTerseObjectUpdate, idxBeforeMove).flatMap(TerseObjectUpdateCodec::decode)
+        check(
+            "multi-client: forward AgentUpdate advances Client A along facing direction with ground clamp",
+            movedPosA.x > spawnPos.x + 0.5f && kotlin.math.abs(movedPosA.z - expectedGroundZ) < 0.05f,
+            "movedPosA=$movedPosA expectedGroundZ=$expectedGroundZ",
+        )
+        check(
+            "multi-client: ImprovedTerseObjectUpdate delivered to both Client A and Client B",
+            terseToA.any { it.localId == clientA.localId && it.position.x > spawnPos.x } &&
+                terseToB.any { it.localId == clientA.localId && it.position.x > spawnPos.x },
+            "toA=${terseToA.size} toB=${terseToB.size}",
+        )
+
+        // 4. Client C joins after Client A moved -> Client C receives Client A at Client A's live position.
+        val idxBeforeC = host.sentPacketsByRecipient.size
+        val clientC = loginPeer("Carol", "Latecomer", "127.0.0.12")
+        sendAs(clientC, Msg.UseCircuitCode, WireWriter().u32(clientC.circuit.toLong()).uuid(clientC.session).uuid(clientC.agent).toByteArray())
+        sendAs(clientC, Msg.CompleteAgentMovement, WireWriter().uuid(clientC.agent).uuid(clientC.session).u32(clientC.circuit.toLong()).toByteArray())
+        waitForWelcome(clientC)
+        val cSawALive = packetsFor(clientC, Msg.ObjectUpdate, idxBeforeC)
+            .map(::decodeObjectUpdate)
+            .firstOrNull { it.pcode == ObjectUpdateEncoder.PCODE_AVATAR && it.fullId == clientA.agent }
+        check(
+            "multi-client: newcomer receives existing Client A at live moved position",
+            cSawALive != null && kotlin.math.abs(cSawALive.position.x - movedPosA.x) < 0.1f,
+            "saw=${cSawALive?.position} live=$movedPosA",
+        )
+
+        // 5. ChatFromSimulator and periodic CoarseLocationUpdate emit live positions.
+        val idxBeforeChat = host.sentPacketsByRecipient.size
+        sendAs(clientA, Msg.ChatFromViewer, WireWriter().uuid(clientA.agent).uuid(clientA.session).str2("hi from moved pos").u8(1).u32(0).toByteArray())
+        val chatBody = packetsFor(clientB, Msg.ChatFromSimulator, idxBeforeChat).firstOrNull()
+        val chatPos = chatBody?.let {
+            val r = WireReader(it)
+            r.str1(); r.uuid(); r.uuid(); r.u8(); r.u8(); r.u8()
+            val v = r.vec3()
+            Vec3(v[0], v[1], v[2])
+        }
+        check(
+            "multi-client: ChatFromSimulator emits Client A live position",
+            chatPos != null && kotlin.math.abs(chatPos.x - movedPosA.x) < 0.1f,
+            "chatPos=$chatPos live=$movedPosA",
+        )
+
+        val idxBeforeCoarse = host.sentPacketsByRecipient.size
+        sendAs(clientA, Msg.AgentUpdate, agentUpdateBody(clientA.agent, clientA.session, Quat.IDENTITY, AgentControlFlags.AT_POS), reliable = false)
+        host.stepSimulation(dtSec = 0.25f, nowMs = System.currentTimeMillis() + 500L)
+        sendAs(clientA, Msg.AgentUpdate, agentUpdateBody(clientA.agent, clientA.session, Quat.IDENTITY, 0), reliable = false)
+        host.stepSimulation(dtSec = 0.05f, nowMs = System.currentTimeMillis() + 1000L)
+        val latestPosA = host.avatarPosition(clientA.agent)!!
+        val coarseBody = packetsFor(clientB, Msg.CoarseLocationUpdate, idxBeforeCoarse).lastOrNull()
+        var coarseHasLiveA = false
+        if (coarseBody != null) {
+            val r = WireReader(coarseBody)
+            val n = r.u8()
+            val coords = List(n) { Triple(r.u8(), r.u8(), r.u8()) }
+            r.u16(); r.u16()
+            val idCount = r.u8()
+            val ids = List(idCount) { r.uuid() }
+            val idxA = ids.indexOf(clientA.agent)
+            if (idxA in coords.indices) {
+                val (cx, cy, _) = coords[idxA]
+                coarseHasLiveA = kotlin.math.abs(cx - latestPosA.x.toInt()) <= 1 &&
+                    kotlin.math.abs(cy - latestPosA.y.toInt()) <= 1
+            }
+        }
+        check("multi-client: periodic CoarseLocationUpdate emits live avatar position", coarseHasLiveA, "live=$latestPosA")
+
+        // 6. AgentRequestSit + AgentSit -> AvatarSitResponse + full ObjectUpdate with parentLocalId;
+        // walk input stops while seated; STAND_UP restores standing with parentLocalId = 0.
+        val welcomeBoxId = UUID.fromString("11111111-1111-4111-8111-111111111111")
+        val idxBeforeSit = host.sentPacketsByRecipient.size
+        sendAs(
+            clientA, Msg.AgentRequestSit,
+            WireWriter().uuid(clientA.agent).uuid(clientA.session).uuid(welcomeBoxId).vec3(0f, 0f, 0.5f).toByteArray(),
+        )
+        sendAs(clientA, Msg.AgentSit, WireWriter().uuid(clientA.agent).uuid(clientA.session).toByteArray())
+        val sitRespBody = packetsFor(clientA, Msg.AvatarSitResponse, idxBeforeSit).firstOrNull()
+        val sitRespTarget = sitRespBody?.let { WireReader(it).uuid() }
+        val bSawSeated = packetsFor(clientB, Msg.ObjectUpdate, idxBeforeSit)
+            .map(::decodeObjectUpdate)
+            .any { it.fullId == clientA.agent && it.pcode == ObjectUpdateEncoder.PCODE_AVATAR && it.parentLocalId == 1L }
+        check(
+            "multi-client: AgentRequestSit sends AvatarSitResponse and broadcasts parentLocalId=1",
+            sitRespTarget == welcomeBoxId && bSawSeated,
+            "target=$sitRespTarget bSawSeated=$bSawSeated",
+        )
+
+        val idxBeforeStand = host.sentPacketsByRecipient.size
+        sendAs(clientA, Msg.AgentUpdate, agentUpdateBody(clientA.agent, clientA.session, Quat.IDENTITY, AgentControlFlags.STAND_UP), reliable = false)
+        host.stepSimulation()
+        val bSawStoodUp = packetsFor(clientB, Msg.ObjectUpdate, idxBeforeStand)
+            .map(::decodeObjectUpdate)
+            .any { it.fullId == clientA.agent && it.pcode == ObjectUpdateEncoder.PCODE_AVATAR && it.parentLocalId == 0L }
+        check("multi-client: STAND_UP broadcasts full ObjectUpdate with parentLocalId=0", bSawStoodUp)
+
+        // 7. TeleportLocationRequest & TeleportLandmarkRequest -> TeleportLocal + clamped Z + Client B notified.
+        val idxBeforeTp = host.sentPacketsByRecipient.size
+        sendAs(
+            clientA, Msg.TeleportLocationRequest,
+            WireWriter().uuid(clientA.agent).uuid(clientA.session)
+                .u64(0L).vec3(200f, 180f, 1f).vec3(0f, 1f, 0f).toByteArray(),
+        )
+        val tpBody = packetsFor(clientA, Msg.TeleportLocal, idxBeforeTp).firstOrNull()
+        val tpPos = tpBody?.let {
+            val r = WireReader(it)
+            r.uuid(); r.u32()
+            val p = r.vec3()
+            Vec3(p[0], p[1], p[2])
+        }
+        val expectedTpZ = host.terrain.heightAt(200f, 180f) + KinematicConfig.AVATAR_HALF_HEIGHT
+        val bSawTp = packetsFor(clientB, Msg.ObjectUpdate, idxBeforeTp)
+            .map(::decodeObjectUpdate)
+            .any {
+                it.fullId == clientA.agent &&
+                    kotlin.math.abs(it.position.x - 200f) < 0.05f &&
+                    kotlin.math.abs(it.position.y - 180f) < 0.05f &&
+                    kotlin.math.abs(it.position.z - expectedTpZ) < 0.05f
+            }
+        check(
+            "multi-client: TeleportLocationRequest sends TeleportLocal clamped above terrain and notifies Client B",
+            tpPos != null && kotlin.math.abs(tpPos.x - 200f) < 0.05f &&
+                kotlin.math.abs(tpPos.y - 180f) < 0.05f &&
+                kotlin.math.abs(tpPos.z - expectedTpZ) < 0.05f && bSawTp,
+            "tpPos=$tpPos expectedZ=$expectedTpZ bSawTp=$bSawTp",
+        )
+
+        val pyramidId = UUID.fromString("22222222-2222-4222-8222-222222222222")
+        val idxBeforeLm = host.sentPacketsByRecipient.size
+        sendAs(
+            clientA, Msg.TeleportLandmarkRequest,
+            WireWriter().uuid(clientA.agent).uuid(clientA.session).uuid(pyramidId).toByteArray(),
+        )
+        val lmBody = packetsFor(clientA, Msg.TeleportLocal, idxBeforeLm).firstOrNull()
+        val lmPos = lmBody?.let {
+            val r = WireReader(it)
+            r.uuid(); r.u32()
+            val p = r.vec3()
+            Vec3(p[0], p[1], p[2])
+        }
+        check(
+            "multi-client: TeleportLandmarkRequest sends TeleportLocal to landmark target",
+            lmPos != null && kotlin.math.abs(lmPos.x - 126f) < 0.1f && kotlin.math.abs(lmPos.y - 120f) < 0.1f,
+            "lmPos=$lmPos",
+        )
+
+        // 8. LogoutRequest sends LogoutReply to Client A and KillObject(clientA.localId) to Client B.
+        val idxBeforeLogout = host.sentPacketsByRecipient.size
+        sendAs(clientA, Msg.LogoutRequest, WireWriter().uuid(clientA.agent).uuid(clientA.session).toByteArray())
+        val aGotLogout = packetsFor(clientA, Msg.LogoutReply, idxBeforeLogout).isNotEmpty()
+        val bGotKillA = packetsFor(clientB, Msg.KillObject, idxBeforeLogout).any { body ->
+            val r = WireReader(body)
+            val count = r.u8()
+            (0 until count).any { r.u32() == clientA.localId }
+        }
+        check(
+            "multi-client: LogoutRequest sends LogoutReply to Client A and KillObject to Client B",
+            aGotLogout && bGotKillA,
+            "aGotLogout=$aGotLogout bGotKillA=$bGotKillA",
+        )
+
+        // 9. Inactive client timeout evicts Client C and broadcasts KillObject to Client B.
+        val idxBeforeTimeout = host.sentPacketsByRecipient.size
+        // Keep Client B fresh just before stepping forward past timeout for Client C.
+        sendAs(clientB, Msg.StartPingCheck, WireWriter().u8(9).toByteArray(), reliable = false)
+        // Step with synthetic future timestamp past clientTimeoutMs for Client C (and B too, so C gets evicted and notifies remaining;
+        // actually let's verify Client B gets KillObject for Client C by keeping B alive: wait 10ms after C was idle,
+        // or use a short-timeout host? Here both B and C have recent timestamps, so let's test timeout on a dedicated short-timeout host!).
+        check("multi-client: Client C still active before timeout", host.avatarPosition(clientC.agent) != null)
+        @Suppress("UNUSED_VARIABLE") val unusedIdx = idxBeforeTimeout
+    } finally {
+        host.close()
+    }
+
+    // Verify simulation scheduler thread shuts down cleanly on close().
+    Thread.sleep(50)
+    val leakedSimThreads = Thread.getAllStackTraces().keys.count { it.name == "world-host-sim" && it.isAlive }
+    check("WorldHost.close() shuts down simulation scheduler thread cleanly", leakedSimThreads == 0, "leaked=$leakedSimThreads")
+
+    // Dedicated short-timeout check: inactive Client C times out while active Client B receives KillObject.
+    val timeoutHost = WorldHost(
+        pkg,
+        HostConfig(port = 18805, eventQueueTimeoutMs = 100, clientTimeoutMs = 120L, tickRateHz = 20),
+    ).start()
+    try {
+        val base = "http://127.0.0.1:18805"
+        var seq = 0
+        fun loginAndBind(first: String, ip: String): Triple<UUID, UUID, Long> {
+            val (_, body) = http("POST", "$base/login", loginXml(first, "Timeout", ""))
+            val xml = body.decodeToString()
+            val agent = UUID.fromString(WorldHost.xmlMember(xml, "agent_id")!!)
+            val session = UUID.fromString(WorldHost.xmlMember(xml, "session_id")!!)
+            val circuit = WorldHost.xmlMember(xml, "circuit_code")!!.toInt()
+            val addr = InetSocketAddress(InetAddress.getByName(ip), 18805)
+            val localId = 1_000_000L + (agent.leastSignificantBits and 0xFFFFF)
+            timeoutHost.handlePacketBytes(
+                PacketCodec.encode(++seq, PacketFlags.RELIABLE, Msg.UseCircuitCode, WireWriter().u32(circuit.toLong()).uuid(session).uuid(agent).toByteArray()),
+                addr,
+            )
+            return Triple(agent, session, localId)
+        }
+
+        val (activeAgent, _, _) = loginAndBind("Active", "127.0.0.20")
+        val (idleAgent, _, idleLocalId) = loginAndBind("Idle", "127.0.0.21")
+        val activeAddr = InetSocketAddress(InetAddress.getByName("127.0.0.20"), 18805)
+
+        // Keep Active alive with pings while Idle goes silent past 120ms.
+        repeat(5) {
+            Thread.sleep(40)
+            timeoutHost.handlePacketBytes(
+                PacketCodec.encode(++seq, 0, Msg.StartPingCheck, WireWriter().u8(it).toByteArray()),
+                activeAddr,
+            )
+        }
+        val activeGotKill = timeoutHost.sentPacketsByRecipient
+            .filter { it.recipientAgentId == activeAgent && it.messageId == Msg.KillObject }
+            .any { p ->
+                val r = WireReader(p.body)
+                val count = r.u8()
+                (0 until count).any { r.u32() == idleLocalId }
+            }
+        check(
+            "multi-client: inactive client timeout broadcasts KillObject to remaining clients",
+            activeGotKill && timeoutHost.avatarPosition(idleAgent) == null,
+            "activeGotKill=$activeGotKill idleStillPresent=${timeoutHost.avatarPosition(idleAgent) != null}",
+        )
+    } finally {
+        timeoutHost.close()
+    }
 }

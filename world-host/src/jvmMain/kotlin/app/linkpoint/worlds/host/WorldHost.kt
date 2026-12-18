@@ -23,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -106,6 +107,13 @@ class WorldHost(
     // Scene local ids: objects 1..n in scene order, avatars from 1_000_000.
     private val localIdByObjectId: Map<String, Long> =
         sceneObjects.mapIndexed { i, o -> o.id to (i + 1L) }.toMap()
+    private val objectById: Map<String, WorldObject> =
+        sceneObjects.associateBy { it.id }
+    private val objectByFullId: Map<UUID, WorldObject> =
+        sceneObjects.associateBy { o ->
+            runCatching { UUID.fromString(o.id) }.getOrElse { UUID.nameUUIDFromBytes(o.id.toByteArray()) }
+        }
+    val simulation: AvatarSimulation = AvatarSimulation(terrain)
 
     class Client(
         val agentId: UUID,
@@ -114,15 +122,19 @@ class WorldHost(
         val firstName: String,
         val lastName: String,
         val avatarLocalId: Long,
+        val avatar: AvatarState,
         val capToken: String,
     ) {
         @Volatile var address: SocketAddress? = null
         @Volatile var scenarioSent: Boolean = false
+        @Volatile var lastActivityMs: Long = System.currentTimeMillis()
         private val eqPollCounter = AtomicInteger(0)
         val eqPolls: Int get() = eqPollCounter.get()
         fun nextEqPoll(): Int = eqPollCounter.incrementAndGet()
         val name: String get() = "$firstName $lastName"
     }
+
+    data class SentPacket(val recipientAgentId: UUID, val messageId: Int, val body: ByteArray)
 
     private val clientsByCircuit = ConcurrentHashMap<Int, Client>()
     private val clientsByAgent = ConcurrentHashMap<UUID, Client>()
@@ -131,10 +143,13 @@ class WorldHost(
     private val random = SecureRandom()
     private val shutdownLatch = CountDownLatch(1)
     @Volatile private var running = true
+    @Volatile private var coarseLocationDirty = false
+    @Volatile private var lastCoarseBroadcastMs = 0L
 
     private lateinit var http: HttpServer
     private var httpExecutor: ExecutorService? = null
     private lateinit var udp: DatagramSocket
+    private lateinit var simScheduler: ScheduledExecutorService
     val httpPort: Int get() = http.address.port
     val udpPort: Int get() = udp.localPort
     val loginUrl: String get() = config.loginUrl()
@@ -148,6 +163,8 @@ class WorldHost(
      * drive [handlePacketBytes] in-process and assert on this capture.
      */
     val sentPackets = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, ByteArray>>()
+    /** Per-recipient capture mirroring [sentPackets] for multi-client tests. */
+    val sentPacketsByRecipient = java.util.concurrent.CopyOnWriteArrayList<SentPacket>()
     /** Per-recipient capture (agentId, messageId, body), bounded, for multi-client tests. */
     val sentPacketsTo = java.util.concurrent.CopyOnWriteArrayList<Triple<UUID, Int, ByteArray>>()
 
@@ -221,6 +238,17 @@ class WorldHost(
 
         udp = DatagramSocket(config.port, bind).apply { soTimeout = 200 }
         Thread(::udpLoop, "world-host-udp").apply { isDaemon = true; start() }
+
+        val tickMs = (1000L / config.tickRateHz.coerceAtLeast(1)).coerceAtLeast(1L)
+        simScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "world-host-sim").apply { isDaemon = true }
+        }
+        simScheduler.scheduleAtFixedRate(
+            { if (running) runCatching { stepSimulation() } },
+            tickMs,
+            tickMs,
+            TimeUnit.MILLISECONDS,
+        )
         return this
     }
 
@@ -239,13 +267,20 @@ class WorldHost(
             return
         }
         val agentId = UUID.nameUUIDFromBytes("linkpoint-worlds-agent:$first $last".toByteArray())
+        val avatarLocalId = 1_000_000L + (agentId.leastSignificantBits and 0xFFFFF)
+        val nowMs = System.currentTimeMillis()
         val client = Client(
             agentId = agentId,
             sessionId = UUID.randomUUID(),
             circuitCode = (random.nextInt() and 0x7FFFFFFF).coerceAtLeast(1),
             firstName = first,
             lastName = last,
-            avatarLocalId = 1_000_000L + (agentId.leastSignificantBits and 0xFFFFF),
+            avatarLocalId = avatarLocalId,
+            avatar = AvatarState(
+                localId = avatarLocalId,
+                position = simulation.spawnPosition(spawn),
+                lastUpdateTimeMs = nowMs,
+            ),
             capToken = mintCapToken(),
         )
         clientsByAgent.compute(agentId) { _, prior ->
@@ -527,6 +562,7 @@ class WorldHost(
 
     private fun send(client: Client, messageId: Int, body: ByteArray, reliable: Boolean = false) {
         if (sentPackets.size < 10000) sentPackets += messageId to body
+        if (sentPacketsByRecipient.size < 10000) sentPacketsByRecipient += SentPacket(client.agentId, messageId, body)
         if (sentPacketsTo.size < 10000) sentPacketsTo += Triple(client.agentId, messageId, body)
         val addr = client.address ?: return
         val bytes = PacketCodec.encode(
@@ -560,6 +596,7 @@ class WorldHost(
         val packet = runCatching { PacketCodec.decode(bytes, bytes.size) }.getOrNull() ?: return
         packetsReceived += packet.messageId
         val client = identify(packet, from) ?: return
+        client.lastActivityMs = System.currentTimeMillis()
         if (packet.reliable) {
             val ack = WireWriter().u8(1).u32(packet.sequence.toLong() and 0xFFFFFFFFL).toByteArray()
             send(client, Msg.PacketAck, ack)
@@ -623,14 +660,91 @@ class WorldHost(
             }
             Msg.RegionHandshakeReply -> Unit
             Msg.AgentThrottle -> Unit
-            Msg.AgentUpdate -> Unit
+            Msg.AgentUpdate -> {
+                val r = WireReader(packet.body)
+                if (!matchesAgentData(r, client)) return
+                // Preserve post-spawn AgentUpdate guard: ignore movement input
+                // until scenarioSent is true so pre-spawn zero coordinates never
+                // move the avatar.
+                if (!client.scenarioSent) return
+                val bx = r.f32(); val by = r.f32(); val bz = r.f32()
+                val bodyRot = Quat.fromWireXyz(bx, by, bz)
+                r.bytes(12) // HeadRotation (3 f32)
+                r.u8()      // State
+                r.bytes(48) // CameraCenter, At, Left, Up (4 * vec3)
+                r.f32()     // Far
+                val controlFlags = r.u32().toInt()
+                synchronized(client) {
+                    simulation.applyAgentUpdate(client.avatar, bodyRot, controlFlags, System.currentTimeMillis())
+                }
+            }
+            Msg.AgentRequestSit -> {
+                val r = WireReader(packet.body)
+                if (!matchesAgentData(r, client)) return
+                val targetId = r.uuid()
+                val offsetArr = r.vec3()
+                val obj = objectByFullId[targetId]
+                val targetLocalId = obj?.let { localIdByObjectId[it.id] }
+                if (obj == null || targetLocalId == null) {
+                    send(
+                        client, Msg.AvatarSitResponse,
+                        WireWriter().uuid(UUID(0, 0)).bool(false)
+                            .vec3(0f, 0f, 0f).vec3(0f, 0f, 0f)
+                            .vec3(0f, 0f, 0f).vec3(0f, 0f, 0f).bool(false).toByteArray(),
+                        reliable = true,
+                    )
+                    return
+                }
+                val offset = Vec3(offsetArr[0], offsetArr[1], offsetArr[2])
+                val objWorldPos = objectWorldPosition(obj)
+                synchronized(client) {
+                    simulation.sitOnObject(client.avatar, targetLocalId, objWorldPos, offset, System.currentTimeMillis())
+                }
+                send(
+                    client, Msg.AvatarSitResponse,
+                    WireWriter().uuid(targetId).bool(false)
+                        .vec3(offset.x, offset.y, offset.z)
+                        .vec3(0f, 0f, 0f)
+                        .vec3(0f, 0f, 0f)
+                        .vec3(0f, 0f, 0f)
+                        .bool(false).toByteArray(),
+                    reliable = true,
+                )
+                broadcastAvatarFull(client)
+                coarseLocationDirty = true
+            }
+            Msg.AgentSit -> {
+                val r = WireReader(packet.body)
+                if (!matchesAgentData(r, client)) return
+                val isSeated = synchronized(client) { client.avatar.isSeated }
+                if (isSeated) {
+                    broadcastAvatarFull(client)
+                }
+            }
+            Msg.TeleportLocationRequest -> {
+                val r = WireReader(packet.body)
+                if (!matchesAgentData(r, client)) return
+                r.u64() // regionHandle (in-region teleports only)
+                val posArr = r.vec3()
+                val lookArr = r.vec3()
+                performLocalTeleport(client, posArr[0], posArr[1], posArr[2], lookArr[0], lookArr[1], lookArr[2])
+            }
+            Msg.TeleportLandmarkRequest -> {
+                val r = WireReader(packet.body)
+                if (!matchesAgentData(r, client)) return
+                val landmarkId = r.uuid()
+                val targetObj = objectByFullId[landmarkId]
+                val dest = if (targetObj != null) objectWorldPosition(targetObj) else simulation.spawnPosition(spawn)
+                performLocalTeleport(client, dest.x, dest.y, dest.z, 1f, 0f, 0f)
+            }
             Msg.ChatFromViewer -> {
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
                 val text = r.str2()
                 chatReceived += text
+                val pos = synchronized(client) { client.avatar.worldPosition() }
                 val body = WireWriter().str1(client.name).uuid(client.agentId).uuid(client.agentId)
-                    .u8(1).u8(1).u8(1).vec3(spawn[0], spawn[1], spawn[2]).str2(text).toByteArray()
+                    .u8(1).u8(1).u8(1).vec3(pos.x, pos.y, pos.z).str2(text).toByteArray()
                 for (other in clientsByCircuit.values) send(other, Msg.ChatFromSimulator, body)
             }
             Msg.UUIDNameRequest -> {
@@ -681,30 +795,151 @@ class WorldHost(
                     client, Msg.LogoutReply,
                     WireWriter().uuid(client.agentId).uuid(client.sessionId).u8(1).uuid(UUID(0, 0)).toByteArray(),
                 )
-                clientsByCircuit.remove(client.circuitCode, client)
-                clientsByAgent.remove(client.agentId, client)
-                clientsByCapToken.remove(client.capToken, client)
-                val remaining = clientsByCircuit.values.filter { it.address != null }
-                if (remaining.isNotEmpty()) {
-                    val kill = WireWriter().u8(1).u32(client.avatarLocalId).toByteArray()
-                    val spawnZ = maxOf(spawn[2], terrain.heightAt(spawn[0], spawn[1]) + 1f)
-                    val coarse = buildCoarseLocation(remaining, spawnZ)
-                    for (other in remaining) {
-                        send(other, Msg.KillObject, kill, reliable = true)
-                        send(other, Msg.CoarseLocationUpdate, coarse)
-                    }
-                }
+                removeClientAndBroadcastKill(client)
             }
         }
     }
 
+    private fun objectWorldPosition(obj: WorldObject): Vec3 {
+        var x = obj.position.getOrElse(0) { 0.0 }.toFloat()
+        var y = obj.position.getOrElse(1) { 0.0 }.toFloat()
+        var z = obj.position.getOrElse(2) { 0.0 }.toFloat()
+        var parentId = obj.parentId
+        var depth = 0
+        while (parentId.isNotEmpty() && depth < 16) {
+            val parent = objectById[parentId] ?: break
+            x += parent.position.getOrElse(0) { 0.0 }.toFloat()
+            y += parent.position.getOrElse(1) { 0.0 }.toFloat()
+            z += parent.position.getOrElse(2) { 0.0 }.toFloat()
+            parentId = parent.parentId
+            depth++
+        }
+        return Vec3(x, y, z)
+    }
+
+    private fun performLocalTeleport(
+        client: Client,
+        destX: Float,
+        destY: Float,
+        destZ: Float,
+        lookAtX: Float,
+        lookAtY: Float,
+        lookAtZ: Float,
+    ) {
+        val clamped = synchronized(client) {
+            simulation.teleport(client.avatar, destX, destY, destZ, lookAtX, lookAtY, System.currentTimeMillis())
+        }
+        val lx = if (lookAtX.isFinite()) lookAtX else 1f
+        val ly = if (lookAtY.isFinite()) lookAtY else 0f
+        val lz = if (lookAtZ.isFinite()) lookAtZ else 0f
+        send(
+            client, Msg.TeleportLocal,
+            WireWriter().uuid(client.agentId).u32(0L)
+                .vec3(clamped.x, clamped.y, clamped.z)
+                .vec3(lx, ly, lz)
+                .u32(0L).toByteArray(),
+            reliable = true,
+        )
+        broadcastAvatarFull(client)
+        coarseLocationDirty = true
+    }
+
+    private fun removeClientAndBroadcastKill(client: Client) {
+        val removedCircuit = clientsByCircuit.remove(client.circuitCode, client)
+        clientsByAgent.remove(client.agentId, client)
+        clientsByCapToken.remove(client.capToken, client)
+        if (!removedCircuit) return
+        val remaining = clientsByCircuit.values.filter { it !== client && it.address != null }
+        if (remaining.isNotEmpty()) {
+            val killBody = WireWriter().u8(1).u32(client.avatarLocalId).toByteArray()
+            for (other in remaining) {
+                send(other, Msg.KillObject, killBody, reliable = true)
+                sendCoarseLocationUpdate(other, remaining)
+            }
+        }
+        coarseLocationDirty = true
+    }
+
+    /**
+     * Advance the fixed-tick simulation by [dtSec] seconds at wall-clock [nowMs].
+     * Called automatically by the 20 Hz scheduler and directly callable by tests.
+     */
+    fun stepSimulation(
+        dtSec: Float = 1f / config.tickRateHz.coerceAtLeast(1),
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        // Evict inactive clients and notify remaining peers with KillObject.
+        val timedOut = clientsByCircuit.values.filter {
+            it.address != null && nowMs - it.lastActivityMs > config.clientTimeoutMs
+        }
+        for (stale in timedOut) {
+            removeClientAndBroadcastKill(stale)
+        }
+
+        val activeClients = clientsByCircuit.values.filter { it.address != null && it.scenarioSent }
+        if (activeClients.isEmpty()) return
+
+        val terseEntries = ArrayList<TerseObjectUpdateCodec.Entry>()
+        val stoodUpClients = ArrayList<Client>()
+
+        for (client in activeClients) {
+            val result: StepResult
+            val entry: TerseObjectUpdateCodec.Entry?
+            synchronized(client) {
+                result = simulation.stepAvatar(client.avatar, dtSec)
+                entry = if (result.moved && !result.stoodUp && !client.avatar.isSeated) {
+                    TerseObjectUpdateCodec.Entry(
+                        localId = client.avatar.localId,
+                        isAvatar = true,
+                        position = client.avatar.position,
+                        velocity = client.avatar.velocity,
+                        rotation = client.avatar.rotation,
+                    )
+                } else null
+            }
+            if (result.stoodUp) {
+                stoodUpClients += client
+            } else if (entry != null) {
+                terseEntries += entry
+            }
+        }
+
+        for (client in stoodUpClients) {
+            broadcastAvatarFull(client)
+            coarseLocationDirty = true
+        }
+
+        if (terseEntries.isNotEmpty()) {
+            for (chunk in terseEntries.chunked(TerseObjectUpdateCodec.MAX_ENTRIES_PER_PACKET)) {
+                val body = TerseObjectUpdateCodec.encode(chunk)
+                for (recipient in activeClients) {
+                    send(recipient, Msg.ImprovedTerseObjectUpdate, body)
+                }
+            }
+            coarseLocationDirty = true
+        }
+
+        if (coarseLocationDirty && nowMs - lastCoarseBroadcastMs >= config.coarseLocationIntervalMs) {
+            lastCoarseBroadcastMs = nowMs
+            coarseLocationDirty = false
+            for (recipient in activeClients) {
+                sendCoarseLocationUpdate(recipient, activeClients)
+            }
+        }
+    }
+
+    /** Snapshot an avatar's current authoritative state for diagnostics/tests. */
+    fun avatarPosition(agentId: UUID): Vec3? {
+        val client = clientsByAgent[agentId] ?: return null
+        return synchronized(client) { client.avatar.worldPosition() }
+    }
+
     private fun sendScenario(client: Client) {
-        val groundZ = terrain.heightAt(spawn[0], spawn[1])
-        val spawnZ = maxOf(spawn[2], groundZ + 1f)
+        val spawnPos = synchronized(client) { client.avatar.position }
         send(
             client, Msg.AgentMovementComplete,
             WireWriter().uuid(client.agentId).uuid(client.sessionId)
-                .vec3(spawn[0], spawn[1], spawnZ).vec3(1f, 0f, 0f)
+                .vec3(spawnPos.x, spawnPos.y, spawnPos.z).vec3(1f, 0f, 0f)
                 .u64((1000L * 256 shl 32) or (1001L * 256)).u32(0).u16(0).toByteArray(),
             reliable = true,
         )
@@ -737,51 +972,76 @@ class WorldHost(
             send(client, Msg.ObjectUpdate, update)
             sleep(1)
         }
-        // Own avatar, existing agents to newcomer, and newcomer to existing agents.
-        sendAvatar(client, client, spawnZ)
-        val others = clientsByCircuit.values.filter { it !== client && it.address != null }
-        for (other in others) {
-            sendAvatar(client, other, spawnZ)
-            sendAvatar(other, client, spawnZ)
+        // Own avatar, existing clients at their live positions -> newcomer,
+        // and newcomer -> all already-connected clients.
+        sendAvatar(client, client)
+        val existingPeers = clientsByCircuit.values.filter { it !== client && it.address != null }
+        for (other in existingPeers) {
+            sendAvatar(client, other)
+            sendAvatar(other, client)
         }
         val agents = clientsByCircuit.values.filter { it.address != null }
-        val coarse = buildCoarseLocation(agents, spawnZ)
-        for (agent in agents) {
-            send(agent, Msg.CoarseLocationUpdate, coarse)
+        sendCoarseLocationUpdate(client, agents)
+        for (other in existingPeers) {
+            sendCoarseLocationUpdate(other, agents)
         }
         send(
             client, Msg.ChatFromSimulator,
             WireWriter().str1(regionName).uuid(UUID(0, 0)).uuid(UUID(0, 0)).u8(1).u8(1).u8(1)
-                .vec3(spawn[0], spawn[1], spawnZ)
+                .vec3(spawnPos.x, spawnPos.y, spawnPos.z)
                 .str2("Welcome to $regionName (${sceneObjects.size} objects).").toByteArray(),
         )
     }
 
-    private fun buildCoarseLocation(agents: List<Client>, spawnZ: Float): ByteArray {
-        val capped = agents.take(255)
-        val coarse = WireWriter().u8(capped.size)
-        for (a in capped) {
-            coarse.u8(spawn[0].toInt().coerceIn(0, 255))
-                .u8(spawn[1].toInt().coerceIn(0, 255))
-                .u8((spawnZ / 4).toInt().coerceIn(0, 255))
+    private fun sendCoarseLocationUpdate(to: Client, agents: List<Client>) {
+        val list = agents.take(255)
+        val coarse = WireWriter().u8(list.size)
+        var youIndex = 0xFFFF
+        for ((index, a) in list.withIndex()) {
+            if (a === to) youIndex = index
+            val pos = synchronized(a) { a.avatar.worldPosition() }
+            coarse.u8(pos.x.toInt().coerceIn(0, 255))
+                .u8(pos.y.toInt().coerceIn(0, 255))
+                .u8((pos.z / 4f).toInt().coerceIn(0, 255))
         }
-        coarse.u16(0).u16(0xFFFF).u8(capped.size)
-        for (a in capped) coarse.uuid(a.agentId)
-        return coarse.toByteArray()
+        coarse.u16(youIndex).u16(0xFFFF).u8(list.size)
+        for (a in list) coarse.uuid(a.agentId)
+        send(to, Msg.CoarseLocationUpdate, coarse.toByteArray())
     }
 
-    private fun sendAvatar(to: Client, who: Client, spawnZ: Float) {
-        send(
-            to, Msg.ObjectUpdate,
-            ObjectUpdateEncoder.full(
-                localId = who.avatarLocalId,
-                fullId = who.agentId,
-                parentLocalId = 0,
-                pcode = ObjectUpdateEncoder.PCODE_AVATAR,
-                position = floatArrayOf(spawn[0], spawn[1], spawnZ),
-                rotationXyzw = doubleArrayOf(0.0, 0.0, 0.0, 1.0),
-                scale = floatArrayOf(0.45f, 0.6f, 1.9f),
-            ),
+    private fun broadcastAvatarFull(who: Client) {
+        val body = encodeAvatarFull(who)
+        for (recipient in clientsByCircuit.values) {
+            if (recipient.address != null && recipient.scenarioSent) {
+                send(recipient, Msg.ObjectUpdate, body, reliable = true)
+            }
+        }
+    }
+
+    private fun sendAvatar(to: Client, who: Client) {
+        send(to, Msg.ObjectUpdate, encodeAvatarFull(who))
+    }
+
+    private fun encodeAvatarFull(who: Client): ByteArray {
+        val pos: Vec3
+        val rot: Quat
+        val vel: Vec3
+        val parentLocalId: Long
+        synchronized(who) {
+            pos = who.avatar.position
+            rot = who.avatar.rotation
+            vel = who.avatar.velocity
+            parentLocalId = who.avatar.parentLocalId
+        }
+        return ObjectUpdateEncoder.full(
+            localId = who.avatarLocalId,
+            fullId = who.agentId,
+            parentLocalId = parentLocalId,
+            pcode = ObjectUpdateEncoder.PCODE_AVATAR,
+            position = pos.toFloatArray(),
+            rotationXyzw = rot.toDoubleArray(),
+            scale = floatArrayOf(0.45f, 0.6f, 1.9f),
+            velocity = vel.toFloatArray(),
         )
     }
 
@@ -807,6 +1067,10 @@ class WorldHost(
 
     override fun close() {
         running = false
+        if (::simScheduler.isInitialized) {
+            simScheduler.shutdownNow()
+            runCatching { simScheduler.awaitTermination(2, TimeUnit.SECONDS) }
+        }
         shutdownLatch.countDown()
         clientsByCapToken.clear()
         clientsByCircuit.clear()

@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { isValidDidKey } from '../crypto/did.mjs';
 import { codedError } from '../errors.mjs';
 import { createSignedLicenseReceipt, verifyLicenseReceipt } from '../schemas/openSchemas.mjs';
+import { assertNoRawCardData } from './paymentGateway.mjs';
 
 export class CheckoutService {
   constructor({
@@ -22,6 +23,7 @@ export class CheckoutService {
     paymentGateway,
     payoutService,
     revocationService,
+    enforceFreebieClaimLimit = true,
   }) {
     this.hubIdentity = hubIdentity;
     this.catalogService = catalogService;
@@ -29,6 +31,7 @@ export class CheckoutService {
     this.paymentGateway = paymentGateway;
     this.payoutService = payoutService;
     this.revocationService = revocationService;
+    this.enforceFreebieClaimLimit = enforceFreebieClaimLimit;
 
     /** @type {Map<string, Array<{ cartItemId: string, listingId: string, giftToDid: string | null }>>} */
     this.carts = new Map();
@@ -106,34 +109,80 @@ export class CheckoutService {
 
   /**
    * Executes atomic cart checkout:
-   * 1. Validates non-empty cart and delegated payment token (rejecting raw card fields).
-   * 2. Settles fiat payment via DelegatedPaymentGateway.
-   * 3. ONLY if settlement succeeds, mints signed DID License Receipts and records escrow.
+   * 1. Enforces PCI guard (no raw card fields) and validates non-empty cart.
+   * 2. Enforces duplicate unrevoked freebie claim guard when enabled.
+   * 3. For carts with totalCents > 0, settles fiat payment via DelegatedPaymentGateway.
+   *    For $0.00 carts, bypasses fiat settlement and uses a `free_` settlementRef.
+   * 4. Mints signed DID License Receipts for all items and records escrow ONLY for paid items.
    */
-  checkoutCart({ buyerDid, paymentMethodToken, rawRequestPayload = null, nowMs = Date.now() }) {
+  checkoutCart({ buyerDid, paymentMethodToken = null, rawRequestPayload = null, nowMs = Date.now() }) {
+    if (rawRequestPayload) {
+      assertNoRawCardData(rawRequestPayload);
+    }
+
     const cart = this.getCart(buyerDid);
     if (cart.items.length === 0) {
       throw codedError('EMPTY_CART', 'Cannot checkout an empty cart');
     }
 
-    const orderId = `ord_${crypto.randomBytes(6).toString('hex')}`;
+    if (this.enforceFreebieClaimLimit) {
+      const seenFreebieKeys = new Set();
+      for (const item of cart.items) {
+        if (item.priceCents === 0) {
+          const claimKey = `${item.recipientDid}::${item.listingId}`;
+          if (seenFreebieKeys.has(claimKey) || this.hasActiveLicenseForRecipient(item.recipientDid, item.listingId)) {
+            throw codedError(
+              'FREEBIE_ALREADY_CLAIMED',
+              `Freebie listing ${item.listingId} already has an active unrevoked license for recipient ${item.recipientDid}`,
+            );
+          }
+          seenFreebieKeys.add(claimKey);
+        }
+      }
+    }
 
-    // Atomic gate: payment MUST settle before any license or ledger entry is created
-    const settlement = this.paymentGateway.settlePayment({
-      orderId,
-      buyerDid,
-      amountCents: cart.totalCents,
-      currency: cart.currency,
-      paymentMethodToken,
-      rawPayload: rawRequestPayload,
-    });
+    const orderId = `ord_${crypto.randomBytes(6).toString('hex')}`;
+    const issuedAt = new Date(nowMs).toISOString();
+
+    let settlement;
+    if (cart.totalCents === 0) {
+      const freeSettlementRef = `free_${crypto.randomBytes(8).toString('hex')}`;
+      settlement = {
+        settlementRef: freeSettlementRef,
+        orderId,
+        buyerDid,
+        amountCents: 0,
+        currency: cart.currency,
+        processor: 'Zero-Cost Freebie Claim (No Fiat Settlement)',
+        paymentMethodToken: null,
+        status: 'settled_free',
+        cardDataStored: false,
+        settledAt: issuedAt,
+      };
+    } else {
+      // Atomic gate: paid subtotal MUST settle before any license or ledger entry is created
+      settlement = this.paymentGateway.settlePayment({
+        orderId,
+        buyerDid,
+        amountCents: cart.totalCents,
+        currency: cart.currency,
+        paymentMethodToken,
+        rawPayload: rawRequestPayload,
+      });
+    }
 
     const mintedLicenses = [];
-    const issuedAt = new Date(nowMs).toISOString();
 
     for (const item of cart.items) {
       const listing = this.catalogService.getListing(item.listingId);
       const licenseId = `lic_${crypto.randomBytes(8).toString('hex')}`;
+      const isFreeItem = listing.priceCents === 0;
+      const itemSettlementRef = isFreeItem
+        ? cart.totalCents === 0
+          ? settlement.settlementRef
+          : `free_${crypto.randomBytes(8).toString('hex')}`
+        : settlement.settlementRef;
+
       const receipt = createSignedLicenseReceipt({
         hubIdentity: this.hubIdentity,
         licenseId,
@@ -145,21 +194,23 @@ export class CheckoutService {
         creatorDid: listing.creatorDid,
         permissions: listing.permissions,
         wasmScriptId: listing.wasmScriptId,
-        settlementRef: settlement.settlementRef,
+        settlementRef: itemSettlementRef,
         issuedAt,
       });
 
-      const escrowEntry = this.payoutService.recordSaleEscrow({
-        orderId,
-        licenseId,
-        listingId: listing.listingId,
-        listingTitle: listing.title,
-        creatorDid: listing.creatorDid,
-        buyerDid: item.recipientDid,
-        grossAmountCents: listing.priceCents,
-        settlementRef: settlement.settlementRef,
-        nowMs,
-      });
+      const escrowEntry = isFreeItem
+        ? null
+        : this.payoutService.recordSaleEscrow({
+            orderId,
+            licenseId,
+            listingId: listing.listingId,
+            listingTitle: listing.title,
+            creatorDid: listing.creatorDid,
+            buyerDid: item.recipientDid,
+            grossAmountCents: listing.priceCents,
+            settlementRef: itemSettlementRef,
+            nowMs,
+          });
 
       const licenseRecord = {
         licenseId,
@@ -175,14 +226,15 @@ export class CheckoutService {
         isGift: Boolean(item.giftToDid && item.giftToDid !== buyerDid),
         creatorDid: listing.creatorDid,
         wasmScriptId: listing.wasmScriptId,
-        settlementRef: settlement.settlementRef,
-        escrowReleasesAt: escrowEntry.escrowReleasesAt,
+        settlementRef: itemSettlementRef,
+        escrowReleasesAt: escrowEntry ? escrowEntry.escrowReleasesAt : null,
         receipt,
         status: 'active',
         redeliveryCount: 0,
         issuedAt,
       };
       this.licenses.set(licenseId, licenseRecord);
+      this.catalogService.recordSale(listing.listingId);
       mintedLicenses.push(licenseRecord);
     }
 
@@ -193,7 +245,7 @@ export class CheckoutService {
       currency: cart.currency,
       settlementRef: settlement.settlementRef,
       processor: settlement.processor,
-      status: 'settled',
+      status: cart.totalCents === 0 ? 'settled_free' : 'settled',
       createdAt: issuedAt,
       licenseIds: mintedLicenses.map((l) => l.licenseId),
     };
@@ -205,6 +257,19 @@ export class CheckoutService {
       settlement,
       licenses: mintedLicenses,
     };
+  }
+
+  hasActiveLicenseForRecipient(recipientDid, listingId) {
+    for (const lic of this.licenses.values()) {
+      if (
+        lic.buyerDid === recipientDid &&
+        lic.listingId === listingId &&
+        !this.revocationService.isLicenseRevoked(lic.licenseId)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   getOrdersForBuyer(buyerDid) {

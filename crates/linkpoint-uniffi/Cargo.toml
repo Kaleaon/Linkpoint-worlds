@@ -30,3 +30,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 uniffi.workspace = true
 worlds-core.workspace = true
+
+[dev-dependencies]
+iroh.workspace = true
