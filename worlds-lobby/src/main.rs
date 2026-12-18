@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
-use worlds_core::identity::{Identity, SAFETY_FILE};
+use worlds_core::identity::{Identity, PersistentDeviceIdentity, SAFETY_FILE};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::manifold::Manifold;
 use worlds_core::net::{bind_host_with_key, bind_local_with_key, HostSession, MAX_PEERS};
@@ -128,6 +128,8 @@ struct LobbyState {
     runtime: Arc<tokio::runtime::Runtime>,
     identity: Identity,
     signing_key: SigningKey,
+    root_did: String,
+    endpoint_id: String,
     display_name: String,
     https_fallback_base: String,
     client_bin: Option<PathBuf>,
@@ -151,6 +153,8 @@ impl LobbyState {
     ) -> Result<Self, String> {
         let identity = Identity::load_or_create(&state_dir, display_name.as_deref())
             .map_err(|e| format!("failed to load persistent identity: {e}"))?;
+        let persistent = PersistentDeviceIdentity::load_or_create(&state_dir, "worlds-lobby")
+            .map_err(|e| format!("failed to load persistent federated device identity: {e}"))?;
         let signing_key = identity.to_signing_key();
         let resolved_name = identity.display_name.clone();
 
@@ -184,6 +188,8 @@ impl LobbyState {
             runtime,
             identity,
             signing_key,
+            root_did: persistent.root_did().to_string(),
+            endpoint_id: persistent.endpoint_id(),
             display_name: resolved_name,
             https_fallback_base,
             client_bin,
@@ -322,6 +328,8 @@ impl LobbyState {
         let social_snap = self.social.snapshot();
         json!({
             "identity_fingerprint": fingerprint,
+            "root_did": self.root_did,
+            "endpoint_id": self.endpoint_id,
             "session": session_val,
             "invite": invite_val,
             "pending_deep_link": pending_val,
@@ -410,7 +418,10 @@ where
 {
     let mut port: u16 = 7878;
     let mut ipc_socket = default_ipc_socket_path();
-    let mut state_dir = default_data_dir();
+    let mut state_dir = env::var_os("LINKPOINT_WORLDS_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
     let mut display_name: Option<String> = None;
     let mut history_file_override: Option<PathBuf> = None;
     let mut fallback_base = DEFAULT_HTTPS_FALLBACK_BASE.to_string();
@@ -1433,6 +1444,48 @@ fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lobby_state_preserves_device_endpoint_and_root_did_across_restarts() {
+        let state_dir = env::temp_dir().join(format!(
+            "linkpoint-worlds-lobby-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let history_path = state_dir.join("history.json");
+
+        let first = LobbyState::new(
+            state_dir.clone(),
+            None,
+            history_path.clone(),
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+            None,
+            false,
+            true,
+        )
+        .expect("create first lobby state");
+        let first_root_did = first.root_did.clone();
+        let first_endpoint = first.endpoint_id.clone();
+        let first_pub = first.signing_key.verifying_key().to_bytes();
+        assert!(first_root_did.starts_with("did:key:z6Mk"));
+        drop(first);
+
+        let second = LobbyState::new(
+            state_dir.clone(),
+            None,
+            history_path,
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+            None,
+            false,
+            true,
+        )
+        .expect("create second lobby state");
+        assert_eq!(second.root_did, first_root_did);
+        assert_eq!(second.endpoint_id, first_endpoint);
+        assert_eq!(second.signing_key.verifying_key().to_bytes(), first_pub);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
 
     #[test]
     fn parse_cli_accepts_deep_link_flag_and_positional_uri() {

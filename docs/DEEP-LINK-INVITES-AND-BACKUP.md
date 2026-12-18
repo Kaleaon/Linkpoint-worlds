@@ -1,12 +1,13 @@
-# Deep-Link Invites & Passkey DID Backup
+# Deep-Link Invites & Identity Backup (Decision D19)
 
-This document describes the deep-link world invite protocol, static HTTPS `#fragment` redirect page, and passkey / local recovery kit DID backup implemented in `worlds-core/` (Rust) and `web/invite-client/` (static web redirect + onboarding UI).
+This document describes the deep-link world invite protocol, static HTTPS `#fragment` redirect page, and unified identity backup architecture implemented on top of the zero-dependency pure-Rust `worlds-identity` crate across `worlds-core/` (Rust), `crates/worlds-identity-wasm/` (WASM), and `web/invite-client/` (static web redirect + onboarding UI). See also `docs/DECISIONS.md` (Decision D19) and `docs/IDENTITY-RECOVERY.md`.
 
-## 1. Silent First-Launch DID Identity
+## 1. Silent First-Launch DID Identity & Delegated Device Subkeys
 
-- On first launch, `worlds_core::identity::ensure_first_launch_identity` generates a 128-bit `MasterSeed` via OS CSPRNG and stores it in the device's secure keychain under the segregated federated namespace `linkpoint.worlds.federated.did.v1` (preserving TPV isolation from Second Life credentials).
-- The Ed25519 signing key is derived deterministically via `HKDF-SHA256(ikm=seed, salt="linkpoint-worlds:did:v1", info="ed25519-root-key")` and encoded as a W3C `did:key:z6Mk...` identifier (`0xed 0x01 || pubkey` in base58btc).
-- First-run onboarding never blocks a player from entering a world to configure backups; the non-blocking **"Protect Your Identity"** prompt appears only after the player completes their first world session.
+- On first launch, `worlds_core::identity::ensure_first_launch_identity` generates 256 bits of CSPRNG entropy (equivalent to a 24-word official BIP-39 recovery phrase) and stores it in the device's segregated federated keychain namespace `linkpoint.worlds.federated.did.v1` (preserving TPV isolation from Second Life credentials — never stored under `cache/sl/`).
+- The permanent Root DID (`did:key:z6Mk...`, Ed25519 multicodec `0xed 0x01 || pubkey` in base58btc) is derived via `worlds-identity` (`RecoveryPhrase::to_root_keypair()` using PBKDF2-HMAC-SHA512 / BIP-39 seed derivation + domain-separated root key derivation).
+- Network transport peers (`worlds-lobby` and `src/net.rs`) persist a delegated device subkey (`identity.key`, mode `0600`) alongside the segregated federated root key (`federated/root.key`, mode `0600`) and genesis `KeyStateLog`, preserving a stable `iroh::EndpointId` and Root DID across restarts.
+- First-run onboarding never blocks a player from entering a world to configure backups. `worlds_identity::BackupGate` enforces backup completion only before high-value actions (paid purchases or creator asset uploads).
 
 ## 2. Deep-Link & HTTPS Fragment Invites
 
@@ -18,17 +19,23 @@ This document describes the deep-link world invite protocol, static HTTPS `#frag
 - **Fragment privacy invariant**: The HTTPS URL always places the encoded payload strictly inside the URL fragment (`#t=...`), never in the path or query string. Because browsers do not transmit URL fragments to HTTP servers, the static redirect host (`web/invite-client/join.html`) never observes or logs peer session addresses.
 - **Plain-language UX**: User-facing labels and error states (expired host, invalid link, offline peer) use plain language with Retry / Paste Invite Code actions and never expose protocol jargon (`EndpointTicket`, `ALPN`, `TopicId`). Raw connection details are only visible inside a collapsed-by-default "Advanced" toggle.
 
-## 3. Passkey PRF & Offline Recovery Kit Backup
+## 3. Unified Backup & Recovery (`worlds-identity` / `lpvault/v1`)
 
-- **Passkey PRF / OS Cloud Keychain (`PasskeyBackupEnvelope`)**:
-  - Derives an AES-256-GCM key via `HKDF-SHA256(ikm=prf_secret, salt=random_16B, info="linkpoint-worlds:passkey-backup:v1")`.
-  - Encrypts the 128-bit `MasterSeed` with `AAD = did` so the ciphertext is bound to the exact DID.
-  - Safe to sync via OS cloud passkey storage; unencrypted private keys never leave the device.
-- **Offline Local Recovery Kit**:
-  - **12-word recovery phrase**: BIP-39 checksummed 12-word phrase (Rust) / checksummed 12-word phrase (Web) that deterministically reconstructs the exact same `MasterSeed` and `did:key`.
-  - **Passphrase-encrypted file (`.lpkey.json`)**: `PBKDF2-HMAC-SHA256` (100,000 iterations) + `AES-256-GCM` with `AAD = did`.
+All native Rust and browser WASM clients share one cryptographic implementation (`worlds-identity`, compiled to `wasm32-unknown-unknown` via `crates/worlds-identity-wasm` for `web/invite-client/`):
+
+- **24-Word Official BIP-39 Recovery Phrase**:
+  - Uses the official 2048-word English BIP-39 wordlist (256-bit entropy + 8-bit SHA-256 checksum).
+  - Deterministically reconstructs the exact same Root DID (`did:key:z6Mk...`) across Rust desktop/mobile and browser WASM clients.
+- **Encrypted Vault File (`.lpvault` — `lpvault/v1`)**:
+  - **Passphrase mode**: Derives a 32-byte key via `Argon2id` (memory-hard KDF, `m=65536 KiB`, `t=3`, `p=1`) and encrypts the vault payload with `XChaCha20-Poly1305` authenticated against the vault header + Root DID.
+  - **Passkey PRF mode**: Derives a 32-byte key from a WebAuthn/Passkey PRF output via domain-separated `HKDF-SHA256` and encrypts the vault payload with `XChaCha20-Poly1305`.
+  - In `web/invite-client/`, Argon2id sealing and unlocking execute off the main thread inside a dedicated ES module Web Worker (`web/invite-client/crypto-worker.js`) loading the compiled WASM module so the UI remains responsive.
+  - Plaintext private keys, recovery phrases, and passphrases never leave the client device.
+- **Read-Only Legacy `.lpkey.json` Migration**:
+  - New backups are **never** written in the deprecated `linkpoint-recovery-kit-v1` (`.lpkey.json`) PBKDF2/AES-GCM format.
+  - Existing `.lpkey.json` files can still be imported read-only in both `worlds-core` (`import_legacy_recovery_kit`) and `web/invite-client/`, displaying a plain-language deprecation notice and prompting the user to immediately export a new 24-word BIP-39 phrase or `.lpvault` (`lpvault/v1`) backup.
 - **Verified Restore**:
-  - From the start screen's **"Restore Identity"** flow, every restore method decrypts/derives the DID, verifies a fresh Ed25519 sign+verify challenge, persists the seed into the segregated federated keychain, and unlocks avatar, inventory, and verified purchase receipts.
+  - From the start screen's **"Restore Identity"** flow, every restore method decrypts/derives the Root DID, verifies a real Ed25519 sign+verify challenge (using `worlds-identity` in both Rust and WASM), persists the identity into the segregated federated storage, and unlocks avatar, inventory, and verified purchase receipts.
 
 ## 4. OS Deep-Link Handler Registration
 
@@ -42,8 +49,15 @@ This document describes the deep-link world invite protocol, static HTTPS `#frag
 ## 5. Verification
 
 ```sh
+# Zero-dependency identity crate (native + wasm32)
+cargo test -p worlds-identity
+cargo check -p worlds-identity --target wasm32-unknown-unknown
+
 # Rust core crate unit + integration tests & clippy
-cd worlds-core && cargo clippy --all-targets -- -D warnings && cargo test
+cargo clippy -p worlds-core --all-targets -- -D warnings && cargo test -p worlds-core
+
+# Rebuild WASM bundle for web/invite-client
+./web/invite-client/build-wasm.sh
 
 # Static web redirect & onboarding client
 python3 -m http.server 8080 --directory web/invite-client

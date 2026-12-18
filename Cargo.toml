@@ -36,6 +36,7 @@ iroh = "1"
 iroh-tickets = "1"
 loro = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+worlds-identity = { path = "worlds-identity", version = "0.1.0" }
 
 [features]
 default = []
@@ -48,6 +49,7 @@ members = [
     "crates/linkpoint-core",
     "crates/linkpoint-gdext",
     "crates/linkpoint-uniffi",
+    "crates/worlds-identity-wasm",
     "planet-mvp",
     "planet-gossip-mvp",
     "worlds-core",
@@ -59,6 +61,7 @@ default-members = [
     "crates/linkpoint-core",
     "crates/linkpoint-gdext",
     "crates/linkpoint-uniffi",
+    "crates/worlds-identity-wasm",
     "planet-mvp",
     "planet-gossip-mvp",
     "worlds-core",

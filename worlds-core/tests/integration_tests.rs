@@ -6,8 +6,8 @@ use loro::{ExportMode, LoroDoc, TreeID};
 use tokio::sync::{mpsc, Mutex};
 
 use worlds_core::backup::{
-    encrypt_with_passkey_prf, export_recovery_kit_file_with_iterations, export_recovery_phrase,
-    PlayerAssetState,
+    encrypt_with_passkey_prf, export_recovery_phrase, export_vault_with_passphrase_params,
+    Argon2idParams, PlayerAssetState,
 };
 use worlds_core::identity::{KeychainStore, MemoryKeychain, FEDERATED_KEYCHAIN_NAMESPACE};
 use worlds_core::invite::{InviteError, InviteRecoveryAction, SessionMode};
@@ -1418,17 +1418,19 @@ fn acceptance_5_offline_local_recovery_kit_phrase_and_encrypted_file_restore() {
     let original_did = client_a.identity().did().to_string();
     let original_pubkey = client_a.identity().public_key_bytes();
 
-    // Export both offline recovery kit options: 12-word phrase & passphrase-encrypted file.
+    // Export both offline recovery options: 24-word BIP-39 phrase & lpvault/v1 encrypted vault.
     let phrase = export_recovery_phrase(client_a.identity()).unwrap();
-    let kit_file = export_recovery_kit_file_with_iterations(
+    assert_eq!(phrase.split_whitespace().count(), 24);
+    let vault_bytes = export_vault_with_passphrase_params(
         client_a.identity(),
         "blue-nebula-2026!",
-        1_000,
+        "Traveler",
+        Argon2idParams::TEST_FAST,
         1_800_000_000,
     )
     .unwrap();
 
-    // Restore on Device B via 12-word recovery phrase.
+    // Restore on Device B via 24-word BIP-39 recovery phrase.
     let device_b_keychain = Arc::new(MemoryKeychain::new());
     let mut client_b = WorldClient::launch(device_b_keychain, "Traveler").unwrap();
     let restored_b = client_b
@@ -1446,11 +1448,11 @@ fn acceptance_5_offline_local_recovery_kit_phrase_and_encrypted_file_restore() {
     assert_eq!(client_b.identity().did(), original_did);
     assert_eq!(client_b.identity().public_key_bytes(), original_pubkey);
 
-    // Restore on Device C via passphrase-encrypted .lpkey.json recovery kit file.
+    // Restore on Device C via passphrase-encrypted lpvault/v1 vault.
     let device_c_keychain = Arc::new(MemoryKeychain::new());
     let mut client_c = WorldClient::launch(device_c_keychain, "Traveler").unwrap();
     let restored_c = client_c
-        .restore_with_recovery_kit(&kit_file, "blue-nebula-2026!", |_| None)
+        .restore_with_vault(&vault_bytes, "blue-nebula-2026!", |_| None)
         .unwrap();
     assert!(restored_c.proof_verified);
     assert_eq!(client_c.identity().did(), original_did);

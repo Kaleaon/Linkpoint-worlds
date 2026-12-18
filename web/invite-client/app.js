@@ -1,5 +1,5 @@
 /**
- * Linkpoint Worlds — Interactive Onboarding, Deep-Link Invites, and Passkey DID Backup Client.
+ * Linkpoint Worlds — Interactive Onboarding, Deep-Link Invites, and D19 Identity Backup Client.
  */
 (function () {
   const C = window.LinkpointCrypto;
@@ -12,11 +12,12 @@
   let restoreTabsCtrl = null;
 
   // Segregated federated storage keys (isolated from any SL credentials)
-  const KEY_LOCAL_SEED = "linkpoint.worlds.federated.did.v1.seed";
+  const KEY_LOCAL_ENTROPY = "linkpoint.worlds.federated.did.v2.entropy";
+  const KEY_LOCAL_ROOT_SEED = "linkpoint.worlds.federated.did.v2.root_seed";
   const KEY_ONBOARDING = "linkpoint.worlds.federated.onboarding.v1";
   const KEY_ASSET_REGISTRY = "linkpoint.worlds.federated.assets.v1";
   // Simulates OS-synced passkey vault (separate from local app data so wiping app data preserves OS passkey)
-  const KEY_OS_PASSKEY_CLOUD = "linkpoint.worlds.os_passkey_cloud.v1";
+  const KEY_OS_PASSKEY_CLOUD = "linkpoint.worlds.os_passkey_cloud.v2";
 
   const state = {
     identity: null,
@@ -28,7 +29,8 @@
       protected: false,
       promptDismissed: false,
     },
-    lastExportedKitJson: "",
+    lastExportedVaultB64: "",
+    pendingUploadedVaultBytes: null,
   };
 
   function loadOnboarding() {
@@ -72,16 +74,30 @@
     return `${did.slice(0, 14)}...${did.slice(-6)}`;
   }
 
-  async function ensureFirstLaunchIdentity() {
-    let seedB64 = localStorage.getItem(KEY_LOCAL_SEED);
-    let seedBytes;
-    if (seedB64) {
-      seedBytes = C.fromBase64Url(seedB64);
+  function persistLocalIdentity(identity) {
+    if (identity.entropyBytes && identity.entropyBytes.length === 32) {
+      localStorage.setItem(KEY_LOCAL_ENTROPY, C.toBase64Url(identity.entropyBytes));
+      localStorage.removeItem(KEY_LOCAL_ROOT_SEED);
     } else {
-      seedBytes = await C.generateRecoverableSeed();
-      localStorage.setItem(KEY_LOCAL_SEED, C.toBase64Url(seedBytes));
+      localStorage.removeItem(KEY_LOCAL_ENTROPY);
+      localStorage.setItem(KEY_LOCAL_ROOT_SEED, C.toBase64Url(identity.rootSeedBytes));
     }
-    state.identity = await C.deriveIdentityFromSeed(seedBytes);
+  }
+
+  async function ensureFirstLaunchIdentity() {
+    await C.ensureWasmReady();
+    const entropyB64 = localStorage.getItem(KEY_LOCAL_ENTROPY);
+    const rootSeedB64 = localStorage.getItem(KEY_LOCAL_ROOT_SEED);
+
+    if (entropyB64) {
+      state.identity = await C.deriveIdentityFromEntropy(C.fromBase64Url(entropyB64));
+    } else if (rootSeedB64) {
+      state.identity = await C.deriveIdentityFromRootSeed(C.fromBase64Url(rootSeedB64));
+    } else {
+      const entropy = C.generateEntropy();
+      state.identity = await C.deriveIdentityFromEntropy(entropy);
+      persistLocalIdentity(state.identity);
+    }
     getOrCreateAssetState(state.identity.did, document.getElementById("input-display-name").value);
     renderIdentityChrome();
   }
@@ -277,16 +293,24 @@
   async function openBackupModal(initialTab = "passkey", triggerEl = null) {
     switchBackupTab(initialTab);
     backupModalCtrl.open(triggerEl);
-    const phrase = await C.exportRecoveryPhrase(state.identity.seedBytes);
     const grid = document.getElementById("recovery-phrase-grid");
     grid.innerHTML = "";
-    phrase.split(" ").forEach((word, idx) => {
-      const cell = document.createElement("div");
-      cell.className = "phrase-word";
-      cell.innerHTML = `<span>${idx + 1}.</span>${word}`;
-      grid.appendChild(cell);
-    });
-    grid.dataset.phrase = phrase;
+    try {
+      const phrase = await C.exportRecoveryPhrase(state.identity);
+      phrase.split(" ").forEach((word, idx) => {
+        const cell = document.createElement("div");
+        cell.className = "phrase-word";
+        cell.innerHTML = `<span>${idx + 1}.</span>${word}`;
+        grid.appendChild(cell);
+      });
+      grid.dataset.phrase = phrase;
+    } catch (err) {
+      grid.dataset.phrase = "";
+      const note = document.createElement("p");
+      note.className = "muted";
+      note.textContent = err.message;
+      grid.appendChild(note);
+    }
   }
 
   function switchBackupTab(tab) {
@@ -295,6 +319,7 @@
 
   function openRestoreModal(initialTab = "passkey", triggerEl = null) {
     document.getElementById("restore-error-msg").textContent = "";
+    state.pendingUploadedVaultBytes = null;
     switchRestoreTab(initialTab);
     restoreModalCtrl.open(triggerEl);
   }
@@ -312,7 +337,7 @@
     if (window.PublicKeyCredential && window.isSecureContext && navigator.credentials) {
       try {
         const challenge = crypto.getRandomValues(new Uint8Array(32));
-        const userId = state.identity.seedBytes;
+        const userId = state.identity.rootSeedBytes.slice(0, 16);
         const cred = await navigator.credentials.create({
           publicKey: {
             challenge,
@@ -324,7 +349,9 @@
             },
             pubKeyCredParams: [{ type: "public-key", alg: -7 }],
             authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
-            extensions: { prf: { eval: { first: new TextEncoder().encode("linkpoint-worlds-prf-v1") } } },
+            extensions: {
+              prf: { eval: { first: new TextEncoder().encode("linkpoint-worlds-prf-v1") } },
+            },
           },
         });
         const ext = cred && cred.getClientExtensionResults ? cred.getClientExtensionResults() : {};
@@ -342,7 +369,10 @@
       credId = `os-passkey-${randomHex(6)}`;
     }
 
-    const envelope = await C.encryptWithPasskeyPrf(state.identity, prfSecret, credId);
+    const displayName = document.getElementById("input-display-name").value.trim() || "Explorer";
+    const envelope = await C.encryptWithPasskeyPrf(state.identity, prfSecret, credId, {
+      displayName,
+    });
     // Stored in simulated OS-synced passkey cloud (separate from local app data)
     localStorage.setItem(
       KEY_OS_PASSKEY_CLOUD,
@@ -352,27 +382,29 @@
     state.onboarding.protected = true;
     saveOnboarding();
     renderIdentityChrome();
-    statusEl.textContent = "Passkey backup enabled! Your encrypted identity is synced to your OS passkey.";
+    statusEl.textContent =
+      "Passkey lpvault/v1 backup enabled! Your encrypted identity is synced to your OS passkey.";
     statusEl.style.color = "#a7f3d0";
     showToast("Passkey backup enabled.");
   }
 
-  async function commitRestoredIdentity(restoredIdentity, methodLabel) {
+  async function commitRestoredIdentity(restoredIdentity, methodLabel, migrationWarning = null) {
     const ok = await C.verifyIdentityOwnership(restoredIdentity);
-    if (!ok) throw new Error("Could not verify ownership of this identity.");
+    if (!ok) throw new Error("Could not verify Ed25519 ownership of this identity.");
 
-    localStorage.setItem(KEY_LOCAL_SEED, C.toBase64Url(restoredIdentity.seedBytes));
+    persistLocalIdentity(restoredIdentity);
     state.identity = restoredIdentity;
-    state.onboarding.protected = true;
+    state.onboarding.protected = !migrationWarning;
     saveOnboarding();
 
     const assets = getOrCreateAssetState(restoredIdentity.did);
     restoreModalCtrl.close();
+    const warningSuffix = migrationWarning ? ` ⚠️ ${migrationWarning}` : "";
     document.getElementById("restore-success-detail").textContent =
-      `Verified ${shortDid(restoredIdentity.did)} via ${methodLabel}. Restored avatar (${assets.avatar}), ${assets.inventory.length} items, and ${assets.receipts.length} purchase receipts.`;
+      `Verified ${shortDid(restoredIdentity.did)} via ${methodLabel}. Restored avatar (${assets.avatar}), ${assets.inventory.length} items, and ${assets.receipts.length} purchase receipts.${warningSuffix}`;
     document.getElementById("restore-success-banner").classList.remove("hidden");
     renderIdentityChrome();
-    showToast("Identity verified and restored!");
+    showToast(migrationWarning ? "Legacy identity imported — please seal a new .lpvault backup." : "Identity verified and restored!");
   }
 
   // Event wiring
@@ -460,10 +492,11 @@
 
     document.getElementById("btn-copy-phrase").addEventListener("click", async () => {
       const phrase = document.getElementById("recovery-phrase-grid").dataset.phrase || "";
+      if (!phrase) return;
       try {
         await navigator.clipboard.writeText(phrase);
       } catch (_) {}
-      showToast("12-word recovery phrase copied.");
+      showToast("24-word BIP-39 recovery phrase copied.");
     });
 
     document.getElementById("btn-confirm-phrase-saved").addEventListener("click", () => {
@@ -476,27 +509,36 @@
     document.getElementById("btn-download-kit").addEventListener("click", async () => {
       const pass = document.getElementById("input-kit-passphrase").value;
       const statusEl = document.getElementById("kit-export-status");
+      const btn = document.getElementById("btn-download-kit");
       try {
-        const kit = await C.exportRecoveryKitFile(state.identity, pass);
-        const json = JSON.stringify(kit, null, 2);
-        state.lastExportedKitJson = json;
-        window.__lastExportedRecoveryKit = json;
+        btn.disabled = true;
+        statusEl.textContent = "Sealing lpvault/v1 with Argon2id in background worker...";
+        statusEl.style.color = "#cbd5e1";
 
-        const blob = new Blob([json], { type: "application/json" });
+        const displayName = document.getElementById("input-display-name").value.trim() || "Explorer";
+        const vaultBytes = await C.sealVaultWithPassphrase(state.identity, pass, { displayName });
+        const vaultB64 = C.toBase64Url(vaultBytes);
+        state.lastExportedVaultB64 = vaultB64;
+        window.__lastExportedVaultB64 = vaultB64;
+
+        const blob = new Blob([vaultBytes], { type: "application/octet-stream" });
         const a = document.createElement("a");
         a.href = URL.createObjectURL(blob);
-        a.download = "linkpoint-recovery-kit.lpkey.json";
+        a.download = "linkpoint-identity.lpvault";
         a.click();
 
         state.onboarding.protected = true;
         saveOnboarding();
         renderIdentityChrome();
-        statusEl.textContent = "Recovery kit exported (linkpoint-recovery-kit.lpkey.json). Keep it offline.";
+        statusEl.textContent =
+          "Encrypted vault exported (linkpoint-identity.lpvault, lpvault/v1). Keep it offline.";
         statusEl.style.color = "#a7f3d0";
-        showToast("Encrypted recovery kit exported.");
+        showToast("Encrypted lpvault/v1 backup exported.");
       } catch (err) {
         statusEl.textContent = err.message;
         statusEl.style.color = "#fecaca";
+      } finally {
+        btn.disabled = false;
       }
     });
 
@@ -512,7 +554,8 @@
 
     // Simulate clean device install (wipes local app data while preserving OS passkey cloud)
     document.getElementById("btn-wipe-device").addEventListener("click", async () => {
-      localStorage.removeItem(KEY_LOCAL_SEED);
+      localStorage.removeItem(KEY_LOCAL_ENTROPY);
+      localStorage.removeItem(KEY_LOCAL_ROOT_SEED);
       localStorage.removeItem(KEY_ONBOARDING);
       state.onboarding = { completedSessions: 0, protected: false, promptDismissed: false };
       state.activeSession = null;
@@ -528,11 +571,16 @@
       try {
         const raw = localStorage.getItem(KEY_OS_PASSKEY_CLOUD);
         if (!raw) {
-          throw new Error("No passkey backup was found on this device. Try your 12-word phrase or recovery file.");
+          throw new Error(
+            "No passkey backup was found on this device. Try your 24-word phrase or .lpvault file."
+          );
         }
         const saved = JSON.parse(raw);
-        const restored = await C.decryptWithPasskeyPrf(saved.envelope, C.fromBase64Url(saved.prf_b64));
-        await commitRestoredIdentity(restored, "OS Passkey");
+        const restored = await C.decryptWithPasskeyPrf(
+          saved.envelope,
+          C.fromBase64Url(saved.prf_b64)
+        );
+        await commitRestoredIdentity(restored, "OS Passkey (lpvault/v1)");
       } catch (err) {
         errEl.textContent = err.message;
       }
@@ -543,9 +591,8 @@
       errEl.textContent = "";
       try {
         const phrase = document.getElementById("input-restore-phrase").value;
-        const seed16 = await C.restoreSeedFromRecoveryPhrase(phrase);
-        const restored = await C.deriveIdentityFromSeed(seed16);
-        await commitRestoredIdentity(restored, "12-Word Recovery Phrase");
+        const restored = await C.restoreIdentityFromRecoveryPhrase(phrase);
+        await commitRestoredIdentity(restored, "24-Word BIP-39 Recovery Phrase");
       } catch (err) {
         errEl.textContent = err.message;
       }
@@ -554,20 +601,47 @@
     document.getElementById("input-restore-file").addEventListener("change", async (ev) => {
       const file = ev.target.files && ev.target.files[0];
       if (!file) return;
-      document.getElementById("input-restore-file-json").value = await file.text();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (bytes.length >= 4 && bytes[0] === 0x4c && bytes[1] === 0x50 && bytes[2] === 0x56 && bytes[3] === 0x31) {
+        state.pendingUploadedVaultBytes = bytes;
+        document.getElementById("input-restore-file-json").value = C.toBase64Url(bytes);
+      } else {
+        state.pendingUploadedVaultBytes = null;
+        document.getElementById("input-restore-file-json").value = new TextDecoder().decode(bytes);
+      }
     });
 
     document.getElementById("btn-restore-file").addEventListener("click", async () => {
       const errEl = document.getElementById("restore-error-msg");
+      const btn = document.getElementById("btn-restore-file");
       errEl.textContent = "";
       try {
-        const rawJson = document.getElementById("input-restore-file-json").value.trim();
-        const kit = JSON.parse(rawJson);
+        btn.disabled = true;
+        const rawText = document.getElementById("input-restore-file-json").value.trim();
         const pass = document.getElementById("input-restore-passphrase").value;
-        const restored = await C.restoreFromRecoveryKitFile(kit, pass);
-        await commitRestoredIdentity(restored, "Encrypted Recovery Kit");
+
+        // Detect deprecated legacy .lpkey.json (read-only migration mode)
+        if (rawText.startsWith("{")) {
+          const parsed = JSON.parse(rawText);
+          if (parsed && parsed.format === C.LEGACY_RECOVERY_KIT_FORMAT) {
+            const migrated = await C.importLegacyRecoveryKitFile(parsed, pass);
+            await commitRestoredIdentity(
+              migrated.identity,
+              "Legacy .lpkey.json (Read-Only Migration)",
+              migrated.migrationWarning
+            );
+            return;
+          }
+          throw new Error("Unsupported JSON recovery file. Select a valid .lpvault backup.");
+        }
+
+        const vaultBytes = state.pendingUploadedVaultBytes || C.fromBase64Url(rawText);
+        const { identity } = await C.unlockVaultWithPassphrase(vaultBytes, pass);
+        await commitRestoredIdentity(identity, "Encrypted lpvault/v1 Vault");
       } catch (err) {
-        errEl.textContent = err.message || "Could not read that recovery file.";
+        errEl.textContent = err.message || "Could not unlock that recovery vault.";
+      } finally {
+        btn.disabled = false;
       }
     });
   }
