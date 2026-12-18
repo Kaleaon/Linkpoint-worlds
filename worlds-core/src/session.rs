@@ -19,7 +19,6 @@ use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
 use loro::LoroDoc;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -32,11 +31,8 @@ use crate::backup::{
     RecoveryKitFile, VerifiedRestore,
 };
 use crate::crdt_worker::{CrdtHandle, CrdtWorker};
+use crate::crypto::{hex_encode, random_bytes_32, PublicKey};
 use crate::identity::{ensure_first_launch_identity, DidIdentity, IdentityError, KeychainStore};
-use crate::invite::{
-    parse_invite_input, InviteBundle, InviteError, InvitePayload, SessionMode,
-    DEFAULT_HTTPS_REDIRECT_BASE,
-};
 use crate::packet::AvatarPacket as CanonicalAvatarPacket;
 pub use crate::protocol::AvatarPacket;
 use crate::protocol::{
@@ -45,10 +41,15 @@ use crate::protocol::{
 };
 use crate::report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
 use crate::safety::{AvatarOverride, AvatarRenderMode, PeerSafetyStore};
+use crate::signed_invite::{
+    now_unix_secs, parse_join_input_at, EndpointTicket as SignedEndpointTicket, InviteBundle,
+    InviteError, InvitePayload, JoinInput, SessionMode, DEFAULT_HTTPS_FALLBACK_BASE,
+};
+use crate::world::{ManifoldKind, TopicId, WorldConfig, DEFAULT_WORLD_RADIUS_METERS};
 use crate::world_doc::{SceneProp, WorldDoc};
 
 /// Active world session details.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ActiveWorldSession {
     pub world_name: String,
     pub host_name: String,
@@ -88,15 +89,15 @@ pub struct InvitePanelView {
 
 /// Abstraction over the `iroh` P2P transport (1-to-1 QUIC & `iroh-gossip` swarm).
 pub trait TransportConnector: Send + Sync {
-    /// Starts hosting a 1-to-1 or `iroh-gossip` session and returns `(endpoint_ticket, optional_topic_id)`.
+    /// Starts hosting a 1-to-1 or `iroh-gossip` session and returns `(endpoint_ticket, topic_id)`.
     fn start_host(
         &self,
-        host_did: &str,
+        host_pubkey: PublicKey,
         mode: SessionMode,
-    ) -> Result<(String, Option<String>), InviteError>;
+    ) -> Result<(SignedEndpointTicket, TopicId), InviteError>;
 
-    /// Connects to a hosted world from a decoded `InvitePayload`.
-    fn join_session(&self, joiner_did: &str, payload: &InvitePayload) -> Result<(), InviteError>;
+    /// Connects to a hosted world from a verified `JoinInput` (signed invite or raw ticket).
+    fn join_session(&self, joiner_did: &str, input: &JoinInput) -> Result<(), InviteError>;
 }
 
 /// Local deterministic transport used for offline previews and integration tests.
@@ -113,28 +114,31 @@ impl Default for LocalSimulatedTransport {
 impl TransportConnector for LocalSimulatedTransport {
     fn start_host(
         &self,
-        host_did: &str,
-        mode: SessionMode,
-    ) -> Result<(String, Option<String>), InviteError> {
-        let mut nonce = [0u8; 8];
-        rand::thread_rng().fill_bytes(&mut nonce);
-        let hex_nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let short_did = &host_did[host_did.len().saturating_sub(8)..];
-        let ticket = format!("iroh1_{short_did}_{hex_nonce}");
-        let topic_id = match mode {
-            SessionMode::Direct => None,
-            SessionMode::GossipSwarm => {
-                let mut topic = [0u8; 16];
-                rand::thread_rng().fill_bytes(&mut topic);
-                let hex_topic: String = topic.iter().map(|b| format!("{b:02x}")).collect();
-                Some(format!("gossip_{hex_topic}"))
-            }
+        host_pubkey: PublicKey,
+        _mode: SessionMode,
+    ) -> Result<(SignedEndpointTicket, TopicId), InviteError> {
+        let ticket = SignedEndpointTicket {
+            node_id: host_pubkey,
+            addrs: vec!["127.0.0.1:4433".to_string()],
+            relay_url: Some("https://relay.linkpoint.world".to_string()),
         };
+        let topic_id = random_bytes_32();
         Ok((ticket, topic_id))
     }
 
-    fn join_session(&self, _joiner_did: &str, payload: &InvitePayload) -> Result<(), InviteError> {
-        payload.validate()?;
+    fn join_session(&self, _joiner_did: &str, input: &JoinInput) -> Result<(), InviteError> {
+        match input {
+            JoinInput::Invite(payload) => {
+                payload.decoded_ticket()?;
+            }
+            JoinInput::RawTicket(ticket) => {
+                if ticket.addrs.is_empty() {
+                    return Err(InviteError::MalformedTicket(
+                        "endpoint ticket contains no reachable addresses".into(),
+                    ));
+                }
+            }
+        }
         if !self.peer_online {
             return Err(InviteError::OfflinePeer);
         }
@@ -171,7 +175,7 @@ impl WorldClient {
             onboarding_phase: OnboardingPhase::ReadyToExplore,
             completed_sessions: 0,
             active_session: None,
-            redirect_base: DEFAULT_HTTPS_REDIRECT_BASE.to_string(),
+            redirect_base: DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
         })
     }
 
@@ -197,7 +201,8 @@ impl WorldClient {
         self.onboarding_phase == OnboardingPhase::PromptIdentityBackup
     }
 
-    /// Starts hosting a 1-to-1 or `iroh-gossip` world and returns the "Invite Friends" panel view.
+    /// Starts hosting a 1-to-1 or `iroh-gossip` world and returns the "Invite Friends" panel view
+    /// backed by an Ed25519-signed `InviteBundle`.
     pub fn host_world(
         &mut self,
         world_name: impl Into<String>,
@@ -206,34 +211,38 @@ impl WorldClient {
         transport: &dyn TransportConnector,
     ) -> Result<InvitePanelView, InviteError> {
         let world_name = world_name.into();
-        let (ticket, topic_id) = transport.start_host(self.identity.did(), mode)?;
+        let host_keypair = self.identity.to_signing_keypair();
+        let (ticket, topic_id) = transport.start_host(host_keypair.public, mode)?;
 
-        let payload = match mode {
-            SessionMode::Direct => {
-                InvitePayload::new_direct(&world_name, &self.display_name, &ticket, expires_at)
-            }
-            SessionMode::GossipSwarm => InvitePayload::new_gossip_swarm(
-                &world_name,
-                &self.display_name,
-                &ticket,
-                topic_id.ok_or(InviteError::MissingGroupChannel)?,
-                expires_at,
-            ),
-        };
+        let mut world = WorldConfig::new_random(
+            &world_name,
+            ManifoldKind::Sphere,
+            DEFAULT_WORLD_RADIUS_METERS,
+            host_keypair.public,
+        )
+        .map_err(|e| InviteError::InvalidMetadata(e.to_string()))?;
+        world.topic_id = topic_id;
 
+        let payload = InvitePayload::create_signed_with_expiry(
+            &world,
+            &ticket,
+            &host_keypair,
+            now_unix_secs(),
+            expires_at,
+        );
         let bundle = payload.build_bundle(&self.redirect_base)?;
         let panel = InvitePanelView {
-            world_name: world_name.clone(),
+            world_name: world.world_name.clone(),
             mode_label: mode.plain_language_label(),
             copy_invite_link: bundle.https_fragment_url.clone(),
             deep_link: bundle.deep_link.clone(),
             qr_svg: bundle.qr_svg.clone(),
-            advanced_raw_ticket: ticket,
+            advanced_raw_ticket: payload.ticket.clone(),
             advanced_expanded: false,
         };
 
         self.active_session = Some(ActiveWorldSession {
-            world_name,
+            world_name: world.world_name,
             host_name: self.display_name.clone(),
             mode,
             is_host: true,
@@ -243,21 +252,35 @@ impl WorldClient {
         Ok(panel)
     }
 
-    /// Handles an OS deep link (`linkpoint://join?t=...`), HTTPS fragment URL,
-    /// or pasted invite code and joins the target world without CLI arguments.
+    /// Handles an OS deep link (`linkpoint://join#<compact>`), HTTPS fragment URL
+    /// (`https://linkpoint.world/join#<compact>`), raw `lpticket1_` ticket,
+    /// or pasted compact invite code and joins the target world without CLI arguments.
     pub fn join_from_deep_link(
         &mut self,
         input: &str,
         now_unix: u64,
         transport: &dyn TransportConnector,
     ) -> Result<&ActiveWorldSession, InviteError> {
-        let payload = parse_invite_input(input, now_unix)?;
-        transport.join_session(self.identity.did(), &payload)?;
+        let join_input = parse_join_input_at(input, now_unix)?;
+        transport.join_session(self.identity.did(), &join_input)?;
+
+        let (world_name, host_name, mode) = match join_input {
+            JoinInput::Invite(payload) => (
+                payload.world_name,
+                hex_encode(&payload.host_pubkey[..8]),
+                SessionMode::GossipSwarm,
+            ),
+            JoinInput::RawTicket(ticket) => (
+                "Direct World".to_string(),
+                hex_encode(&ticket.node_id[..8]),
+                SessionMode::Direct,
+            ),
+        };
 
         self.active_session = Some(ActiveWorldSession {
-            world_name: payload.world_name,
-            host_name: payload.host_name,
-            mode: payload.mode,
+            world_name,
+            host_name,
+            mode,
             is_host: false,
             invite: None,
         });

@@ -463,6 +463,13 @@ impl DidIdentity {
         &self.seed
     }
 
+    pub(crate) fn to_signing_keypair(&self) -> crate::crypto::Keypair {
+        let mut secret = self.signing_key.to_bytes();
+        let kp = crate::crypto::Keypair::from_secret(secret);
+        secret.zeroize();
+        kp
+    }
+
     /// Signs a message with the DID private key.
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.signing_key.sign(message).to_bytes()
