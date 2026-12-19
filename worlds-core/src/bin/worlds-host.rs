@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
+use worlds_core::acl::current_unix_secs;
+use worlds_core::crdt::{CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 use worlds_core::identity::{
     default_state_dir, load_guest_world, load_hosted_world, save_guest_world, save_hosted_world,
     HostedWorldPersister, Identity,
@@ -72,7 +74,13 @@ async fn main() {
                 }
                 world.set_profile_name(&owner, &identity.display_name);
                 save_hosted_world(&state_dir, &world)?;
+                let checkpoints =
+                    CheckpointStore::open(&state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS)?;
+                let cp_count = checkpoints.list().len();
                 println!("hosting world as {} ({owner})", identity.display_name);
+                if cp_count > 0 {
+                    println!("loaded {cp_count} persisted checkpoint(s) from {}", state_dir.display());
+                }
                 println!("ticket: {}", ticket_for(&ep));
                 let world = Arc::new(Mutex::new(world));
                 let persister = HostedWorldPersister::spawn(state_dir.clone(), world.clone());
@@ -136,9 +144,86 @@ async fn main() {
                 ep.close().await;
                 Ok(())
             }
+            Some("checkpoint") => {
+                let max_auto = arg_value(&args, "--max-auto")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(DEFAULT_MAX_AUTO_CHECKPOINTS);
+                match args.get(2).map(|s| s.as_str()) {
+                    Some("save") => {
+                        let world = load_hosted_world(&state_dir)?
+                            .ok_or_else(|| format!("no hosted world found in {}", state_dir.display()))?;
+                        let mut store = CheckpointStore::open(&state_dir, max_auto)?;
+                        let now = current_unix_secs();
+                        let explicit_name = args
+                            .get(3)
+                            .filter(|arg| !arg.starts_with("--"))
+                            .cloned();
+                        let snapshot = world.export_snapshot();
+                        let meta = match explicit_name {
+                            Some(name) => store.save_persisted(name, 1, now, snapshot, false)?,
+                            None => store.save_automatic(1, now, snapshot)?,
+                        };
+                        let kind = if meta.automatic { "auto" } else { "manual" };
+                        println!(
+                            "saved {kind} checkpoint '{}' ({} bytes) in {}",
+                            meta.name,
+                            meta.snapshot_bytes_len,
+                            state_dir.display()
+                        );
+                        Ok(())
+                    }
+                    Some("list") => {
+                        let store = CheckpointStore::open(&state_dir, max_auto)?;
+                        let items = store.list();
+                        if items.is_empty() {
+                            println!("no checkpoints saved in {}", state_dir.display());
+                        } else {
+                            for meta in items {
+                                let kind = if meta.automatic { "auto" } else { "manual" };
+                                println!(
+                                    "{}\t{}\tcreated={}\tepoch={}\tbytes={}",
+                                    meta.name,
+                                    kind,
+                                    meta.created_at_unix_secs,
+                                    meta.acl_epoch,
+                                    meta.snapshot_bytes_len
+                                );
+                            }
+                        }
+                        Ok(())
+                    }
+                    Some("restore") => {
+                        let name = args
+                            .get(3)
+                            .filter(|arg| !arg.starts_with("--"))
+                            .ok_or("usage: worlds-host checkpoint restore <name> [--state <dir>]")?;
+                        let store = CheckpointStore::open(&state_dir, max_auto)?;
+                        let snapshot = store
+                            .get(name)
+                            .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
+                        let mut world = load_hosted_world(&state_dir)?
+                            .unwrap_or_else(|| WorldDoc::from_doc(loro::LoroDoc::new()));
+                        world.replace_from_checkpoint_snapshot(snapshot)?;
+                        save_hosted_world(&state_dir, &world)?;
+                        println!(
+                            "restored checkpoint '{}' ({} entities; {} editor grant(s) preserved)",
+                            name,
+                            world.scene_entity_count(),
+                            world.editors().len()
+                        );
+                        Ok(())
+                    }
+                    _ => {
+                        eprintln!(
+                            "usage:\n  worlds-host checkpoint save [<name>] [--state <dir>] [--max-auto <n>]\n  worlds-host checkpoint list [--state <dir>]\n  worlds-host checkpoint restore <name> [--state <dir>]"
+                        );
+                        Ok(())
+                    }
+                }
+            }
             _ => {
                 eprintln!(
-                    "usage:\n  worlds-host host [--local] [--state <dir>] [--name <display>] [--grant <endpoint-id>]\n  worlds-host join <ticket> [--local] [--edit] [--state <dir>] [--name <display>]"
+                    "usage:\n  worlds-host host [--local] [--state <dir>] [--name <display>] [--grant <endpoint-id>]\n  worlds-host join <ticket> [--local] [--edit] [--state <dir>] [--name <display>]\n  worlds-host checkpoint save [<name>] [--state <dir>] [--max-auto <n>]\n  worlds-host checkpoint list [--state <dir>]\n  worlds-host checkpoint restore <name> [--state <dir>]"
                 );
                 Ok(())
             }

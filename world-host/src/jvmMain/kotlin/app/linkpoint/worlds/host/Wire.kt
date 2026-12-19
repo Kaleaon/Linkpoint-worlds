@@ -545,13 +545,15 @@ object TerrainCodec {
         w.float(zmin)
         w.bits(range, 16)
         w.bits((y and 0x1F) + (x shl 5), 10)
+        var lastNonZero = 255
+        while (lastNonZero >= 0 && itemp[lastNonZero] == 0) lastNonZero--
         for (i in 0 until 256) {
+            if (i > lastNonZero) {
+                w.bits(2, 2)
+                return
+            }
             val t = itemp[i]
             if (t == 0) {
-                if ((i until 256).all { itemp[it] == 0 }) {
-                    w.bits(2, 2)
-                    return
-                }
                 w.bits(0, 1)
             } else {
                 w.bits(if (t < 0) 7 else 6, 3)
@@ -642,6 +644,9 @@ object TerrainCodec {
 object ObjectUpdateEncoder {
     const val PCODE_PRIM = 9
     const val PCODE_AVATAR = 47
+    const val DEFAULT_MAX_PACKET_BYTES = 1200
+    const val MAX_OBJECTS_PER_PACKET = 255
+    private const val OBJECT_UPDATE_HEADER_BYTES = 11
 
     // Default TextureEntry: null texture, white, repeat 1, no glow/fullbright.
     // Each section is default value + 0 terminator, as in the fixture encoder.
@@ -717,7 +722,8 @@ object ObjectUpdateEncoder {
             0, // profile begin/end/hollow
         )
 
-    fun full(
+    private fun writeObjectData(
+        w: WireWriter,
         localId: Long,
         fullId: UUID,
         parentLocalId: Long,
@@ -727,7 +733,7 @@ object ObjectUpdateEncoder {
         scale: FloatArray,
         obj: WorldObject? = null,
         velocity: FloatArray = floatArrayOf(0f, 0f, 0f),
-    ): ByteArray {
+    ) {
         val motion = WireWriter()
         if (pcode == PCODE_AVATAR) {
             motion
@@ -748,7 +754,6 @@ object ObjectUpdateEncoder {
                 (rotationXyzw[2] * sign).toFloat(),
             ).vec3(0f, 0f, 0f)
         val q = shapeQuant()
-        val w = WireWriter().u64(0).u16(0).u8(1)
         w
             .u32(localId)
             .u8(0)
@@ -791,6 +796,42 @@ object ObjectUpdateEncoder {
             .u8(0)
             .vec3(0f, 0f, 0f)
             .vec3(0f, 0f, 0f)
+    }
+
+    fun full(
+        localId: Long,
+        fullId: UUID,
+        parentLocalId: Long,
+        pcode: Int,
+        position: FloatArray,
+        rotationXyzw: DoubleArray,
+        scale: FloatArray,
+        obj: WorldObject? = null,
+        velocity: FloatArray = floatArrayOf(0f, 0f, 0f),
+    ): ByteArray {
+        val w = WireWriter().u64(0).u16(0).u8(1)
+        writeObjectData(w, localId, fullId, parentLocalId, pcode, position, rotationXyzw, scale, obj, velocity)
+        return w.toByteArray()
+    }
+
+    fun objectDataFromWorldObject(
+        o: WorldObject,
+        localId: Long,
+        parentLocalId: Long,
+    ): ByteArray {
+        val fullId = runCatching { UUID.fromString(o.id) }.getOrElse { UUID.nameUUIDFromBytes(o.id.toByteArray()) }
+        val w = WireWriter()
+        writeObjectData(
+            w,
+            localId,
+            fullId,
+            parentLocalId,
+            PCODE_PRIM,
+            floatArrayOf(o.position[0].toFloat(), o.position[1].toFloat(), o.position[2].toFloat()),
+            doubleArrayOf(o.rotation[0], o.rotation[1], o.rotation[2], o.rotation[3]),
+            floatArrayOf(o.scale[0].toFloat(), o.scale[1].toFloat(), o.scale[2].toFloat()),
+            o,
+        )
         return w.toByteArray()
     }
 
@@ -810,6 +851,50 @@ object ObjectUpdateEncoder {
             floatArrayOf(o.scale[0].toFloat(), o.scale[1].toFloat(), o.scale[2].toFloat()),
             o,
         )
+    }
+
+    /**
+     * Pack scene objects into multi-object ObjectUpdate packet bodies up to
+     * [MAX_OBJECTS_PER_PACKET] objects and [maxPacketBytes] bytes per packet.
+     * Any single object whose record exceeds [maxPacketBytes] is emitted alone
+     * in its own ObjectUpdate packet with count = 1.
+     */
+    fun batchFromWorldObjects(
+        objects: List<WorldObject>,
+        localIdByObjectId: Map<String, Long>,
+        maxPacketBytes: Int = DEFAULT_MAX_PACKET_BYTES,
+    ): List<ByteArray> {
+        if (objects.isEmpty()) return emptyList()
+        val packets = ArrayList<ByteArray>()
+        val currentBatch = ArrayList<ByteArray>()
+        var currentSize = OBJECT_UPDATE_HEADER_BYTES
+
+        fun flush() {
+            if (currentBatch.isEmpty()) return
+            val w = WireWriter().u64(0).u16(0).u8(currentBatch.size)
+            for (record in currentBatch) w.bytes(record)
+            packets += w.toByteArray()
+            currentBatch.clear()
+            currentSize = OBJECT_UPDATE_HEADER_BYTES
+        }
+
+        for (obj in objects) {
+            val localId = localIdByObjectId[obj.id] ?: continue
+            val parentLocalId = if (obj.parentId.isEmpty()) 0L else (localIdByObjectId[obj.parentId] ?: 0L)
+            val record = runCatching { objectDataFromWorldObject(obj, localId, parentLocalId) }.getOrNull() ?: continue
+            if (currentBatch.isNotEmpty() &&
+                (currentBatch.size >= MAX_OBJECTS_PER_PACKET || currentSize + record.size > maxPacketBytes)
+            ) {
+                flush()
+            }
+            currentBatch += record
+            currentSize += record.size
+            if (currentBatch.size >= MAX_OBJECTS_PER_PACKET || currentSize >= maxPacketBytes) {
+                flush()
+            }
+        }
+        flush()
+        return packets
     }
 }
 

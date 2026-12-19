@@ -163,6 +163,65 @@ private fun http(
     return res.status to res.body
 }
 
+private data class DecodedObjectUpdateRecord(
+    val localId: Long,
+    val fullId: UUID,
+    val pcode: Int,
+    val parentLocalId: Long,
+    val text: String,
+)
+
+private fun decodeObjectUpdatePacket(body: ByteArray): Pair<Int, List<DecodedObjectUpdateRecord>> {
+    val r = WireReader(body)
+    r.bytes(8) // RegionHandle
+    r.u16() // TimeDilation
+    val count = r.u8()
+    val records = ArrayList<DecodedObjectUpdateRecord>(count)
+    repeat(count) {
+        val localId = r.u32()
+        r.u8() // State
+        val fullId = r.uuid()
+        r.u32() // CRC
+        val pcode = r.u8()
+        r.u8() // Material
+        r.u8() // ClickAction
+        r.bytes(12) // Scale (vec3)
+        r.bytes(r.u8()) // ObjectData (motion)
+        val parentLocalId = r.u32()
+        r.u32() // UpdateFlags
+        r.u8()
+        r.u8()
+        r.u16()
+        r.u16()
+        r.u8()
+        r.u8() // path/profile curves + begin/end/scale
+        r.bytes(9) // shear..skew
+        r.u16()
+        r.u16()
+        r.u16() // profile begin/end/hollow
+        r.bytes(r.u16()) // TextureEntry
+        r.bytes(r.u8()) // TextureAnim
+        r.bytes(r.u16()) // NameValue
+        r.bytes(r.u16()) // Data
+        val text = r.str1()
+        r.bytes(4) // TextColor
+        r.str1() // MediaURL
+        r.bytes(r.u8()) // PSBlock
+        r.bytes(r.u8()) // ExtraParams
+        r.uuid()
+        r.uuid()
+        r.bytes(4)
+        r.u8()
+        r.bytes(4)
+        r.u8()
+        r.bytes(12)
+        r.bytes(12) // sound..jointAxis
+        records += DecodedObjectUpdateRecord(localId, fullId, pcode, parentLocalId, text)
+    }
+    require(r.remaining == 0) { "Trailing ${r.remaining} bytes in ObjectUpdate packet" }
+    return count to records
+}
+
 private fun llsdString(
     xml: String,
     key: String,
@@ -463,26 +522,26 @@ fun main() {
             "expected~$expected got $got",
         )
         val objectUpdates = sentBodies(Msg.ObjectUpdate)
+        val decodedPackets = objectUpdates.map { decodeObjectUpdatePacket(it) }
+        val totalObjects = decodedPackets.sumOf { it.first }
+        val decodedRecords = decodedPackets.flatMap { it.second }
         check(
             "ObjectUpdate for every scene object + avatar",
-            objectUpdates.size >= pkg.scene.objects.size + 1,
-            "updates=${objectUpdates.size}",
+            totalObjects == pkg.scene.objects.size + 1 &&
+                decodedRecords.size == pkg.scene.objects.size + 1 &&
+                objectUpdates.size < pkg.scene.objects.size + 1,
+            "packets=${objectUpdates.size} totalCount=$totalObjects expected=${pkg.scene.objects.size + 1}",
         )
-        val firstObj = objectUpdates.firstOrNull()
-        if (firstObj != null) {
-            val r = WireReader(firstObj)
-            r.bytes(8)
-            r.u16()
-            val count = r.u8()
-            val localId = r.u32()
-            r.u8()
-            val fullId = r.uuid()
-            r.u32()
-            val pcode = r.u8()
+        val firstPacket = decodedPackets.firstOrNull()
+        val firstRecord = firstPacket?.second?.firstOrNull()
+        if (firstPacket != null && firstRecord != null) {
             check(
                 "ObjectUpdate shape decodes (count/localId/fullId/pcode)",
-                count == 1 && localId >= 1 && pcode == 9,
-                "count=$count local=$localId pcode=$pcode id=$fullId",
+                firstPacket.first == pkg.scene.objects.size &&
+                    firstRecord.localId >= 1 &&
+                    firstRecord.pcode == ObjectUpdateEncoder.PCODE_PRIM &&
+                    decodedRecords.any { it.pcode == ObjectUpdateEncoder.PCODE_AVATAR },
+                "count=${firstPacket.first} local=${firstRecord.localId} pcode=${firstRecord.pcode} id=${firstRecord.fullId}",
             )
         }
         check(
@@ -1046,6 +1105,246 @@ fun main() {
         )
     } finally {
         open.close()
+    }
+
+    // Batch ObjectUpdate encoder regression tests: empty, MTU packing, oversized single object, 255-count cap.
+    run {
+        val emptyPackets = ObjectUpdateEncoder.batchFromWorldObjects(emptyList(), emptyMap())
+        check("batchFromWorldObjects emits 0 packets for empty scene", emptyPackets.isEmpty())
+
+        val te = Base64.getEncoder().encodeToString(ObjectUpdateEncoder.DEFAULT_TEXTURE_ENTRY)
+        val bigTe = Base64.getEncoder().encodeToString(ByteArray(1400) { (it and 0xFF).toByte() })
+        val mixed =
+            listOf(
+                WorldObject(
+                    id = "00000001-0000-4000-8000-000000000001",
+                    name = "Before1",
+                    position = listOf(10.0, 10.0, 25.0),
+                    textureEntry = te,
+                ),
+                WorldObject(
+                    id = "00000002-0000-4000-8000-000000000002",
+                    name = "Before2",
+                    position = listOf(12.0, 10.0, 25.0),
+                    textureEntry = te,
+                ),
+                WorldObject(
+                    id = "00000003-0000-4000-8000-000000000003",
+                    name = "Oversized",
+                    position = listOf(14.0, 10.0, 25.0),
+                    textureEntry = bigTe,
+                ),
+                WorldObject(
+                    id = "00000004-0000-4000-8000-000000000004",
+                    name = "After1",
+                    position = listOf(16.0, 10.0, 25.0),
+                    textureEntry = te,
+                ),
+                WorldObject(
+                    id = "00000005-0000-4000-8000-000000000005",
+                    name = "After2",
+                    position = listOf(18.0, 10.0, 25.0),
+                    textureEntry = te,
+                ),
+            )
+        val mixedIds = mixed.mapIndexed { i, o -> o.id to (i + 1L) }.toMap()
+        val mixedPackets = ObjectUpdateEncoder.batchFromWorldObjects(mixed, mixedIds)
+        val mixedDecoded = mixedPackets.map { decodeObjectUpdatePacket(it) }
+        check(
+            "oversized single object emitted alone (count=1) while neighbors batch",
+            mixedPackets.size == 3 &&
+                mixedDecoded[0].first == 2 && mixedPackets[0].size <= ObjectUpdateEncoder.DEFAULT_MAX_PACKET_BYTES &&
+                mixedDecoded[1].first == 1 && mixedPackets[1].size > ObjectUpdateEncoder.DEFAULT_MAX_PACKET_BYTES &&
+                mixedDecoded[2].first == 2 && mixedPackets[2].size <= ObjectUpdateEncoder.DEFAULT_MAX_PACKET_BYTES &&
+                mixedDecoded.flatMap { it.second }.map { it.localId } == listOf(1L, 2L, 3L, 4L, 5L),
+            "sizes=${mixedPackets.map { it.size }} counts=${mixedDecoded.map { it.first }}",
+        )
+
+        val many =
+            List(300) { i ->
+                WorldObject(
+                    id = UUID(0L, i + 1L).toString(),
+                    name = "Obj-$i",
+                    position = listOf(10.0 + (i % 200), 10.0 + (i / 200), 25.0),
+                    textureEntry = te,
+                )
+            }
+        val manyIds = many.mapIndexed { i, o -> o.id to (i + 1L) }.toMap()
+        val mtuPackets = ObjectUpdateEncoder.batchFromWorldObjects(many, manyIds)
+        val mtuDecoded = mtuPackets.map { decodeObjectUpdatePacket(it) }
+        check(
+            "batchFromWorldObjects respects 1200-byte MTU target across 300 objects",
+            mtuPackets.size < many.size &&
+                mtuPackets.all { it.size <= ObjectUpdateEncoder.DEFAULT_MAX_PACKET_BYTES } &&
+                mtuDecoded.all { it.first in 1..ObjectUpdateEncoder.MAX_OBJECTS_PER_PACKET } &&
+                mtuDecoded.sumOf { it.first } == many.size,
+            "packets=${mtuPackets.size} maxBytes=${mtuPackets.maxOfOrNull { it.size }} total=${mtuDecoded.sumOf { it.first }}",
+        )
+        val countCapped = ObjectUpdateEncoder.batchFromWorldObjects(many, manyIds, maxPacketBytes = 1_000_000)
+        val countCappedCounts = countCapped.map { decodeObjectUpdatePacket(it).first }
+        check(
+            "batchFromWorldObjects caps count at 255 objects per packet",
+            countCappedCounts == listOf(255, 45),
+            "counts=$countCappedCounts",
+        )
+    }
+
+    // Empty scene WorldHost: 0 scene ObjectUpdate packets, still sends terrain + avatar + CoarseLocationUpdate + welcome chat.
+    run {
+        val emptyPkg = LpWorldPackage(original.manifest, WorldScene(emptyList(), original.scene.parcels), original.entries)
+        val emptyHost = WorldHost(emptyPkg, HostConfig(port = 18806, eventQueueTimeoutMs = 100)).start()
+        try {
+            val (_, loginBody) = http("POST", "http://127.0.0.1:18806/login", loginXml("Empty", "Tester", ""))
+            val login = loginBody.decodeToString()
+            val agent = UUID.fromString(WorldHost.xmlMember(login, "agent_id"))
+            val session = UUID.fromString(WorldHost.xmlMember(login, "session_id"))
+            val circuit = WorldHost.xmlMember(login, "circuit_code")!!.toInt()
+            val from = InetSocketAddress(InetAddress.getByName("127.0.0.10"), 18806)
+            var s = 0
+
+            fun sendU(
+                id: Int,
+                body: ByteArray,
+            ) = emptyHost.handlePacketBytes(PacketCodec.encode(++s, PacketFlags.RELIABLE, id, body), from)
+            sendU(
+                Msg.UseCircuitCode,
+                WireWriter()
+                    .u32(circuit.toLong())
+                    .uuid(session)
+                    .uuid(agent)
+                    .toByteArray(),
+            )
+            sendU(
+                Msg.CompleteAgentMovement,
+                WireWriter()
+                    .uuid(agent)
+                    .uuid(session)
+                    .u32(circuit.toLong())
+                    .toByteArray(),
+            )
+            val dl = System.currentTimeMillis() + 5000
+            while (System.currentTimeMillis() < dl &&
+                emptyHost.sentPackets.none { it.first == Msg.ChatFromSimulator && it.second.decodeToString().contains("Welcome to") }
+            ) {
+                Thread.sleep(20)
+            }
+            val sent = emptyHost.sentPackets.toList()
+            val objUpdates = sent.filter { it.first == Msg.ObjectUpdate }.map { decodeObjectUpdatePacket(it.second) }
+            val layerCount = sent.count { it.first == Msg.LayerData }
+            check(
+                "empty scene sends terrain, avatar only, CoarseLocationUpdate, and welcome chat",
+                layerCount == 86 &&
+                    objUpdates.size == 1 &&
+                    objUpdates[0].first == 1 &&
+                    objUpdates[0].second[0].pcode == ObjectUpdateEncoder.PCODE_AVATAR &&
+                    sent.any { it.first == Msg.CoarseLocationUpdate } &&
+                    sent.any { it.first == Msg.ChatFromSimulator && it.second.decodeToString().contains("(0 objects)") },
+                "layers=$layerCount objPackets=${objUpdates.size}",
+            )
+        } finally {
+            emptyHost.close()
+        }
+    }
+
+    // Repeated client joins + login timing regression test on a 1,000-object world.
+    run {
+        val te = Base64.getEncoder().encodeToString(ObjectUpdateEncoder.DEFAULT_TEXTURE_ENTRY)
+        val thousandObjects =
+            List(1000) { i ->
+                WorldObject(
+                    id = UUID(0x1000L, i + 1L).toString(),
+                    name = "Prim-$i",
+                    position = listOf(16.0 + (i % 220), 16.0 + (i / 220) * 4.0, 28.0),
+                    scale = listOf(1.0, 1.0, 1.0),
+                    textureEntry = te,
+                )
+            }
+        val largePkg = LpWorldPackage(original.manifest, WorldScene(thousandObjects, original.scene.parcels), original.entries)
+        val largeHost = WorldHost(largePkg, HostConfig(port = 18807, eventQueueTimeoutMs = 100)).start()
+        try {
+            var s = 0
+
+            fun joinAndMeasure(
+                firstName: String,
+                ip: String,
+            ): Pair<Long, List<Pair<Int, ByteArray>>> {
+                val (_, loginBody) = http("POST", "http://127.0.0.1:18807/login", loginXml(firstName, "Bench", ""))
+                val login = loginBody.decodeToString()
+                val agent = UUID.fromString(WorldHost.xmlMember(login, "agent_id"))
+                val session = UUID.fromString(WorldHost.xmlMember(login, "session_id"))
+                val circuit = WorldHost.xmlMember(login, "circuit_code")!!.toInt()
+                val from = InetSocketAddress(InetAddress.getByName(ip), 18807)
+                val t0 = System.nanoTime()
+                largeHost.handlePacketBytes(
+                    PacketCodec.encode(
+                        ++s,
+                        PacketFlags.RELIABLE,
+                        Msg.UseCircuitCode,
+                        WireWriter()
+                            .u32(circuit.toLong())
+                            .uuid(session)
+                            .uuid(agent)
+                            .toByteArray(),
+                    ),
+                    from,
+                )
+                largeHost.handlePacketBytes(
+                    PacketCodec.encode(
+                        ++s,
+                        PacketFlags.RELIABLE,
+                        Msg.CompleteAgentMovement,
+                        WireWriter()
+                            .uuid(agent)
+                            .uuid(session)
+                            .u32(circuit.toLong())
+                            .toByteArray(),
+                    ),
+                    from,
+                )
+                val dl = System.currentTimeMillis() + 5000
+                while (System.currentTimeMillis() < dl) {
+                    val slice = largeHost.sentPacketsTo.filter { it.first == agent }.map { it.second to it.third }
+                    if (slice.any { it.first == Msg.ChatFromSimulator && it.second.decodeToString().contains("Welcome to") }) {
+                        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                        return elapsedMs to slice
+                    }
+                    Thread.sleep(5)
+                }
+                return ((System.nanoTime() - t0) / 1_000_000L) to
+                    largeHost.sentPacketsTo.filter { it.first == agent }.map { it.second to it.third }
+            }
+
+            val (join1Ms, slice1) = joinAndMeasure("Bob", "127.0.0.11")
+            val (join2Ms, slice2) = joinAndMeasure("Carol", "127.0.0.12")
+            val decoded1 = slice1.filter { it.first == Msg.ObjectUpdate }.map { decodeObjectUpdatePacket(it.second) }
+            val decoded2 = slice2.filter { it.first == Msg.ObjectUpdate }.map { decodeObjectUpdatePacket(it.second) }
+            val ids1 = slice1.map { it.first }
+            val orderOk =
+                ids1.indexOf(Msg.AgentMovementComplete) in 0 until ids1.indexOf(Msg.RegionHandshake) &&
+                    ids1.indexOf(Msg.RegionHandshake) < ids1.indexOf(Msg.LayerData) &&
+                    ids1.lastIndexOf(Msg.LayerData) < ids1.indexOf(Msg.ObjectUpdate) &&
+                    ids1.lastIndexOf(Msg.ObjectUpdate) < ids1.indexOf(Msg.CoarseLocationUpdate) &&
+                    ids1.indexOf(Msg.CoarseLocationUpdate) < ids1.indexOf(Msg.ChatFromSimulator)
+
+            check(
+                "repeated joins deliver 256 terrain patches + 1000 batched scene objects + avatars in order",
+                slice1.count { it.first == Msg.LayerData } == 86 &&
+                    slice2.count { it.first == Msg.LayerData } == 86 &&
+                    decoded1.size < 1000 &&
+                    decoded1.sumOf { it.first } == 1001 &&
+                    decoded2.sumOf { it.first } == 1002 &&
+                    orderOk,
+                "j1Packets=${decoded1.size} j1Objs=${decoded1.sumOf { it.first }} j2Objs=${decoded2.sumOf { it.first }} orderOk=$orderOk",
+            )
+            // Previous unbatched + per-packet sleep(2)/sleep(1) baseline took ~1,460 ms per client for 1,000 objects.
+            check(
+                "1000-object login scenario completes well below per-packet sleep baseline (join1=${join1Ms}ms, join2=${join2Ms}ms)",
+                join1Ms < 1000 && join2Ms < 500,
+                "join1Ms=$join1Ms join2Ms=$join2Ms",
+            )
+        } finally {
+            largeHost.close()
+        }
     }
 
     // LlsdXml.escape + WorldHost.xmlMember XML entity round-trips.

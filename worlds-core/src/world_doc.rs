@@ -320,8 +320,40 @@ impl WorldDoc {
     pub fn grant_editor(&mut self, peer: &str) {
         self.editors.insert(peer.to_string());
     }
+    pub fn revoke_editor(&mut self, peer: &str) -> bool {
+        self.editors.remove(peer)
+    }
     pub fn can_write(&self, peer: &str) -> bool {
         !self.owner.is_empty() && (peer == self.owner || self.editors.contains(peer))
+    }
+
+    /// Atomically replace the underlying `LoroDoc` from a checkpoint snapshot while
+    /// preserving the host's current `owner` and `editors` admission list so revoked
+    /// editors never regain write access after rollback.
+    pub fn replace_from_checkpoint_snapshot(
+        &mut self,
+        snapshot_bytes: &[u8],
+    ) -> Result<(), AdmissionError> {
+        if snapshot_bytes.len() > MAX_DIFF_BYTES * 8 {
+            return Err(AdmissionError::DiffTooLarge {
+                bytes: snapshot_bytes.len(),
+            });
+        }
+        let fresh = LoroDoc::new();
+        fresh
+            .import(snapshot_bytes)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let count = fresh.get_tree("scene").nodes().len();
+        if count > MAX_SCENE_ENTITIES {
+            return Err(AdmissionError::TooManyEntities { count });
+        }
+        if !self.owner.is_empty() {
+            let world_map = fresh.get_map("world");
+            let _ = world_map.insert("owner", self.owner.as_str());
+            fresh.commit();
+        }
+        self.doc = fresh;
+        Ok(())
     }
 
     /// Granted editor ids (host-side admission state; persisted by the

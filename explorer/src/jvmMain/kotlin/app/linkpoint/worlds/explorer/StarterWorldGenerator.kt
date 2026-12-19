@@ -116,6 +116,7 @@ object StarterWorldGenerator {
                 entryKind = EntryKind.LIVE_GRID,
                 title = "Second Life (Agni)",
                 description = "Second Life main grid (Agni).",
+                maturity = MaturityRating.G,
                 tags = listOf("preset", "second-life", "agni"),
                 grid =
                     GridRef(
@@ -131,6 +132,7 @@ object StarterWorldGenerator {
                 entryKind = EntryKind.LIVE_GRID,
                 title = "Second Life Beta (Aditi)",
                 description = "Second Life preview and beta grid (Aditi).",
+                maturity = MaturityRating.G,
                 tags = listOf("preset", "second-life", "aditi", "beta"),
                 grid =
                     GridRef(
@@ -146,6 +148,7 @@ object StarterWorldGenerator {
                 entryKind = EntryKind.LIVE_GRID,
                 title = "OSgrid",
                 description = "OpenSimulator community grid (OSgrid).",
+                maturity = MaturityRating.G,
                 tags = listOf("preset", "opensim", "osgrid"),
                 grid =
                     GridRef(
@@ -163,6 +166,7 @@ object StarterWorldGenerator {
                 entryKind = EntryKind.LIVE_GRID,
                 title = "Kitely",
                 description = "Hosted OpenSimulator grid (Kitely).",
+                maturity = MaturityRating.G,
                 tags = listOf("preset", "opensim", "kitely"),
                 grid =
                     GridRef(

@@ -572,3 +572,17 @@ details summary:hover {
 .mt-8 { margin-top: 8px; }
 .mt-12 { margin-top: 12px; }
 .mt-14 { margin-top: 14px; }
+
+.version-select {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 0.84rem;
+}
+
+.status-card.unlisted {
+  opacity: 0.85;
+  border-style: dashed;
+}

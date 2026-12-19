@@ -203,8 +203,8 @@ object OarImporter {
                                     category = LossCategory.REGION_SETTINGS,
                                     subject = "archive.xml",
                                     userMessage =
-                                        "Region metadata in 'archive.xml' could not be parsed " +
-                                            "and default region settings were used.",
+                                        "Region metadata in 'archive.xml' could not be parsed and " +
+                                            "default region settings were used.",
                                     guidance = "Check archive.xml in the source .oar if the region size looks wrong.",
                                     technicalDetail = "archive.xml: failed to parse XML (${e.message})",
                                 )
@@ -382,12 +382,20 @@ object OarImporter {
         }
 
         val spawnZ = if (waterHeight >= 25.0) waterHeight + 5.0 else 25.0
+        val maturity =
+            when (regionSettings?.maturityRating) {
+                0 -> MaturityRating.G
+                1 -> MaturityRating.M
+                2 -> MaturityRating.A
+                else -> null
+            }
         val manifest =
             WorldManifest(
                 id = id,
                 kind = WorldKind.CLASSIC,
                 title = title,
                 description = "Imported from OpenSim .oar",
+                maturity = maturity,
                 spawn =
                     Spawn(
                         listOf(regionSize[0] / 2.0, regionSize[1] / 2.0, spawnZ),
@@ -547,8 +555,8 @@ object OarImporter {
                                     category = LossCategory.ASSET_METADATA,
                                     subject = assetId,
                                     userMessage =
-                                        "Asset '$assetId' was exported with a generic filename " +
-                                            "because no original .oar type suffix was recorded.",
+                                        "Asset '$assetId' was exported with a generic filename because " +
+                                            "no original .oar type suffix was recorded.",
                                     guidance =
                                         "OpenSim matches assets by UUID, so this usually loads fine; " +
                                             "verify custom asset types if needed.",
@@ -569,8 +577,8 @@ object OarImporter {
                                 category = LossCategory.EXPORT_OMISSION,
                                 subject = "map.png",
                                 userMessage =
-                                    "The map.png preview image was not exported " +
-                                        "because OpenSim .oar archives have no map tile slot.",
+                                    "The map.png preview image was not exported because " +
+                                        "OpenSim .oar archives have no map tile slot.",
                                 guidance = "Keep the .lpworld package if you want to preserve the custom picker map tile.",
                                 technicalDetail = "map.png has no .oar equivalent; not exported",
                             )
@@ -2534,8 +2542,8 @@ object OarImporter {
                             category = LossCategory.TASK_INVENTORY,
                             subject = displayName,
                             userMessage =
-                                "Unmapped tag '<$childName>' in object '$displayName' scripts and stored contents " +
-                                    "is not carried into .lpworld v1.",
+                                "Unmapped tag '<$childName>' in object '$displayName' scripts and " +
+                                    "stored contents is not carried into .lpworld v1.",
                             guidance = "Standard task inventory items were imported, but custom '<$childName>' entries are skipped.",
                             technicalDetail = "object '$displayName': unmapped TaskInventory tag '<$childName>'",
                         )

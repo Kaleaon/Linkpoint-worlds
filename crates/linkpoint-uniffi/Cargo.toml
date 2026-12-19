@@ -20,10 +20,13 @@ bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
 glam.workspace = true
+iroh.workspace = true
 linkpoint-core.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 uniffi.workspace = true
+worlds-core.workspace = true
 
 [dev-dependencies]
 iroh.workspace = true

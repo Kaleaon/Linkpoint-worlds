@@ -123,6 +123,9 @@ const state = {
   },
   devInspectorOpen: false,
   listings: [],
+  creatorListings: [],
+  editingListingId: null,
+  versioningListingId: null,
   lastCatalogCount: null,
   cart: { items: [], totalCents: 0, itemCount: 0 },
   inventory: [],
@@ -341,6 +344,7 @@ function handleTabActivated(role, tabId) {
   if (!state.authToken) return;
   if (tabId === 'cart') loadCart();
   if (tabId === 'orders') loadOrders();
+  if (tabId === 'creator-publish') loadCreatorListings();
   if (tabId === 'creator-payouts') loadCreatorPayouts();
 }
 
@@ -492,6 +496,8 @@ async function init() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeGiftModal();
+      closeEditListingModal();
+      closePublishVersionModal();
     }
   });
 
@@ -499,6 +505,21 @@ async function init() {
   document.getElementById('pubPrice').addEventListener('input', () => updateLiveFeePreview({ announce: true }));
   document.getElementById('publishForm').addEventListener('submit', handlePublishListing);
   document.getElementById('ledgerCreatorSelect').addEventListener('change', loadCreatorPayouts);
+
+  // Edit Listing & Publish Version Modals
+  document.getElementById('closeEditListingBtn')?.addEventListener('click', closeEditListingModal);
+  document.getElementById('cancelEditListingBtn')?.addEventListener('click', closeEditListingModal);
+  document.getElementById('editListingModal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'editListingModal') closeEditListingModal();
+  });
+  document.getElementById('editListingForm')?.addEventListener('submit', handleSaveListingEdit);
+
+  document.getElementById('closePublishVersionBtn')?.addEventListener('click', closePublishVersionModal);
+  document.getElementById('cancelPublishVersionBtn')?.addEventListener('click', closePublishVersionModal);
+  document.getElementById('publishVersionModal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'publishVersionModal') closePublishVersionModal();
+  });
+  document.getElementById('publishVersionForm')?.addEventListener('submit', handlePublishListingVersion);
 
   // Developer Inspector
   document.getElementById('devInspectorToggle').addEventListener('click', () => {
@@ -1107,6 +1128,25 @@ async function loadOrders() {
   }
 
   for (const lic of state.inventory) {
+    const ownedVer = lic.ownedVersion || 1;
+    const latestVer = lic.latestVersion || ownedVer;
+    const versions = Array.isArray(lic.availableVersions) && lic.availableVersions.length
+      ? [...lic.availableVersions].sort((a, b) => b.version - a.version)
+      : [{ version: ownedVer, releaseNotes: 'Installed version' }];
+
+    const versionSelect = el('select', {
+      className: 'version-select',
+      attrs: { 'aria-label': `Select version to redeliver for ${lic.listingTitle}` },
+    });
+    for (const v of versions) {
+      const tags = [];
+      if (v.version === latestVer) tags.push('Latest');
+      if (v.version === ownedVer) tags.push('Installed');
+      const suffix = tags.length ? ` (${tags.join(', ')})` : '';
+      versionSelect.appendChild(createOption(String(v.version), `v${v.version}${suffix}`));
+    }
+    versionSelect.value = String(latestVer);
+
     const card = el(
       'div',
       { className: 'card' },
@@ -1124,6 +1164,14 @@ async function loadOrders() {
               className: `badge ${lic.revoked ? 'red' : 'green'}`,
               text: lic.revoked ? 'Refunded' : 'Active',
             }),
+            ' ',
+            el('span', { className: 'badge', text: `v${ownedVer}` }),
+            lic.updateAvailable
+              ? [' ', el('span', { className: 'badge amber', text: `Update Available (v${latestVer})` })]
+              : null,
+            lic.listingStatus === 'unlisted'
+              ? [' ', el('span', { className: 'badge', text: 'Unlisted' })]
+              : null,
             lic.priceCents === 0 ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
             lic.isGift ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
           ),
@@ -1137,11 +1185,12 @@ async function loadOrders() {
         el(
           'div',
           { className: 'card-actions' },
+          versions.length > 1 ? versionSelect : null,
           el('button', {
             className: 'btn primary',
             dataset: { redeliver: lic.licenseId },
-            text: 'Redeliver Item',
-            onClick: () => handleRedelivery(lic.licenseId),
+            text: lic.updateAvailable ? `Update to v${latestVer}` : 'Redeliver Item',
+            onClick: () => handleRedelivery(lic.licenseId, Number(versionSelect.value) || null),
           }),
           !lic.revoked && lic.priceCents > 0
             ? el('button', {
@@ -1164,29 +1213,32 @@ async function loadOrders() {
   }
 }
 
-async function handleRedelivery(licenseId) {
+async function handleRedelivery(licenseId, version = null) {
   const out = document.getElementById('redeliveryOutput');
   try {
+    const payload = version !== null && Number.isInteger(version) ? { version } : {};
     const res = await api(`/api/licenses/${encodeURIComponent(licenseId)}/redeliver`, {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify(payload),
     });
     out.classList.remove('hidden');
     clearChildren(out);
     appendChildren(out, [
-      el('div', { className: 'badge green', text: 'Item Redelivered' }),
+      el('div', { className: 'badge green', text: `Item Redelivered (v${res.version || 1})` }),
       el('h3', {
         style: { margin: '8px 0 4px' },
         text: `${res.listingTitle} (Delivery #${res.redeliveryCount})`,
       }),
       el('p', {
         className: 'muted',
-        text: 'Your item has been redelivered and is ready to use in your inventory.',
+        text: res.receiptReissued
+          ? `Delivered version v${res.version} and reissued your license receipt for this version.`
+          : `Version v${res.version || 1} has been redelivered and is ready to use in your inventory.`,
       }),
     ]);
-    showToast(`Redelivered "${res.listingTitle}" to your inventory.`, false, { announce: false });
+    showToast(`Redelivered "${res.listingTitle}" (v${res.version || 1}) to your inventory.`, false, { announce: false });
     announceStatus(
-      `Redelivered ${res.listingTitle} to your inventory (delivery #${res.redeliveryCount}).`,
+      `Redelivered ${res.listingTitle} version ${res.version || 1} to your inventory (delivery #${res.redeliveryCount}).`,
     );
     await loadOrders();
   } catch (err) {
@@ -1316,7 +1368,212 @@ async function handlePublishListing(e) {
     showToast(`Published "${listing.title}" to the marketplace!`);
     document.getElementById('publishForm').reset();
     updateLiveFeePreview();
-    await loadCatalog();
+    await Promise.all([loadCatalog(), loadCreatorListings()]);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function loadCreatorListings() {
+  const listEl = document.getElementById('creatorListingsList');
+  if (!listEl) return;
+  try {
+    const data = await api('/api/listings?includeUnlisted=true');
+    state.creatorListings = data.listings || [];
+    clearChildren(listEl);
+
+    if (!state.creatorListings.length) {
+      listEl.appendChild(
+        el('p', {
+          className: 'muted',
+          text: 'No listings published from your storefront yet. Use the form above to publish your first item.',
+        }),
+      );
+      return;
+    }
+
+    for (const l of state.creatorListings) {
+      const isUnlisted = l.status === 'unlisted';
+      const isFree = l.priceCents === 0;
+      const card = el(
+        'div',
+        { className: `status-card${isUnlisted ? ' unlisted' : ''}` },
+        el(
+          'div',
+          { className: 'row-between' },
+          el(
+            'div',
+            {},
+            el('strong', { text: l.title }),
+            ' ',
+            el('span', { className: 'badge', text: `v${l.currentVersion || 1}` }),
+            ' ',
+            el('span', {
+              className: `badge ${isUnlisted ? 'amber' : 'green'}`,
+              text: isUnlisted ? 'Unlisted' : 'Active',
+            }),
+            el(
+              'div',
+              { className: 'muted' },
+              `${l.category} • ${l.maturityRating} • ${isFree ? 'FREE' : fmtUsd(l.priceCents)}`,
+            ),
+          ),
+          el(
+            'div',
+            { className: 'card-actions' },
+            el('button', {
+              className: 'btn secondary',
+              dataset: { editListing: l.listingId },
+              text: 'Edit',
+              onClick: () => openEditListingModal(l.listingId),
+            }),
+            el('button', {
+              className: 'btn primary',
+              dataset: { publishVersion: l.listingId },
+              text: 'Publish Update',
+              onClick: () => openPublishVersionModal(l.listingId),
+            }),
+            el('button', {
+              className: isUnlisted ? 'btn secondary' : 'btn danger',
+              dataset: { toggleStatus: l.listingId },
+              text: isUnlisted ? 'Relist' : 'Unlist',
+              onClick: () => handleToggleListingStatus(l.listingId, isUnlisted ? 'active' : 'unlisted'),
+            }),
+          ),
+        ),
+      );
+      listEl.appendChild(card);
+    }
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function openEditListingModal(listingId) {
+  const listing = state.creatorListings.find((l) => l.listingId === listingId);
+  const modal = document.getElementById('editListingModal');
+  if (!listing || !modal) return;
+  state.editingListingId = listingId;
+  document.getElementById('editTitle').value = listing.title;
+  document.getElementById('editDesc').value = listing.description || '';
+  document.getElementById('editCategory').value = listing.category;
+  document.getElementById('editMaturity').value = listing.maturityRating;
+  document.getElementById('editPrice').value = (listing.priceCents / 100).toFixed(2);
+  document.getElementById('editCopy').checked = Boolean(listing.permissions?.copy);
+  document.getElementById('editModify').checked = Boolean(listing.permissions?.modify);
+  document.getElementById('editTransfer').checked = Boolean(listing.permissions?.transfer);
+  document.getElementById('editDemo').checked = Boolean(listing.demoEnabled);
+  modal.classList.remove('hidden');
+}
+
+function closeEditListingModal() {
+  state.editingListingId = null;
+  document.getElementById('editListingModal')?.classList.add('hidden');
+}
+
+async function handleSaveListingEdit(e) {
+  e.preventDefault();
+  if (!state.editingListingId) return;
+  try {
+    const listingId = state.editingListingId;
+    await api(`/api/listings/${encodeURIComponent(listingId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        title: document.getElementById('editTitle').value.trim(),
+        description: document.getElementById('editDesc').value.trim(),
+        category: document.getElementById('editCategory').value,
+        maturityRating: document.getElementById('editMaturity').value,
+        priceCents: Math.round(Number(document.getElementById('editPrice').value) * 100),
+        permissions: {
+          copy: document.getElementById('editCopy').checked,
+          modify: document.getElementById('editModify').checked,
+          transfer: document.getElementById('editTransfer').checked,
+        },
+        demoEnabled: document.getElementById('editDemo').checked,
+      }),
+    });
+    closeEditListingModal();
+    showToast('Listing updated!');
+    await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function handleToggleListingStatus(listingId, nextStatus) {
+  try {
+    await api(`/api/listings/${encodeURIComponent(listingId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: nextStatus }),
+    });
+    showToast(nextStatus === 'unlisted' ? 'Listing unlisted from public catalog.' : 'Listing relisted in public catalog.');
+    await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function openPublishVersionModal(listingId) {
+  const listing = state.creatorListings.find((l) => l.listingId === listingId);
+  const modal = document.getElementById('publishVersionModal');
+  if (!listing || !modal) return;
+  state.versioningListingId = listingId;
+  const nextVer = (listing.currentVersion || 1) + 1;
+  document.getElementById('publishVersionSummary').textContent = `${listing.title} — Publishing v${nextVer}`;
+  document.getElementById('verReleaseNotes').value = '';
+  document.getElementById('verWasmScriptId').value = listing.wasmScriptId || '';
+  document.getElementById('verMeshPayload').value = `mesh-revision-v${nextVer}`;
+  modal.classList.remove('hidden');
+}
+
+function closePublishVersionModal() {
+  state.versioningListingId = null;
+  document.getElementById('publishVersionModal')?.classList.add('hidden');
+}
+
+async function handlePublishListingVersion(e) {
+  e.preventDefault();
+  if (!state.versioningListingId) return;
+  const listing = state.creatorListings.find((l) => l.listingId === state.versioningListingId);
+  if (!listing) return;
+  try {
+    const releaseNotes = document.getElementById('verReleaseNotes').value.trim();
+    const wasmScriptId = document.getElementById('verWasmScriptId').value.trim() || null;
+    const meshPayload = document.getElementById('verMeshPayload').value.trim();
+
+    const rawMeshBytes = new TextEncoder().encode(`synthetic-mesh:${listing.title}:${meshPayload}`);
+    const encrypted = await encryptAssetInBrowser(rawMeshBytes);
+    const provenanceManifest = await signObjectInBrowser(
+      {
+        schema: 'linkpoint.worlds/provenance/v1',
+        creatorDid: state.identity.did,
+        assetHash: encrypted.blake3Hash,
+        assetFormat: listing.assetFormat || 'glb',
+        encrypted: true,
+        encryptedSizeBytes: encrypted.sizeBytes,
+        title: listing.title,
+        permissions: listing.permissions,
+        demoEnabled: listing.demoEnabled,
+        wasmScriptId,
+        createdAt: new Date().toISOString(),
+      },
+      state.identity,
+    );
+
+    const { version } = await api(`/api/listings/${encodeURIComponent(listing.listingId)}/versions`, {
+      method: 'POST',
+      body: JSON.stringify({
+        assetFormat: listing.assetFormat || 'glb',
+        encryptedBlobBase64: encrypted.encryptedBlobBase64,
+        contentKeyBase64Url: encrypted.keyBase64Url,
+        provenanceManifest,
+        wasmScriptId,
+        releaseNotes,
+      }),
+    });
+    closePublishVersionModal();
+    showToast(`Published v${version.version} for "${listing.title}"!`);
+    await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
   } catch (err) {
     showToast(err.message, true);
   }

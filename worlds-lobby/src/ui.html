@@ -255,6 +255,42 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .clipboard-fallback {
+      display: none;
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--danger-bg);
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+      font-size: 12px;
+    }
+    .clipboard-fallback.visible { display: block; }
+    .clipboard-fallback input {
+      margin-top: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+    details.troubleshooting {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(7, 11, 24, 0.45);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    details.troubleshooting summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--text);
+      user-select: none;
+    }
+    .diag-grid {
+      display: grid;
+      gap: 8px;
+      margin-top: 10px;
+    }
     .actions-row {
       display: flex;
       flex-wrap: wrap;
@@ -521,6 +557,11 @@
       pointer-events: none;
       z-index: 60;
     }
+    .toast.error {
+      background: #2b1218;
+      border-color: var(--danger);
+      color: #fecaca;
+    }
     .toast.visible { opacity: 1; transform: translateY(0); }
     a:focus-visible,
     button:focus-visible,
@@ -551,11 +592,11 @@
         <div class="brand-icon">LW</div>
         <div>
           <h1>Linkpoint Worlds</h1>
-          <p>Serverless Starter Lobby &amp; <code>linkpoint://</code> Deep-Link Hub</p>
+          <p>Create a private world or join a friend in one click</p>
         </div>
       </div>
       <div class="header-meta">
-        <span class="pill" id="identity-pill" style="cursor:pointer;" onclick="copyText(currentState && currentState.did ? currentState.did : '', 'DID copied!')" title="Click to copy your did:key">Key: loading…</span>
+        <span class="pill" id="profile-pill" style="cursor:pointer;" onclick="copyText(currentState && currentState.did ? currentState.did : (currentState && currentState.identity_fingerprint ? currentState.identity_fingerprint : ''), 'Player ID copied!')" title="Click to copy your player ID">Profile: loading…</span>
         <span class="pill" id="presence-pill">
           <span class="status-dot online" id="local-status-dot"></span>
           <select class="status-select" id="presence-select" aria-label="Presence Status" onchange="setPresenceStatus(this.value)" style="border:none;background:transparent;padding:0 4px;">
@@ -566,7 +607,7 @@
             <option value="offline">Offline</option>
           </select>
         </span>
-        <span class="pill live" id="ipc-pill">Single-Instance IPC Ready</span>
+        <span class="pill live" id="ready-pill">Ready for Invite Links</span>
       </div>
     </header>
 
@@ -580,25 +621,50 @@
             <div class="meta-grid" id="active-meta"></div>
           </div>
           <div class="actions-row" style="margin-top:0;">
-            <button type="button" class="btn-secondary" id="btn-rotate-topic" onclick="rotateTopic()">Rotate Topic ID</button>
+            <button type="button" class="btn-secondary" id="btn-reset-invite" onclick="rotateTopic()">Reset Invite Link</button>
             <button type="button" class="btn-warn" id="btn-toggle-lock" onclick="toggleLock()">Lock World</button>
             <button type="button" class="btn-danger" onclick="leaveWorld()">Leave World</button>
           </div>
         </div>
         <div class="invite-box" id="invite-link-row">
           <code id="active-https-link">https://linkpoint.world/join#...</code>
-          <button type="button" class="btn-primary" onclick="copyText(currentState.invite.https_url, 'HTTPS invite link copied!')">Copy Invite Link</button>
-          <button type="button" class="btn-secondary" onclick="copyText(currentState.invite.custom_uri, 'linkpoint:// URI copied!')">Copy linkpoint://</button>
-          <button type="button" class="btn-secondary" onclick="copyText(currentState.invite.raw_ticket, 'Raw EndpointTicket copied!')">Raw Ticket</button>
+          <button type="button" class="btn-primary" onclick="copyText(currentState.invite.https_url, 'Invite link copied!')">Copy Invite Link</button>
+          <button type="button" class="btn-secondary" onclick="copyText(currentState.invite.custom_uri, 'App link copied!')">Copy App Link</button>
         </div>
+        <div class="clipboard-fallback" id="clipboard-fallback">
+          <div>Automatic copy was blocked. Select and press Ctrl+C (or Cmd+C) to copy your invite link:</div>
+          <input type="text" id="clipboard-fallback-input" readonly />
+        </div>
+        <div id="checkpoints-panel" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
+            <div>
+              <strong style="font-size:14px;">Checkpoints &amp; Rollback</strong>
+              <div style="font-size:12px; color:var(--muted);">Save named snapshots and roll back destructive edits without restarting.</div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; max-width:100%;">
+              <input type="text" id="checkpoint-name-input" aria-label="Checkpoint name (optional)" placeholder="Checkpoint name (optional)" style="flex:1 1 160px; min-width:0; max-width:100%; padding:7px 10px; font-size:13px;" />
+              <button type="button" class="btn-primary" onclick="saveCheckpoint()">Save Checkpoint</button>
+            </div>
+          </div>
+          <div id="checkpoints-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
+        <details class="troubleshooting" id="active-troubleshooting">
+          <summary>Troubleshooting &amp; Technical Details</summary>
+          <div class="diag-grid">
+            <div id="diag-summary"></div>
+            <div class="actions-row" style="margin-top:4px;">
+              <button type="button" class="btn-secondary" id="btn-copy-direct-code" onclick="copyText(currentState.invite.raw_ticket, 'Direct connection code copied!')">Copy Direct Connection Code</button>
+            </div>
+          </div>
+        </details>
       </section>
 
       <div class="grid-2">
         <section class="card">
-          <h2>Host a Personal World</h2>
-          <p class="sub">Generates a random <code>world_seed</code> and unique <code>TopicId</code> automatically.</p>
+          <h2>Create a Private World</h2>
+          <p class="sub">Start a fresh world on your device and get a shareable invite link for friends.</p>
 
-          <div class="field-label" id="manifold-label">Starter Manifold</div>
+          <div class="field-label" id="manifold-label">World Shape</div>
           <div class="manifold-grid" role="radiogroup" aria-labelledby="manifold-label">
             <button type="button" class="manifold-option selected" id="opt-sphere" role="radio" aria-checked="true" tabindex="0" onclick="selectManifold('sphere')">
               <svg aria-hidden="true" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#4f8cff" stroke-width="1.8">
@@ -615,34 +681,34 @@
                 <ellipse cx="12" cy="12" rx="5.5" ry="2.4"/>
               </svg>
               <strong>Ring World</strong>
-              <span>Inward radial gravity loop</span>
+              <span>Walk around an inner horizon loop</span>
             </button>
           </div>
 
-          <label class="field-label" for="world-title">World Title</label>
+          <label class="field-label" for="world-title">World Name</label>
           <input type="text" id="world-title" value="Aurora Planetoid" maxlength="64" placeholder="Enter a world name…" />
 
-          <label class="field-label" for="world-radius" style="margin-top:14px;">World Radius <span id="circumference-label" style="font-weight:400;text-transform:none;">(~402 m equator)</span></label>
+          <label class="field-label" for="world-radius" style="margin-top:14px;">World Size <span id="circumference-label" style="font-weight:400;text-transform:none;">(~402 m around)</span></label>
           <div class="slider-row">
             <input type="range" id="world-radius" min="16" max="512" step="8" value="64" oninput="updateRadiusLabel()" />
             <div class="radius-badge" id="radius-value">64 m</div>
           </div>
 
           <button type="button" class="btn-primary full-width" id="btn-host-world" onclick="hostWorld()">
-            Host World &amp; Copy Invite Link
+            Create World &amp; Copy Invite Link
           </button>
           <div class="alert" id="host-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
         </section>
 
         <section class="card">
-          <h2>Join by Link or Ticket</h2>
-          <p class="sub">Paste an HTTPS invite URL, <code>linkpoint://join</code> URI, or a raw <code>EndpointTicket</code>.</p>
+          <h2>Join a Friend's World</h2>
+          <p class="sub">Paste an invite link or invite code that a friend shared with you.</p>
 
-          <label class="field-label" for="join-input">Invite Link or EndpointTicket</label>
-          <textarea id="join-input" placeholder="https://linkpoint.world/join#... or linkpoint://join#... or lpticket1_..."></textarea>
+          <label class="field-label" for="join-input">Invite Link or Code</label>
+          <textarea id="join-input" placeholder="Paste https://linkpoint.world/join#... or linkpoint://join#..."></textarea>
 
           <div class="actions-row">
-            <button type="button" class="btn-secondary" onclick="previewJoinInput()">Inspect Link</button>
+            <button type="button" class="btn-secondary" onclick="previewJoinInput()">Preview World</button>
             <button type="button" class="btn-primary" style="flex:1;" id="btn-join-world" onclick="joinWorld()">Join World</button>
           </div>
 
@@ -701,7 +767,7 @@
         <div class="history-header">
           <div>
             <h2 style="margin-bottom:2px;">Recent &amp; Bookmarked Worlds</h2>
-            <p class="sub" style="margin:0;">Rejoin saved worlds in one click without needing a new invite link.</p>
+            <p class="sub" style="margin:0;">Rejoin saved worlds in one click, even after restarting your computer.</p>
           </div>
           <div class="tabs" role="tablist" aria-label="Filter saved worlds">
             <button type="button" class="tab-btn active" id="tab-all" role="tab" aria-selected="true" aria-controls="history-list" tabindex="0" onclick="setHistoryFilter('all')">All</button>
@@ -709,9 +775,16 @@
           </div>
         </div>
         <div class="history-list" id="history-list" role="tabpanel" aria-labelledby="tab-all">
-          <div class="empty-state">No worlds visited yet. Host or join a world above to populate your quick-rejoin list.</div>
+          <div class="empty-state">No worlds visited yet. Create or join a world above to save it here.</div>
         </div>
       </section>
+
+      <details class="troubleshooting" style="margin-top:20px;">
+        <summary>Troubleshooting &amp; Technical Details</summary>
+        <div class="diag-grid" id="global-diagnostics">
+          <div>Player identity: <code id="diag-identity">loading…</code></div>
+        </div>
+      </details>
 
       <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
     </main>
@@ -720,11 +793,11 @@
   <dialog class="modal-dialog" id="ipc-modal" aria-labelledby="ipc-modal-title" aria-describedby="ipc-modal-desc">
     <div class="modal">
       <h3 id="ipc-modal-title" tabindex="-1">Incoming World Invite</h3>
-      <p id="ipc-modal-desc">Another process opened a <code>linkpoint://join</code> link.</p>
+      <p id="ipc-modal-desc">You opened a Linkpoint Worlds invite link.</p>
       <div class="preview-box visible" id="ipc-modal-preview" style="margin-bottom:14px;"></div>
       <div class="actions-row" style="justify-content:flex-end;">
         <button type="button" class="btn-secondary" id="btn-ipc-cancel" onclick="dismissIpcLink()">Cancel</button>
-        <button type="button" class="btn-primary" id="btn-ipc-confirm" onclick="confirmIpcLink()">Switch World</button>
+        <button type="button" class="btn-primary" id="btn-ipc-confirm" onclick="confirmIpcLink()">Join World</button>
       </div>
     </div>
   </dialog>
@@ -738,6 +811,13 @@
     let lastIpcModalKey = null;
     let ipcModalReturnFocusEl = null;
     let toastTimer = null;
+
+    function formatShape(kind) {
+      if (kind === 'sphere') return 'Sphere Planetoid';
+      if (kind === 'ring') return 'Ring World';
+      if (kind === 'flat') return 'Flat World';
+      return String(kind || 'World');
+    }
 
     function selectManifold(kind, moveFocus = false) {
       selectedManifold = kind;
@@ -759,27 +839,52 @@
       const r = Number(document.getElementById('world-radius').value);
       document.getElementById('radius-value').textContent = `${r} m`;
       const circ = Math.round(2 * Math.PI * r);
-      document.getElementById('circumference-label').textContent = `(~${circ} m equator)`;
+      document.getElementById('circumference-label').textContent = `(~${circ} m around)`;
     }
 
-    function showToast(msg) {
+    function showToast(msg, isError = false) {
       const el = document.getElementById('toast');
       el.textContent = msg;
+      el.classList.toggle('error', Boolean(isError));
       el.classList.add('visible');
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {
         el.classList.remove('visible');
         toastTimer = null;
-      }, 2400);
+      }, isError ? 4200 : 2400);
+    }
+
+    function showClipboardFallback(text) {
+      const box = document.getElementById('clipboard-fallback');
+      const input = document.getElementById('clipboard-fallback-input');
+      if (!box || !input) return;
+      input.value = text;
+      box.classList.add('visible');
+      input.focus();
+      input.select();
     }
 
     async function copyText(text, successMsg) {
+      const box = document.getElementById('clipboard-fallback');
+      if (!text) {
+        showToast('Nothing to copy yet.', true);
+        return false;
+      }
+      if (!navigator.clipboard || !navigator.clipboard.writeText) {
+        showClipboardFallback(text);
+        showToast('Clipboard access is unavailable. Copy the selected link manually.', true);
+        return false;
+      }
       try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(text);
-        }
-      } catch (_) {}
-      showToast(successMsg);
+        await navigator.clipboard.writeText(text);
+        if (box) box.classList.remove('visible');
+        showToast(successMsg, false);
+        return true;
+      } catch (_) {
+        showClipboardFallback(text);
+        showToast('Could not copy automatically. Copy the selected link below.', true);
+        return false;
+      }
     }
 
     function setAlert(id, type, message) {
@@ -807,12 +912,12 @@
       const radius = Number(document.getElementById('world-radius').value);
       const res = await api('/api/host', { world_name, manifold: selectedManifold, radius });
       if (!res.ok) {
-        setAlert('host-alert', 'error', res.error || 'Failed to host world.');
+        setAlert('host-alert', 'error', res.error || 'Could not create world.');
         return;
       }
       await refreshState();
       if (res.invite && res.invite.https_url) {
-        await copyText(res.invite.https_url, 'World started! Clickable HTTPS invite link copied.');
+        await copyText(res.invite.https_url, 'World is live! Invite link copied.');
       }
     }
 
@@ -823,26 +928,33 @@
       const res = await api('/api/preview', { input });
       if (!res.ok) {
         previewEl.classList.remove('visible');
-        setAlert('join-alert', 'error', res.error || 'Invalid invite link.');
+        setAlert('join-alert', 'error', res.error || 'This invite link could not be read.');
         return;
       }
-      if (res.kind === 'invite') {
+      if (res.kind === 'invite' && res.preview) {
         const p = res.preview;
         previewEl.innerHTML = `
           <strong>${escapeHtml(p.world_name)}</strong>
           <div class="meta-grid" style="margin-top:6px;">
-            <span class="pill live">Ed25519 Verified</span>
-            <span class="pill">${escapeHtml(p.manifold)}</span>
-            <span class="pill">Radius ${p.radius} m</span>
-            <span class="pill">v${p.version}</span>
-            <span class="pill">Topic ${escapeHtml(p.topic_fingerprint)}</span>
+            <span class="pill live">Verified Invite</span>
+            <span class="pill">${escapeHtml(formatShape(p.manifold))}</span>
+            <span class="pill">${p.radius} m radius</span>
+          </div>`;
+      } else if (res.kind === 'legacy_invite' && res.preview) {
+        const p = res.preview;
+        previewEl.innerHTML = `
+          <strong>${escapeHtml(p.world_name)}</strong>
+          <div class="meta-grid" style="margin-top:6px;">
+            <span class="pill">Classic Invite Link</span>
+            <span class="pill">${escapeHtml(formatShape(p.manifold))}</span>
+            <span class="pill">${p.radius} m radius</span>
           </div>`;
       } else {
         previewEl.innerHTML = `
-          <strong>Raw EndpointTicket (Backward Compatibility)</strong>
+          <strong>Direct World Invite Code</strong>
           <div class="meta-grid" style="margin-top:6px;">
-            <span class="pill">Host ${escapeHtml(res.host_fingerprint)}</span>
-            <span class="pill">${res.addrs.length} addr(s)</span>
+            <span class="pill live">Valid Invite Code</span>
+            <span class="pill">Host ${escapeHtml(res.host_fingerprint || 'verified')}</span>
           </div>`;
       }
       previewEl.classList.add('visible');
@@ -858,14 +970,14 @@
         setAlert('join-alert', 'error', res.error || 'Could not join world.');
         return;
       }
-      setAlert('join-alert', 'ok', `Joined "${res.world.world_name}" and synced WorldDoc.`);
+      setAlert('join-alert', 'ok', `Opening "${res.world.world_name}"…`);
       await refreshState();
     }
 
     async function rotateTopic() {
       const res = await api('/api/rotate-topic', {});
       if (res.ok) {
-        showToast('Topic ID rotated — previous invite links invalidated.');
+        showToast('Invite link reset — older invite links will no longer work.');
         await refreshState();
       }
     }
@@ -875,14 +987,37 @@
       const next = !currentState.session.world.locked;
       const res = await api('/api/lock', { locked: next });
       if (res.ok) {
-        showToast(next ? 'World locked — new joins will be rejected.' : 'World unlocked.');
+        showToast(next ? 'World locked — new visitors cannot join.' : 'World unlocked.');
         await refreshState();
       }
     }
 
     async function leaveWorld() {
       await api('/api/leave', {});
-      showToast('Left world session.');
+      showToast('Left world.');
+      await refreshState();
+    }
+
+    async function saveCheckpoint() {
+      const input = document.getElementById('checkpoint-name-input');
+      const name = input ? input.value.trim() : '';
+      const res = await api('/api/checkpoints/save', name ? { name } : {});
+      if (!res.ok) {
+        showToast(res.error || 'Could not save checkpoint.');
+        return;
+      }
+      if (input) input.value = '';
+      showToast(`Saved checkpoint "${res.checkpoint.name}".`);
+      await refreshState();
+    }
+
+    async function restoreCheckpoint(name) {
+      const res = await api('/api/checkpoints/restore', { name });
+      if (!res.ok) {
+        showToast(res.error || 'Could not restore checkpoint.');
+        return;
+      }
+      showToast(`Restored checkpoint "${name}".`);
       await refreshState();
     }
 
@@ -938,9 +1073,9 @@
     async function confirmIpcLink() {
       const res = await api('/api/ipc/confirm', {});
       if (!res.ok) {
-        setAlert('join-alert', 'error', res.error || 'Could not open incoming link.');
+        setAlert('join-alert', 'error', res.error || 'Could not open this invite.');
       } else {
-        showToast(`Switched to "${res.world.world_name}"`);
+        showToast(`Opening "${res.world.world_name}"…`);
       }
       await refreshState();
     }
@@ -1258,7 +1393,7 @@
       const hostedPill = document.createElement('span');
       hostedPill.className = 'pill';
       hostedPill.style.marginLeft = '6px';
-      hostedPill.textContent = 'Hosted';
+      hostedPill.textContent = 'Hosted by You';
       strong.appendChild(nameNode);
 
       const meta = document.createElement('small');
@@ -1322,7 +1457,7 @@
         row._hostedPill.remove();
       }
 
-      const metaText = `${item.manifold} · Radius ${item.radius} m · Seed ${item.world_seed} · Topic ${item.topic_fingerprint}`;
+      const metaText = `${formatShape(item.manifold)} · ${item.radius} m radius`;
       if (row._metaEl.textContent !== metaText) {
         row._metaEl.textContent = metaText;
       }
@@ -1387,7 +1522,7 @@
       if (history.length === 0) {
         renderHistoryEmptyState(
           list,
-          'No worlds visited yet. Host or join a world above to populate your quick-rejoin list.',
+          'No worlds visited yet. Create or join a world above to save it here.',
           focusedId !== null
         );
         return;
@@ -1461,12 +1596,15 @@
 
     function renderState() {
       if (!currentState) return;
-      const identityEl = document.getElementById('identity-pill');
-      const namePrefix = currentState.display_name ? `${currentState.display_name} · ` : '';
-      const didText = currentState.did ? shortDid(currentState.did) : currentState.identity_fingerprint;
-      const identityText = `${namePrefix}${didText}`;
-      if (identityEl.textContent !== identityText) {
-        identityEl.textContent = identityText;
+      const profileEl = document.getElementById('profile-pill');
+      const profileText = currentState.display_name || 'Player';
+      if (profileEl.textContent !== profileText) {
+        profileEl.textContent = profileText;
+      }
+      const diagIdentityEl = document.getElementById('diag-identity');
+      const diagIdentityText = currentState.did || currentState.identity_fingerprint || 'unknown';
+      if (diagIdentityEl.textContent !== diagIdentityText) {
+        diagIdentityEl.textContent = diagIdentityText;
       }
 
       const banner = document.getElementById('active-banner');
@@ -1483,18 +1621,14 @@
           role: s.role,
           manifold: w.manifold,
           radius: w.radius,
-          world_seed: w.world_seed,
-          topic_fingerprint: w.topic_fingerprint,
           locked: Boolean(w.locked),
         });
         if (activeMetaKey !== lastActiveMetaKey) {
           lastActiveMetaKey = activeMetaKey;
           const meta = [
-            `<span class="pill live">${s.role === 'host' ? 'Hosting Live' : 'Connected Guest'}</span>`,
-            `<span class="pill">${escapeHtml(w.manifold)}</span>`,
-            `<span class="pill">Radius ${w.radius} m</span>`,
-            `<span class="pill">Seed ${escapeHtml(w.world_seed)}</span>`,
-            `<span class="pill">Topic ${escapeHtml(w.topic_fingerprint)}</span>`,
+            `<span class="pill live">${s.role === 'host' ? 'Hosting Live' : 'In World'}</span>`,
+            `<span class="pill">${escapeHtml(formatShape(w.manifold))}</span>`,
+            `<span class="pill">${w.radius} m radius</span>`,
           ];
           if (w.locked) {
             meta.push('<span class="pill locked">Locked</span>');
@@ -1503,7 +1637,7 @@
         }
 
         const isHost = s.role === 'host';
-        document.getElementById('btn-rotate-topic').style.display = isHost ? 'inline-block' : 'none';
+        document.getElementById('btn-reset-invite').style.display = isHost ? 'inline-block' : 'none';
         const lockBtn = document.getElementById('btn-toggle-lock');
         lockBtn.style.display = isHost ? 'inline-block' : 'none';
         const lockLabel = w.locked ? 'Unlock World' : 'Lock World';
@@ -1512,7 +1646,7 @@
         }
 
         const linkRow = document.getElementById('invite-link-row');
-        if (currentState.invite) {
+        if (currentState.invite && currentState.invite.https_url) {
           linkRow.style.display = 'flex';
           const httpsEl = document.getElementById('active-https-link');
           if (httpsEl.textContent !== currentState.invite.https_url) {
@@ -1521,6 +1655,36 @@
         } else {
           linkRow.style.display = 'none';
         }
+
+        const cpPanel = document.getElementById('checkpoints-panel');
+        const cpList = document.getElementById('checkpoints-list');
+        if (isHost) {
+          cpPanel.style.display = 'block';
+          const cps = s.checkpoints || [];
+          if (cps.length === 0) {
+            cpList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No checkpoints saved yet. Save a named snapshot before major edits.</div>';
+          } else {
+            cpList.innerHTML = cps.slice().reverse().map(cp => `
+              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
+                <div style="min-width:0; overflow-wrap:anywhere;">
+                  <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
+                  <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
+                  <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
+                </div>
+                <button class="btn-secondary" onclick="restoreCheckpoint('${escapeHtml(cp.name)}')">Restore</button>
+              </div>
+            `).join('');
+          }
+        } else {
+          cpPanel.style.display = 'none';
+        }
+
+        const diagEl = document.getElementById('diag-summary');
+        diagEl.innerHTML = `
+          <div>3D Client: <code>${escapeHtml(s.client_status || 'Unknown')}</code></div>
+          <div>World Seed: <code>${escapeHtml(w.world_seed)}</code> · Channel: <code>${escapeHtml(w.topic_fingerprint)}</code></div>`;
+        const directBtn = document.getElementById('btn-copy-direct-code');
+        directBtn.style.display = (currentState.invite && currentState.invite.raw_ticket) ? 'inline-block' : 'none';
       } else {
         banner.classList.remove('visible');
         lastActiveMetaKey = null;
@@ -1534,22 +1698,41 @@
           lastIpcModalKey = ipcModalKey;
           const confirmBtn = document.getElementById('btn-ipc-confirm');
           if (pdl.valid && pdl.preview) {
-            document.getElementById('ipc-modal-title').textContent = `Switch to "${pdl.preview.world_name}"?`;
+            document.getElementById('ipc-modal-title').textContent = sessionWorldName
+              ? `Switch to "${pdl.preview.world_name}"?`
+              : `Join "${pdl.preview.world_name}"?`;
             document.getElementById('ipc-modal-desc').textContent = sessionWorldName
-              ? `A linkpoint:// deep link was received while you are in "${sessionWorldName}".`
-              : 'A linkpoint:// deep link was received by the running client.';
+              ? `You opened an invite while in "${sessionWorldName}".`
+              : 'Confirm to open this world in Linkpoint Worlds.';
+            const verifiedBadge = pdl.kind === 'legacy_invite'
+              ? '<span class="pill">Classic Invite</span>'
+              : '<span class="pill live">Verified Invite</span>';
             document.getElementById('ipc-modal-preview').innerHTML = `
               <div class="meta-grid">
-                <span class="pill live">Ed25519 Verified</span>
-                <span class="pill">${escapeHtml(pdl.preview.manifold)}</span>
-                <span class="pill">Radius ${pdl.preview.radius} m</span>
-                <span class="pill">Topic ${escapeHtml(pdl.preview.topic_fingerprint)}</span>
+                ${verifiedBadge}
+                <span class="pill">${escapeHtml(formatShape(pdl.preview.manifold))}</span>
+                <span class="pill">${pdl.preview.radius} m radius</span>
               </div>`;
+            confirmBtn.textContent = sessionWorldName ? 'Switch World' : 'Join World';
+            confirmBtn.style.display = 'inline-block';
+          } else if (pdl.valid) {
+            document.getElementById('ipc-modal-title').textContent = sessionWorldName
+              ? 'Switch to Invited World?'
+              : 'Join Invited World?';
+            document.getElementById('ipc-modal-desc').textContent = sessionWorldName
+              ? `You opened a direct world invite code while in "${sessionWorldName}".`
+              : 'You opened a direct world invite code. Confirm to connect to your friend\'s world.';
+            document.getElementById('ipc-modal-preview').innerHTML = `
+              <div class="meta-grid">
+                <span class="pill live">Valid Invite Code</span>
+                ${pdl.host_fingerprint ? `<span class="pill">Host ${escapeHtml(pdl.host_fingerprint)}</span>` : ''}
+              </div>`;
+            confirmBtn.textContent = sessionWorldName ? 'Switch World' : 'Join World';
             confirmBtn.style.display = 'inline-block';
           } else {
-            document.getElementById('ipc-modal-title').textContent = 'Invalid Invite Link Received';
-            document.getElementById('ipc-modal-desc').textContent = 'The linkpoint:// URI could not be opened:';
-            document.getElementById('ipc-modal-preview').innerHTML = `<span style="color:#fecaca;">${escapeHtml(pdl.error || 'Malformed link')}</span>`;
+            document.getElementById('ipc-modal-title').textContent = 'Could Not Open Invite Link';
+            document.getElementById('ipc-modal-desc').textContent = 'This invite link could not be opened:';
+            document.getElementById('ipc-modal-preview').innerHTML = `<span style="color:#fecaca;">${escapeHtml(pdl.error || 'Malformed invite link')}</span>`;
             confirmBtn.style.display = 'none';
           }
         }

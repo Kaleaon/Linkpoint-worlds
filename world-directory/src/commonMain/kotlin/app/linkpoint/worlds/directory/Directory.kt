@@ -1,9 +1,12 @@
 package app.linkpoint.worlds.directory
 
+import app.linkpoint.worlds.format.Author
 import app.linkpoint.worlds.format.ClassicSourceFormat
 import app.linkpoint.worlds.format.Destination
+import app.linkpoint.worlds.format.DirectoryListing
 import app.linkpoint.worlds.format.Json
 import app.linkpoint.worlds.format.ManifoldShape
+import app.linkpoint.worlds.format.MaturityRating
 import app.linkpoint.worlds.format.PlatformTier
 import app.linkpoint.worlds.format.PlatformTierBadge
 import app.linkpoint.worlds.format.PlatformTierStatus
@@ -17,6 +20,7 @@ import app.linkpoint.worlds.format.json
 import app.linkpoint.worlds.format.jsonArr
 import app.linkpoint.worlds.format.jsonObj
 import app.linkpoint.worlds.format.jsonVec
+import app.linkpoint.worlds.format.parseMaturityField
 
 /**
  * Directory catalog model (docs/WORLD-FORMAT.md §8, docs/ARCHITECTURE.md
@@ -269,6 +273,10 @@ data class DirectoryEntry(
     val title: String,
     val description: String = "",
     val owner: String = "",
+    val license: String = "",
+    val maturity: MaturityRating? = null,
+    val rawMaturity: String? = null,
+    val contentWarnings: List<String> = emptyList(),
     val tags: List<String> = emptyList(),
     val mapTileUrl: String = "",
     /** A world-host invite code is required to join (code itself not stored). */
@@ -281,6 +289,21 @@ data class DirectoryEntry(
     val verification: Verification = Verification(),
     val platformSupport: PlatformSupport = PlatformSupport(),
 ) {
+    /** Convert this catalog entry to a text-first [DirectoryListing] for filtering and pre-join display. */
+    fun toDirectoryListing(): DirectoryListing =
+        DirectoryListing(
+            id = entryId,
+            kind = pkg?.kind ?: if (entryKind == EntryKind.MANIFOLD_TICKET) WorldKind.MANIFOLD else WorldKind.CLASSIC,
+            title = title,
+            description = description,
+            author = Author(name = owner, key = verification.authorKey),
+            license = license,
+            maturity = maturity,
+            rawMaturity = rawMaturity,
+            contentWarnings = contentWarnings,
+            tags = tags,
+        )
+
     /** The destination a viewer picker would use, in one line. */
     fun destinationLine(): String {
         val base =
@@ -371,6 +394,9 @@ data class DirectoryEntry(
             "title" to title.json(),
             "description" to description.takeIf { it.isNotEmpty() }.json(),
             "owner" to owner.takeIf { it.isNotEmpty() }.json(),
+            "license" to license.takeIf { it.isNotEmpty() }.json(),
+            "maturity" to (maturity?.name ?: rawMaturity).json(),
+            "contentWarnings" to contentWarnings.takeIf { it.isNotEmpty() }?.jsonArr(),
             "tags" to tags.takeIf { it.isNotEmpty() }?.jsonArr(),
             "mapTileUrl" to mapTileUrl.takeIf { it.isNotEmpty() }.json(),
             "inviteRequired" to inviteRequired.takeIf { it }?.json(),
@@ -391,12 +417,17 @@ data class DirectoryEntry(
                         "directory entryKind must be live_grid|lpworld_package|lan_invite|manifold_ticket, " +
                             "was '${o.str("entryKind")}'",
                     )
+            val (maturity, rawMaturity) = parseMaturityField(o["maturity"])
             return DirectoryEntry(
                 entryId = o.str("entryId") ?: "",
                 entryKind = kind,
                 title = o.str("title") ?: "",
                 description = o.str("description") ?: "",
                 owner = o.str("owner") ?: "",
+                license = o.str("license") ?: "",
+                maturity = maturity,
+                rawMaturity = rawMaturity,
+                contentWarnings = o.arr("contentWarnings").mapNotNull { (it as? Json.Str)?.value },
                 tags = o.arr("tags").mapNotNull { (it as? Json.Str)?.value },
                 mapTileUrl = o.str("mapTileUrl") ?: "",
                 inviteRequired = (o["inviteRequired"] as? Json.Bool)?.value ?: false,
@@ -476,6 +507,10 @@ data class DirectoryEntry(
                 title = manifest.title,
                 description = manifest.description,
                 owner = manifest.author.name,
+                license = manifest.license,
+                maturity = manifest.maturity,
+                rawMaturity = manifest.rawMaturity,
+                contentWarnings = manifest.contentWarnings,
                 tags = manifest.tags,
                 pkg = PackageRef(path, manifest.id, manifest.kind, hasMapTile, importLossSummaries),
                 manifold =

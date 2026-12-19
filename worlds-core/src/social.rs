@@ -1389,7 +1389,9 @@ impl SocialNode {
                     }
                     Ok(invite)
                 }
-                Ok(JoinInput::RawTicket(_)) => Err(SocialError::InvalidSignature),
+                Ok(JoinInput::RawTicket(_) | JoinInput::LegacyInvite(_)) => {
+                    Err(SocialError::InvalidSignature)
+                }
                 Err(e) => Err(SocialError::JoinUnavailable(e.to_string())),
             },
             SocialMessage::InviteResponse {
