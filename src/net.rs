@@ -6,6 +6,7 @@
 //!   datagrams at 20 Hz and are never written into `LoroDoc`.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,12 +14,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::Endpoint;
+use iroh::{Endpoint, EndpointId, SecretKey, Signature};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::crdt::WorldCrdt;
+use crate::persistence::{
+    default_world_path, load_world_snapshot, save_world_snapshot, LocalCheckpointMeta,
+    LocalCheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS,
+};
 use crate::protocol::{
     decode_chat_delivery_frame, decode_chat_request_frame, encode_chat_delivery_frame,
     encode_chat_request_frame, is_chat_frame, sanitize_chat_body, within_chat_range,
@@ -26,12 +31,33 @@ use crate::protocol::{
     MAX_PEERS,
 };
 
+/// Wire message tag for regular Loro snapshots / incremental CRDT diffs.
+pub const MSG_CRDT_DIFF: u8 = 0x01;
+/// Wire message tag for host-signed checkpoint rollback snapshots.
+pub const MSG_CHECKPOINT_RESTORE: u8 = 0x05;
+/// Wire message tag for ephemeral in-world chat frames.
+pub const MSG_CHAT: u8 = 0x08;
+
+const RESTORE_DOMAIN: &[u8] = b"linkpoint-worlds:client-checkpoint-restore:v1";
+
 /// Startup mode for the networking layer.
 #[derive(Debug, Clone)]
 pub enum NetMode {
-    Host { seed: u64, radius: f32 },
-    Join { ticket: String },
-    Offline { seed: u64, radius: f32 },
+    Host {
+        seed: u64,
+        radius: f32,
+        world_path: Option<PathBuf>,
+        no_save: bool,
+    },
+    Join {
+        ticket: String,
+    },
+    Offline {
+        seed: u64,
+        radius: f32,
+        world_path: Option<PathBuf>,
+        no_save: bool,
+    },
 }
 
 /// Events emitted from the background `iroh` runtime to the Bevy ECS loop.
@@ -54,6 +80,7 @@ pub enum NetEvent {
         peer_slot: u8,
     },
     CrdtUpdated,
+    CheckpointRestored,
     RemoteAvatar {
         peer_slot: u8,
         packet: AvatarPacket,
@@ -70,6 +97,10 @@ pub enum NetEvent {
 /// Handle held by Bevy (or tests) to interact with the background `iroh` session.
 pub struct NetHandle {
     pub crdt: WorldCrdt,
+    world_path: Option<PathBuf>,
+    is_host_or_offline: bool,
+    checkpoints: Arc<Mutex<LocalCheckpointStore>>,
+    restore_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     event_rx: Mutex<std::sync::mpsc::Receiver<NetEvent>>,
     offline_event_tx: Option<std::sync::mpsc::Sender<NetEvent>>,
     avatar_tx: watch::Sender<Option<(AvatarPacket, u32)>>,
@@ -81,18 +112,74 @@ pub struct NetHandle {
 impl NetHandle {
     /// Spawns the networking session on a dedicated Tokio runtime thread.
     pub fn start(mode: NetMode) -> Self {
+        let (is_host_or_offline, world_path) = match &mode {
+            NetMode::Host {
+                world_path,
+                no_save,
+                ..
+            }
+            | NetMode::Offline {
+                world_path,
+                no_save,
+                ..
+            } => {
+                let resolved = if *no_save {
+                    None
+                } else {
+                    Some(world_path.clone().unwrap_or_else(default_world_path))
+                };
+                (true, resolved)
+            }
+            NetMode::Join { .. } => (false, None),
+        };
+
         let crdt = match &mode {
-            NetMode::Host { seed, radius } | NetMode::Offline { seed, radius } => {
-                WorldCrdt::new(*seed, *radius)
+            NetMode::Host { seed, radius, .. } | NetMode::Offline { seed, radius, .. } => {
+                if let Some(ref path) = world_path {
+                    match load_world_snapshot(path) {
+                        Ok(Some(loaded)) => loaded,
+                        Ok(None) => WorldCrdt::new(*seed, *radius),
+                        Err(err) => {
+                            eprintln!(
+                                "[PERSIST] failed loading {}: {err:#}; starting fresh world",
+                                path.display()
+                            );
+                            WorldCrdt::new(*seed, *radius)
+                        }
+                    }
+                } else {
+                    WorldCrdt::new(*seed, *radius)
+                }
             }
             NetMode::Join { .. } => WorldCrdt::new_empty(),
         };
+
+        let checkpoints = match &world_path {
+            Some(path) => {
+                let state_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                match LocalCheckpointStore::open(state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS) {
+                    Ok(store) => store,
+                    Err(err) => {
+                        eprintln!("[PERSIST] failed opening checkpoint store: {err:#}");
+                        LocalCheckpointStore::in_memory(DEFAULT_MAX_AUTO_CHECKPOINTS)
+                    }
+                }
+            }
+            None => LocalCheckpointStore::in_memory(DEFAULT_MAX_AUTO_CHECKPOINTS),
+        };
+        let checkpoints = Arc::new(Mutex::new(checkpoints));
 
         let (event_tx, event_rx) = std::sync::mpsc::channel::<NetEvent>();
         let (avatar_tx, avatar_rx) = watch::channel::<Option<(AvatarPacket, u32)>>(None);
         let (emote_tx, emote_rx) = mpsc::unbounded_channel::<EmotePacket>();
         let (chat_tx, chat_rx) = mpsc::unbounded_channel::<(ChatChannel, Option<u8>, String)>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (restore_tx, restore_rx) = if matches!(mode, NetMode::Host { .. }) {
+            let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
         let is_offline = matches!(mode, NetMode::Offline { .. });
         let offline_event_tx = is_offline.then(|| event_tx.clone());
@@ -117,6 +204,7 @@ impl NetHandle {
                                     thread_crdt,
                                     event_tx.clone(),
                                     avatar_rx,
+                                    restore_rx.expect("host restore rx"),
                                     emote_rx,
                                     chat_rx,
                                     shutdown_rx,
@@ -147,6 +235,10 @@ impl NetHandle {
 
         Self {
             crdt,
+            world_path,
+            is_host_or_offline,
+            checkpoints,
+            restore_tx,
             event_rx: Mutex::new(event_rx),
             offline_event_tx,
             avatar_tx,
@@ -154,6 +246,105 @@ impl NetHandle {
             chat_tx,
             shutdown_tx: Some(shutdown_tx),
         }
+    }
+
+    /// Returns true when running in Host or Offline mode (eligible for saves and checkpoints).
+    pub fn is_host_or_offline(&self) -> bool {
+        self.is_host_or_offline
+    }
+
+    /// Returns the resolved disk persistence path, if saving is enabled.
+    pub fn world_path(&self) -> Option<&Path> {
+        self.world_path.as_deref()
+    }
+
+    /// Synchronously writes an atomic snapshot of the current world to disk (no-op if disabled).
+    pub fn save_snapshot_now(&self) -> Result<()> {
+        let Some(ref path) = self.world_path else {
+            return Ok(());
+        };
+        save_world_snapshot(path, &self.crdt)
+    }
+
+    /// Spawns a non-blocking background thread to atomically persist `world.loro`.
+    pub fn trigger_background_save(&self) {
+        let Some(path) = self.world_path.clone() else {
+            return;
+        };
+        let crdt = self.crdt.clone();
+        let _ = std::thread::Builder::new()
+            .name("world-autosave".into())
+            .spawn(move || {
+                if let Err(err) = save_world_snapshot(&path, &crdt) {
+                    eprintln!("[PERSIST] background autosave failed: {err:#}");
+                }
+            });
+    }
+
+    /// Host/Offline-only: saves a named (or auto-named) checkpoint snapshot.
+    pub fn save_checkpoint(
+        &self,
+        name: Option<&str>,
+        automatic: bool,
+    ) -> Result<LocalCheckpointMeta> {
+        anyhow::ensure!(
+            self.is_host_or_offline,
+            "Host-only: cannot save checkpoint while joined as a guest"
+        );
+        let snapshot = self.crdt.export_snapshot()?;
+        let mut store = self.checkpoints.lock().expect("checkpoints lock");
+        match name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(explicit) => store.save_checkpoint(explicit, snapshot, automatic),
+            None if automatic => store.save_automatic(snapshot),
+            None => store.save_manual_default(snapshot),
+        }
+    }
+
+    /// Host/Offline-only: lists persisted checkpoints.
+    pub fn list_checkpoints(&self) -> Vec<LocalCheckpointMeta> {
+        self.checkpoints.lock().expect("checkpoints lock").list()
+    }
+
+    /// Host/Offline-only: rolls back to the latest saved checkpoint and broadcasts a
+    /// host-signed `MSG_CHECKPOINT_RESTORE` to all connected peers.
+    pub fn rollback_checkpoint(&self) -> Result<String> {
+        anyhow::ensure!(
+            self.is_host_or_offline,
+            "Host-only: cannot restore checkpoint while joined as a guest"
+        );
+        let (name, snapshot) = {
+            let store = self.checkpoints.lock().expect("checkpoints lock");
+            store
+                .latest_checkpoint()
+                .ok_or_else(|| anyhow::anyhow!("No checkpoints saved yet"))?
+        };
+        self.apply_host_restore(name, snapshot)
+    }
+
+    /// Host/Offline-only: rolls back to a specific named checkpoint and broadcasts a
+    /// host-signed `MSG_CHECKPOINT_RESTORE` to all connected peers.
+    pub fn restore_checkpoint_by_name(&self, name: &str) -> Result<String> {
+        anyhow::ensure!(
+            self.is_host_or_offline,
+            "Host-only: cannot restore checkpoint while joined as a guest"
+        );
+        let snapshot = {
+            let store = self.checkpoints.lock().expect("checkpoints lock");
+            store
+                .get(name)
+                .ok_or_else(|| anyhow::anyhow!("Checkpoint '{name}' not found"))?
+                .to_vec()
+        };
+        self.apply_host_restore(name.to_string(), snapshot)
+    }
+
+    fn apply_host_restore(&self, name: String, snapshot: Vec<u8>) -> Result<String> {
+        self.crdt.replace_from_snapshot(&snapshot)?;
+        let _ = self.save_snapshot_now();
+        if let Some(ref tx) = self.restore_tx {
+            let _ = tx.send(snapshot);
+        }
+        Ok(name)
     }
 
     /// Publishes the latest local 32-byte `AvatarPacket` for unreliable datagram streaming.
@@ -207,8 +398,13 @@ impl NetHandle {
         events
     }
 
-    /// Signals the background networking runtime to shut down cleanly.
+    /// Flushes a final atomic snapshot and signals the background networking runtime to stop.
     pub fn shutdown(&mut self) {
+        if self.is_host_or_offline {
+            if let Err(err) = self.save_snapshot_now() {
+                eprintln!("[PERSIST] final snapshot flush failed: {err:#}");
+            }
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -222,12 +418,48 @@ impl Drop for NetHandle {
 }
 
 struct PeerChannels {
-    crdt_tx: mpsc::UnboundedSender<Vec<u8>>,
+    frame_tx: mpsc::UnboundedSender<(u8, Vec<u8>)>,
     conn: Connection,
     last_pos: Option<[f32; 3]>,
 }
 
 type PeerTable = Arc<Mutex<HashMap<u8, PeerChannels>>>;
+
+fn encode_signed_restore(host_secret: &SecretKey, snapshot: &[u8]) -> Vec<u8> {
+    let author_id = host_secret.public();
+    let mut signing_buf = Vec::with_capacity(RESTORE_DOMAIN.len() + snapshot.len());
+    signing_buf.extend_from_slice(RESTORE_DOMAIN);
+    signing_buf.extend_from_slice(snapshot);
+    let sig = host_secret.sign(&signing_buf);
+
+    let mut payload = Vec::with_capacity(32 + 64 + snapshot.len());
+    payload.extend_from_slice(author_id.as_bytes());
+    payload.extend_from_slice(&sig.to_bytes());
+    payload.extend_from_slice(snapshot);
+    payload
+}
+
+fn verify_signed_restore<'a>(expected_host: &EndpointId, payload: &'a [u8]) -> Result<&'a [u8]> {
+    anyhow::ensure!(payload.len() >= 96, "checkpoint restore envelope truncated");
+    let author_bytes: [u8; 32] = payload[..32].try_into().context("author id slice")?;
+    let sig_bytes: [u8; 64] = payload[32..96].try_into().context("signature slice")?;
+    let snapshot = &payload[96..];
+
+    let author_id = EndpointId::from_bytes(&author_bytes).context("invalid author EndpointId")?;
+    anyhow::ensure!(
+        author_id == *expected_host,
+        "checkpoint restore rejected: signer is not the host"
+    );
+
+    let mut signing_buf = Vec::with_capacity(RESTORE_DOMAIN.len() + snapshot.len());
+    signing_buf.extend_from_slice(RESTORE_DOMAIN);
+    signing_buf.extend_from_slice(snapshot);
+    let sig = Signature::from_bytes(&sig_bytes);
+    expected_host
+        .verify(&signing_buf, &sig)
+        .map_err(|_| anyhow::anyhow!("checkpoint restore signature verification failed"))?;
+    Ok(snapshot)
+}
 
 fn now_utc_ms() -> u64 {
     SystemTime::now()
@@ -266,12 +498,12 @@ fn route_host_chat(
             if let Ok(table) = peers.lock() {
                 if recipient_slot != 0 {
                     if let Some(rcpt) = table.get(&recipient_slot) {
-                        let _ = rcpt.crdt_tx.send(frame.clone());
+                        let _ = rcpt.frame_tx.send((MSG_CHAT, frame.clone()));
                     }
                 }
                 if msg.sender_slot != 0 && msg.sender_slot != recipient_slot {
                     if let Some(sender) = table.get(&msg.sender_slot) {
-                        let _ = sender.crdt_tx.send(frame);
+                        let _ = sender.frame_tx.send((MSG_CHAT, frame));
                     }
                 }
             }
@@ -285,7 +517,7 @@ fn route_host_chat(
                     if slot != msg.sender_slot
                         && within_chat_range(msg.channel, sender_pos, peer.last_pos)
                     {
-                        let _ = peer.crdt_tx.send(frame.clone());
+                        let _ = peer.frame_tx.send((MSG_CHAT, frame.clone()));
                     }
                 }
             }
@@ -293,31 +525,36 @@ fn route_host_chat(
     }
 }
 
-async fn write_framed(send: &mut SendStream, payload: &[u8]) -> Result<()> {
+async fn write_tagged_frame(send: &mut SendStream, tag: u8, payload: &[u8]) -> Result<()> {
     let len = u32::try_from(payload.len()).context("CRDT frame exceeds u32")?;
+    send.write_u8(tag).await?;
     send.write_u32(len).await?;
     send.write_all(payload).await?;
     Ok(())
 }
 
-async fn read_framed(recv: &mut RecvStream) -> Result<Vec<u8>> {
+async fn read_tagged_frame(recv: &mut RecvStream) -> Result<(u8, Vec<u8>)> {
+    let tag = recv.read_u8().await?;
     let len = recv.read_u32().await?;
     // Cap single frame at 16 MiB to guard against malformed streams.
     anyhow::ensure!(len <= 16 * 1024 * 1024, "CRDT frame too large: {len}");
     let mut buf = vec![0u8; len as usize];
     recv.read_exact(&mut buf).await?;
-    Ok(buf)
+    Ok((tag, buf))
 }
 
 async fn run_host(
     crdt: WorldCrdt,
     event_tx: std::sync::mpsc::Sender<NetEvent>,
     avatar_rx: watch::Receiver<Option<(AvatarPacket, u32)>>,
+    mut restore_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
     mut chat_rx: mpsc::UnboundedReceiver<(ChatChannel, Option<u8>, String)>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
+    let host_secret = SecretKey::generate();
     let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(host_secret.clone())
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await
@@ -343,18 +580,30 @@ async fn run_host(
     let host_pos: Arc<Mutex<Option<[f32; 3]>>> = Arc::new(Mutex::new(None));
 
     // Subscribe to local WorldCrdt mutations and fan out diffs to all connected peers.
-    let (local_diff_tx, mut local_diff_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let _sub = crdt.doc.subscribe_local_update(Box::new(move |diff| {
-        let _ = local_diff_tx.send(diff.to_vec());
-        true
-    }));
+    let mut local_diff_rx = crdt.subscribe_local_updates();
 
     let peers_for_local_diffs = Arc::clone(&peers);
     let local_diff_task = tokio::spawn(async move {
         while let Some(diff) = local_diff_rx.recv().await {
             if let Ok(table) = peers_for_local_diffs.lock() {
                 for peer in table.values() {
-                    let _ = peer.crdt_tx.send(diff.clone());
+                    let _ = peer.frame_tx.send((MSG_CRDT_DIFF, diff.clone()));
+                }
+            }
+        }
+    });
+
+    // Fan out host-signed CheckpointRestore envelopes to all connected peers.
+    let peers_for_restores = Arc::clone(&peers);
+    let restore_secret = host_secret.clone();
+    let restore_task = tokio::spawn(async move {
+        while let Some(snapshot) = restore_rx.recv().await {
+            let signed_payload = encode_signed_restore(&restore_secret, &snapshot);
+            if let Ok(table) = peers_for_restores.lock() {
+                for peer in table.values() {
+                    let _ = peer
+                        .frame_tx
+                        .send((MSG_CHECKPOINT_RESTORE, signed_payload.clone()));
                 }
             }
         }
@@ -494,6 +743,7 @@ async fn run_host(
     }
 
     local_diff_task.abort();
+    restore_task.abort();
     host_chat_task.abort();
     avatar_task.abort();
     emote_task.abort();
@@ -518,15 +768,15 @@ async fn handle_host_peer(
     // Immediately send the latest LoroDoc snapshot so newly joining or reconnecting peers
     // receive all world parameters and previously placed props in their exact transforms.
     let snapshot = crdt.export_snapshot()?;
-    write_framed(&mut send, &snapshot).await?;
+    write_tagged_frame(&mut send, MSG_CRDT_DIFF, &snapshot).await?;
 
-    let (crdt_tx, mut crdt_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
     {
         let mut table = peers.lock().expect("peer table lock");
         table.insert(
             peer_slot,
             PeerChannels {
-                crdt_tx,
+                frame_tx,
                 conn: conn.clone(),
                 last_pos: None,
             },
@@ -534,8 +784,8 @@ async fn handle_host_peer(
     }
 
     let writer_task = tokio::spawn(async move {
-        while let Some(diff) = crdt_rx.recv().await {
-            if write_framed(&mut send, &diff).await.is_err() {
+        while let Some((tag, payload)) = frame_rx.recv().await {
+            if write_tagged_frame(&mut send, tag, &payload).await.is_err() {
                 break;
             }
         }
@@ -629,36 +879,49 @@ async fn handle_host_peer(
 
     let mut chat_rate_limiter = ChatRateLimiter::new(Instant::now());
 
-    // Reliable stream reader: handle ephemeral TAG_CHAT frames or import CRDT diffs.
-    while let Ok(frame) = read_framed(&mut recv).await {
-        if is_chat_frame(&frame) {
-            if let Some(req) = decode_chat_request_frame(&frame) {
-                if chat_rate_limiter.try_acquire(Instant::now()) {
-                    let msg = ChatMessage {
-                        channel: req.channel,
-                        sender_slot: peer_slot,
-                        sender_id: remote_id.clone(),
-                        recipient_slot: req.recipient_slot,
-                        timestamp_ms: now_utc_ms(),
-                        body: req.body,
-                    };
-                    let current_host_pos = host_pos.lock().ok().and_then(|g| *g);
-                    route_host_chat(&msg, &peers, current_host_pos, &event_tx);
+    // Reliable stream reader: handle ephemeral chat frames, import incoming CRDT diffs
+    // and forward to other peers, and reject host-only MSG_CHECKPOINT_RESTORE from peers.
+    while let Ok((tag, payload)) = read_tagged_frame(&mut recv).await {
+        match tag {
+            MSG_CRDT_DIFF => {
+                if let Err(err) = crdt.import_bytes(&payload) {
+                    eprintln!("[CRDT] failed importing diff from peer #{peer_slot}: {err}");
+                    continue;
+                }
+                let _ = event_tx.send(NetEvent::CrdtUpdated);
+                if let Ok(table) = peers.lock() {
+                    for (&other_slot, other_peer) in table.iter() {
+                        if other_slot != peer_slot {
+                            let _ = other_peer.frame_tx.send((MSG_CRDT_DIFF, payload.clone()));
+                        }
+                    }
                 }
             }
-            continue;
-        }
-
-        if let Err(err) = crdt.import_bytes(&frame) {
-            eprintln!("[CRDT] failed importing diff from peer #{peer_slot}: {err}");
-            continue;
-        }
-        let _ = event_tx.send(NetEvent::CrdtUpdated);
-        if let Ok(table) = peers.lock() {
-            for (&other_slot, other_peer) in table.iter() {
-                if other_slot != peer_slot {
-                    let _ = other_peer.crdt_tx.send(frame.clone());
+            MSG_CHAT => {
+                if is_chat_frame(&payload) {
+                    if let Some(req) = decode_chat_request_frame(&payload) {
+                        if chat_rate_limiter.try_acquire(Instant::now()) {
+                            let msg = ChatMessage {
+                                channel: req.channel,
+                                sender_slot: peer_slot,
+                                sender_id: remote_id.clone(),
+                                recipient_slot: req.recipient_slot,
+                                timestamp_ms: now_utc_ms(),
+                                body: req.body,
+                            };
+                            let current_host_pos = host_pos.lock().ok().and_then(|g| *g);
+                            route_host_chat(&msg, &peers, current_host_pos, &event_tx);
+                        }
+                    }
                 }
+            }
+            MSG_CHECKPOINT_RESTORE => {
+                eprintln!(
+                    "[MODERATION] dropped host-only MSG_CHECKPOINT_RESTORE from peer #{peer_slot}"
+                );
+            }
+            other => {
+                eprintln!("[NET] ignoring unknown frame tag 0x{other:02x} from peer #{peer_slot}");
             }
         }
     }
@@ -691,7 +954,8 @@ async fn run_join(
         .await
         .context("connect to host endpoint")?;
 
-    let remote_id = conn.remote_id().to_string();
+    let host_endpoint_id = conn.remote_id();
+    let remote_id = host_endpoint_id.to_string();
     println!("[NET] Connected to host: {remote_id}");
     let _ = event_tx.send(NetEvent::ConnectedToHost { remote_id });
 
@@ -700,28 +964,32 @@ async fn run_join(
     // Send initial snapshot immediately so QUIC materializes the bidirectional stream
     // on the wire and wakes the host's `accept_bi()`.
     let initial_snapshot = crdt.export_snapshot()?;
-    write_framed(&mut send, &initial_snapshot).await?;
+    write_tagged_frame(&mut send, MSG_CRDT_DIFF, &initial_snapshot).await?;
 
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let diff_tx = outbound_tx.clone();
-    let _sub = crdt.doc.subscribe_local_update(Box::new(move |diff| {
-        let _ = diff_tx.send(diff.to_vec());
-        true
-    }));
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+    let mut diff_rx = crdt.subscribe_local_updates();
+    let diff_out_tx = outbound_tx.clone();
+    let diff_forward_task = tokio::spawn(async move {
+        while let Some(diff) = diff_rx.recv().await {
+            if diff_out_tx.send((MSG_CRDT_DIFF, diff)).is_err() {
+                break;
+            }
+        }
+    });
 
     let chat_out_tx = outbound_tx.clone();
     let chat_forward_task = tokio::spawn(async move {
         while let Some((channel, recipient_slot, body)) = chat_rx.recv().await {
             if let Some(frame) = encode_chat_request_frame(channel, recipient_slot, &body) {
-                let _ = chat_out_tx.send(frame);
+                let _ = chat_out_tx.send((MSG_CHAT, frame));
             }
         }
     });
 
-    // Send local CRDT diffs and ephemeral TAG_CHAT frames reliably to host.
+    // Send local CRDT diffs and ephemeral chat frames reliably to host.
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = outbound_rx.recv().await {
-            if write_framed(&mut send, &frame).await.is_err() {
+        while let Some((tag, frame)) = outbound_rx.recv().await {
+            if write_tagged_frame(&mut send, tag, &frame).await.is_err() {
                 break;
             }
         }
@@ -840,7 +1108,7 @@ async fn run_join(
         }
     });
 
-    // Read host's initial LoroDoc snapshot, CRDT diffs, and ephemeral TAG_CHAT frames.
+    // Read host's initial LoroDoc snapshot, incremental diffs, signed CheckpointRestore, and chat frames.
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -848,25 +1116,49 @@ async fn run_join(
                     break;
                 }
             }
-            frame = read_framed(&mut recv) => {
-                let Ok(bytes) = frame else {
+            frame = read_tagged_frame(&mut recv) => {
+                let Ok((tag, bytes)) = frame else {
                     break;
                 };
-                if is_chat_frame(&bytes) {
-                    if let Some(msg) = decode_chat_delivery_frame(&bytes) {
-                        let _ = event_tx.send(NetEvent::ChatReceived(msg));
+                match tag {
+                    MSG_CRDT_DIFF => {
+                        if let Err(err) = crdt.import_bytes(&bytes) {
+                            eprintln!("[CRDT] failed importing update from host: {err}");
+                            continue;
+                        }
+                        let _ = event_tx.send(NetEvent::CrdtUpdated);
                     }
-                    continue;
+                    MSG_CHECKPOINT_RESTORE => {
+                        match verify_signed_restore(&host_endpoint_id, &bytes) {
+                            Ok(snapshot) => {
+                                if let Err(err) = crdt.replace_from_snapshot(snapshot) {
+                                    eprintln!("[CRDT] failed applying host checkpoint restore: {err}");
+                                    continue;
+                                }
+                                let _ = event_tx.send(NetEvent::CheckpointRestored);
+                                let _ = event_tx.send(NetEvent::CrdtUpdated);
+                            }
+                            Err(err) => {
+                                eprintln!("[MODERATION] dropped invalid checkpoint restore: {err}");
+                            }
+                        }
+                    }
+                    MSG_CHAT => {
+                        if is_chat_frame(&bytes) {
+                            if let Some(msg) = decode_chat_delivery_frame(&bytes) {
+                                let _ = event_tx.send(NetEvent::ChatReceived(msg));
+                            }
+                        }
+                    }
+                    other => {
+                        eprintln!("[NET] ignoring unknown frame tag 0x{other:02x} from host");
+                    }
                 }
-                if let Err(err) = crdt.import_bytes(&bytes) {
-                    eprintln!("[CRDT] failed importing update from host: {err}");
-                    continue;
-                }
-                let _ = event_tx.send(NetEvent::CrdtUpdated);
             }
         }
     }
 
+    diff_forward_task.abort();
     chat_forward_task.abort();
     writer_task.abort();
     avatar_send_task.abort();
