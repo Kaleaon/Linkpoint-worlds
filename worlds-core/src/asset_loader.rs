@@ -17,7 +17,9 @@ use blake3::Hash;
 
 use crate::blob::{AssetHash, EncryptedAssetBlob};
 use crate::crdt::WorldCrdt;
-use crate::encrypted_cache::{decrypt_asset_in_ram, CacheError, EncryptedBlobCache, RamMeshBuffer};
+use crate::encrypted_cache::{
+    decrypt_verified_in_ram, CacheError, EncryptedBlobCache, RamMeshBuffer,
+};
 use crate::envelope::LicenseEnvelope;
 use crate::error::AssetError;
 use crate::glb::{GpuUploadBuffer, VolatileMesh};
@@ -242,7 +244,7 @@ impl EncryptedAssetLoader {
             asset_hash,
             placeholder,
             expected_ciphertext_len: expected_ciphertext_len.max(1),
-            received_ciphertext: Vec::new(),
+            received_ciphertext: Vec::with_capacity(expected_ciphertext_len),
             ram_mesh: None,
             loaded_asset: None,
             state: AssetRenderState::Placeholder {
@@ -270,7 +272,7 @@ impl EncryptedAssetLoader {
             asset_hash: AssetHash(*asset_hash.as_bytes()),
             placeholder,
             expected_ciphertext_len: expected_ciphertext_len.max(1),
-            received_ciphertext: Vec::new(),
+            received_ciphertext: Vec::with_capacity(expected_ciphertext_len),
             ram_mesh: None,
             loaded_asset: None,
             state: AssetRenderState::Placeholder {
@@ -762,7 +764,7 @@ impl EncryptedAssetLoader {
             return Ok(());
         };
         let hash = Hash::from_bytes(*self.asset_hash.as_bytes());
-        let mesh = decrypt_asset_in_ram(hash, ciphertext, key)?;
+        let mesh = decrypt_verified_in_ram(hash, ciphertext, key)?;
         self.ram_mesh = Some(mesh);
         self.blend_elapsed_ms = 0;
         self.state = AssetRenderState::BlendingIn {
@@ -788,5 +790,107 @@ impl EncryptedAssetLoader {
             reason,
             retryable: reason.is_retryable(),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encrypted_cache::encrypt_asset_for_streaming;
+    use crate::session_keys::{KeyRetryPolicy, SessionKey};
+    use std::fs;
+
+    fn temp_cache_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "linkpoint_worlds_loader_test_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn test_key_manager() -> (SessionKey, SessionKeyManager) {
+        let key = SessionKey {
+            key_id: "loader-test-key".to_string(),
+            secret: [0x33u8; 32],
+            issued_at_ms: 0,
+            expires_at_ms: 60_000,
+        };
+        let mgr = SessionKeyManager::new(key.clone(), KeyRetryPolicy::default());
+        (key, mgr)
+    }
+
+    #[test]
+    fn spawn_preallocates_received_ciphertext_buffer() {
+        let placeholder = PlaceholderKind::BoundingBox {
+            half_extents: Vec3d::new(1.0, 1.0, 1.0),
+        };
+        let loader = EncryptedAssetLoader::spawn(blake3::hash(b"asset"), placeholder, 65_536);
+        assert!(loader.received_ciphertext.capacity() >= 65_536);
+    }
+
+    #[test]
+    fn on_stream_complete_rejects_hash_mismatch() {
+        let dir = temp_cache_dir("stream_hash_mismatch");
+        let (key, key_mgr) = test_key_manager();
+        let mut cache = EncryptedBlobCache::open(&dir, 1024 * 1024).unwrap();
+
+        let plaintext = b"glTF\x02\x00\x00\x00stream-hash-mismatch-test";
+        let envelope = encrypt_asset_for_streaming(plaintext, &key, [1u8; 16]);
+        let expected_hash = blake3::hash(&envelope);
+
+        let mut corrupted = envelope.clone();
+        *corrupted.last_mut().unwrap() ^= 0xFF;
+
+        let placeholder = PlaceholderKind::BoundingBox {
+            half_extents: Vec3d::new(1.0, 1.0, 1.0),
+        };
+        let mut loader = EncryptedAssetLoader::spawn(expected_hash, placeholder, corrupted.len());
+        loader.on_stream_chunk(&corrupted);
+
+        let err = loader
+            .on_stream_complete(&mut cache, &key_mgr, 100)
+            .unwrap_err();
+        assert!(
+            matches!(err, CacheError::HashMismatch { expected, .. } if expected == expected_hash)
+        );
+        assert!(loader.ram_mesh().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_load_from_cache_rejects_hash_mismatch_on_corrupted_disk_blob() {
+        let dir = temp_cache_dir("cache_hash_mismatch");
+        let (key, key_mgr) = test_key_manager();
+        let mut cache = EncryptedBlobCache::open(&dir, 1024 * 1024).unwrap();
+
+        let plaintext = b"glTF\x02\x00\x00\x00cache-hash-mismatch-test";
+        let envelope = encrypt_asset_for_streaming(plaintext, &key, [2u8; 16]);
+        let expected_hash = blake3::hash(&envelope);
+
+        cache.put_ciphertext(expected_hash, &envelope).unwrap();
+
+        // Corrupt the cached `.enc` blob on disk.
+        let blob_path = dir.join(format!("{}.enc", expected_hash.to_hex()));
+        let mut on_disk = fs::read(&blob_path).unwrap();
+        *on_disk.last_mut().unwrap() ^= 0x55;
+        fs::write(&blob_path, &on_disk).unwrap();
+
+        let placeholder = PlaceholderKind::BoundingBox {
+            half_extents: Vec3d::new(1.0, 1.0, 1.0),
+        };
+        let mut loader = EncryptedAssetLoader::spawn(expected_hash, placeholder, envelope.len());
+
+        let err = loader
+            .try_load_from_cache(&mut cache, &key_mgr, 100)
+            .unwrap_err();
+        assert!(
+            matches!(err, CacheError::HashMismatch { expected, .. } if expected == expected_hash)
+        );
+        assert!(loader.ram_mesh().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

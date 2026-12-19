@@ -2,6 +2,8 @@
 //! dialing, `iroh-gossip` topic admission control, world lock enforcement, and
 //! `LoroDoc`-compatible world state synchronization.
 
+use crate::acl::current_unix_secs;
+use crate::crdt::{CheckpointMeta, CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 use crate::signed_invite::{
     parse_join_input, EndpointTicket, InviteError, InvitePayload, JoinInput,
     INVITE_PROTOCOL_VERSION,
@@ -13,6 +15,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -72,24 +75,98 @@ impl From<InviteError> for JoinError {
 struct HostSharedState {
     doc: WorldDoc,
     connected_guests: Vec<String>,
+    checkpoints: CheckpointStore,
     /// Signatures of explicitly host-approved invites allowed even while the world is locked.
     approved_invite_sigs: HashSet<String>,
 }
 
-/// Live serverless world host bound to a local socket (modeling an `iroh` endpoint).
+/// Live serverless world host bound to a local socket (modeling an `iroh` endpoint)
+/// or backed by an external `iroh` `HostSession` ticket.
 pub struct WorldHost {
     signing_key: SigningKey,
     listen_addr: SocketAddr,
+    external_ticket: Option<String>,
     shared: Arc<Mutex<HostSharedState>>,
     shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl WorldHost {
+    /// Creates a `WorldHost` state handle backed by an external `iroh` ticket
+    /// (e.g. from `worlds_core::net::HostSession`) without binding a loopback TCP socket.
+    pub fn from_iroh_ticket(
+        signing_key: SigningKey,
+        config: WorldConfig,
+        iroh_ticket: String,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(HostSharedState {
+            doc: WorldDoc::new(config),
+            connected_guests: Vec::new(),
+            checkpoints: CheckpointStore::default(),
+            approved_invite_sigs: HashSet::new(),
+        }));
+        Self {
+            signing_key,
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            external_ticket: Some(iroh_ticket),
+            shared,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
+    /// Creates a `WorldHost` state handle backed by an external `iroh` ticket
+    /// with a disk-backed [`CheckpointStore`] persisted under `state_dir/checkpoints/`.
+    pub fn from_iroh_ticket_with_state_dir(
+        signing_key: SigningKey,
+        config: WorldConfig,
+        iroh_ticket: String,
+        state_dir: &Path,
+    ) -> std::io::Result<Self> {
+        let checkpoints = CheckpointStore::open(state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let shared = Arc::new(Mutex::new(HostSharedState {
+            doc: WorldDoc::new(config),
+            connected_guests: Vec::new(),
+            checkpoints,
+            approved_invite_sigs: HashSet::new(),
+        }));
+        Ok(Self {
+            signing_key,
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            external_ticket: Some(iroh_ticket),
+            shared,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        })
+    }
+
     pub fn start(
         signing_key: SigningKey,
         config: WorldConfig,
         bind_addr: &str,
+    ) -> std::io::Result<Self> {
+        Self::start_inner(signing_key, config, bind_addr, CheckpointStore::default())
+    }
+
+    /// Starts a live serverless world host with a disk-backed [`CheckpointStore`]
+    /// persisted under `state_dir/checkpoints/`.
+    pub fn start_with_state_dir(
+        signing_key: SigningKey,
+        config: WorldConfig,
+        bind_addr: &str,
+        state_dir: &Path,
+    ) -> std::io::Result<Self> {
+        let checkpoints = CheckpointStore::open(state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Self::start_inner(signing_key, config, bind_addr, checkpoints)
+    }
+
+    fn start_inner(
+        signing_key: SigningKey,
+        config: WorldConfig,
+        bind_addr: &str,
+        checkpoints: CheckpointStore,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
         let listen_addr = listener.local_addr()?;
@@ -98,6 +175,7 @@ impl WorldHost {
         let shared = Arc::new(Mutex::new(HostSharedState {
             doc: WorldDoc::new(config),
             connected_guests: Vec::new(),
+            checkpoints,
             approved_invite_sigs: HashSet::new(),
         }));
         let shared_clone = Arc::clone(&shared);
@@ -122,6 +200,7 @@ impl WorldHost {
         Ok(Self {
             signing_key,
             listen_addr,
+            external_ticket: None,
             shared,
             shutdown,
             handle: Some(handle),
@@ -154,8 +233,12 @@ impl WorldHost {
 
     pub fn create_invite(&self, ttl_secs: Option<u64>) -> InvitePayload {
         let cfg = self.current_config();
-        let ticket = self.ticket();
-        InvitePayload::create_signed(&cfg, &ticket, &self.signing_key, ttl_secs)
+        if let Some(ref ext) = self.external_ticket {
+            InvitePayload::create_signed_with_ticket(&cfg, ext, &self.signing_key, ttl_secs)
+        } else {
+            let ticket = self.ticket();
+            InvitePayload::create_signed(&cfg, &ticket, &self.signing_key, ttl_secs)
+        }
     }
 
     /// Creates a scoped signed invite and registers its signature as explicitly
@@ -182,6 +265,78 @@ impl WorldHost {
     pub fn set_locked(&self, locked: bool) {
         let mut guard = self.shared.lock().unwrap();
         guard.doc.config.set_locked(locked);
+    }
+
+    /// Mutates a scene object on the active hosted world and bumps its monotonic revision.
+    pub fn upsert_scene_object(&self, key: impl Into<String>, value: impl Into<String>) {
+        let mut guard = self.shared.lock().unwrap();
+        guard.doc.scene_objects.insert(key.into(), value.into());
+        guard.doc.revision += 1;
+    }
+
+    /// Saves a manual or automatic checkpoint of the active hosted world.
+    pub fn save_checkpoint(
+        &self,
+        name: Option<&str>,
+        automatic: bool,
+    ) -> Result<CheckpointMeta, String> {
+        let mut guard = self.shared.lock().unwrap();
+        let now = current_unix_secs();
+        let acl_epoch = guard.doc.revision;
+        let bytes = guard.doc.to_json().to_string().into_bytes();
+        match name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(explicit) => guard
+                .checkpoints
+                .save_persisted(explicit, acl_epoch, now, bytes, automatic)
+                .map_err(|e| e.to_string()),
+            None if automatic => guard
+                .checkpoints
+                .save_automatic(acl_epoch, now, bytes)
+                .map_err(|e| e.to_string()),
+            None => {
+                let default_name = format!("checkpoint-{now}");
+                guard
+                    .checkpoints
+                    .save_persisted(default_name, acl_epoch, now, bytes, false)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// Lists all checkpoints stored for the active hosted world.
+    pub fn list_checkpoints(&self) -> Vec<CheckpointMeta> {
+        self.shared.lock().unwrap().checkpoints.list()
+    }
+
+    /// Restores the active hosted world from a named checkpoint while preserving
+    /// current access controls (`locked`, `topic_id`, `owner_pubkey`) and monotonically
+    /// advancing `revision`.
+    pub fn restore_checkpoint(&self, name: &str) -> Result<(CheckpointMeta, WorldDoc), String> {
+        let mut guard = self.shared.lock().unwrap();
+        let meta = guard
+            .checkpoints
+            .get_meta(name)
+            .cloned()
+            .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
+        let bytes = guard
+            .checkpoints
+            .get(name)
+            .ok_or_else(|| format!("checkpoint '{name}' not found"))?
+            .to_vec();
+        let text = String::from_utf8(bytes)
+            .map_err(|e| format!("invalid checkpoint UTF-8 payload: {e}"))?;
+        let parsed: Value =
+            serde_json::from_str(&text).map_err(|e| format!("invalid checkpoint JSON: {e}"))?;
+        let mut restored = parse_synced_world_doc(Some(&parsed)).map_err(|e| e.to_string())?;
+
+        // Preserve current host access controls and monotonic revision across rollback.
+        restored.config.locked = guard.doc.config.locked;
+        restored.config.topic_id = guard.doc.config.topic_id;
+        restored.config.owner_pubkey = guard.doc.config.owner_pubkey;
+        restored.revision = guard.doc.revision.max(restored.revision) + 1;
+
+        guard.doc = restored.clone();
+        Ok((meta, restored))
     }
 }
 
@@ -314,6 +469,10 @@ pub fn join_world_from_input(raw_input: &str, guest_name: &str) -> Result<WorldD
             let ticket = invite.decoded_ticket()?;
             let sig_hex = hex::encode(invite.signature);
             dial_host_with_invite_sig(&ticket, Some(&invite.topic_id), Some(&sig_hex), guest_name)
+        }
+        JoinInput::LegacyInvite(legacy) => {
+            let ticket = EndpointTicket::decode(&legacy.ticket)?;
+            dial_host(&ticket, None, guest_name)
         }
         JoinInput::RawTicket(ticket) => dial_host(&ticket, None, guest_name),
     }
@@ -528,6 +687,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(HostSharedState {
             doc: WorldDoc::new(cfg),
             connected_guests: Vec::new(),
+            checkpoints: CheckpointStore::default(),
             approved_invite_sigs: HashSet::new(),
         }));
 

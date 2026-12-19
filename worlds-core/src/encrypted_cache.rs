@@ -86,6 +86,9 @@ impl From<io::Error> for CacheError {
     }
 }
 
+/// Context string for BLAKE3 derive-key XOF stream cipher.
+const CIPHER_CONTEXT: &str = "linkpoint.worlds.encrypted_streaming.v1.cipher";
+
 /// Encrypts a raw mesh payload (`.glb`/`.fbx`) into an authenticated
 /// ciphertext envelope suitable for `iroh-blobs` distribution and encrypted
 /// disk caching.
@@ -94,34 +97,24 @@ pub fn encrypt_asset_for_streaming(
     session_key: &SessionKey,
     nonce: [u8; 16],
 ) -> Vec<u8> {
-    let mut key_material = Vec::with_capacity(32 + 16);
-    key_material.extend_from_slice(&session_key.secret);
-    key_material.extend_from_slice(&nonce);
-
-    let mut keystream = vec![0u8; plaintext_mesh.len()];
-    derive_keystream(
-        "linkpoint.worlds.encrypted_streaming.v1.cipher",
-        &key_material,
-        &mut keystream,
-    );
-
-    let mut ciphertext = Vec::with_capacity(plaintext_mesh.len());
-    for (&p, &k) in plaintext_mesh.iter().zip(keystream.iter()) {
-        ciphertext.push(p ^ k);
-    }
-
-    // Authenticate magic + nonce + ciphertext using keyed BLAKE3 MAC.
-    let mut mac_input = Vec::with_capacity(8 + 16 + ciphertext.len());
-    mac_input.extend_from_slice(ENVELOPE_MAGIC);
-    mac_input.extend_from_slice(&nonce);
-    mac_input.extend_from_slice(&ciphertext);
-    let mac = blake3::keyed_hash(&session_key.secret, &mac_input);
-
-    let mut envelope = Vec::with_capacity(ENVELOPE_HEADER_LEN + ciphertext.len());
+    let mut envelope = Vec::with_capacity(ENVELOPE_HEADER_LEN + plaintext_mesh.len());
     envelope.extend_from_slice(ENVELOPE_MAGIC);
     envelope.extend_from_slice(&nonce);
-    envelope.extend_from_slice(mac.as_bytes());
-    envelope.extend_from_slice(&ciphertext);
+    envelope.extend_from_slice(&[0u8; 32]);
+
+    let mut key_material = [0u8; 48];
+    key_material[..32].copy_from_slice(&session_key.secret);
+    key_material[32..].copy_from_slice(&nonce);
+
+    xor_keystream_append(CIPHER_CONTEXT, &key_material, plaintext_mesh, &mut envelope);
+
+    // Authenticate magic + nonce + ciphertext using streaming keyed BLAKE3 MAC.
+    let mut mac_hasher = blake3::Hasher::new_keyed(&session_key.secret);
+    mac_hasher.update(ENVELOPE_MAGIC);
+    mac_hasher.update(&nonce);
+    mac_hasher.update(&envelope[ENVELOPE_HEADER_LEN..]);
+    let mac = mac_hasher.finalize();
+    envelope[24..56].copy_from_slice(mac.as_bytes());
     envelope
 }
 
@@ -138,6 +131,17 @@ pub fn decrypt_asset_in_ram(
             actual: actual_hash,
         });
     }
+    decrypt_verified_in_ram(expected_ciphertext_hash, envelope, session_key)
+}
+
+/// Decrypts a ciphertext envelope whose BLAKE3 content hash has already been
+/// verified by the caller (for example via [`EncryptedBlobCache::get_ciphertext`]
+/// or [`EncryptedBlobCache::put_ciphertext`]).
+pub(crate) fn decrypt_verified_in_ram(
+    expected_ciphertext_hash: Hash,
+    envelope: &[u8],
+    session_key: &SessionKey,
+) -> Result<RamMeshBuffer, CacheError> {
     if envelope.len() < ENVELOPE_HEADER_LEN || &envelope[..8] != ENVELOPE_MAGIC {
         return Err(CacheError::InvalidEnvelope);
     }
@@ -146,31 +150,23 @@ pub fn decrypt_asset_in_ram(
     let mut tag_bytes = [0u8; 32];
     tag_bytes.copy_from_slice(&envelope[24..56]);
     let expected_mac = Hash::from_bytes(tag_bytes);
-    let ciphertext = &envelope[56..];
+    let ciphertext = &envelope[ENVELOPE_HEADER_LEN..];
 
-    let mut mac_input = Vec::with_capacity(8 + 16 + ciphertext.len());
-    mac_input.extend_from_slice(ENVELOPE_MAGIC);
-    mac_input.extend_from_slice(nonce);
-    mac_input.extend_from_slice(ciphertext);
-    let computed_mac = blake3::keyed_hash(&session_key.secret, &mac_input);
+    let mut mac_hasher = blake3::Hasher::new_keyed(&session_key.secret);
+    mac_hasher.update(ENVELOPE_MAGIC);
+    mac_hasher.update(nonce);
+    mac_hasher.update(ciphertext);
+    let computed_mac = mac_hasher.finalize();
     if computed_mac != expected_mac {
         return Err(CacheError::AuthenticationFailed);
     }
 
-    let mut key_material = Vec::with_capacity(32 + 16);
-    key_material.extend_from_slice(&session_key.secret);
-    key_material.extend_from_slice(nonce);
-    let mut keystream = vec![0u8; ciphertext.len()];
-    derive_keystream(
-        "linkpoint.worlds.encrypted_streaming.v1.cipher",
-        &key_material,
-        &mut keystream,
-    );
+    let mut key_material = [0u8; 48];
+    key_material[..32].copy_from_slice(&session_key.secret);
+    key_material[32..].copy_from_slice(nonce);
 
     let mut plaintext = Vec::with_capacity(ciphertext.len());
-    for (&c, &k) in ciphertext.iter().zip(keystream.iter()) {
-        plaintext.push(c ^ k);
-    }
+    xor_keystream_append(CIPHER_CONTEXT, &key_material, ciphertext, &mut plaintext);
 
     Ok(RamMeshBuffer {
         asset_hash: expected_ciphertext_hash,
@@ -375,10 +371,25 @@ impl EncryptedBlobCache {
     }
 }
 
-fn derive_keystream(context: &str, key_material: &[u8], out: &mut [u8]) {
+const XOF_XOR_CHUNK_LEN: usize = 8192;
+
+/// Streams a BLAKE3 derive-key XOF keystream, XORs `src` with it, and appends
+/// the result to `dst` using a small L1-resident stack buffer instead of
+/// allocating a full-size keystream vector.
+fn xor_keystream_append(context: &str, key_material: &[u8], src: &[u8], dst: &mut Vec<u8>) {
     let mut hasher = blake3::Hasher::new_derive_key(context);
     hasher.update(key_material);
-    hasher.finalize_xof().fill(out);
+    let mut reader = hasher.finalize_xof();
+    let mut buf = [0u8; XOF_XOR_CHUNK_LEN];
+    for src_chunk in src.chunks(XOF_XOR_CHUNK_LEN) {
+        let ks = &mut buf[..src_chunk.len()];
+        reader.fill(ks);
+        for (k, &s) in ks.iter_mut().zip(src_chunk.iter()) {
+            *k ^= s;
+        }
+        dst.extend_from_slice(ks);
+    }
+    buf.fill(0);
 }
 
 fn looks_like_raw_mesh(bytes: &[u8]) -> bool {
@@ -466,5 +477,149 @@ mod tests {
         assert!(cache.current_bytes() <= cap);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lpenc01_reference_vector_cross_compatibility_and_corruption_checks() {
+        let key = SessionKey {
+            key_id: "bench-key".to_string(),
+            secret: [0x5Au8; 32],
+            issued_at_ms: 0,
+            expires_at_ms: 3_600_000,
+        };
+        let plaintext = b"glTF\x02\x00\x00\x00linkpoint-worlds-reference-mesh-vector-v1";
+        let nonce = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA,
+            0xDC, 0xFE,
+        ];
+
+        // Reference vector produced by the original scalar LPENC01\0 implementation.
+        let expected_env = hex::decode(
+            "4c50454e433031000123456789abcdef1032547698badcfe\
+             bc5682f2a87816c0bbf9c70de9f693450feaabb8b1c33c9910de0feed8f448e7\
+             add8254f71581d6f99646116492bbe873056a3000bb27d1a54ed02ca7c90139d\
+             c16836108a5df98a014b584c06074d9def",
+        )
+        .expect("valid hex reference envelope");
+        let expected_hash =
+            Hash::from_hex("6e2bce438ec8676c925f6cb36572788ff48a455d457eb4ed24cf69f9a33c6630")
+                .expect("valid hex reference hash");
+
+        let envelope = encrypt_asset_for_streaming(plaintext, &key, nonce);
+        assert_eq!(envelope, expected_env);
+        assert_eq!(blake3::hash(&envelope), expected_hash);
+
+        let decrypted = decrypt_asset_in_ram(expected_hash, &envelope, &key).unwrap();
+        assert_eq!(decrypted.asset_hash(), expected_hash);
+        assert_eq!(decrypted.as_bytes(), plaintext);
+
+        // Corrupted expected hash -> HashMismatch.
+        let wrong_hash = blake3::hash(b"different-blob");
+        assert!(matches!(
+            decrypt_asset_in_ram(wrong_hash, &envelope, &key),
+            Err(CacheError::HashMismatch { expected, actual })
+                if expected == wrong_hash && actual == expected_hash
+        ));
+
+        // Truncated envelope with matching hash -> InvalidEnvelope.
+        let short = &envelope[..ENVELOPE_HEADER_LEN - 1];
+        assert!(matches!(
+            decrypt_asset_in_ram(blake3::hash(short), short, &key),
+            Err(CacheError::InvalidEnvelope)
+        ));
+
+        // Bad magic with matching hash -> InvalidEnvelope.
+        let mut bad_magic = envelope.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(matches!(
+            decrypt_asset_in_ram(blake3::hash(&bad_magic), &bad_magic, &key),
+            Err(CacheError::InvalidEnvelope)
+        ));
+
+        // Tampered MAC with matching hash -> AuthenticationFailed.
+        let mut bad_mac = envelope.clone();
+        bad_mac[24] ^= 0x01;
+        assert!(matches!(
+            decrypt_asset_in_ram(blake3::hash(&bad_mac), &bad_mac, &key),
+            Err(CacheError::AuthenticationFailed)
+        ));
+
+        // Tampered ciphertext with matching hash -> AuthenticationFailed.
+        let mut bad_ct = envelope.clone();
+        *bad_ct.last_mut().unwrap() ^= 0x80;
+        assert!(matches!(
+            decrypt_asset_in_ram(blake3::hash(&bad_ct), &bad_ct, &key),
+            Err(CacheError::AuthenticationFailed)
+        ));
+
+        // Wrong session key -> AuthenticationFailed.
+        let mut wrong_key = key.clone();
+        wrong_key.secret[0] ^= 0xFF;
+        assert!(matches!(
+            decrypt_asset_in_ram(expected_hash, &envelope, &wrong_key),
+            Err(CacheError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn decrypt_verified_in_ram_rejects_tampered_mac_and_invalid_header() {
+        let key = test_key();
+        let plaintext = b"glTF\x02\x00\x00\x00verified-helper-regression";
+        let envelope = encrypt_asset_for_streaming(plaintext, &key, [9u8; 16]);
+        let hash = blake3::hash(&envelope);
+
+        let ok = decrypt_verified_in_ram(hash, &envelope, &key).unwrap();
+        assert_eq!(ok.as_bytes(), plaintext);
+
+        // Short header -> InvalidEnvelope.
+        assert!(matches!(
+            decrypt_verified_in_ram(hash, &envelope[..ENVELOPE_HEADER_LEN - 1], &key),
+            Err(CacheError::InvalidEnvelope)
+        ));
+
+        // Bad magic -> InvalidEnvelope.
+        let mut bad_magic = envelope.clone();
+        bad_magic[7] = b'X';
+        assert!(matches!(
+            decrypt_verified_in_ram(hash, &bad_magic, &key),
+            Err(CacheError::InvalidEnvelope)
+        ));
+
+        // Tampered MAC -> AuthenticationFailed.
+        let mut bad_mac = envelope.clone();
+        bad_mac[30] ^= 0x40;
+        assert!(matches!(
+            decrypt_verified_in_ram(hash, &bad_mac, &key),
+            Err(CacheError::AuthenticationFailed)
+        ));
+
+        // Tampered ciphertext -> AuthenticationFailed.
+        let mut bad_ct = envelope.clone();
+        bad_ct[ENVELOPE_HEADER_LEN] ^= 0x01;
+        assert!(matches!(
+            decrypt_verified_in_ram(hash, &bad_ct, &key),
+            Err(CacheError::AuthenticationFailed)
+        ));
+    }
+
+    #[test]
+    fn streaming_xof_xor_matches_oneshot_keystream() {
+        let key_material = [0x42u8; 48];
+        for len in [0usize, 1, 63, 64, 8191, 8192, 8193, 20_000] {
+            let src: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut keystream = vec![0u8; len];
+            let mut hasher = blake3::Hasher::new_derive_key(CIPHER_CONTEXT);
+            hasher.update(&key_material);
+            hasher.finalize_xof().fill(&mut keystream);
+            let expected: Vec<u8> = src
+                .iter()
+                .zip(keystream.iter())
+                .map(|(&s, &k)| s ^ k)
+                .collect();
+
+            let mut actual = Vec::with_capacity(len);
+            xor_keystream_append(CIPHER_CONTEXT, &key_material, &src, &mut actual);
+            assert_eq!(actual, expected, "mismatch at len={len}");
+        }
     }
 }

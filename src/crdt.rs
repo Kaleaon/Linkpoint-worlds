@@ -8,10 +8,11 @@
 //! Guardrail: 20-30 Hz ephemeral avatar movement is NEVER written into `WorldCrdt`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
-use loro::{ExportMode, LoroDoc, LoroValue, TreeID};
+use loro::{ExportMode, LoroDoc, LoroValue, Subscription, TreeID};
+use tokio::sync::mpsc;
 
 /// Supported primitive prop shapes in the vertical slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,15 +87,20 @@ impl Default for PeerProfile {
 }
 
 /// Thread-safe wrapper around `LoroDoc` for persistent world, prop, & profile edits.
+///
+/// Supports atomic `replace_from_snapshot` during host-signed checkpoint rollback while
+/// preserving active local-update subscribers across document replacement.
 #[derive(Clone)]
 pub struct WorldCrdt {
-    pub doc: Arc<LoroDoc>,
+    doc: Arc<RwLock<LoroDoc>>,
+    update_senders: Arc<Mutex<Vec<mpsc::UnboundedSender<Vec<u8>>>>>,
+    subscriptions: Arc<Mutex<Vec<Subscription>>>,
 }
 
 impl WorldCrdt {
     /// Creates a new `WorldCrdt` initialized with deterministic sphere parameters.
     pub fn new(seed: u64, radius: f32) -> Self {
-        let doc = Arc::new(LoroDoc::new());
+        let doc = LoroDoc::new();
         let world = doc.get_map("world");
         world.insert("seed", seed as i64).expect("insert seed");
         world.insert("manifold", "sphere").expect("insert manifold");
@@ -102,19 +108,101 @@ impl WorldCrdt {
             .insert("radius", radius as f64)
             .expect("insert radius");
         doc.commit();
-        Self { doc }
+        Self {
+            doc: Arc::new(RwLock::new(doc)),
+            update_senders: Arc::new(Mutex::new(Vec::new())),
+            subscriptions: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     /// Creates an empty `WorldCrdt` ready to import a host snapshot on join.
     pub fn new_empty() -> Self {
         Self {
-            doc: Arc::new(LoroDoc::new()),
+            doc: Arc::new(RwLock::new(LoroDoc::new())),
+            update_senders: Arc::new(Mutex::new(Vec::new())),
+            subscriptions: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Loads a `WorldCrdt` from a serialized Loro snapshot blob.
+    pub fn from_snapshot(bytes: &[u8]) -> Result<Self> {
+        let doc = LoroDoc::new();
+        doc.import(bytes)
+            .map_err(|e| anyhow::anyhow!("loro import snapshot failed: {e}"))?;
+        Ok(Self {
+            doc: Arc::new(RwLock::new(doc)),
+            update_senders: Arc::new(Mutex::new(Vec::new())),
+            subscriptions: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    /// Subscribes to local CRDT updates, automatically re-attaching after `replace_from_snapshot`.
+    pub fn subscribe_local_updates(&self) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let tx_clone = tx.clone();
+        let doc = self.doc.read().expect("crdt read lock");
+        let sub = doc.subscribe_local_update(Box::new(move |diff| {
+            let _ = tx_clone.send(diff.to_vec());
+            true
+        }));
+        self.update_senders
+            .lock()
+            .expect("update senders lock")
+            .push(tx);
+        self.subscriptions
+            .lock()
+            .expect("subscriptions lock")
+            .push(sub);
+        rx
+    }
+
+    /// Atomically replaces the underlying `LoroDoc` from an authoritative checkpoint snapshot
+    /// and re-attaches all active local-update subscribers.
+    pub fn replace_from_snapshot(&self, bytes: &[u8]) -> Result<()> {
+        let fresh = LoroDoc::new();
+        fresh
+            .import(bytes)
+            .map_err(|e| anyhow::anyhow!("loro replace snapshot failed: {e}"))?;
+
+        let mut new_subs = Vec::new();
+        {
+            let mut senders = self.update_senders.lock().expect("update senders lock");
+            senders.retain(|tx| !tx.is_closed());
+            for tx in senders.iter() {
+                let tx_clone = tx.clone();
+                let sub = fresh.subscribe_local_update(Box::new(move |diff| {
+                    let _ = tx_clone.send(diff.to_vec());
+                    true
+                }));
+                new_subs.push(sub);
+            }
+        }
+
+        {
+            let mut doc = self.doc.write().expect("crdt write lock");
+            *doc = fresh;
+        }
+        {
+            let mut subs = self.subscriptions.lock().expect("subscriptions lock");
+            *subs = new_subs;
+        }
+        Ok(())
+    }
+
+    /// Returns the deep root `LoroValue` of the document.
+    pub fn deep_value(&self) -> LoroValue {
+        self.doc.read().expect("crdt read lock").get_deep_value()
+    }
+
+    /// Returns the current oplog version vector of the underlying `LoroDoc`.
+    pub fn oplog_vv(&self) -> loro::VersionVector {
+        self.doc.read().expect("crdt read lock").oplog_vv()
     }
 
     /// Returns `(world_seed, planet_radius)` if present in the `world` container.
     pub fn world_params(&self) -> Option<(u64, f32)> {
-        let world = self.doc.get_map("world");
+        let doc = self.doc.read().expect("crdt read lock");
+        let world = doc.get_map("world");
         let deep = world.get_deep_value();
         let LoroValue::Map(map) = deep else {
             return None;
@@ -140,7 +228,8 @@ impl WorldCrdt {
         scale: [f32; 3],
         color: [f32; 4],
     ) -> Result<TreeID> {
-        let tree = self.doc.get_tree("scene");
+        let doc = self.doc.read().expect("crdt read lock");
+        let tree = doc.get_tree("scene");
         let node_id = tree.create(None).context("create scene tree node")?;
         let meta = tree.get_meta(node_id).context("get scene node metadata")?;
 
@@ -150,31 +239,34 @@ impl WorldCrdt {
         meta.insert("scale", pack_f32s(&scale))?;
         meta.insert("color", pack_f32s(&color))?;
 
-        self.doc.commit();
+        doc.commit();
         Ok(node_id)
     }
 
     /// Moves and rotates an existing prop atomically via LWW binary blobs.
     pub fn move_prop(&self, id: TreeID, pos: [f32; 3], rot: [f32; 4]) -> Result<()> {
-        let tree = self.doc.get_tree("scene");
+        let doc = self.doc.read().expect("crdt read lock");
+        let tree = doc.get_tree("scene");
         let meta = tree.get_meta(id).context("get prop metadata for move")?;
         meta.insert("pos", pack_f32s(&pos))?;
         meta.insert("rot", pack_f32s(&rot))?;
-        self.doc.commit();
+        doc.commit();
         Ok(())
     }
 
     /// Deletes an existing prop from the `scene` tree.
     pub fn delete_prop(&self, id: TreeID) -> Result<()> {
-        let tree = self.doc.get_tree("scene");
+        let doc = self.doc.read().expect("crdt read lock");
+        let tree = doc.get_tree("scene");
         tree.delete(id).context("delete scene prop")?;
-        self.doc.commit();
+        doc.commit();
         Ok(())
     }
 
     /// Lists all active (non-deleted) props in the `scene` tree.
     pub fn list_props(&self) -> Vec<SceneProp> {
-        let tree = self.doc.get_tree("scene");
+        let doc = self.doc.read().expect("crdt read lock");
+        let tree = doc.get_tree("scene");
         let mut props = Vec::new();
 
         for node_id in tree.nodes() {
@@ -228,7 +320,8 @@ impl WorldCrdt {
             profile.capsule_color.iter().all(|c| c.is_finite()),
             "capsule_color channels must be finite"
         );
-        let profiles = self.doc.get_map("profile");
+        let doc = self.doc.read().expect("crdt read lock");
+        let profiles = doc.get_map("profile");
         let entry = profiles
             .ensure_mergeable_map(peer_key)
             .map_err(|e| anyhow::anyhow!("ensure profile entry failed: {e}"))?;
@@ -246,13 +339,14 @@ impl WorldCrdt {
             }
         }
         entry.insert("capsule_color", pack_f32s(&profile.capsule_color))?;
-        self.doc.commit();
+        doc.commit();
         Ok(())
     }
 
     /// Reads a peer's [`PeerProfile`] from the CRDT `profile` map.
     pub fn get_profile(&self, peer_key: &str) -> Option<PeerProfile> {
-        let profiles = self.doc.get_map("profile");
+        let doc = self.doc.read().expect("crdt read lock");
+        let profiles = doc.get_map("profile");
         let loro::ValueOrContainer::Container(loro::Container::Map(entry)) =
             profiles.get(peer_key)?
         else {
@@ -283,7 +377,8 @@ impl WorldCrdt {
 
     /// Lists all peer profiles currently stored in the CRDT `profile` map.
     pub fn list_profiles(&self) -> HashMap<String, PeerProfile> {
-        let profiles = self.doc.get_map("profile");
+        let doc = self.doc.read().expect("crdt read lock");
+        let profiles = doc.get_map("profile");
         let LoroValue::Map(root) = profiles.get_deep_value() else {
             return HashMap::new();
         };
@@ -320,6 +415,8 @@ impl WorldCrdt {
     /// Exports a full `LoroDoc` snapshot for newly joining or reconnecting peers.
     pub fn export_snapshot(&self) -> Result<Vec<u8>> {
         self.doc
+            .read()
+            .expect("crdt read lock")
             .export(ExportMode::Snapshot)
             .map_err(|e| anyhow::anyhow!("loro export snapshot failed: {e}"))
     }
@@ -327,6 +424,8 @@ impl WorldCrdt {
     /// Imports a snapshot or incremental diff from a remote peer.
     pub fn import_bytes(&self, bytes: &[u8]) -> Result<()> {
         self.doc
+            .read()
+            .expect("crdt read lock")
             .import(bytes)
             .map_err(|e| anyhow::anyhow!("loro import failed: {e}"))?;
         Ok(())
@@ -407,7 +506,7 @@ mod tests {
     #[test]
     fn world_crdt_never_contains_avatar_container() {
         let crdt = WorldCrdt::new(7, 40.0);
-        let root = crdt.doc.get_deep_value();
+        let root = crdt.deep_value();
         let LoroValue::Map(map) = root else {
             panic!("root must be map");
         };

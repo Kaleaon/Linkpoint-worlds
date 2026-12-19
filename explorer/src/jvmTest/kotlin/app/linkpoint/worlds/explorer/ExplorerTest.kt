@@ -7,9 +7,12 @@ import app.linkpoint.worlds.directory.JoinResult
 import app.linkpoint.worlds.directory.PackageRef
 import app.linkpoint.worlds.format.Author
 import app.linkpoint.worlds.format.ClassicSpec
+import app.linkpoint.worlds.format.Ed25519ReportSigner
+import app.linkpoint.worlds.format.Json
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.ManifoldShape
 import app.linkpoint.worlds.format.ManifoldSpec
+import app.linkpoint.worlds.format.MaturityPreferences
 import app.linkpoint.worlds.format.MaturityRating
 import app.linkpoint.worlds.format.OarImporter
 import app.linkpoint.worlds.format.PlatformTierBadge
@@ -18,6 +21,9 @@ import app.linkpoint.worlds.format.ProceduralOperatorKind
 import app.linkpoint.worlds.format.ProceduralOutputs
 import app.linkpoint.worlds.format.ProceduralParam
 import app.linkpoint.worlds.format.ProceduralSpec
+import app.linkpoint.worlds.format.ReportCategory
+import app.linkpoint.worlds.format.ReportTargetType
+import app.linkpoint.worlds.format.SignedAbuseReport
 import app.linkpoint.worlds.format.Spawn
 import app.linkpoint.worlds.format.TextureHeaderReader
 import app.linkpoint.worlds.format.WorldKind
@@ -460,6 +466,107 @@ fun main() {
             )
         } finally {
             procHost.close()
+        }
+
+        // -- maturity filtering, pre-join disclosure, and abuse reporting --------
+        val filterHome = ExplorerHome(File(tmp, "filter-home"))
+        val gEntry = DirectoryEntry(
+            entryId = "world:park-g",
+            entryKind = EntryKind.LPWORLD_PACKAGE,
+            title = "General Park",
+            owner = "Alice",
+            license = "CC-BY-4.0",
+            maturity = MaturityRating.G,
+        )
+        val mEntry = DirectoryEntry(
+            entryId = "world:arena-m",
+            entryKind = EntryKind.LPWORLD_PACKAGE,
+            title = "Moderate Arena",
+            owner = "Bob",
+            license = "MIT",
+            maturity = MaturityRating.M,
+            contentWarnings = listOf("fantasy-violence"),
+        )
+        val aEntry = DirectoryEntry(
+            entryId = "world:club-a",
+            entryKind = EntryKind.LPWORLD_PACKAGE,
+            title = "Adult Club",
+            owner = "Carol",
+            maturity = MaturityRating.A,
+            contentWarnings = listOf("adult-themes"),
+        )
+        val unratedEntry = DirectoryEntry(
+            entryId = "world:mystery-u",
+            entryKind = EntryKind.LPWORLD_PACKAGE,
+            title = "Unrated Mystery",
+        )
+        val allEntries = listOf(gEntry, mEntry, aEntry, unratedEntry)
+
+        val defaultFiltered = filterHome.filterEntries(allEntries, MaturityPreferences())
+        check(
+            "default MaturityPreferences keeps only G and hides M, A, and unrated",
+            defaultFiltered.map { it.entryId } == listOf("world:park-g"),
+            "got ${defaultFiltered.map { it.entryId }}",
+        )
+        val mAndUnrated = filterHome.filterEntries(
+            allEntries,
+            MaturityPreferences(maxMaturity = MaturityRating.M, allowUnrated = true),
+        )
+        check(
+            "M + allowUnrated keeps G, M, and unrated while hiding A",
+            mAndUnrated.map { it.entryId } == listOf("world:park-g", "world:arena-m", "world:mystery-u"),
+            "got ${mAndUnrated.map { it.entryId }}",
+        )
+
+        val preJoinSummary = filterHome.formatSummary(mEntry)
+        check(
+            "pre-join summary prints maturity, author, license, and contentWarnings",
+            "M (Moderate)" in preJoinSummary &&
+                "Bob" in preJoinSummary &&
+                "MIT" in preJoinSummary &&
+                "fantasy-violence" in preJoinSummary,
+            preJoinSummary,
+        )
+
+        // Plaintext HTTP abuse report to non-loopback host must be rejected.
+        val plaintextRejected = runCatching {
+            filterHome.submitAbuseReport(
+                endpointUrl = "http://directory.example.com/v1/reports",
+                targetType = ReportTargetType.WORLD,
+                targetId = "world:club-a",
+                category = ReportCategory.MISRATED_CONTENT,
+                notes = "Misrated",
+            )
+        }.isFailure
+        check("explorer rejects non-loopback plaintext HTTP abuse report", plaintextRejected)
+
+        // Loopback abuse report submission signs and verifies Ed25519 signature.
+        var receivedReport: SignedAbuseReport? = null
+        val reportServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val reportPort = reportServer.address.port
+            reportServer.createContext("/v1/reports") { ex ->
+                val raw = ex.requestBody.readBytes().decodeToString()
+                receivedReport = SignedAbuseReport.fromJson(Json.parse(raw))
+                val ok = """{"status":"accepted"}""".toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(202, ok.size.toLong())
+                ex.responseBody.use { it.write(ok) }
+            }
+            reportServer.start()
+            val (submitted, status) = filterHome.submitAbuseReport(
+                endpointUrl = "http://127.0.0.1:$reportPort/v1/reports",
+                targetType = ReportTargetType.WORLD,
+                targetId = "world:club-a",
+                category = ReportCategory.MISRATED_CONTENT,
+                notes = "Missing adult tag",
+                timestampMs = 1_734_123_456_789L,
+            )
+            check("explorer abuse report delivered with HTTP 202", status == 202)
+            check("received abuse report matches and verifies Ed25519 signature",
+                receivedReport == submitted && Ed25519ReportSigner.verify(receivedReport!!))
+        } finally {
+            reportServer.stop(0)
         }
 
         // -- starter world generator (deterministic Classic + Manifold) --------

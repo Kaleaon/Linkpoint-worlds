@@ -115,6 +115,17 @@ class WorldHost(
         }
     val simulation: AvatarSimulation = AvatarSimulation(terrain)
 
+    private val preEncodedTerrainPackets: List<ByteArray> by lazy {
+        terrain.patchChunks().map { chunk ->
+            WireWriter().u8(TerrainCodec.LAYER_LAND)
+                .bin2(TerrainCodec.encodeLayer(chunk)).toByteArray()
+        }
+    }
+
+    private val preEncodedSceneObjectPackets: List<ByteArray> by lazy {
+        ObjectUpdateEncoder.batchFromWorldObjects(sceneObjects, localIdByObjectId)
+    }
+
     class Client(
         val agentId: UUID,
         val sessionId: UUID,
@@ -334,6 +345,9 @@ class WorldHost(
             "title" to regionName.json(),
             "description" to m.description.takeIf { it.isNotEmpty() }.json(),
             "owner" to m.author.name.takeIf { it.isNotEmpty() }.json(),
+            "license" to m.license.takeIf { it.isNotEmpty() }.json(),
+            "maturity" to (m.maturity?.name ?: m.rawMaturity).json(),
+            "contentWarnings" to m.contentWarnings.takeIf { it.isNotEmpty() }?.jsonArr(),
             "tags" to m.tags.takeIf { it.isNotEmpty() }?.jsonArr(),
             "inviteRequired" to (config.inviteCode != null).takeIf { it }?.json(),
             "version" to 1.json(),
@@ -955,23 +969,20 @@ class WorldHost(
         send(client, Msg.RegionHandshake, w.toByteArray(), reliable = true)
         send(client, Msg.OnlineNotification, WireWriter().u8(0).toByteArray())
         sleep(30)
+        if (!running) return
 
-        for (chunk in terrain.patchChunks()) {
-            val body = WireWriter().u8(TerrainCodec.LAYER_LAND)
-                .bin2(TerrainCodec.encodeLayer(chunk)).toByteArray()
-            send(client, Msg.LayerData, body)
-            sleep(2)
-        }
-
-        for (obj in sceneObjects) {
+        var burstCount = 0
+        for (body in preEncodedTerrainPackets) {
             if (!running) return
-            val localId = localIdByObjectId[obj.id] ?: continue
-            val parentLocalId = if (obj.parentId.isEmpty()) 0L else (localIdByObjectId[obj.parentId] ?: 0L)
-            val update = runCatching { ObjectUpdateEncoder.fromWorldObject(obj, localId, parentLocalId) }.getOrNull()
-                ?: continue
-            send(client, Msg.ObjectUpdate, update)
-            sleep(1)
+            send(client, Msg.LayerData, body)
+            if (++burstCount % SCENARIO_BURST_SIZE == 0) sleep(SCENARIO_BURST_PAUSE_MS)
         }
+        for (body in preEncodedSceneObjectPackets) {
+            if (!running) return
+            send(client, Msg.ObjectUpdate, body)
+            if (++burstCount % SCENARIO_BURST_SIZE == 0) sleep(SCENARIO_BURST_PAUSE_MS)
+        }
+        if (!running) return
         // Own avatar, existing clients at their live positions -> newcomer,
         // and newcomer -> all already-connected clients.
         sendAvatar(client, client)
@@ -1085,6 +1096,9 @@ class WorldHost(
     }
 
     companion object {
+        private const val SCENARIO_BURST_SIZE = 16
+        private const val SCENARIO_BURST_PAUSE_MS = 1L
+
         fun md5Hex(s: String): String =
             MessageDigest.getInstance("MD5").digest(s.toByteArray())
                 .joinToString("") { "%02x".format(it) }
