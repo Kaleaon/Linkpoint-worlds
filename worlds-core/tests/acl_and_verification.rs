@@ -1,10 +1,11 @@
 use iroh::SecretKey;
 use loro::{ExportMode, LoroDoc, LoroValue};
 use worlds_core::acl::TokenError;
+use worlds_core::avatar::AvatarPacket;
 use worlds_core::{
     peer_id_for_endpoint, verify_and_import_envelope, AuthorizedWorldCrdt, AvatarFrame,
-    AvatarPacket, CapabilityToken, DiffKind, ImportOutcome, ModerationReason, Role,
-    SignedDiffEnvelope, WorldError,
+    CapabilityToken, DiffKind, ImportOutcome, ModerationReason, Role, SignedDiffEnvelope,
+    WorldError,
 };
 
 const NOW: u64 = 1_700_000_000;

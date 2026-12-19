@@ -583,6 +583,23 @@ impl WorldDoc {
         self.doc.commit();
     }
 
+    /// Delete a scene object node from the `"scene"` tree.
+    pub fn remove_object(&self, node: TreeID) -> bool {
+        let tree = self.doc.get_tree("scene");
+        if tree.delete(node).is_ok() {
+            self.doc.commit();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Locate a scene node by its canonical `TreeID` string representation (`"counter@peer"`).
+    pub fn find_node_by_id(&self, node_id: &str) -> Option<TreeID> {
+        let tree = self.doc.get_tree("scene");
+        tree.nodes().into_iter().find(|n| n.to_string() == node_id)
+    }
+
     /// Update an object's `f64` world-space position (stored as a 24-byte little-endian blob).
     /// Rejects non-finite coordinates without mutating the document.
     pub fn set_position(&self, node: TreeID, pos: [f64; 3]) -> Result<(), AdmissionError> {

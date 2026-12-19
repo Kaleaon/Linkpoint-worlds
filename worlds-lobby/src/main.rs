@@ -14,21 +14,21 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use worlds_core::crdt::CheckpointMeta;
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
 use worlds_core::identity::{Identity, SAFETY_FILE};
+use worlds_core::invite::signed::{
+    parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE, RAW_TICKET_PREFIX,
+};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::manifold::Manifold;
 use worlds_core::net::{bind_host_with_key, bind_local_with_key, HostSession, MAX_PEERS};
 use worlds_core::safety::PeerSafetyStore;
-use worlds_core::signed_invite::{
-    parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE, RAW_TICKET_PREFIX,
-};
 use worlds_core::social::{PresenceStatus, SocialNode};
 use worlds_core::terrain::PlanetParams;
 use worlds_core::transport::{join_world_from_input, WorldHost};
 use worlds_core::world::{ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS};
 use worlds_core::world_doc::WorldDoc as LoroWorldDoc;
+use worlds_core::CheckpointMeta;
 
 const LOBBY_UI_HTML: &str = include_str!("ui.html");
 const INVITE_FALLBACK_HTML: &str = include_str!("../../web/invite/index.html");
@@ -1043,7 +1043,7 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
                 }
             } else {
                 let owner_pubkey =
-                    worlds_core::signed_invite::EndpointTicket::decode(&legacy.ticket)
+                    worlds_core::invite::signed::EndpointTicket::decode(&legacy.ticket)
                         .map(|t| t.node_id)
                         .unwrap_or([0u8; 32]);
                 let cfg = WorldConfig {

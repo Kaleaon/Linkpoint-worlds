@@ -86,9 +86,10 @@ Requires `kotlinc` on `PATH` and a JNA JAR (`net.java.dev.jna:jna`, version `5.1
 ```bash
 set -euo pipefail
 
-cargo build -p linkpoint-uniffi --features bindgen-cli
-cargo run -p linkpoint-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
-  generate --library target/debug/liblinkpoint_uniffi.so \
+cargo build -p worlds-core --features "bindgen-cli c-abi"
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c worlds-core/include/worlds_core.h
+cargo run -p worlds-core --features bindgen-cli --bin uniffi-bindgen -- \
+  generate --library target/debug/libworlds_core.so \
   --language kotlin --out-dir target/uniffi-kotlin
 
 JNA_VERSION="5.16.0"
@@ -102,12 +103,12 @@ fi
 
 kotlinc \
   -cp "${JNA_JAR}" \
-  -d target/uniffi-kotlin/linkpoint_uniffi.jar \
-  target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
-test -s target/uniffi-kotlin/linkpoint_uniffi.jar
+  -d target/uniffi-kotlin/worlds_core.jar \
+  target/uniffi-kotlin/uniffi/worlds_core/worlds_core.kt
+test -s target/uniffi-kotlin/worlds_core.jar
 ```
 
-### 2. Cross-compile Android ARM64 shared libraries
+### 2. Cross-compile Android ARM64 shared library
 
 Requires the `aarch64-linux-android` Rust target (`rustup target add aarch64-linux-android`) and Android NDK (`ANDROID_NDK_LATEST_HOME` or `ANDROID_NDK_HOME`):
 
@@ -124,9 +125,8 @@ export CC_aarch64_linux_android="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
 export AR_aarch64_linux_android="${NDK_TOOLCHAIN}/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
 
-cargo build -p linkpoint-core -p linkpoint-uniffi -p linkpoint-gdext --target aarch64-linux-android
-test -s target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
-test -s target/aarch64-linux-android/debug/liblinkpoint_gdext.so
+cargo build -p worlds-core --features uniffi --target aarch64-linux-android
+test -s target/aarch64-linux-android/debug/libworlds_core.so
 ```
 
 ## CI Parity Checks
@@ -188,7 +188,7 @@ Releases are managed by `.github/workflows/release.yml` via three isolated per-p
 
 - **`worlds-core-linux-x86_64`** (`build-worlds-core`): runs `cargo test --locked` and `cargo build --release --locked` in `worlds-core/`, packaging `bin/worlds-host`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-worlds-core-linux-x86_64-<version>.tar.gz`.
 - **`world-format-jvm`** (`build-world-format`): runs `world-format/verify.sh` on JDK 21 + pinned `kotlinc`, compiles `commonMain` and `jvmMain` into a reproducible `lib/world-format-<version>.jar` (excluding `jvmTest`), and packages `lib/world-format-<version>.jar`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-world-format-jvm-<version>.tar.gz`.
-- **`crate`** (`build-linkpoint-worlds-crate`): runs `cargo test --locked -p linkpoint-worlds` and `cargo package --locked -p linkpoint-worlds` at the repository root, packaging `crate/linkpoint-worlds-<crate-version>.crate`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-crate-<version>.tar.gz`.
+- **`crate`** (`build-linkpoint-worlds-crate`): runs `cargo test --locked -p worlds-core --lib` and `cargo package --locked -p worlds-core` at the repository root, packaging `crate/worlds-core-<crate-version>.crate`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-crate-<version>.tar.gz`.
 
 Security and reliability guardrails:
 
@@ -214,10 +214,10 @@ JAVA_HOME="$JAVA_HOME" KOTLINC="$KOTLINC" bash world-format/verify.sh
 jar --create --file /tmp/world-format.jar --date "$(date -u -d "@$(git log -1 --format=%ct)" +%Y-%m-%dT%H:%M:%SZ)" -C /tmp/world-format-classes .
 jar tf /tmp/world-format.jar | grep '^app/linkpoint/worlds/format/.*\.class$'
 
-# 3. linkpoint-worlds Rust crate
-cargo test --locked -p linkpoint-worlds
-cargo package --locked -p linkpoint-worlds --list
-cargo package --locked -p linkpoint-worlds
+# 3. worlds-core Rust crate
+cargo test --locked -p worlds-core --lib
+cargo package --locked -p worlds-core --list
+cargo package --locked -p worlds-core
 ```
 
 ## Verifying Published Releases Locally

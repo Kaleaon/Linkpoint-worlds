@@ -14,6 +14,11 @@ use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 
+/// Ed25519 signed invite links re-exported under canonical `invite::signed`.
+pub mod signed {
+    pub use crate::signed_invite::*;
+}
+
 pub const INVITE_SCHEMA_VERSION: u8 = 1;
 pub const DEEP_LINK_SCHEME: &str = crate::signed_invite::CUSTOM_URI_SCHEME;
 pub const DEEP_LINK_HOST: &str = "join";

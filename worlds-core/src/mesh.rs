@@ -27,9 +27,9 @@ use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
-use crate::mesh_packet::{
+pub use crate::mesh_packet::{
     AvatarPacket, GossipMessage, PresenceHeartbeat, SyncRequest, SyncResponse, TickFilter,
-    AVATAR_DATAGRAM_ALPN,
+    AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
 };
 use crate::swarm::elect_sync_responder;
 

@@ -5,13 +5,13 @@ use bytes::Bytes;
 use loro::{ExportMode, LoroDoc, TreeID};
 use tokio::sync::{mpsc, Mutex};
 
+use worlds_core::acl::permissions::Role;
 use worlds_core::backup::{
     encrypt_with_passkey_prf, export_recovery_kit_file_with_iterations, export_recovery_phrase,
     PlayerAssetState,
 };
 use worlds_core::identity::{KeychainStore, MemoryKeychain, FEDERATED_KEYCHAIN_NAMESPACE};
 use worlds_core::invite::{InviteError, InviteRecoveryAction, SessionMode};
-use worlds_core::permissions::Role;
 use worlds_core::protocol::{AvatarFrame, AvatarPacket, SignedDiffEnvelope};
 use worlds_core::session::{LocalSimulatedTransport, OnboardingPhase, WorldClient};
 use worlds_core::{
