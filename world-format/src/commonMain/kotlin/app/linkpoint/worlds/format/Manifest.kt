@@ -222,7 +222,7 @@ data class ManifoldSpec(
  * Missing/null/blank -> (null, null); valid G/M/A -> (rating, null);
  * anything else -> (null, rawString) so WorldValidator can emit an error.
  */
-internal fun parseMaturityField(value: Json?): Pair<MaturityRating?, String?> = when (value) {
+fun parseMaturityField(value: Json?): Pair<MaturityRating?, String?> = when (value) {
     null, Json.Null -> null to null
     is Json.Str -> {
         val trimmed = value.value.trim()

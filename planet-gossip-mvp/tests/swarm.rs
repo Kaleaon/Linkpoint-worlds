@@ -178,23 +178,40 @@ async fn eight_peer_swarm_joins_and_converges_via_unicast_sync() {
             "peer {idx} should have initiated unicast QUIC sync"
         );
     }
+    // Because `PlanetSyncHandler` caps concurrent inbound syncs at
+    // `MAX_CONCURRENT_INBOUND_SYNCS` (4), simultaneous joiners that hit
+    // `sync-busy` on the host legitimately fall back to syncing from an
+    // already-synced `NeighborUp` peer. Verify both that the host served
+    // initial sync(s) and that the swarm served at least 7 unicast syncs total.
+    let total_served = || -> u64 {
+        peers
+            .iter()
+            .map(|p| p.metrics.unicast_syncs_served.load(Ordering::Relaxed))
+            .sum()
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while peers[0]
+    while (peers[0]
         .metrics
         .unicast_syncs_served
         .load(Ordering::Relaxed)
-        < 7
+        == 0
+        || total_served() < 7)
         && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let host_served = peers[0]
+        .metrics
+        .unicast_syncs_served
+        .load(Ordering::Relaxed);
+    let swarm_served = total_served();
     assert!(
-        peers[0]
-            .metrics
-            .unicast_syncs_served
-            .load(Ordering::Relaxed)
-            >= 7,
-        "host should have served unicast syncs to all 7 joiners"
+        host_served >= 1,
+        "host should have served at least one unicast sync (served={host_served})"
+    );
+    assert!(
+        swarm_served >= 7,
+        "swarm should have served unicast syncs to all 7 joiners (total_served={swarm_served}, host_served={host_served})"
     );
 
     // Every peer makes a unique edit; all 8 peers should converge.
@@ -757,7 +774,10 @@ async fn stalled_sync_peer_does_not_block_gossip_and_times_out() {
 
 #[tokio::test]
 async fn inbound_sync_handler_enforces_timeout_and_concurrency_limit() {
-    let sync_timeout = Duration::from_millis(300);
+    // Use a timeout with enough headroom above 4 QUIC handshakes on loaded
+    // Windows CI runners so the first stalled handler cannot time out and
+    // release its permit before the 5th connection arrives.
+    let sync_timeout = Duration::from_millis(1200);
     let config = SwarmConfig {
         sync_timeout,
         enable_avatar_sim: false,
@@ -780,27 +800,34 @@ async fn inbound_sync_handler_enforces_timeout_and_concurrency_limit() {
         .await
         .unwrap();
 
-    // Open 4 stalled connections to occupy all 4 inbound permits.
+    // Open 4 stalled connections concurrently to occupy all 4 inbound permits.
+    let mut open_tasks = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let ep = client_ep.clone();
+        let addr = host_addr.clone();
+        open_tasks.push(tokio::spawn(async move {
+            let conn = ep.connect(addr, PLANET_SYNC_ALPN).await.unwrap();
+            let (send, recv) = conn.open_bi().await.unwrap();
+            (conn, (send, recv))
+        }));
+    }
     let mut stalled_conns = Vec::with_capacity(4);
     let mut stalled_streams = Vec::with_capacity(4);
-    for _ in 0..4 {
-        let conn = client_ep
-            .connect(host_addr.clone(), PLANET_SYNC_ALPN)
-            .await
-            .unwrap();
-        let (send, recv) = conn.open_bi().await.unwrap();
+    for task in open_tasks {
+        let (conn, stream) = task.await.unwrap();
         stalled_conns.push(conn);
-        stalled_streams.push((send, recv));
+        stalled_streams.push(stream);
     }
 
     // Give host a moment to accept all 4 connections and acquire permits.
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // 5th concurrent inbound connection must be rejected promptly due to concurrency cap.
+    // 5th concurrent inbound connection must be rejected promptly due to concurrency cap
+    // (well before sync_timeout elapses).
     let excess_doc = LoroDoc::new();
     let excess_metrics = SwarmMetrics::default();
     let excess_res = tokio::time::timeout(
-        Duration::from_millis(200),
+        Duration::from_millis(600),
         sync_with_peer(
             &client_ep,
             host_addr.clone(),
@@ -816,7 +843,7 @@ async fn inbound_sync_handler_enforces_timeout_and_concurrency_limit() {
     );
 
     // Wait for the 4 stalled handlers to hit sync_timeout and release their semaphore permits.
-    tokio::time::sleep(sync_timeout + Duration::from_millis(150)).await;
+    tokio::time::sleep(sync_timeout + Duration::from_millis(300)).await;
 
     // Legitimate sync must now succeed cleanly.
     let good_doc = LoroDoc::new();

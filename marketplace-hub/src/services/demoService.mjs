@@ -27,6 +27,11 @@ export class DemoService {
     if (!listing) {
       throw codedError('LISTING_NOT_FOUND', `Listing not found: ${listingId}`);
     }
+    if (listing.status === 'unlisted') {
+      const err = new Error(`Listing ${listingId} is unlisted and demos are unavailable`);
+      err.code = 'LISTING_UNLISTED';
+      throw err;
+    }
     if (!listing.demoEnabled) {
       throw codedError('DEMO_DISABLED', `Try-on demo is disabled for listing ${listingId}`);
     }
