@@ -825,6 +825,8 @@ pub const PROFILE_FILE: &str = "profile.name";
 pub const WORLD_FILE: &str = "world.loro";
 pub const EDITORS_FILE: &str = "world.editors";
 pub const GUEST_WORLD_FILE: &str = "guest-world.loro";
+pub const CHECKPOINTS_DIR: &str = "checkpoints";
+pub const CHECKPOINT_INDEX_FILE: &str = "index.json";
 pub const FRIENDS_FILE: &str = "friends.json";
 pub const SAFETY_FILE: &str = "safety.json";
 
@@ -1220,14 +1222,24 @@ fn load_doc(path: &Path) -> Result<Option<WorldDoc>, BoxError> {
 }
 
 /// Write via temp file + rename so a crash mid-write cannot truncate
-/// the only copy of a world/identity. Appends `.tmp` to the full filename
-/// so sibling files with different extensions (`world.loro` vs
+/// the only copy of a world/identity/checkpoint. Appends `.tmp` to the full
+/// filename so sibling files with different extensions (`world.loro` vs
 /// `world.editors`) never collide on the same temp file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), BoxError> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), BoxError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
     std::fs::rename(&tmp, path)?;
     Ok(())
 }

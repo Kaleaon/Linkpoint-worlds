@@ -411,3 +411,282 @@ async fn test_signed_abuse_report_verification_and_http_delivery() {
     tampered.notes = "Altered notes".into();
     assert!(tampered.verify().is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_world_session_mute_and_block_synchronize_voice_session() {
+    use iroh::address_lookup::memory::MemoryLookup;
+    use iroh::endpoint::presets;
+    use iroh::protocol::Router;
+    use iroh::Endpoint;
+    use worlds_core::{
+        send_voice_signal, AdmittedPeers, ListenerPose, VoiceConfig, VoiceSession,
+        VoiceSignalPayload, VOICE_SIGNAL_ALPN,
+    };
+
+    let lookup = MemoryLookup::new();
+    let local_ep = Endpoint::builder(presets::Minimal)
+        .address_lookup(lookup.clone())
+        .bind()
+        .await
+        .expect("bind local endpoint");
+    let remote_ep = Endpoint::builder(presets::Minimal)
+        .address_lookup(lookup.clone())
+        .bind()
+        .await
+        .expect("bind remote endpoint");
+    lookup.add_endpoint_info(local_ep.addr());
+    lookup.add_endpoint_info(remote_ep.addr());
+
+    let remote_id = remote_ep.id();
+    let safety = Arc::new(PeerSafetyStore::new());
+    let admitted = AdmittedPeers::new();
+    let (voice, handler) = VoiceSession::new_with_safety(
+        local_ep.clone(),
+        admitted,
+        VoiceConfig::default(),
+        Arc::clone(&safety),
+    );
+    let voice = Arc::new(voice);
+    let router = Router::builder(local_ep.clone())
+        .accept(VOICE_SIGNAL_ALPN, handler)
+        .spawn();
+
+    let world = Arc::new(WorldDoc::new(
+        PlanetParams::default(),
+        Manifold::Sphere,
+        "Voice Safety Test",
+        &local_ep.id().to_string(),
+    ));
+    let session =
+        WorldSession::new(world, Arc::clone(&safety)).with_voice_session(Arc::clone(&voice));
+
+    voice.admit_peer(remote_id);
+    assert!(voice.is_peer_admitted(&remote_id));
+
+    let listener = ListenerPose {
+        position: [0.0, 0.0, 0.0],
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        up: [0.0, 1.0, 0.0],
+    };
+    voice.update_spatial_and_mesh_cap(listener, &[(remote_id, [0.0, 0.0, -3.0])]);
+    let initial_gain = voice
+        .state()
+        .peers
+        .get(&remote_id)
+        .and_then(|p| p.spatial)
+        .expect("spatial params present")
+        .gain;
+    assert!(initial_gain > 0.0, "expected audible gain before mute");
+
+    // 1. Muting in WorldSession sets muted_locally and zeroes spatial gain in VoiceSession.
+    session.mute_peer(remote_id);
+    let muted_state = voice.state();
+    let muted_peer = muted_state.peers.get(&remote_id).expect("peer present");
+    assert!(muted_peer.muted_locally);
+    assert_eq!(muted_peer.spatial.unwrap().gain, 0.0);
+
+    // Spatial recalculation keeps gain at 0.0 while muted.
+    voice.update_spatial_and_mesh_cap(listener, &[(remote_id, [0.0, 0.0, -3.0])]);
+    assert_eq!(
+        voice
+            .state()
+            .peers
+            .get(&remote_id)
+            .unwrap()
+            .spatial
+            .unwrap()
+            .gain,
+        0.0
+    );
+
+    // Unmuting restores audible spatial gain on next update.
+    session.unmute_peer(remote_id);
+    voice.update_spatial_and_mesh_cap(listener, &[(remote_id, [0.0, 0.0, -3.0])]);
+    assert!(!voice.state().peers.get(&remote_id).unwrap().muted_locally);
+    assert!(
+        voice
+            .state()
+            .peers
+            .get(&remote_id)
+            .unwrap()
+            .spatial
+            .unwrap()
+            .gain
+            > 0.0
+    );
+
+    // 2. Blocking in WorldSession revokes AdmittedPeers admission and rejects future voice signaling.
+    session.block_peer(remote_id);
+    assert!(!voice.is_peer_admitted(&remote_id));
+    assert!(!voice.state().peers.contains_key(&remote_id));
+
+    // Re-admit attempt while blocked must be ignored.
+    voice.admit_peer(remote_id);
+    assert!(!voice.is_peer_admitted(&remote_id));
+
+    // Future signaling from the blocked peer must be rejected by VoiceSignalingHandler.
+    let offer = VoiceSignalPayload::SdpOffer {
+        sdp: "v=0\r\ns=blocked-test\r\n".to_string(),
+    };
+    let send_res =
+        send_voice_signal(&remote_ep, local_ep.id(), &offer, &VoiceConfig::default()).await;
+    assert!(send_res.is_err(), "blocked peer signaling must be rejected");
+    assert!(
+        voice.metrics().rejected_unauthorized() >= 1,
+        "handler must record rejected unauthorized signaling attempt"
+    );
+
+    let _ = router.shutdown().await;
+    remote_ep.close().await;
+}
+
+#[tokio::test]
+async fn test_abuse_report_https_tls_verification_and_plaintext_rejection() {
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::{RootCertStore, ServerConfig};
+    use tokio_rustls::TlsAcceptor;
+    use worlds_core::DEFAULT_REPORT_ENDPOINT_URL;
+
+    let reporter_secret = random_secret_key(101);
+    let griefer_key = format_ed25519_key(random_secret_key(102).public());
+
+    let world = Arc::new(WorldDoc::new(
+        PlanetParams::default(),
+        Manifold::Sphere,
+        "TLS Report Test",
+        &reporter_secret.public().to_string(),
+    ));
+    let default_session = WorldSession::new(Arc::clone(&world), Arc::new(PeerSafetyStore::new()));
+    assert_eq!(
+        default_session.report_endpoint_url().as_deref(),
+        Some(DEFAULT_REPORT_ENDPOINT_URL),
+        "WorldSession should configure a default HTTPS report endpoint out of the box"
+    );
+
+    // 1. Plaintext HTTP to a non-loopback host must be rejected before connecting.
+    let plaintext_session = WorldSession::new(Arc::clone(&world), Arc::new(PeerSafetyStore::new()))
+        .with_report_endpoint_url("http://directory.example.com/v1/reports");
+    let plaintext_err = plaintext_session
+        .submit_abuse_report(
+            &reporter_secret,
+            AbuseReportRequest {
+                target_type: ReportTargetType::Peer,
+                target_id: griefer_key.clone(),
+                category: ReportCategory::Spam,
+                notes: "Should not send over plaintext HTTP".to_string(),
+                timestamp_ms: 1_734_123_456_790,
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("non-loopback plaintext HTTP must be rejected");
+    assert!(
+        plaintext_err.to_string().contains("plaintext HTTP"),
+        "unexpected error: {plaintext_err}"
+    );
+
+    // 2. Real HTTPS/TLS server with self-signed certificate for `localhost`.
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .expect("generate localhost self-signed cert");
+    let cert_der = cert.cert.der().clone();
+    let key_der =
+        PrivateKeyDer::try_from(cert.signing_key.serialize_der()).expect("serialize private key");
+
+    let server_config = ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .expect("build rustls ServerConfig");
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.expect("TLS accept");
+        let mut buf = vec![0u8; 8192];
+        let n = tls.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        let parsed = SignedAbuseReport::from_json_str(&body).expect("valid report JSON");
+        parsed
+            .verify()
+            .expect("valid Ed25519 signature on HTTPS server");
+        let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        tls.write_all(resp.as_bytes()).await.unwrap();
+        let _ = tls.shutdown().await;
+        parsed
+    });
+
+    let mut roots = RootCertStore::empty();
+    roots.add(cert_der).expect("add test root cert");
+
+    let https_session = WorldSession::new(Arc::clone(&world), Arc::new(PeerSafetyStore::new()))
+        .with_report_endpoint_url(format!("https://localhost:{port}/v1/reports"));
+
+    let (submitted, status) = https_session
+        .submit_abuse_report_with_root_certs(
+            &reporter_secret,
+            AbuseReportRequest {
+                target_type: ReportTargetType::Peer,
+                target_id: griefer_key.clone(),
+                category: ReportCategory::Harassment,
+                notes: "Encrypted HTTPS report".to_string(),
+                timestamp_ms: 1_734_123_456_791,
+            },
+            Duration::from_secs(3),
+            roots.clone(),
+        )
+        .await
+        .expect("HTTPS abuse report delivery should succeed");
+
+    assert_eq!(status, 202);
+    let received = server.await.unwrap();
+    assert_eq!(received, submitted);
+
+    // 3. Hostname mismatch (connecting to 127.0.0.1 when cert is only valid for localhost) must fail TLS verification.
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let cert2 = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert2_der = cert2.cert.der().clone();
+    let key2_der = PrivateKeyDer::try_from(cert2.signing_key.serialize_der()).unwrap();
+    let server_config2 = ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert2_der.clone()], key2_der)
+        .unwrap();
+    let acceptor2 = TlsAcceptor::from(Arc::new(server_config2));
+    let _server2 = tokio::spawn(async move {
+        if let Ok((tcp, _)) = listener2.accept().await {
+            let _ = acceptor2.accept(tcp).await;
+        }
+    });
+    let mut roots2 = RootCertStore::empty();
+    roots2.add(cert2_der).unwrap();
+    let mismatch_session = WorldSession::new(world, Arc::new(PeerSafetyStore::new()))
+        .with_report_endpoint_url(format!("https://127.0.0.1:{port2}/v1/reports"));
+    let mismatch_err = mismatch_session
+        .submit_abuse_report_with_root_certs(
+            &reporter_secret,
+            AbuseReportRequest {
+                target_type: ReportTargetType::World,
+                target_id: "world-1".to_string(),
+                category: ReportCategory::MisratedContent,
+                notes: "Hostname mismatch check".to_string(),
+                timestamp_ms: 1_734_123_456_792,
+            },
+            Duration::from_secs(3),
+            roots2,
+        )
+        .await
+        .expect_err("TLS hostname mismatch must fail verification");
+    assert!(
+        mismatch_err
+            .to_string()
+            .contains("TLS certificate/hostname verification failed"),
+        "unexpected mismatch error: {mismatch_err}"
+    );
+}

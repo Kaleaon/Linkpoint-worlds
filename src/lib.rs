@@ -2,6 +2,7 @@ pub mod app;
 pub mod controller;
 pub mod crdt;
 pub mod net;
+pub mod persistence;
 pub mod planet;
 pub mod protocol;
 

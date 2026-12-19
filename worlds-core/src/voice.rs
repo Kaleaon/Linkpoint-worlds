@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::datagram::{AvatarDatagram, AvatarFlags};
 use crate::net::BoxError;
+use crate::safety::PeerSafetyStore;
 
 type VoiceResult<T> = std::result::Result<T, BoxError>;
 
@@ -352,6 +353,7 @@ impl VoiceSignalingMetrics {
 #[derive(Debug, Clone)]
 pub struct VoiceSignalingHandler {
     admitted: AdmittedPeers,
+    safety: Arc<PeerSafetyStore>,
     config: VoiceConfig,
     incoming_tx: mpsc::UnboundedSender<IncomingVoiceSignal>,
     metrics: Arc<VoiceSignalingMetrics>,
@@ -362,9 +364,18 @@ impl VoiceSignalingHandler {
         admitted: AdmittedPeers,
         config: VoiceConfig,
     ) -> (Self, mpsc::UnboundedReceiver<IncomingVoiceSignal>) {
+        Self::new_with_safety(admitted, config, Arc::new(PeerSafetyStore::new()))
+    }
+
+    pub fn new_with_safety(
+        admitted: AdmittedPeers,
+        config: VoiceConfig,
+        safety: Arc<PeerSafetyStore>,
+    ) -> (Self, mpsc::UnboundedReceiver<IncomingVoiceSignal>) {
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let handler = Self {
             admitted,
+            safety,
             config,
             incoming_tx,
             metrics: Arc::new(VoiceSignalingMetrics::default()),
@@ -378,12 +389,12 @@ impl VoiceSignalingHandler {
 
     async fn handle_connection(&self, connection: Connection) -> VoiceResult<()> {
         let remote_id = connection.remote_id();
-        if !self.admitted.is_admitted(&remote_id) {
+        if self.safety.is_blocked(remote_id) || !self.admitted.is_admitted(&remote_id) {
             self.metrics
                 .rejected_unauthorized
                 .fetch_add(1, Ordering::Relaxed);
             connection.close(CLOSE_UNAUTHORIZED.into(), b"peer-not-admitted");
-            bail!("rejected voice signaling from unadmitted peer {remote_id}");
+            bail!("rejected voice signaling from unauthorized or blocked peer {remote_id}");
         }
 
         let (mut send, mut recv) =
@@ -738,6 +749,7 @@ impl VoiceState {
 pub struct VoiceSession {
     endpoint: Endpoint,
     admitted: AdmittedPeers,
+    safety: Arc<PeerSafetyStore>,
     config: VoiceConfig,
     metrics: Arc<VoiceSignalingMetrics>,
     state_tx: watch::Sender<VoiceState>,
@@ -753,7 +765,22 @@ impl VoiceSession {
         admitted: AdmittedPeers,
         config: VoiceConfig,
     ) -> (Self, VoiceSignalingHandler) {
-        let (handler, incoming_rx) = VoiceSignalingHandler::new(admitted.clone(), config.clone());
+        Self::new_with_safety(endpoint, admitted, config, Arc::new(PeerSafetyStore::new()))
+    }
+
+    /// Create a new [`VoiceSession`] coupled to a shared [`PeerSafetyStore`] so local mutes and
+    /// blocks are enforced consistently across signaling admission and spatial audio gain.
+    pub fn new_with_safety(
+        endpoint: Endpoint,
+        admitted: AdmittedPeers,
+        config: VoiceConfig,
+        safety: Arc<PeerSafetyStore>,
+    ) -> (Self, VoiceSignalingHandler) {
+        let (handler, incoming_rx) = VoiceSignalingHandler::new_with_safety(
+            admitted.clone(),
+            config.clone(),
+            Arc::clone(&safety),
+        );
         let metrics = handler.metrics();
         let initial_state = VoiceState::new(config.max_voice_peers.max(1));
         let (state_tx, state_rx) = watch::channel(initial_state);
@@ -761,6 +788,7 @@ impl VoiceSession {
         let session = Self {
             endpoint,
             admitted,
+            safety,
             config,
             metrics,
             state_tx,
@@ -768,6 +796,16 @@ impl VoiceSession {
             incoming_rx: Some(incoming_rx),
         };
         (session, handler)
+    }
+
+    /// Returns the shared [`PeerSafetyStore`] backing this voice session.
+    pub fn safety(&self) -> &Arc<PeerSafetyStore> {
+        &self.safety
+    }
+
+    /// Returns `true` if `peer_id` is currently admitted for voice signaling and not blocked.
+    pub fn is_peer_admitted(&self, peer_id: &EndpointId) -> bool {
+        !self.safety.is_blocked(*peer_id) && self.admitted.is_admitted(peer_id)
     }
 
     /// Returns a cloneable `watch::Receiver<VoiceState>` for `PlanetMain` and `PlanetRenderer`.
@@ -786,19 +824,30 @@ impl VoiceSession {
     }
 
     /// Admit a peer's Ed25519 `EndpointId` to exchange voice signaling in this world.
+    /// Locally blocked peers in [`PeerSafetyStore`] are never admitted.
     pub fn admit_peer(&self, peer_id: EndpointId) {
+        if self.safety.is_blocked(peer_id) {
+            return;
+        }
+        let muted_locally = self.safety.is_chat_or_voice_suppressed(peer_id);
         self.admitted.admit(peer_id);
         self.state_tx.send_modify(|s| {
-            s.peers.entry(peer_id).or_insert_with(|| PeerVoiceState {
+            let entry = s.peers.entry(peer_id).or_insert_with(|| PeerVoiceState {
                 peer_id,
                 connected: false,
                 speaking: false,
-                muted_locally: false,
+                muted_locally,
                 volume: 1.0,
                 within_mesh_cap: false,
                 position: None,
                 spatial: None,
             });
+            if muted_locally {
+                entry.muted_locally = true;
+                if let Some(sp) = entry.spatial.as_mut() {
+                    sp.gain = 0.0;
+                }
+            }
         });
     }
 
@@ -1022,12 +1071,16 @@ impl VoiceSession {
     /// Update a remote peer's speaking indicator and 3D position from an authenticated
     /// 48-byte [`AvatarDatagram`].
     pub fn ingest_peer_avatar_datagram(&self, peer_id: EndpointId, datagram: &AvatarDatagram) {
+        if self.safety.is_blocked(peer_id) {
+            return;
+        }
+        let muted_locally = self.safety.is_chat_or_voice_suppressed(peer_id);
         self.state_tx.send_modify(|s| {
             let entry = s.peers.entry(peer_id).or_insert_with(|| PeerVoiceState {
                 peer_id,
                 connected: false,
                 speaking: false,
-                muted_locally: false,
+                muted_locally,
                 volume: 1.0,
                 within_mesh_cap: false,
                 position: None,
@@ -1035,6 +1088,9 @@ impl VoiceSession {
             });
             entry.speaking = datagram.is_voice_active();
             entry.position = Some(datagram.pos);
+            if muted_locally {
+                entry.muted_locally = true;
+            }
         });
     }
 
@@ -1050,7 +1106,16 @@ impl VoiceSession {
         peer_positions: &[(EndpointId, [f32; 3])],
     ) -> Vec<EndpointId> {
         let cap = self.config.max_voice_peers.max(1);
-        let admitted_snapshot = self.admitted.snapshot();
+        // Snapshot safety state outside `state_tx.send_modify` to preserve lock ordering.
+        let blocked_snapshot: HashSet<EndpointId> =
+            self.safety.blocked_peers().into_iter().collect();
+        let muted_snapshot: HashSet<EndpointId> = self.safety.muted_peers().into_iter().collect();
+        let admitted_snapshot: HashSet<EndpointId> = self
+            .admitted
+            .snapshot()
+            .into_iter()
+            .filter(|id| !blocked_snapshot.contains(id))
+            .collect();
         let mut evicted = Vec::new();
 
         self.state_tx.send_modify(|s| {
@@ -1062,7 +1127,7 @@ impl VoiceSession {
                     peer_id,
                     connected: false,
                     speaking: false,
-                    muted_locally: false,
+                    muted_locally: muted_snapshot.contains(&peer_id),
                     volume: 1.0,
                     within_mesh_cap: false,
                     position: Some(pos),
@@ -1109,8 +1174,14 @@ impl VoiceSession {
                     evicted.push(peer_id);
                 }
 
+                let safety_muted =
+                    muted_snapshot.contains(&peer_id) || blocked_snapshot.contains(&peer_id);
                 peer.spatial = peer.position.map(|pos| {
-                    let silenced = !voice_active || deafened || peer.muted_locally || !now_in_cap;
+                    let silenced = !voice_active
+                        || deafened
+                        || peer.muted_locally
+                        || safety_muted
+                        || !now_in_cap;
                     compute_spatial_audio(listener, pos, &self.config, peer.volume, silenced)
                 });
             }
@@ -1127,8 +1198,8 @@ impl VoiceSession {
         peer_id: EndpointId,
         payload: &VoiceSignalPayload,
     ) -> VoiceResult<()> {
-        if !self.admitted.is_admitted(&peer_id) {
-            bail!("cannot send voice signal to unadmitted peer {peer_id}");
+        if self.safety.is_blocked(peer_id) || !self.admitted.is_admitted(&peer_id) {
+            bail!("cannot send voice signal to unadmitted or blocked peer {peer_id}");
         }
         send_voice_signal(&self.endpoint, peer_id, payload, &self.config).await?;
         self.metrics.signals_sent.fetch_add(1, Ordering::Relaxed);

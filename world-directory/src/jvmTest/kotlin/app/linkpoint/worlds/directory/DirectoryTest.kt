@@ -6,6 +6,7 @@ import app.linkpoint.worlds.format.Destination
 import app.linkpoint.worlds.format.LpWorldPackage
 import app.linkpoint.worlds.format.ManifoldShape
 import app.linkpoint.worlds.format.ManifoldSpec
+import app.linkpoint.worlds.format.MaturityRating
 import app.linkpoint.worlds.format.PlatformTier
 import app.linkpoint.worlds.format.PlatformTierBadge
 import app.linkpoint.worlds.format.Spawn
@@ -39,6 +40,9 @@ private fun syntheticWorld(): LpWorldPackage = LpWorldPackage(
         description = "Synthetic world for the A4 directory harness",
         tags = listOf("test", "lan"),
         author = Author(name = "Tester"),
+        license = "CC-BY-4.0",
+        maturity = MaturityRating.M,
+        contentWarnings = listOf("flashing-lights", "fantasy-violence"),
         spawn = Spawn(listOf(128.0, 128.0, 25.0), listOf(129.0, 128.0, 25.0)),
         classic = ClassicSpec(),
     ),
@@ -81,6 +85,20 @@ fun main() {
     val reparsed = DirectoryDocument.parse(doc.render())
     check("document round-trips all entry kinds", reparsed.entries.size == 4)
     check("classic package entry kind", reparsed.find("world:a4-test-world")?.entryKind == EntryKind.LPWORLD_PACKAGE)
+    check(
+        "forPackage and JSON preserve maturity, contentWarnings, and license",
+        reparsed.find("world:a4-test-world")?.let {
+            it.maturity == MaturityRating.M &&
+                it.contentWarnings == listOf("flashing-lights", "fantasy-violence") &&
+                it.license == "CC-BY-4.0"
+        } == true,
+    )
+    check(
+        "legacy JSON without maturity/contentWarnings deserializes as unrated",
+        reparsed.find("grid:osgrid:wright-plaza")?.let {
+            it.maturity == null && it.rawMaturity == null && it.contentWarnings.isEmpty()
+        } == true,
+    )
     check(
         "manifold u64 seed survives as string",
         reparsed.find("world:planet-1")?.manifold?.seed == "18446744073709551615",
@@ -238,6 +256,13 @@ fun main() {
             entry?.entryKind == EntryKind.LAN_INVITE && entry.title == "Directory Test World")
         check("announced entry requires invite, carries login uri",
             entry?.inviteRequired == true && entry.grid?.loginUri == "http://127.0.0.1:18805/login")
+        check(
+            "announced /directory.json preserves maturity, contentWarnings, and license",
+            entry?.maturity == MaturityRating.M &&
+                entry.contentWarnings == listOf("flashing-lights", "fantasy-violence") &&
+                entry.license == "CC-BY-4.0",
+            "got maturity=${entry?.maturity}, warnings=${entry?.contentWarnings}, license=${entry?.license}",
+        )
         check("announce document contains no invite code", "secret-code" !in announced.render())
 
         val refused = DirectoryClient.join("http://127.0.0.1:18805", "wrong-code")

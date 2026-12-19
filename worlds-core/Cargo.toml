@@ -29,20 +29,26 @@ pbkdf2 = { version = "0.12", features = ["simple"] }
 postcard.workspace = true
 qrcode = "0.14"
 rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 serde.workspace = true
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror.workspace = true
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = "0.7"
 tracing = "0.1"
+url = "2"
 wasmi = "0.40"
+webpki-roots = "1"
 worlds-identity = { path = "../worlds-identity" }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 iroh-relay = { version = "=1.7.0", features = ["server", "test-utils"] }
+rcgen = "0.14"
 tempfile = "3.14"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 wat = "1"

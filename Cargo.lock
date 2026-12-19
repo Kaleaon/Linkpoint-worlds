@@ -4464,6 +4464,8 @@ dependencies = [
  "godot",
  "iroh",
  "linkpoint-core",
+ "tokio",
+ "worlds-core",
 ]
 
 [[package]]
@@ -4475,7 +4477,9 @@ dependencies = [
  "linkpoint-core",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "uniffi",
+ "worlds-core",
 ]
 
 [[package]]
@@ -9459,17 +9463,23 @@ dependencies = [
  "postcard",
  "qrcode",
  "rand 0.8.8",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
  "wasmi",
  "wat",
+ "webpki-roots",
  "worlds-identity",
  "x25519-dalek",
  "zeroize",

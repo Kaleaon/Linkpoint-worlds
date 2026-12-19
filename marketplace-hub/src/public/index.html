@@ -253,6 +253,16 @@
           <button type="submit" class="btn primary">Publish Listing</button>
         </form>
       </div>
+
+      <div class="card mt-14" id="creatorListingsCard">
+        <div class="row-between">
+          <div>
+            <h2>My Listings</h2>
+            <p class="muted">Edit details, unlist or relist items, and publish updated asset versions for your storefront.</p>
+          </div>
+        </div>
+        <div id="creatorListingsList" class="stack-sm mt-12"></div>
+      </div>
     </section>
 
     <!-- CREATOR TAB: PAYOUTS -->
@@ -407,6 +417,92 @@
         <div class="row-between mt-8">
           <button type="button" id="cancelGiftBtn" class="btn ghost">Cancel</button>
           <button type="submit" class="btn primary">Add Gift to Cart</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- EDIT LISTING MODAL -->
+  <div id="editListingModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="editListingModalTitle">
+    <div class="modal-card">
+      <div class="row-between">
+        <div>
+          <h2 id="editListingModalTitle">Edit Listing</h2>
+          <p class="muted">Update storefront details, pricing, or permissions. Past purchases remain unchanged.</p>
+        </div>
+        <button id="closeEditListingBtn" type="button" class="btn ghost">Close</button>
+      </div>
+      <form id="editListingForm" class="form-stack mt-14">
+        <label class="field">
+          <span>Listing Title</span>
+          <input type="text" id="editTitle" required />
+        </label>
+        <label class="field">
+          <span>Description</span>
+          <textarea id="editDesc" rows="3"></textarea>
+        </label>
+        <div class="row-grid">
+          <label class="field">
+            <span>Category</span>
+            <select id="editCategory">
+              <option>Wearables</option>
+              <option>Vehicles</option>
+              <option>Architecture</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Rating</span>
+            <select id="editMaturity">
+              <option>General</option>
+              <option>Moderate</option>
+              <option>Adult</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Price (USD)</span>
+            <input type="number" id="editPrice" step="0.01" min="0" required />
+          </label>
+        </div>
+        <div class="perm-row">
+          <label class="chk"><input type="checkbox" id="editCopy" /> Copy</label>
+          <label class="chk"><input type="checkbox" id="editModify" /> Modify</label>
+          <label class="chk"><input type="checkbox" id="editTransfer" /> Transfer</label>
+          <label class="chk"><input type="checkbox" id="editDemo" /> Enable Try-On Preview</label>
+        </div>
+        <div class="row-between mt-8">
+          <button type="button" id="cancelEditListingBtn" class="btn ghost">Cancel</button>
+          <button type="submit" class="btn primary">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- PUBLISH NEW VERSION MODAL -->
+  <div id="publishVersionModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="publishVersionModalTitle">
+    <div class="modal-card modal-sm">
+      <div class="row-between">
+        <div>
+          <h2 id="publishVersionModalTitle">Publish Asset Update</h2>
+          <p class="muted" id="publishVersionSummary">Upload a new version for existing buyers to redeliver.</p>
+        </div>
+        <button id="closePublishVersionBtn" type="button" class="btn ghost">Close</button>
+      </div>
+      <form id="publishVersionForm" class="form-stack mt-14">
+        <label class="field">
+          <span>Release Notes</span>
+          <input type="text" id="verReleaseNotes" placeholder="e.g. Fixed rigging and improved textures" required />
+        </label>
+        <label class="field">
+          <span>Interactive Script ID (optional)</span>
+          <input type="text" id="verWasmScriptId" placeholder="Leave blank to keep current script" />
+        </label>
+        <label class="field">
+          <span>Updated Asset Revision</span>
+          <input type="text" id="verMeshPayload" placeholder="e.g. mesh-revision-v2" required />
+        </label>
+        <div class="row-between mt-8">
+          <button type="button" id="cancelPublishVersionBtn" class="btn ghost">Cancel</button>
+          <button type="submit" class="btn primary">Publish Version</button>
         </div>
       </form>
     </div>
