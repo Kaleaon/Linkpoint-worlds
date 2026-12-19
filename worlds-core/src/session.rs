@@ -45,13 +45,17 @@ use crate::protocol::{
     MSG_CRDT_DIFF, MSG_INTENT_RESULT, MSG_RETURN_NOTICE, MSG_SCRIPT_RPC, MSG_SYNC_REQ,
 };
 use crate::remote_wasm::RpcBatch;
-use crate::report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+use crate::report::{
+    deliver_report_https, deliver_report_https_with_root_certs, ReportCategory, ReportTargetType,
+    SignedAbuseReport,
+};
 use crate::runtime::InteractiveItemRuntime;
 use crate::safety::{AvatarOverride, AvatarRenderMode, PeerSafetyStore};
 use crate::signed_invite::{
     now_unix_secs, parse_join_input_at, EndpointTicket as SignedEndpointTicket, InviteBundle,
     InviteError, InvitePayload, JoinInput, SessionMode, DEFAULT_HTTPS_FALLBACK_BASE,
 };
+use crate::voice::VoiceSession;
 use crate::wasm_session::SafeDismount;
 use crate::world::{ManifoldKind, TopicId, WorldConfig, DEFAULT_WORLD_RADIUS_METERS};
 use crate::world_doc::{SceneProp, WorldDoc};
@@ -424,6 +428,11 @@ struct PeerAvatarRecord {
     gltf_asset_hash: Option<String>,
 }
 
+/// Default HTTPS directory endpoint URL for signed abuse reports.
+/// Overridable via `LINKPOINT_REPORT_ENDPOINT_URL`, [`WorldSession::with_report_endpoint_url`],
+/// or [`WorldSession::set_report_endpoint_url`].
+pub const DEFAULT_REPORT_ENDPOINT_URL: &str = "https://directory.linkpoint.worlds/v1/reports";
+
 /// Framed `MSG_SCRIPT_RPC` transport backed by [`WorldSession`] stream channels.
 ///
 /// Outbound [`RpcBatch`] values are encoded as `WireFrame::ScriptRpc` frames
@@ -484,15 +493,16 @@ impl CreatorRpcTransport for SessionCreatorRpcTransport {
 }
 
 /// Client-side B2/B3 session coordinating local safety filtering, Avatar Safety Shield,
-/// CRDT prop visibility, interactive item runtimes over `MSG_SCRIPT_RPC`, and signed
-/// abuse report submission without requiring a central server.
+/// CRDT prop visibility, optional voice session coupling, interactive item runtimes over
+/// `MSG_SCRIPT_RPC`, and HTTPS signed abuse report submission without requiring a central server.
 pub struct WorldSession {
     pub safety: Arc<PeerSafetyStore>,
     pub world: Arc<WorldDoc>,
+    voice: Option<Arc<VoiceSession>>,
     avatars: RwLock<HashMap<EndpointId, PeerAvatarRecord>>,
     chat_inbox: RwLock<VecDeque<ChatMessage>>,
     voice_inbox: RwLock<Vec<VoiceFrame>>,
-    report_endpoint: Option<(SocketAddr, String)>,
+    report_endpoint: RwLock<Option<String>>,
     interactive_items: RwLock<HashMap<u64, InteractiveItemRuntime>>,
     item_host_reconciler: RwLock<WorldHostReconciler>,
     script_rpc_inbox: Arc<std::sync::Mutex<VecDeque<AsyncWasmResponse>>>,
@@ -510,13 +520,18 @@ pub struct AbuseReportRequest {
 
 impl WorldSession {
     pub fn new(world: Arc<WorldDoc>, safety: Arc<PeerSafetyStore>) -> Self {
+        let default_url = std::env::var("LINKPOINT_REPORT_ENDPOINT_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_REPORT_ENDPOINT_URL.to_string());
         Self {
             safety,
             world,
+            voice: None,
             avatars: RwLock::new(HashMap::new()),
             chat_inbox: RwLock::new(VecDeque::with_capacity(CHAT_INBOX_CAPACITY)),
             voice_inbox: RwLock::new(Vec::new()),
-            report_endpoint: None,
+            report_endpoint: RwLock::new(Some(default_url)),
             interactive_items: RwLock::new(HashMap::new()),
             item_host_reconciler: RwLock::new(WorldHostReconciler::new()),
             script_rpc_inbox: Arc::new(std::sync::Mutex::new(VecDeque::new())),
@@ -620,29 +635,81 @@ impl WorldSession {
             .map(|rt| rt.safe_dismount(vehicle_pos, manifold))
     }
 
-    pub fn with_report_endpoint(mut self, addr: SocketAddr, path: impl Into<String>) -> Self {
-        self.report_endpoint = Some((addr, path.into()));
+    /// Attach a [`VoiceSession`] so local mute/unmute/block/unblock actions synchronize
+    /// spatial voice muting and signaling admission immediately.
+    pub fn with_voice_session(mut self, voice: Arc<VoiceSession>) -> Self {
+        self.voice = Some(voice);
         self
     }
 
-    /// Mute a peer locally: suppresses incoming chat and voice within one frame.
+    /// Returns the attached [`VoiceSession`], if any.
+    pub fn voice_session(&self) -> Option<Arc<VoiceSession>> {
+        self.voice.as_ref().map(Arc::clone)
+    }
+
+    /// Configure a full HTTPS (or loopback HTTP) abuse report endpoint URL.
+    pub fn with_report_endpoint_url(self, url: impl Into<String>) -> Self {
+        *self.report_endpoint.write().unwrap() = Some(url.into());
+        self
+    }
+
+    /// Update the configured abuse report endpoint URL at runtime.
+    pub fn set_report_endpoint_url(&self, url: impl Into<String>) {
+        *self.report_endpoint.write().unwrap() = Some(url.into());
+    }
+
+    /// Returns the currently configured abuse report endpoint URL, if any.
+    pub fn report_endpoint_url(&self) -> Option<String> {
+        self.report_endpoint.read().unwrap().clone()
+    }
+
+    /// Backward-compatible helper for configuring a loopback `SocketAddr` + path endpoint.
+    pub fn with_report_endpoint(self, addr: SocketAddr, path: impl Into<String>) -> Self {
+        let path = path.into();
+        let normalized_path = if path.starts_with('/') {
+            path
+        } else {
+            format!("/{path}")
+        };
+        self.with_report_endpoint_url(format!("http://{addr}{normalized_path}"))
+    }
+
+    /// Mute a peer locally: suppresses incoming chat and voice within one frame,
+    /// and synchronizes `VoiceSession::set_peer_muted` without holding `PeerSafetyStore` locks.
     pub fn mute_peer(&self, peer: EndpointId) {
         self.safety.mute_peer(peer);
+        if let Some(voice) = &self.voice {
+            voice.set_peer_muted(peer, true);
+        }
     }
 
     pub fn unmute_peer(&self, peer: EndpointId) {
         self.safety.unmute_peer(peer);
+        let still_blocked = self.safety.is_blocked(peer);
+        if let Some(voice) = &self.voice {
+            voice.set_peer_muted(peer, still_blocked);
+        }
     }
 
     /// Block a peer locally: drops avatar datagrams, suppresses chat and voice,
-    /// evicts their active avatar, and hides scene props authored by that key.
+    /// evicts their active avatar, hides scene props authored by that key,
+    /// and revokes `VoiceSession` signaling admission.
     pub fn block_peer(&self, peer: EndpointId) {
         self.safety.block_peer(peer);
         self.avatars.write().unwrap().remove(&peer);
+        if let Some(voice) = &self.voice {
+            voice.revoke_peer(&peer);
+        }
     }
 
     pub fn unblock_peer(&self, peer: EndpointId) {
         self.safety.unblock_peer(peer);
+        let still_muted = self.safety.is_muted(peer);
+        if let Some(voice) = &self.voice {
+            if !still_muted {
+                voice.set_peer_muted(peer, false);
+            }
+        }
     }
 
     /// Register or update a peer's B3 glTF avatar asset hash.
@@ -777,16 +844,18 @@ impl WorldSession {
         std::mem::take(&mut *self.voice_inbox.write().unwrap())
     }
 
-    /// Sign and deliver an abuse report to the configured directory or world host endpoint.
+    /// Sign and deliver an abuse report over HTTPS to the configured directory or world host endpoint.
     pub async fn submit_abuse_report(
         &self,
         reporter_secret: &SecretKey,
         request: AbuseReportRequest,
         timeout: Duration,
     ) -> Result<(SignedAbuseReport, u16)> {
-        let (addr, path) = self
+        let url = self
             .report_endpoint
-            .as_ref()
+            .read()
+            .unwrap()
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("no report endpoint configured on WorldSession"))?;
         let report = SignedAbuseReport::sign(
             reporter_secret,
@@ -796,7 +865,36 @@ impl WorldSession {
             request.notes,
             request.timestamp_ms,
         )?;
-        let status = deliver_report_http(*addr, path, &report, timeout).await?;
+        let status = deliver_report_https(&url, &report, timeout).await?;
+        Ok((report, status))
+    }
+
+    /// Sign and deliver an abuse report over HTTPS using custom root certificates
+    /// (for private/enterprise CAs and local TLS integration tests).
+    pub async fn submit_abuse_report_with_root_certs(
+        &self,
+        reporter_secret: &SecretKey,
+        request: AbuseReportRequest,
+        timeout: Duration,
+        custom_roots: rustls::RootCertStore,
+    ) -> Result<(SignedAbuseReport, u16)> {
+        let url = self
+            .report_endpoint
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("no report endpoint configured on WorldSession"))?;
+        let report = SignedAbuseReport::sign(
+            reporter_secret,
+            request.target_type,
+            request.target_id,
+            request.category,
+            request.notes,
+            request.timestamp_ms,
+        )?;
+        let status =
+            deliver_report_https_with_root_certs(&url, &report, timeout, Some(custom_roots))
+                .await?;
         Ok((report, status))
     }
 }
