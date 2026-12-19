@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::collections::HashMap;
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointId, SecretKey, Signature};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -21,6 +21,8 @@ use crate::chat::{
     CHAT_INBOX_CAPACITY, STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED,
     STATUS_CHAT_RECIPIENT_NOT_FOUND,
 };
+#[cfg(feature = "extras")]
+use crate::envelope::{DiffKind, SignedDiffEnvelope};
 use crate::packet::{flags, is_newer_tick, AvatarPacket};
 use crate::safety::PeerSafetyStore;
 #[cfg(feature = "gossip")]
@@ -54,6 +56,47 @@ pub const TAG_PROFILE: u8 = 0x07;
 /// `timestamp_ms`, enforces sanitization/length/rate limits, and filters by
 /// channel distance or unicast DM recipient.
 pub const TAG_CHAT: u8 = crate::chat::TAG_CHAT;
+/// Host -> peers: host-signed `SignedDiffEnvelope` with `DiffKind::CheckpointRestore`.
+/// Peers verify the host's Ed25519 signature and atomically replace their `WorldDoc`.
+const TAG_CHECKPOINT_RESTORE: u8 = 0x09;
+/// Host -> peers: host-signed raw checkpoint restore frame (`[32B host][64B sig][snapshot]`),
+/// available even when `worlds-core` is compiled with `default-features = false`.
+const TAG_RAW_CHECKPOINT_RESTORE: u8 = 0x0A;
+const RAW_RESTORE_DOMAIN: &[u8] = b"linkpoint-worlds:checkpoint-restore:v1";
+
+fn encode_raw_checkpoint_restore(host_secret: &SecretKey, snapshot: &[u8]) -> Vec<u8> {
+    let author_id = host_secret.public();
+    let mut signing_buf = Vec::with_capacity(RAW_RESTORE_DOMAIN.len() + snapshot.len());
+    signing_buf.extend_from_slice(RAW_RESTORE_DOMAIN);
+    signing_buf.extend_from_slice(snapshot);
+    let sig = host_secret.sign(&signing_buf);
+
+    let mut payload = Vec::with_capacity(32 + 64 + snapshot.len());
+    payload.extend_from_slice(author_id.as_bytes());
+    payload.extend_from_slice(&sig.to_bytes());
+    payload.extend_from_slice(snapshot);
+    payload
+}
+
+fn verify_raw_checkpoint_restore<'a>(expected_host: &str, payload: &'a [u8]) -> Option<&'a [u8]> {
+    if payload.len() < 96 {
+        return None;
+    }
+    let author_bytes: [u8; 32] = payload[..32].try_into().ok()?;
+    let sig_bytes: [u8; 64] = payload[32..96].try_into().ok()?;
+    let snapshot = &payload[96..];
+
+    let author_id = EndpointId::from_bytes(&author_bytes).ok()?;
+    if author_id.to_string() != expected_host {
+        return None;
+    }
+    let mut signing_buf = Vec::with_capacity(RAW_RESTORE_DOMAIN.len() + snapshot.len());
+    signing_buf.extend_from_slice(RAW_RESTORE_DOMAIN);
+    signing_buf.extend_from_slice(snapshot);
+    let sig = Signature::from_bytes(&sig_bytes);
+    author_id.verify(&signing_buf, &sig).ok()?;
+    Some(snapshot)
+}
 
 /// Tag byte identifying an 8-byte ephemeral emote datagram.
 pub const EMOTE_DATAGRAM_TAG: u8 = 0xE1;
@@ -757,6 +800,62 @@ impl HostSession {
         self.state.world.lock().await.grant_editor(peer);
     }
 
+    /// Host-only: replace the hosted `WorldDoc` with `fresh_doc` (preserving `owner`
+    /// and `editors`), persist via `on_change`, and broadcast a host-signed checkpoint
+    /// restore frame to all connected peers. Works without the `extras` feature.
+    pub async fn restore_checkpoint_with_doc(
+        &self,
+        host_secret: &SecretKey,
+        fresh_doc: loro::LoroDoc,
+    ) -> Result<(), BoxError> {
+        let authoritative_bytes = {
+            let mut w = self.state.world.lock().await;
+            w.replace_doc(fresh_doc);
+            w.export_snapshot()
+        };
+        if let Some(on_change) = &self.state.on_change {
+            on_change();
+        }
+        let payload = encode_raw_checkpoint_restore(host_secret, &authoritative_bytes);
+        self.state
+            .fan_out("", TAG_RAW_CHECKPOINT_RESTORE, &payload)
+            .await;
+        Ok(())
+    }
+
+    /// Host-only: atomically restore the hosted world from `snapshot_bytes` while
+    /// preserving current editor grants/revocations, persist via `on_change`, and
+    /// broadcast a host-signed `DiffKind::CheckpointRestore` envelope to all connected peers.
+    #[cfg(feature = "extras")]
+    pub async fn restore_checkpoint(
+        &self,
+        host_secret: &SecretKey,
+        snapshot_bytes: &[u8],
+        acl_epoch: u64,
+    ) -> Result<SignedDiffEnvelope, BoxError> {
+        let authoritative_bytes = {
+            let mut w = self.state.world.lock().await;
+            w.replace_from_checkpoint_snapshot(snapshot_bytes)?;
+            w.export_snapshot()
+        };
+        if let Some(on_change) = &self.state.on_change {
+            on_change();
+        }
+
+        let envelope = SignedDiffEnvelope::sign(
+            host_secret,
+            DiffKind::CheckpointRestore,
+            acl_epoch,
+            None,
+            authoritative_bytes,
+        );
+        let encoded = envelope.encode()?;
+        self.state
+            .fan_out("", TAG_CHECKPOINT_RESTORE, &encoded)
+            .await;
+        Ok(envelope)
+    }
+
     pub async fn shutdown(self) {
         self.endpoint.close().await;
         let _ = self.task.await;
@@ -853,6 +952,16 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
                     }
                 }
             }
+            TAG_CHECKPOINT_RESTORE | TAG_RAW_CHECKPOINT_RESTORE => {
+                // Host-only operation: reject any checkpoint restore attempt from non-host peers.
+                let mut s = send.lock().await;
+                let _ = write_frame(
+                    &mut s,
+                    TAG_STATUS,
+                    b"host-only: checkpoint restore rejected",
+                )
+                .await;
+            }
             TAG_CHAT => {
                 let req = match decode_chat_request(&payload) {
                     Ok(req) => req,
@@ -909,6 +1018,7 @@ pub struct PeerSession {
     send: Arc<Mutex<SendStream>>,
     status_rx: Mutex<mpsc::Receiver<String>>,
     diff_tx: broadcast::Sender<()>,
+    restore_tx: broadcast::Sender<loro::LoroDoc>,
     chat_tx: broadcast::Sender<ChatMessage>,
     chat_rx: Mutex<broadcast::Receiver<ChatMessage>>,
     avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
@@ -964,9 +1074,12 @@ impl PeerSession {
 
         let (status_tx, status_rx) = mpsc::channel::<String>(32);
         let (diff_tx, _) = broadcast::channel::<()>(64);
+        let (restore_tx, _) = broadcast::channel::<loro::LoroDoc>(16);
         let (chat_tx, chat_rx) = broadcast::channel::<ChatMessage>(CHAT_INBOX_CAPACITY);
         let reader_doc = doc.clone();
         let reader_diff_tx = diff_tx.clone();
+        let reader_restore_tx = restore_tx.clone();
+        let expected_host = host.clone();
         #[cfg(feature = "gossip")]
         let reader_session = world_session.clone();
         #[cfg(not(feature = "gossip"))]
@@ -983,6 +1096,32 @@ impl PeerSession {
                         let d = reader_doc.lock().await;
                         if d.import_snapshot_as_guest(&payload).is_ok() {
                             let _ = reader_diff_tx.send(());
+                        }
+                    }
+                    #[cfg(feature = "extras")]
+                    TAG_CHECKPOINT_RESTORE => {
+                        if let Ok(envelope) = SignedDiffEnvelope::decode(&payload) {
+                            if envelope.kind == DiffKind::CheckpointRestore
+                                && envelope.author_id.to_string() == expected_host
+                                && envelope.verify_signature().is_ok()
+                            {
+                                let mut d = reader_doc.lock().await;
+                                if d.replace_from_checkpoint_snapshot(&envelope.diff_bytes)
+                                    .is_ok()
+                                {
+                                    let _ = reader_restore_tx.send(d.doc().clone());
+                                }
+                            }
+                        }
+                    }
+                    TAG_RAW_CHECKPOINT_RESTORE => {
+                        if let Some(snapshot) =
+                            verify_raw_checkpoint_restore(&expected_host, &payload)
+                        {
+                            let mut d = reader_doc.lock().await;
+                            if d.replace_from_checkpoint_snapshot(snapshot).is_ok() {
+                                let _ = reader_restore_tx.send(d.doc().clone());
+                            }
                         }
                     }
                     TAG_STATUS => {
@@ -1075,6 +1214,7 @@ impl PeerSession {
             send,
             status_rx: Mutex::new(status_rx),
             diff_tx,
+            restore_tx,
             chat_tx,
             chat_rx: Mutex::new(chat_rx),
             avatar_tx,
@@ -1086,6 +1226,11 @@ impl PeerSession {
     /// Subscribe to notifications whenever the host fans out an admitted CRDT diff.
     pub fn subscribe_diffs(&self) -> broadcast::Receiver<()> {
         self.diff_tx.subscribe()
+    }
+
+    /// Subscribe to host-signed checkpoint rollback replacements.
+    pub fn subscribe_checkpoint_restores(&self) -> broadcast::Receiver<loro::LoroDoc> {
+        self.restore_tx.subscribe()
     }
 
     /// Subscribe to relayed 8-byte ephemeral emote datagrams from host and other peers.

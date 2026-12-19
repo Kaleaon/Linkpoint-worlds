@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use iroh::{EndpointId, SecretKey};
 use loro::{CommitOptions, ExportMode, LoroDoc, LoroMap, LoroValue, TreeID};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::acl::{current_unix_secs, AclState, CapabilityToken, Role, TokenError};
 use crate::blob::AssetHash;
 use crate::envelope::{DiffKind, SignedDiffEnvelope};
 use crate::error::AssetError;
+use crate::identity::{write_atomic, CHECKPOINTS_DIR, CHECKPOINT_INDEX_FILE};
 use crate::permissions::{ParcelRule, PermissionFlags, Role as WorldRole, WorldPolicy};
 use crate::protocol::{ObjectReturnNotice, SceneNodeId};
 
@@ -766,15 +769,36 @@ pub enum WorldError {
     CheckpointNotFound(String),
     #[error("loro error: {0}")]
     Loro(String),
+    #[error("checkpoint storage I/O error: {0}")]
+    Io(String),
+    #[error("checkpoint manifest serialization error: {0}")]
+    Serialization(String),
 }
 
+/// Default retention cap on automatic checkpoints to bound disk usage.
+pub const DEFAULT_MAX_AUTO_CHECKPOINTS: usize = 20;
+
+const CHECKPOINT_MANIFEST_VERSION: u32 = 1;
+
 /// Metadata for a saved host checkpoint snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointMeta {
     pub name: String,
     pub created_at_unix_secs: u64,
     pub acl_epoch: u64,
     pub snapshot_bytes_len: usize,
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default)]
+    pub file_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CheckpointManifest {
+    version: u32,
+    latest_name: Option<String>,
+    max_auto_checkpoints: usize,
+    entries: Vec<CheckpointMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -783,14 +807,132 @@ struct StoredCheckpoint {
     snapshot_bytes: Vec<u8>,
 }
 
-/// In-memory store of host-initiated `LoroDoc` `ExportMode::Snapshot` checkpoints.
-#[derive(Debug, Default, Clone)]
+/// Sanitizes an arbitrary checkpoint name into a safe, collision-free `.loro` filename
+/// so path traversal characters can never escape `state_dir/checkpoints/`.
+fn checkpoint_blob_filename(name: &str) -> String {
+    let mut sanitized: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if sanitized.is_empty() {
+        sanitized.push_str("checkpoint");
+    }
+    let hash_hex = blake3::hash(name.as_bytes()).to_hex();
+    format!("{sanitized}-{}.loro", &hash_hex[..8])
+}
+
+/// Disk-backed (or in-memory) store of host-initiated `LoroDoc` `ExportMode::Snapshot` checkpoints.
+///
+/// When opened with [`CheckpointStore::open`], every snapshot blob and the JSON manifest
+/// (`state_dir/checkpoints/index.json`) are persisted via atomic temp-file rename so a
+/// crash mid-write never corrupts existing checkpoints. Automatic checkpoints are pruned
+/// beyond `max_auto_checkpoints` (default 20), while manually named checkpoints are
+/// preserved until explicitly deleted.
+#[derive(Debug, Clone)]
 pub struct CheckpointStore {
     entries: BTreeMap<String, StoredCheckpoint>,
     latest_name: Option<String>,
+    storage_dir: Option<PathBuf>,
+    max_auto_checkpoints: usize,
+}
+
+impl Default for CheckpointStore {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            latest_name: None,
+            storage_dir: None,
+            max_auto_checkpoints: DEFAULT_MAX_AUTO_CHECKPOINTS,
+        }
+    }
 }
 
 impl CheckpointStore {
+    /// Opens (or initializes) a disk-backed checkpoint store under `state_dir/checkpoints/`.
+    pub fn open(
+        state_dir: impl AsRef<Path>,
+        max_auto_checkpoints: usize,
+    ) -> Result<Self, WorldError> {
+        let checkpoints_dir = state_dir.as_ref().join(CHECKPOINTS_DIR);
+        std::fs::create_dir_all(&checkpoints_dir).map_err(|e| WorldError::Io(e.to_string()))?;
+
+        let index_path = checkpoints_dir.join(CHECKPOINT_INDEX_FILE);
+        let mut store = Self {
+            entries: BTreeMap::new(),
+            latest_name: None,
+            storage_dir: Some(checkpoints_dir.clone()),
+            max_auto_checkpoints,
+        };
+
+        if !index_path.exists() {
+            return Ok(store);
+        }
+
+        let raw =
+            std::fs::read_to_string(&index_path).map_err(|e| WorldError::Io(e.to_string()))?;
+        let manifest: CheckpointManifest =
+            serde_json::from_str(&raw).map_err(|e| WorldError::Serialization(e.to_string()))?;
+
+        for mut meta in manifest.entries {
+            if meta.file_name.is_empty() {
+                meta.file_name = checkpoint_blob_filename(&meta.name);
+            }
+            // Defend against any hand-edited manifest attempting path traversal.
+            let safe_file = Path::new(&meta.file_name)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| checkpoint_blob_filename(&meta.name));
+            meta.file_name = safe_file;
+            let blob_path = checkpoints_dir.join(&meta.file_name);
+            if let Ok(snapshot_bytes) = std::fs::read(&blob_path) {
+                meta.snapshot_bytes_len = snapshot_bytes.len();
+                store.entries.insert(
+                    meta.name.clone(),
+                    StoredCheckpoint {
+                        meta,
+                        snapshot_bytes,
+                    },
+                );
+            }
+        }
+
+        if let Some(latest) = manifest.latest_name {
+            if store.entries.contains_key(&latest) {
+                store.latest_name = Some(latest);
+            }
+        }
+        if store.latest_name.is_none() {
+            store.latest_name = store.newest_entry_name();
+        }
+
+        Ok(store)
+    }
+
+    pub fn with_max_auto_checkpoints(mut self, max_auto_checkpoints: usize) -> Self {
+        self.max_auto_checkpoints = max_auto_checkpoints;
+        self
+    }
+
+    pub fn max_auto_checkpoints(&self) -> usize {
+        self.max_auto_checkpoints
+    }
+
+    pub fn set_max_auto_checkpoints(&mut self, max_auto_checkpoints: usize) {
+        self.max_auto_checkpoints = max_auto_checkpoints;
+    }
+
+    pub fn storage_dir(&self) -> Option<&Path> {
+        self.storage_dir.as_deref()
+    }
+
+    /// Saves a manually named checkpoint (in-memory, and persisted atomically if disk-backed).
     pub fn save(
         &mut self,
         name: impl Into<String>,
@@ -799,12 +941,65 @@ impl CheckpointStore {
         snapshot_bytes: Vec<u8>,
     ) -> CheckpointMeta {
         let name = name.into();
+        match self.save_persisted(
+            name.clone(),
+            acl_epoch,
+            now_unix_secs,
+            snapshot_bytes.clone(),
+            false,
+        ) {
+            Ok(meta) => meta,
+            Err(_) => {
+                let file_name = checkpoint_blob_filename(&name);
+                let meta = CheckpointMeta {
+                    name: name.clone(),
+                    created_at_unix_secs: now_unix_secs,
+                    acl_epoch,
+                    snapshot_bytes_len: snapshot_bytes.len(),
+                    automatic: false,
+                    file_name,
+                };
+                self.latest_name = Some(name.clone());
+                self.entries.insert(
+                    name,
+                    StoredCheckpoint {
+                        meta: meta.clone(),
+                        snapshot_bytes,
+                    },
+                );
+                meta
+            }
+        }
+    }
+
+    /// Saves a checkpoint (manual or automatic), writes its blob atomically before updating
+    /// `index.json`, and prunes oldest automatic checkpoints beyond `max_auto_checkpoints`.
+    pub fn save_persisted(
+        &mut self,
+        name: impl Into<String>,
+        acl_epoch: u64,
+        now_unix_secs: u64,
+        snapshot_bytes: Vec<u8>,
+        automatic: bool,
+    ) -> Result<CheckpointMeta, WorldError> {
+        let name = name.into();
+        let file_name = checkpoint_blob_filename(&name);
         let meta = CheckpointMeta {
             name: name.clone(),
             created_at_unix_secs: now_unix_secs,
             acl_epoch,
             snapshot_bytes_len: snapshot_bytes.len(),
+            automatic,
+            file_name: file_name.clone(),
         };
+
+        // Write blob atomically BEFORE updating index.json so a crash mid-write
+        // leaves the previous index and all prior checkpoints intact.
+        if let Some(dir) = &self.storage_dir {
+            write_atomic(&dir.join(&file_name), &snapshot_bytes)
+                .map_err(|e| WorldError::Io(e.to_string()))?;
+        }
+
         self.latest_name = Some(name.clone());
         self.entries.insert(
             name,
@@ -813,11 +1008,52 @@ impl CheckpointStore {
                 snapshot_bytes,
             },
         );
-        meta
+
+        let pruned_files = self.prune_automatic_locked();
+        self.write_manifest()?;
+        self.remove_pruned_files(&pruned_files);
+
+        Ok(meta)
+    }
+
+    /// Saves an automatic checkpoint with a deterministic timestamped name and enforces
+    /// the automatic retention cap.
+    pub fn save_automatic(
+        &mut self,
+        acl_epoch: u64,
+        now_unix_secs: u64,
+        snapshot_bytes: Vec<u8>,
+    ) -> Result<CheckpointMeta, WorldError> {
+        let mut candidate = format!("auto-{now_unix_secs}");
+        let mut suffix = 1u32;
+        while self.entries.contains_key(&candidate) {
+            candidate = format!("auto-{now_unix_secs}-{suffix}");
+            suffix += 1;
+        }
+        self.save_persisted(candidate, acl_epoch, now_unix_secs, snapshot_bytes, true)
+    }
+
+    /// Explicitly deletes a checkpoint (manual or automatic) and updates the disk manifest.
+    pub fn delete(&mut self, name: &str) -> Result<bool, WorldError> {
+        let Some(removed) = self.entries.remove(name) else {
+            return Ok(false);
+        };
+        if self.latest_name.as_deref() == Some(name) {
+            self.latest_name = self.newest_entry_name();
+        }
+        self.write_manifest()?;
+        if let Some(dir) = &self.storage_dir {
+            let _ = std::fs::remove_file(dir.join(&removed.meta.file_name));
+        }
+        Ok(true)
     }
 
     pub fn get(&self, name: &str) -> Option<&[u8]> {
         self.entries.get(name).map(|c| c.snapshot_bytes.as_slice())
+    }
+
+    pub fn get_meta(&self, name: &str) -> Option<&CheckpointMeta> {
+        self.entries.get(name).map(|c| &c.meta)
     }
 
     pub fn latest_name(&self) -> Option<&str> {
@@ -825,7 +1061,75 @@ impl CheckpointStore {
     }
 
     pub fn list(&self) -> Vec<CheckpointMeta> {
-        self.entries.values().map(|c| c.meta.clone()).collect()
+        let mut items: Vec<CheckpointMeta> =
+            self.entries.values().map(|c| c.meta.clone()).collect();
+        items.sort_by(|a, b| {
+            a.created_at_unix_secs
+                .cmp(&b.created_at_unix_secs)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        items
+    }
+
+    fn newest_entry_name(&self) -> Option<String> {
+        self.entries
+            .values()
+            .max_by(|a, b| {
+                a.meta
+                    .created_at_unix_secs
+                    .cmp(&b.meta.created_at_unix_secs)
+                    .then_with(|| a.meta.name.cmp(&b.meta.name))
+            })
+            .map(|c| c.meta.name.clone())
+    }
+
+    fn prune_automatic_locked(&mut self) -> Vec<String> {
+        let mut auto_keys: Vec<(u64, String)> = self
+            .entries
+            .values()
+            .filter(|c| c.meta.automatic)
+            .map(|c| (c.meta.created_at_unix_secs, c.meta.name.clone()))
+            .collect();
+        if auto_keys.len() <= self.max_auto_checkpoints {
+            return Vec::new();
+        }
+        auto_keys.sort();
+        let excess = auto_keys.len() - self.max_auto_checkpoints;
+        let mut pruned_files = Vec::with_capacity(excess);
+        for (_, key) in auto_keys.into_iter().take(excess) {
+            if let Some(removed) = self.entries.remove(&key) {
+                pruned_files.push(removed.meta.file_name);
+                if self.latest_name.as_deref() == Some(key.as_str()) {
+                    self.latest_name = self.newest_entry_name();
+                }
+            }
+        }
+        pruned_files
+    }
+
+    fn write_manifest(&self) -> Result<(), WorldError> {
+        let Some(dir) = &self.storage_dir else {
+            return Ok(());
+        };
+        let manifest = CheckpointManifest {
+            version: CHECKPOINT_MANIFEST_VERSION,
+            latest_name: self.latest_name.clone(),
+            max_auto_checkpoints: self.max_auto_checkpoints,
+            entries: self.list(),
+        };
+        let bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| WorldError::Serialization(e.to_string()))?;
+        write_atomic(&dir.join(CHECKPOINT_INDEX_FILE), &bytes)
+            .map_err(|e| WorldError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    fn remove_pruned_files(&self, files: &[String]) {
+        if let Some(dir) = &self.storage_dir {
+            for file in files {
+                let _ = std::fs::remove_file(dir.join(file));
+            }
+        }
     }
 }
 
@@ -921,6 +1225,15 @@ impl AuthorizedWorldCrdt {
 
     pub fn checkpoints(&self) -> &CheckpointStore {
         &self.checkpoints
+    }
+
+    pub fn checkpoints_mut(&mut self) -> &mut CheckpointStore {
+        &mut self.checkpoints
+    }
+
+    /// Attach a disk-backed [`CheckpointStore`] to this world instance.
+    pub fn attach_checkpoint_store(&mut self, store: CheckpointStore) {
+        self.checkpoints = store;
     }
 
     /// Determine the local peer's effective role at `now_unix_secs`.
@@ -1129,14 +1442,24 @@ impl AuthorizedWorldCrdt {
         name: impl Into<String>,
         now_unix_secs: u64,
     ) -> Result<CheckpointMeta, WorldError> {
+        self.save_checkpoint_persisted(name, now_unix_secs, false)
+    }
+
+    /// Host-only: save a manual or automatic `ExportMode::Snapshot` checkpoint, persisting
+    /// atomically to disk when a disk-backed [`CheckpointStore`] is attached.
+    pub fn save_checkpoint_persisted(
+        &mut self,
+        name: impl Into<String>,
+        now_unix_secs: u64,
+        automatic: bool,
+    ) -> Result<CheckpointMeta, WorldError> {
         self.ensure_host()?;
         let snap = self
             .doc
             .export(ExportMode::Snapshot)
             .map_err(|e| WorldError::Loro(e.to_string()))?;
-        Ok(self
-            .checkpoints
-            .save(name, self.acl.acl_epoch, now_unix_secs, snap))
+        self.checkpoints
+            .save_persisted(name, self.acl.acl_epoch, now_unix_secs, snap, automatic)
     }
 
     /// Host-only: restore world state from a named checkpoint snapshot in one step.

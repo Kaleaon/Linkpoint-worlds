@@ -205,7 +205,8 @@ pub use blob::{
 #[cfg(feature = "extras")]
 pub use crdt::{
     peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, CrdtError,
-    IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError, REMOTE_ORIGIN_PREFIX,
+    IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError,
+    DEFAULT_MAX_AUTO_CHECKPOINTS, REMOTE_ORIGIN_PREFIX,
 };
 #[cfg(feature = "extras")]
 pub use crdt_worker::{
@@ -279,14 +280,17 @@ pub use protocol::{
 #[cfg(feature = "extras")]
 pub use protocol::{CreatorRpcTransport, MSG_SCRIPT_RPC};
 #[cfg(feature = "extras")]
-pub use report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+pub use report::{
+    deliver_report_http, deliver_report_https, deliver_report_https_with_root_certs,
+    ReportCategory, ReportTargetType, SignedAbuseReport,
+};
 #[cfg(feature = "wasm")]
 pub use runtime::InteractiveItemRuntime;
 #[cfg(feature = "gossip")]
 pub use session::{
     read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
     DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionCreatorRpcTransport,
-    SessionStats, SwarmMessage, VoiceFrame, WorldSession,
+    SessionStats, SwarmMessage, VoiceFrame, WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
 };
 #[cfg(feature = "extras")]
 pub use social::{

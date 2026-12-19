@@ -1239,14 +1239,16 @@ fn acceptance_1_and_2_host_1to1_and_swarm_then_join_via_deep_link_and_qr() {
         )
         .unwrap();
     assert!(!direct_panel.advanced_expanded);
-    assert!(direct_panel.copy_invite_link.contains("#t="));
+    assert!(direct_panel
+        .copy_invite_link
+        .starts_with("https://linkpoint.world/join#"));
     assert!(!direct_panel
         .copy_invite_link
         .split('#')
         .next()
         .unwrap()
         .contains('?'));
-    assert!(direct_panel.deep_link.starts_with("linkpoint://join?t="));
+    assert!(direct_panel.deep_link.starts_with("linkpoint://join#"));
     assert!(direct_panel.qr_svg.contains("<svg"));
 
     // Joiner clicks desktop deep link without CLI arguments.
@@ -1266,7 +1268,9 @@ fn acceptance_1_and_2_host_1to1_and_swarm_then_join_via_deep_link_and_qr() {
             &transport,
         )
         .unwrap();
-    assert!(swarm_panel.copy_invite_link.contains("#t="));
+    assert!(swarm_panel
+        .copy_invite_link
+        .starts_with("https://linkpoint.world/join#"));
     assert!(swarm_panel.qr_svg.contains("<svg"));
 
     // Joiner scans QR / opens HTTPS fragment link.

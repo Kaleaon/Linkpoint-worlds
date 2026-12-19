@@ -22,8 +22,13 @@ extras = [
     "dep:hkdf",
     "dep:postcard",
     "dep:rand",
+    "dep:rustls",
+    "dep:rustls-pki-types",
     "dep:sha2",
+    "dep:tokio-rustls",
     "dep:tokio-util",
+    "dep:url",
+    "dep:webpki-roots",
     "dep:worlds-identity",
     "dep:x25519-dalek",
     "dep:zeroize",
@@ -54,20 +59,26 @@ pbkdf2 = { version = "0.12", features = ["simple"], optional = true }
 postcard = { workspace = true, optional = true }
 qrcode = { version = "0.14", optional = true }
 rand = { version = "0.8", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { version = "0.10", optional = true }
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 tokio-util = { workspace = true, optional = true }
 tracing = "0.1"
+url = { version = "2", optional = true }
 wasmi = { version = "0.40", optional = true }
+webpki-roots = { version = "1", optional = true }
 worlds-identity = { path = "../worlds-identity", optional = true }
 x25519-dalek = { version = "2.0", features = ["static_secrets"], optional = true }
 zeroize = { version = "1.8", features = ["derive"], optional = true }
 
 [dev-dependencies]
 iroh-relay = { version = "=1.7.0", features = ["server", "test-utils"] }
+rcgen = "0.14"
 tempfile = "3.14"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 wat = "1"

@@ -20,7 +20,7 @@ fn free_port() -> u16 {
 fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> String {
     let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let req = match body {
         Some(b) => format!(
@@ -52,6 +52,7 @@ fn end_to_end_lobby_host_join_and_single_instance_ipc() {
     let bin = env!("CARGO_BIN_EXE_worlds-lobby");
     let port = free_port();
     let id = rand::random::<u64>();
+    let state_dir = std::env::temp_dir().join(format!("lp_e2e_state_{id}"));
     let sock = std::env::temp_dir().join(format!("lp_e2e_ipc_{id}.sock"));
     let hist = std::env::temp_dir().join(format!("lp_e2e_hist_{id}.json"));
 
@@ -59,22 +60,32 @@ fn end_to_end_lobby_host_join_and_single_instance_ipc() {
         .args([
             "--port",
             &port.to_string(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
             "--ipc-socket",
             sock.to_str().unwrap(),
             "--history-file",
             hist.to_str().unwrap(),
+            "--local-social",
+            "--no-launch-client",
         ])
         .spawn()
         .expect("failed to launch worlds-lobby");
     let _guard = ChildGuard(child);
 
     // Wait for HTTP server to come up
-    for _ in 0..40 {
+    let mut server_ready = false;
+    for _ in 0..100 {
         if TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            server_ready = true;
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
+    assert!(
+        server_ready,
+        "worlds-lobby HTTP server did not start in time"
+    );
 
     // 1. Host a new Ring World via the Starter Lobby API
     let host_resp = http_request(
@@ -142,6 +153,8 @@ fn end_to_end_lobby_host_join_and_single_instance_ipc() {
         Some("Nebula Sphere")
     );
 
+    drop(_guard);
+    let _ = std::fs::remove_dir_all(&state_dir);
     let _ = std::fs::remove_file(&hist);
     let _ = std::fs::remove_file(&sock);
 }

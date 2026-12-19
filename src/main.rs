@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand};
 
 use linkpoint_worlds::app::run_app;
@@ -23,6 +25,12 @@ enum Command {
         /// Planet radius in meters.
         #[arg(long, default_value_t = 32.0)]
         radius: f32,
+        /// Path to the persisted world snapshot file (defaults to ~/.linkpoint-worlds/world.loro).
+        #[arg(long)]
+        world: Option<PathBuf>,
+        /// Disable loading from or saving to disk for this session.
+        #[arg(long, default_value_t = false)]
+        no_save: bool,
     },
     /// Join an existing planetoid session using a host's EndpointTicket.
     Join {
@@ -37,6 +45,12 @@ enum Command {
         /// Planet radius in meters.
         #[arg(long, default_value_t = 32.0)]
         radius: f32,
+        /// Path to the persisted world snapshot file (defaults to ~/.linkpoint-worlds/world.loro).
+        #[arg(long)]
+        world: Option<PathBuf>,
+        /// Disable loading from or saving to disk for this session.
+        #[arg(long, default_value_t = false)]
+        no_save: bool,
     },
 }
 
@@ -46,10 +60,32 @@ fn main() {
         None => NetMode::Host {
             seed: 42,
             radius: 32.0,
+            world_path: None,
+            no_save: false,
         },
-        Some(Command::Host { seed, radius }) => NetMode::Host { seed, radius },
+        Some(Command::Host {
+            seed,
+            radius,
+            world,
+            no_save,
+        }) => NetMode::Host {
+            seed,
+            radius,
+            world_path: world,
+            no_save,
+        },
         Some(Command::Join { ticket }) => NetMode::Join { ticket },
-        Some(Command::Offline { seed, radius }) => NetMode::Offline { seed, radius },
+        Some(Command::Offline {
+            seed,
+            radius,
+            world,
+            no_save,
+        }) => NetMode::Offline {
+            seed,
+            radius,
+            world_path: world,
+            no_save,
+        },
     };
 
     run_app(mode);
