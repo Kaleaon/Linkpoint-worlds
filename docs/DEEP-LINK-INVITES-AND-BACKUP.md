@@ -11,12 +11,13 @@ This document describes the deep-link world invite protocol, static HTTPS `#frag
 ## 2. Deep-Link & HTTPS Fragment Invites
 
 - Hosts start either a **1-to-1 (`direct`)** session or an **8+ player `iroh-gossip` (`gossip_swarm`)** session from the UI.
-- `InvitePayload` packages the `iroh` ticket, session mode, optional `topic_id`, world name, host name, and optional expiration timestamp into a compact URL-safe Base64 token:
-  - **OS Deep Link**: `linkpoint://join?t=<compact>`
-  - **HTTPS Redirect URL**: `https://join.linkpoint.worlds/#t=<compact>`
-  - **QR Code**: Crisp SVG encoding the HTTPS fragment URL.
-- **Fragment privacy invariant**: The HTTPS URL always places the encoded payload strictly inside the URL fragment (`#t=...`), never in the path or query string. Because browsers do not transmit URL fragments to HTTP servers, the static redirect host (`web/invite-client/join.html`) never observes or logs peer session addresses.
-- **Plain-language UX**: User-facing labels and error states (expired host, invalid link, offline peer) use plain language with Retry / Paste Invite Code actions and never expose protocol jargon (`EndpointTicket`, `ALPN`, `TopicId`). Raw connection details are only visible inside a collapsed-by-default "Advanced" toggle.
+- `worlds_core::signed_invite::InvitePayload` packages the encoded host ticket (`lpticket1_...`), 32-byte `topic_id`, world name, manifold kind, radius, random `world_seed`, host Ed25519 public key, `issued_at`, optional `expires_at`, and an RFC 8032 Ed25519 signature into a compact URL-safe Base64 token:
+  - **OS Deep Link**: `linkpoint://join#<compact>`
+  - **HTTPS Redirect URL**: `https://linkpoint.world/join#<compact>`
+  - **QR Code**: Crisp SVG encoding the HTTPS fragment URL (`render_qr_svg`).
+- **Fragment privacy invariant**: The HTTPS URL always places the encoded payload strictly inside the URL fragment (`#<compact>`), never in the path or query string. Because browsers do not transmit URL fragments to HTTP servers, the static redirect host (`web/invite/index.html`) never observes or logs peer session addresses.
+- **Pre-dial verification**: `worlds_core::signed_invite::parse_join_input` verifies payload size, protocol version (`v == 1`), metadata bounds, Ed25519 signature (before expiry checks and before dialing any peer), and expiration, while preserving backward-compatible parsing of raw `lpticket1_` tickets.
+- **Plain-language UX**: User-facing labels and error states (expired host, invalid link, offline peer) use plain language with Retry / Paste Invite Code actions (`InviteRecoveryAction`) and never expose protocol jargon (`EndpointTicket`, `ALPN`, `TopicId`). Raw connection details are only visible inside a collapsed-by-default "Advanced" toggle.
 
 ## 3. Passkey PRF & Offline Recovery Kit Backup
 
@@ -32,12 +33,13 @@ This document describes the deep-link world invite protocol, static HTTPS `#frag
 
 ## 4. OS Deep-Link Handler Registration
 
-`worlds_core::deeplink` provides ready-to-use handler registration snippets for:
+`packaging/uri-handlers/` is the single source of OS scheme manifests for `linkpoint://join`:
 
-- **Linux**: XDG `.desktop` (`MimeType=x-scheme-handler/linkpoint;`)
-- **macOS**: `Info.plist` `CFBundleURLTypes` (`linkpoint`)
-- **Windows**: `HKCU\Software\Classes\linkpoint`
-- **Android**: `AndroidManifest.xml` `<intent-filter>` for `linkpoint://join`
+- **Linux**: `packaging/uri-handlers/linux/linkpoint-worlds.desktop` + `install-linux.sh` (`MimeType=x-scheme-handler/linkpoint;`, `Exec=worlds-lobby %u`)
+- **macOS**: `packaging/uri-handlers/macos/Info.plist` (`CFBundleURLTypes`, `app.linkpoint.worlds.invite`, `linkpoint`)
+- **iOS**: `packaging/uri-handlers/ios/Info-iOS.plist` (`CFBundleURLTypes`, `app.linkpoint.worlds.invite`, `linkpoint`)
+- **Windows**: `packaging/uri-handlers/windows/linkpoint-uri.reg` (`HKCU\Software\Classes\linkpoint`)
+- **Android**: `packaging/uri-handlers/android/AndroidManifest-intent-filter.xml` (`<intent-filter>` for `linkpoint://join`)
 
 ## 5. Verification
 

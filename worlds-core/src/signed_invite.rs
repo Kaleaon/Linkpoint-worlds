@@ -9,6 +9,9 @@ use crate::world::{
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use qrcode::render::svg;
+use qrcode::QrCode;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fmt;
 use std::str::FromStr;
@@ -21,6 +24,48 @@ pub const CUSTOM_URI_PREFIX: &str = "linkpoint://join";
 pub const LEGACY_ANDROID_URI_PREFIX: &str = "linkpoint://world/join?";
 pub const DEFAULT_HTTPS_FALLBACK_BASE: &str = "https://linkpoint.world/join";
 pub const RAW_TICKET_PREFIX: &str = "lpticket1_";
+
+/// Underlying P2P session mode packaged when hosting a world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    /// Direct 1-to-1 peer connection.
+    Direct,
+    /// Multi-peer `iroh-gossip` swarm (8+ players).
+    GossipSwarm,
+}
+
+impl SessionMode {
+    /// Plain-language label for UI display.
+    pub fn plain_language_label(self) -> &'static str {
+        match self {
+            SessionMode::Direct => "Personal World (1-on-1)",
+            SessionMode::GossipSwarm => "Group World (8+ Players)",
+        }
+    }
+}
+
+/// Suggested user recovery action shown alongside a plain-language invite error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteRecoveryAction {
+    Retry,
+    PasteInviteCode,
+}
+
+/// Complete signed invite bundle produced by the host flow for the "Invite Friends" panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InviteBundle {
+    pub payload: InvitePayload,
+    /// Compact URL-safe signed invite code suitable for copy/paste fallback.
+    pub invite_code: String,
+    /// Native OS deep link (`linkpoint://join#<compact>`).
+    pub deep_link: String,
+    /// Privacy-preserving HTTPS redirect link with payload strictly in `#<compact>` fragment.
+    pub https_fragment_url: String,
+    /// Scannable SVG QR code encoding the HTTPS fragment URL.
+    pub qr_svg: String,
+}
 
 /// Encoded host endpoint ticket (iroh-compatible peer identity + direct addresses).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,12 +224,70 @@ pub enum InviteError {
     InvalidMetadata(String),
     InvalidSignature,
     Expired { expires_at: u64 },
+    OfflinePeer,
+    MissingGroupChannel,
+    QrGenerationFailed,
+}
+
+impl InviteError {
+    /// Plain-language message suitable for direct display in onboarding UI.
+    /// Guaranteed never to contain `EndpointTicket`, `ALPN`, or `TopicId`.
+    pub fn plain_language_message(&self) -> &'static str {
+        match self {
+            InviteError::EmptyInput
+            | InviteError::PayloadTooLarge { .. }
+            | InviteError::UnsupportedScheme(_)
+            | InviteError::MissingPayload
+            | InviteError::MalformedPayload(_)
+            | InviteError::MalformedTicket(_)
+            | InviteError::InvalidMetadata(_) => {
+                "This invite link doesn't look right. Ask your friend to send a fresh invite link or paste the invite code below."
+            }
+            InviteError::InvalidSignature => {
+                "This invite link couldn't be verified and may have been altered or corrupted. Ask your friend to send a fresh invite link."
+            }
+            InviteError::Expired { .. } => {
+                "This invite has expired because the host's session ended. Ask your friend for a new invite link."
+            }
+            InviteError::OfflinePeer => {
+                "We couldn't reach your friend's world right now. Make sure they are still online and try again."
+            }
+            InviteError::UnsupportedVersion { .. } => {
+                "This invite was created with a newer version of Linkpoint Worlds. Please update the app and try again."
+            }
+            InviteError::MissingGroupChannel => {
+                "This group world invite is incomplete. Ask the host to copy a fresh invite link."
+            }
+            InviteError::QrGenerationFailed => {
+                "We couldn't create a QR code for this invite. You can still copy and share the invite link."
+            }
+        }
+    }
+
+    /// Suggested primary action for the UI error state.
+    pub fn suggested_action(&self) -> InviteRecoveryAction {
+        match self {
+            InviteError::OfflinePeer => InviteRecoveryAction::Retry,
+            InviteError::EmptyInput
+            | InviteError::PayloadTooLarge { .. }
+            | InviteError::UnsupportedScheme(_)
+            | InviteError::MissingPayload
+            | InviteError::MalformedPayload(_)
+            | InviteError::MalformedTicket(_)
+            | InviteError::UnsupportedVersion { .. }
+            | InviteError::InvalidMetadata(_)
+            | InviteError::InvalidSignature
+            | InviteError::Expired { .. }
+            | InviteError::MissingGroupChannel
+            | InviteError::QrGenerationFailed => InviteRecoveryAction::PasteInviteCode,
+        }
+    }
 }
 
 impl fmt::Display for InviteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            InviteError::EmptyInput => write!(f, "Please paste an invite link or endpoint ticket."),
+            InviteError::EmptyInput => write!(f, "Please paste an invite link or invite code."),
             InviteError::PayloadTooLarge { max_bytes } => {
                 write!(
                     f,
@@ -201,7 +304,7 @@ impl fmt::Display for InviteError {
                 write!(f, "Malformed invite link: {reason}.")
             }
             InviteError::MalformedTicket(reason) => {
-                write!(f, "Malformed endpoint ticket: {reason}.")
+                write!(f, "Malformed invite ticket: {reason}.")
             }
             InviteError::UnsupportedVersion { found, supported } => {
                 write!(f, "Incompatible invite protocol version v{found} (this client supports v{supported}).")
@@ -218,6 +321,9 @@ impl fmt::Display for InviteError {
                     "This invite link has expired. Ask the host for a fresh invite link."
                 )
             }
+            InviteError::OfflinePeer
+            | InviteError::MissingGroupChannel
+            | InviteError::QrGenerationFailed => write!(f, "{}", self.plain_language_message()),
         }
     }
 }
@@ -250,9 +356,43 @@ impl InvitePayload {
         host_signing_key: &SigningKey,
         ttl_secs: Option<u64>,
     ) -> Self {
-        let host_pubkey = host_signing_key.verifying_key().to_bytes();
         let issued_at = now_unix_secs();
         let expires_at = ttl_secs.map(|ttl| issued_at.saturating_add(ttl));
+        Self::create_signed_with_ticket_and_expiry(
+            world,
+            ticket_str,
+            host_signing_key,
+            issued_at,
+            expires_at,
+        )
+    }
+
+    /// Builds and Ed25519-signs a compact invite payload with an explicit
+    /// `issued_at` and optional absolute `expires_at` Unix timestamp (seconds).
+    pub fn create_signed_with_expiry(
+        world: &WorldConfig,
+        ticket: &EndpointTicket,
+        host_signing_key: &SigningKey,
+        issued_at: u64,
+        expires_at: Option<u64>,
+    ) -> Self {
+        Self::create_signed_with_ticket_and_expiry(
+            world,
+            ticket.encode(),
+            host_signing_key,
+            issued_at,
+            expires_at,
+        )
+    }
+
+    fn create_signed_with_ticket_and_expiry(
+        world: &WorldConfig,
+        ticket_str: impl Into<String>,
+        host_signing_key: &SigningKey,
+        issued_at: u64,
+        expires_at: Option<u64>,
+    ) -> Self {
+        let host_pubkey = host_signing_key.verifying_key().to_bytes();
         let ticket_str = ticket_str.into();
         let signing_bytes = canonical_signing_bytes(
             INVITE_PROTOCOL_VERSION,
@@ -309,6 +449,7 @@ impl InvitePayload {
 
     /// Formats the static HTTPS fallback URL using the URL fragment (`#`) so
     /// sensitive ticket data is never transmitted to web server logs.
+    /// Any query string or existing fragment on `base_url` is stripped first.
     pub fn to_https_url(&self, base_url: &str) -> String {
         let clean_base = base_url
             .split('#')
@@ -319,6 +460,21 @@ impl InvitePayload {
             .unwrap_or(DEFAULT_HTTPS_FALLBACK_BASE)
             .trim();
         format!("{clean_base}#{}", self.encode_compact())
+    }
+
+    /// Packages the full signed `InviteBundle` (deep link, HTTPS fragment URL, QR SVG).
+    pub fn build_bundle(&self, redirect_base: &str) -> Result<InviteBundle, InviteError> {
+        let invite_code = self.encode_compact();
+        let deep_link = format!("{CUSTOM_URI_PREFIX}#{invite_code}");
+        let https_fragment_url = self.to_https_url(redirect_base);
+        let qr_svg = render_qr_svg(&https_fragment_url)?;
+        Ok(InviteBundle {
+            payload: self.clone(),
+            invite_code,
+            deep_link,
+            https_fragment_url,
+            qr_svg,
+        })
     }
 
     pub fn decoded_ticket(&self) -> Result<EndpointTicket, InviteError> {
@@ -473,6 +629,18 @@ pub fn parse_join_input_at(raw_input: &str, now_secs: u64) -> Result<JoinInput, 
     }
 }
 
+/// Renders a scannable SVG QR code for the given invite URL.
+pub fn render_qr_svg(url: &str) -> Result<String, InviteError> {
+    let code = QrCode::new(url.as_bytes()).map_err(|_| InviteError::QrGenerationFailed)?;
+    let image = code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#0f172a"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    Ok(image)
+}
+
 fn extract_payload_from_uri_body(rest: &str, allow_query: bool) -> Result<&str, InviteError> {
     if let Some((_, frag)) = rest.split_once('#') {
         let clean = frag
@@ -515,9 +683,49 @@ fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+#[derive(Deserialize)]
+struct LegacyCompactPayload {
+    v: u32,
+    mode: SessionMode,
+    ticket: String,
+    #[serde(default)]
+    topic_id: Option<String>,
+    world_name: String,
+    #[serde(default)]
+    host_name: String,
+    #[serde(default)]
+    expires_at: Option<u64>,
+}
+
 fn parse_legacy_compact_token(token: &str, now_secs: u64) -> Result<LegacyInvite, InviteError> {
-    let legacy = crate::invite::InvitePayload::decode_compact(token)
-        .map_err(|e| InviteError::MalformedPayload(e.to_string()))?;
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(InviteError::MalformedPayload("empty legacy token".into()));
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(trimmed.trim_end_matches('='))
+        .map_err(|_| InviteError::MalformedPayload("invalid legacy base64url".into()))?;
+    let legacy: LegacyCompactPayload = serde_json::from_slice(&bytes)
+        .map_err(|_| InviteError::MalformedPayload("invalid legacy JSON".into()))?;
+    if legacy.v != INVITE_PROTOCOL_VERSION {
+        return Err(InviteError::UnsupportedVersion {
+            found: legacy.v,
+            supported: INVITE_PROTOCOL_VERSION,
+        });
+    }
+    if legacy.ticket.trim().is_empty() || legacy.world_name.trim().is_empty() {
+        return Err(InviteError::MalformedPayload(
+            "missing ticket or world_name".into(),
+        ));
+    }
+    if legacy.mode == SessionMode::GossipSwarm
+        && !legacy
+            .topic_id
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+    {
+        return Err(InviteError::MissingGroupChannel);
+    }
     if let Some(exp) = legacy.expires_at {
         if now_secs > exp {
             return Err(InviteError::Expired { expires_at: exp });
@@ -900,6 +1108,71 @@ mod tests {
     }
 
     #[test]
+    fn bundle_qr_and_fragment_only_privacy() {
+        let (_, _, _, invite) = sample_world_and_invite(Some(3600));
+        let bundle = invite
+            .build_bundle("https://linkpoint.world/join?leak=1#old")
+            .unwrap();
+        let (before_hash, after_hash) = bundle.https_fragment_url.split_once('#').unwrap();
+        assert_eq!(before_hash, DEFAULT_HTTPS_FALLBACK_BASE);
+        assert!(!before_hash.contains('?'));
+        assert_eq!(after_hash, bundle.invite_code);
+        assert!(bundle.deep_link.starts_with("linkpoint://join#"));
+        assert!(bundle.qr_svg.contains("<svg"));
+
+        // HTTPS query-string invite URLs without a fragment must be rejected so
+        // tickets never leak to server access logs.
+        let leaky_https = format!("https://linkpoint.world/join?t={}", bundle.invite_code);
+        assert_eq!(
+            parse_join_input(&leaky_https).unwrap_err(),
+            InviteError::MissingPayload
+        );
+    }
+
+    #[test]
+    fn error_messages_contain_zero_protocol_jargon() {
+        let errors = [
+            InviteError::EmptyInput,
+            InviteError::PayloadTooLarge { max_bytes: 4096 },
+            InviteError::UnsupportedScheme("ftp".into()),
+            InviteError::MissingPayload,
+            InviteError::MalformedPayload("bad".into()),
+            InviteError::MalformedTicket("bad".into()),
+            InviteError::UnsupportedVersion {
+                found: 99,
+                supported: 1,
+            },
+            InviteError::InvalidMetadata("bad".into()),
+            InviteError::InvalidSignature,
+            InviteError::Expired { expires_at: 1000 },
+            InviteError::OfflinePeer,
+            InviteError::MissingGroupChannel,
+            InviteError::QrGenerationFailed,
+        ];
+        for err in errors {
+            let msg = err.plain_language_message();
+            assert!(!msg.contains("EndpointTicket"), "jargon leaked: {msg}");
+            assert!(!msg.contains("ALPN"), "jargon leaked: {msg}");
+            assert!(!msg.contains("TopicId"), "jargon leaked: {msg}");
+            let display = err.to_string();
+            assert!(
+                !display.contains("EndpointTicket"),
+                "jargon leaked: {display}"
+            );
+            assert!(!display.contains("ALPN"), "jargon leaked: {display}");
+            assert!(!display.contains("TopicId"), "jargon leaked: {display}");
+        }
+        assert_eq!(
+            InviteError::OfflinePeer.suggested_action(),
+            InviteRecoveryAction::Retry
+        );
+        assert_eq!(
+            InviteError::Expired { expires_at: 1000 }.suggested_action(),
+            InviteRecoveryAction::PasteInviteCode
+        );
+    }
+
+    #[test]
     fn parses_all_three_uri_forms_and_iroh_ticket() {
         // 1. Canonical signed linkpoint://join#<payload> wrapping a real iroh EndpointTicket
         let secret = iroh::SecretKey::generate();
@@ -930,13 +1203,15 @@ mod tests {
         }
 
         // 2. Legacy unsigned linkpoint://join?t=<compact>
-        let legacy_payload = crate::invite::InvitePayload::new_direct(
-            "Legacy Planet",
-            "Nova",
-            &iroh_ticket_str,
-            Some(2_000_000_000),
-        );
-        let legacy_token = legacy_payload.encode_compact().unwrap();
+        let legacy_json = json!({
+            "v": INVITE_PROTOCOL_VERSION,
+            "mode": "direct",
+            "ticket": iroh_ticket_str,
+            "world_name": "Legacy Planet",
+            "host_name": "Nova",
+            "expires_at": 2_000_000_000u64,
+        });
+        let legacy_token = URL_SAFE_NO_PAD.encode(legacy_json.to_string().as_bytes());
         let legacy_query_uri = format!("linkpoint://join?t={legacy_token}");
         match parse_join_input_at(&legacy_query_uri, 1_900_000_000).unwrap() {
             JoinInput::LegacyInvite(leg) => {

@@ -10,10 +10,13 @@ use worlds_core::backup::{
     PlayerAssetState,
 };
 use worlds_core::identity::{KeychainStore, MemoryKeychain, FEDERATED_KEYCHAIN_NAMESPACE};
-use worlds_core::invite::{InviteError, InviteRecoveryAction, SessionMode};
 use worlds_core::permissions::Role;
 use worlds_core::protocol::{AvatarFrame, AvatarPacket, SignedDiffEnvelope};
 use worlds_core::session::{LocalSimulatedTransport, OnboardingPhase, WorldClient};
+use worlds_core::signed_invite::{
+    parse_join_input_at, InviteError, InviteRecoveryAction, JoinInput, SessionMode,
+    DEFAULT_HTTPS_FALLBACK_BASE, RAW_TICKET_PREFIX,
+};
 use worlds_core::{
     run_planet_swarm, run_session, BuildIntent, BuildUndoController, ClientBuildSession,
     DatagramChannel, DelegationScope, DelegationToken, DiffVerifier, HostAuthority,
@@ -1243,7 +1246,7 @@ fn acceptance_1_and_2_host_1to1_and_swarm_then_join_via_deep_link_and_qr() {
     assert!(!direct_panel.advanced_expanded);
     assert!(direct_panel
         .copy_invite_link
-        .starts_with("https://linkpoint.world/join#"));
+        .starts_with(&format!("{DEFAULT_HTTPS_FALLBACK_BASE}#")));
     assert!(!direct_panel
         .copy_invite_link
         .split('#')
@@ -1251,15 +1254,34 @@ fn acceptance_1_and_2_host_1to1_and_swarm_then_join_via_deep_link_and_qr() {
         .unwrap()
         .contains('?'));
     assert!(direct_panel.deep_link.starts_with("linkpoint://join#"));
+    assert!(direct_panel
+        .advanced_raw_ticket
+        .starts_with(RAW_TICKET_PREFIX));
     assert!(direct_panel.qr_svg.contains("<svg"));
+
+    // Confirm worlds-lobby's canonical signed invite parser accepts WorldClient output.
+    assert!(matches!(
+        parse_join_input_at(&direct_panel.deep_link, 1_900_000_000),
+        Ok(JoinInput::Invite(_))
+    ));
+    assert!(matches!(
+        parse_join_input_at(&direct_panel.copy_invite_link, 1_900_000_000),
+        Ok(JoinInput::Invite(_))
+    ));
 
     // Joiner clicks desktop deep link without CLI arguments.
     let joined_direct = joiner
         .join_from_deep_link(&direct_panel.deep_link, 1_900_000_000, &transport)
         .unwrap();
     assert_eq!(joined_direct.world_name, "Luna's Planet");
-    assert_eq!(joined_direct.mode, SessionMode::Direct);
     assert!(!joined_direct.is_host);
+
+    // Backward-compatible raw lpticket1_ endpoint ticket also works.
+    let joined_raw = joiner
+        .join_from_deep_link(&direct_panel.advanced_raw_ticket, 1_900_000_000, &transport)
+        .unwrap();
+    assert_eq!(joined_raw.mode, SessionMode::Direct);
+    assert!(!joined_raw.is_host);
 
     // 2. Host an 8+ player iroh-gossip swarm.
     let swarm_panel = host
@@ -1272,7 +1294,7 @@ fn acceptance_1_and_2_host_1to1_and_swarm_then_join_via_deep_link_and_qr() {
         .unwrap();
     assert!(swarm_panel
         .copy_invite_link
-        .starts_with("https://linkpoint.world/join#"));
+        .starts_with(&format!("{DEFAULT_HTTPS_FALLBACK_BASE}#")));
     assert!(swarm_panel.qr_svg.contains("<svg"));
 
     // Joiner scans QR / opens HTTPS fragment link.
@@ -1306,7 +1328,7 @@ fn acceptance_3_invite_error_states_are_plain_language_with_recovery_actions() {
     let expired_err = joiner
         .join_from_deep_link(&panel.deep_link, 1_001, &online_transport)
         .unwrap_err();
-    assert_eq!(expired_err, InviteError::ExpiredHost);
+    assert_eq!(expired_err, InviteError::Expired { expires_at: 1_000 });
     assert_eq!(
         expired_err.suggested_action(),
         InviteRecoveryAction::PasteInviteCode
@@ -1315,12 +1337,12 @@ fn acceptance_3_invite_error_states_are_plain_language_with_recovery_actions() {
     // Invalid link
     let invalid_err = joiner
         .join_from_deep_link(
-            "linkpoint://join?t=not-valid-base64!!!",
+            "linkpoint://join#not-valid-base64!!!",
             500,
             &online_transport,
         )
         .unwrap_err();
-    assert_eq!(invalid_err, InviteError::InvalidLink);
+    assert!(matches!(invalid_err, InviteError::MalformedPayload(_)));
     assert_eq!(
         invalid_err.suggested_action(),
         InviteRecoveryAction::PasteInviteCode
