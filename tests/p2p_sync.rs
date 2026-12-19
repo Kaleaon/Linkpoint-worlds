@@ -487,6 +487,14 @@ fn peers_sync_profiles_and_exchange_ephemeral_emotes_with_zero_crdt_writes() {
                     }
                 }
             }
+            // Emotes travel over unreliable QUIC datagrams; re-send until observed
+            // so a transient loopback drop under concurrent test load does not flake.
+            if !guest_saw_host {
+                host.publish_local_emote(host_emote);
+            }
+            if !host_saw_guest {
+                guest.publish_local_emote(guest_emote);
+            }
             host_saw_guest && guest_saw_host
         }),
         "ephemeral emote datagrams did not arrive (host_saw_guest={host_saw_guest}, guest_saw_host={guest_saw_host})"
