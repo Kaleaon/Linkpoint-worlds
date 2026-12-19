@@ -20,6 +20,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -131,19 +132,51 @@ class WorldHost(
     val udpPort: Int get() = udp.localPort
     val loginUrl: String get() = config.loginUrl()
 
-    /** Observable for tests/diagnostics: packets received, by message id. */
-    val packetsReceived = java.util.concurrent.CopyOnWriteArrayList<Int>()
-    val chatReceived = java.util.concurrent.CopyOnWriteArrayList<String>()
     /**
-     * Every packet the host tried to send (message id to body), bounded.
+     * Observable for tests/diagnostics: packets received, by message id.
+     * Populated only when [HostConfig.captureDiagnostics] is true; bounded to [MAX_DIAGNOSTIC_CAPTURE].
+     */
+    val packetsReceived = ConcurrentLinkedDeque<Int>()
+    /**
+     * Observable for tests/diagnostics: chat messages received.
+     * Populated only when [HostConfig.captureDiagnostics] is true; bounded to [MAX_DIAGNOSTIC_CAPTURE].
+     */
+    val chatReceived = ConcurrentLinkedDeque<String>()
+    /**
+     * Every packet the host tried to send (message id to body), bounded to [MAX_DIAGNOSTIC_CAPTURE].
+     * Populated only when [HostConfig.captureDiagnostics] is true.
      * Also the test seam on machines where UDP loopback egress is blocked:
      * drive [handlePacketBytes] in-process and assert on this capture.
      */
-    val sentPackets = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, ByteArray>>()
-    /** Per-recipient capture mirroring [sentPackets] for multi-client tests. */
-    val sentPacketsByRecipient = java.util.concurrent.CopyOnWriteArrayList<SentPacket>()
-    /** Per-recipient capture (agentId, messageId, body), bounded, for multi-client tests. */
-    val sentPacketsTo = java.util.concurrent.CopyOnWriteArrayList<Triple<UUID, Int, ByteArray>>()
+    val sentPackets = ConcurrentLinkedDeque<Pair<Int, ByteArray>>()
+    /**
+     * Per-recipient capture mirroring [sentPackets], bounded to [MAX_DIAGNOSTIC_CAPTURE],
+     * for multi-client tests. Populated only when [HostConfig.captureDiagnostics] is true.
+     */
+    val sentPacketsByRecipient = ConcurrentLinkedDeque<SentPacket>()
+    /**
+     * Per-recipient capture (agentId, messageId, body), bounded to [MAX_DIAGNOSTIC_CAPTURE],
+     * for multi-client tests. Populated only when [HostConfig.captureDiagnostics] is true.
+     */
+    val sentPacketsTo = ConcurrentLinkedDeque<Triple<UUID, Int, ByteArray>>()
+    private val packetsReceivedCount = AtomicInteger(0)
+    private val chatReceivedCount = AtomicInteger(0)
+    private val sentPacketsCount = AtomicInteger(0)
+    private val sentPacketsByRecipientCount = AtomicInteger(0)
+    private val sentPacketsToCount = AtomicInteger(0)
+
+    private fun <T> recordDiagnostic(
+        buffer: ConcurrentLinkedDeque<T>,
+        counter: AtomicInteger,
+        value: T,
+    ) {
+        if (counter.get() >= MAX_DIAGNOSTIC_CAPTURE) return
+        if (counter.incrementAndGet() <= MAX_DIAGNOSTIC_CAPTURE) {
+            buffer.addLast(value)
+        } else {
+            counter.decrementAndGet()
+        }
+    }
 
     fun start(): WorldHost {
         val bind = java.net.InetAddress.getByName(config.bindAddress)
@@ -541,9 +574,15 @@ class WorldHost(
     // ---- UDP simulator ------------------------------------------------------
 
     private fun send(client: Client, messageId: Int, body: ByteArray, reliable: Boolean = false) {
-        if (sentPackets.size < 10000) sentPackets += messageId to body
-        if (sentPacketsByRecipient.size < 10000) sentPacketsByRecipient += SentPacket(client.agentId, messageId, body)
-        if (sentPacketsTo.size < 10000) sentPacketsTo += Triple(client.agentId, messageId, body)
+        if (config.captureDiagnostics) {
+            recordDiagnostic(sentPackets, sentPacketsCount, messageId to body)
+            recordDiagnostic(
+                sentPacketsByRecipient,
+                sentPacketsByRecipientCount,
+                SentPacket(client.agentId, messageId, body),
+            )
+            recordDiagnostic(sentPacketsTo, sentPacketsToCount, Triple(client.agentId, messageId, body))
+        }
         val addr = client.address ?: return
         val bytes = PacketCodec.encode(
             seq.incrementAndGet(),
@@ -574,7 +613,9 @@ class WorldHost(
      */
     fun handlePacketBytes(bytes: ByteArray, from: SocketAddress) {
         val packet = runCatching { PacketCodec.decode(bytes, bytes.size) }.getOrNull() ?: return
-        packetsReceived += packet.messageId
+        if (config.captureDiagnostics) {
+            recordDiagnostic(packetsReceived, packetsReceivedCount, packet.messageId)
+        }
         val client = identify(packet, from) ?: return
         client.lastActivityMs = System.currentTimeMillis()
         if (packet.reliable) {
@@ -721,7 +762,9 @@ class WorldHost(
                 val r = WireReader(packet.body)
                 if (!matchesAgentData(r, client)) return
                 val text = r.str2()
-                chatReceived += text
+                if (config.captureDiagnostics) {
+                    recordDiagnostic(chatReceived, chatReceivedCount, text)
+                }
                 val pos = synchronized(client) { client.avatar.worldPosition() }
                 val body = WireWriter().str1(client.name).uuid(client.agentId).uuid(client.agentId)
                     .u8(1).u8(1).u8(1).vec3(pos.x, pos.y, pos.z).str2(text).toByteArray()
@@ -1062,6 +1105,7 @@ class WorldHost(
     }
 
     companion object {
+        const val MAX_DIAGNOSTIC_CAPTURE: Int = 10_000
         private const val SCENARIO_BURST_SIZE = 16
         private const val SCENARIO_BURST_PAUSE_MS = 1L
 

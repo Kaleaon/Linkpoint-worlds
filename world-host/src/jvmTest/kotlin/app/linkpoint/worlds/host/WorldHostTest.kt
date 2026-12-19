@@ -215,7 +215,12 @@ fun main() {
     val pkg = imported.pkg
     check("imported package validates", pkg.validate().ok, pkg.validate().render())
 
-    val config = HostConfig(port = 18805, inviteCode = "open-sesame", eventQueueTimeoutMs = 300)
+    val config = HostConfig(
+        port = 18805,
+        inviteCode = "open-sesame",
+        eventQueueTimeoutMs = 300,
+        captureDiagnostics = true,
+    )
     val host = WorldHost(pkg, config).start()
     try {
         check("host binds fixed port 18805 (http+udp)", host.httpPort == 18805 && host.udpPort == 18805,
@@ -701,7 +706,7 @@ fun main() {
             ),
         ),
     )
-    val richHost = WorldHost(richPkg, HostConfig(port = 18805, eventQueueTimeoutMs = 100)).start()
+    val richHost = WorldHost(richPkg, HostConfig(port = 18805, eventQueueTimeoutMs = 100, captureDiagnostics = true)).start()
     try {
         val base = "http://127.0.0.1:18805"
         val (_, richLoginBody) = http("POST", "$base/login", loginXml("Rich", "Tester", ""))
@@ -730,8 +735,10 @@ fun main() {
     }
 
     // Open local mode: any name, password ignored, clearly labeled.
-    // Also verify welcome page edge cases: blank description omits empty <p></p>,
+    // Also verify default HostConfig() leaves captureDiagnostics off (zero entries recorded)
+    // and welcome page edge cases: blank description omits empty <p></p>,
     // HTML special characters are escaped, and UTF-8 non-ASCII characters round-trip.
+    check("default HostConfig disables diagnostic capture", !HostConfig().captureDiagnostics)
     val edgePkg = LpWorldPackage(
         manifest = pkg.manifest.copy(
             title = "Café & <Isle>",
@@ -743,9 +750,10 @@ fun main() {
     val open = WorldHost(edgePkg, HostConfig(port = 18805, eventQueueTimeoutMs = 100)).start()
     try {
         val (_, body) = http("POST", "http://127.0.0.1:18805/login", loginXml("Anyone", "Resident", "whatever"))
+        val loginStr = body.decodeToString()
         check("open local mode login succeeds + labeled",
-            body.decodeToString().contains("<string>true</string>") &&
-                body.decodeToString().contains("open local mode"))
+            loginStr.contains("<string>true</string>") &&
+                loginStr.contains("open local mode"))
 
         val edgeWelcome = httpResponse("GET", "http://127.0.0.1:18805/welcome")
         val edgeHtml = edgeWelcome.body.toString(Charsets.UTF_8)
@@ -757,8 +765,74 @@ fun main() {
                 !edgeHtml.contains("<p></p>") &&
                 !edgeHtml.contains("<p>   </p>"),
             "status=${edgeWelcome.status} type=${edgeWelcome.contentType} html=${edgeHtml.take(300)}")
+
+        val openAgent = UUID.fromString(WorldHost.xmlMember(loginStr, "agent_id")!!)
+        val openSession = UUID.fromString(WorldHost.xmlMember(loginStr, "session_id")!!)
+        val openCircuit = WorldHost.xmlMember(loginStr, "circuit_code")!!.toInt()
+        val openFrom = InetSocketAddress(InetAddress.getByName("127.0.0.6"), 18805)
+        var openSeq = 0
+        fun openSend(messageId: Int, payload: ByteArray, reliable: Boolean = true) {
+            val bytes = PacketCodec.encode(++openSeq, if (reliable) PacketFlags.RELIABLE else 0, messageId, payload)
+            open.handlePacketBytes(bytes, openFrom)
+        }
+        openSend(
+            Msg.UseCircuitCode,
+            WireWriter().u32(openCircuit.toLong()).uuid(openSession).uuid(openAgent).toByteArray(),
+        )
+        openSend(Msg.StartPingCheck, WireWriter().u8(9).toByteArray(), reliable = false)
+        openSend(
+            Msg.ChatFromViewer,
+            WireWriter().uuid(openAgent).uuid(openSession).str2("should not be captured").u8(1).u32(0).toByteArray(),
+        )
+        check(
+            "default HostConfig records zero diagnostic entries",
+            open.packetsReceived.isEmpty() && open.sentPackets.isEmpty() &&
+                open.sentPacketsByRecipient.isEmpty() &&
+                open.sentPacketsTo.isEmpty() && open.chatReceived.isEmpty(),
+            "recv=${open.packetsReceived.size} sent=${open.sentPackets.size} sentByRecip=${open.sentPacketsByRecipient.size} sentTo=${open.sentPacketsTo.size} chat=${open.chatReceived.size}",
+        )
     } finally {
         open.close()
+    }
+
+    // Bounded diagnostic capture: when captureDiagnostics = true, all five buffers enforce MAX_DIAGNOSTIC_CAPTURE.
+    val bounded = WorldHost(
+        pkg,
+        HostConfig(port = 18805, eventQueueTimeoutMs = 100, captureDiagnostics = true),
+    ).start()
+    try {
+        val (_, body) = http("POST", "http://127.0.0.1:18805/login", loginXml("Cap", "Tester", "whatever"))
+        val loginStr = body.decodeToString()
+        val capAgent = UUID.fromString(WorldHost.xmlMember(loginStr, "agent_id")!!)
+        val capSession = UUID.fromString(WorldHost.xmlMember(loginStr, "session_id")!!)
+        val capCircuit = WorldHost.xmlMember(loginStr, "circuit_code")!!.toInt()
+        val capFrom = InetSocketAddress(InetAddress.getByName("127.0.0.7"), 18805)
+        val useCircuitBytes = PacketCodec.encode(
+            1, 0, Msg.UseCircuitCode,
+            WireWriter().u32(capCircuit.toLong()).uuid(capSession).uuid(capAgent).toByteArray(),
+        )
+        bounded.handlePacketBytes(useCircuitBytes, capFrom)
+
+        val cap = WorldHost.MAX_DIAGNOSTIC_CAPTURE
+        val chatBytes = PacketCodec.encode(
+            2, 0, Msg.ChatFromViewer,
+            WireWriter().uuid(capAgent).uuid(capSession).str2("ping").u8(1).u32(0).toByteArray(),
+        )
+        // Each ChatFromViewer triggers 1 packetsReceived, 1 chatReceived, 1 sentPackets, 1 sentPacketsByRecipient, and 1 sentPacketsTo (ChatFromSimulator).
+        repeat(cap + 500) {
+            bounded.handlePacketBytes(chatBytes, capFrom)
+        }
+        check(
+            "enabled capture bounds packetsReceived, sentPackets, sentPacketsByRecipient, sentPacketsTo, and chatReceived to $cap",
+            bounded.packetsReceived.size == cap &&
+                bounded.sentPackets.size == cap &&
+                bounded.sentPacketsByRecipient.size == cap &&
+                bounded.sentPacketsTo.size == cap &&
+                bounded.chatReceived.size == cap,
+            "recv=${bounded.packetsReceived.size} sent=${bounded.sentPackets.size} sentByRecip=${bounded.sentPacketsByRecipient.size} sentTo=${bounded.sentPacketsTo.size} chat=${bounded.chatReceived.size}",
+        )
+    } finally {
+        bounded.close()
     }
 
     // Batch ObjectUpdate encoder regression tests: empty, MTU packing, oversized single object, 255-count cap.
@@ -819,7 +893,7 @@ fun main() {
     // Empty scene WorldHost: 0 scene ObjectUpdate packets, still sends terrain + avatar + CoarseLocationUpdate + welcome chat.
     run {
         val emptyPkg = LpWorldPackage(original.manifest, WorldScene(emptyList(), original.scene.parcels), original.entries)
-        val emptyHost = WorldHost(emptyPkg, HostConfig(port = 18806, eventQueueTimeoutMs = 100)).start()
+        val emptyHost = WorldHost(emptyPkg, HostConfig(port = 18806, eventQueueTimeoutMs = 100, captureDiagnostics = true)).start()
         try {
             val (_, loginBody) = http("POST", "http://127.0.0.1:18806/login", loginXml("Empty", "Tester", ""))
             val login = loginBody.decodeToString()
@@ -867,7 +941,7 @@ fun main() {
             )
         }
         val largePkg = LpWorldPackage(original.manifest, WorldScene(thousandObjects, original.scene.parcels), original.entries)
-        val largeHost = WorldHost(largePkg, HostConfig(port = 18807, eventQueueTimeoutMs = 100)).start()
+        val largeHost = WorldHost(largePkg, HostConfig(port = 18807, eventQueueTimeoutMs = 100, captureDiagnostics = true)).start()
         try {
             var s = 0
             fun joinAndMeasure(firstName: String, ip: String): Pair<Long, List<Pair<Int, ByteArray>>> {
@@ -1105,6 +1179,7 @@ private fun runMultiClientSimulationTests(pkg: LpWorldPackage) {
     val config = HostConfig(
         port = 18805,
         eventQueueTimeoutMs = 100,
+        captureDiagnostics = true,
         tickRateHz = 20,
         coarseLocationIntervalMs = 200L,
         clientTimeoutMs = 30_000L,
@@ -1378,7 +1453,13 @@ private fun runMultiClientSimulationTests(pkg: LpWorldPackage) {
     // Dedicated short-timeout check: inactive Client C times out while active Client B receives KillObject.
     val timeoutHost = WorldHost(
         pkg,
-        HostConfig(port = 18805, eventQueueTimeoutMs = 100, clientTimeoutMs = 120L, tickRateHz = 20),
+        HostConfig(
+            port = 18805,
+            eventQueueTimeoutMs = 100,
+            captureDiagnostics = true,
+            clientTimeoutMs = 120L,
+            tickRateHz = 20,
+        ),
     ).start()
     try {
         val base = "http://127.0.0.1:18805"
