@@ -9,15 +9,28 @@ import app.linkpoint.worlds.directory.GridRef
 import app.linkpoint.worlds.directory.InviteLink
 import app.linkpoint.worlds.directory.JoinResult
 import app.linkpoint.worlds.directory.Verification
+import app.linkpoint.worlds.format.DirectoryCatalog
+import app.linkpoint.worlds.format.DirectoryListing
+import app.linkpoint.worlds.format.Ed25519ReportSigner
 import app.linkpoint.worlds.format.LpWorldPackage
+import app.linkpoint.worlds.format.MaturityPreferences
+import app.linkpoint.worlds.format.MaturityRating
 import app.linkpoint.worlds.format.OarImporter
 import app.linkpoint.worlds.format.PlatformTierBadge
+import app.linkpoint.worlds.format.ReportCategory
+import app.linkpoint.worlds.format.ReportTargetType
+import app.linkpoint.worlds.format.SignedAbuseReport
 import app.linkpoint.worlds.format.ValidationReport
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.host.HostConfig
 import app.linkpoint.worlds.host.WorldHost
 import java.io.File
 import java.io.PrintStream
+import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.URI
+import java.security.KeyPair
+import javax.net.ssl.HttpsURLConnection
 
 /**
  * Standalone explorer v1 (Track A4): the local world library + LAN
@@ -325,6 +338,86 @@ class ExplorerHome(val root: File) {
     }
 
     /**
+     * Filter catalog or discovered directory entries using [DirectoryCatalog.filter]
+     * against [preferences] (defaults to General `G` only and hides unrated worlds).
+     */
+    fun filterEntries(
+        entries: List<DirectoryEntry>,
+        preferences: MaturityPreferences = MaturityPreferences(),
+    ): List<DirectoryEntry> {
+        val permittedIds = DirectoryCatalog.filter(
+            entries.map { it.toDirectoryListing() },
+            preferences,
+        ).map { it.id }.toSet()
+        return entries.filter { it.entryId in permittedIds }
+    }
+
+    /**
+     * Format a pre-join / listing text summary including maturity rating, author,
+     * license, and content warnings via [DirectoryCatalog.formatSummary].
+     */
+    fun formatSummary(entry: DirectoryEntry): String =
+        DirectoryCatalog.formatSummary(entry.toDirectoryListing())
+
+    /**
+     * Sign a [SignedAbuseReport] with an Ed25519 keypair and deliver it via HTTPS POST
+     * (with TLS certificate and hostname verification). Plaintext `http://` is rejected
+     * for non-loopback hosts.
+     */
+    fun submitAbuseReport(
+        endpointUrl: String,
+        targetType: ReportTargetType,
+        targetId: String,
+        category: ReportCategory,
+        notes: String = "",
+        timestampMs: Long = System.currentTimeMillis(),
+        keyPair: KeyPair = Ed25519ReportSigner.generateKeyPair(),
+    ): Pair<SignedAbuseReport, Int> {
+        val uri = URI(endpointUrl)
+        val scheme = uri.scheme?.lowercase()
+            ?: throw IllegalArgumentException("report endpoint URL must include scheme (https://): '$endpointUrl'")
+        val host = uri.host?.lowercase()
+            ?: throw IllegalArgumentException("report endpoint URL must include a host: '$endpointUrl'")
+        val isLoopback = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        when (scheme) {
+            "https" -> Unit
+            "http" -> require(isLoopback) {
+                "refusing plaintext HTTP abuse report to non-loopback host '$host'; use https://"
+            }
+            else -> throw IllegalArgumentException("unsupported report endpoint scheme '$scheme' (expected https)")
+        }
+
+        val report = Ed25519ReportSigner.sign(
+            privateKey = keyPair.private,
+            publicKey = keyPair.public,
+            targetType = targetType,
+            targetId = targetId,
+            category = category,
+            notes = notes,
+            timestampMs = timestampMs,
+        )
+        val errors = report.payload.validate()
+        require(errors.isEmpty()) { "invalid abuse report: ${errors.joinToString("; ")}" }
+
+        val body = report.toJson().render().toByteArray(Charsets.UTF_8)
+        val conn = uri.toURL().openConnection(Proxy.NO_PROXY) as HttpURLConnection
+        if (scheme == "https") {
+            require(conn is HttpsURLConnection) { "expected HTTPS connection for '$endpointUrl'" }
+        }
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 5_000
+        conn.readTimeout = 5_000
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("Accept", "application/json")
+        conn.outputStream.use { it.write(body) }
+        val status = conn.responseCode
+        conn.disconnect()
+        require(status in 200..299) { "report endpoint returned HTTP $status" }
+        return report to status
+    }
+
+    /**
      * Join a hosted world by invite link: fetch its directory announce,
      * check the invite code, and record the entry in the local catalog
      * (without the code). Returns the viewer destination.
@@ -348,9 +441,9 @@ class ExplorerHome(val root: File) {
 internal fun usage(): String = """
     explorer — Linkpoint Worlds local library + LAN directory
 
-    usage: explorer [--home DIR] [--no-seed] <command> [args]
+    usage: explorer [--home DIR] [--no-seed] [--max-maturity G|M|A] [--allow-unrated] <command> [args]
 
-      list [query]                 list catalog entries (optional search)
+      list [query]                 list catalog entries filtered by maturity preferences
       init                         seed or restore starter world and preset grids
       create <title> [--template NAME] [--kind classic|manifold]
                                    generate, validate, and catalog a local world
@@ -362,8 +455,11 @@ internal fun usage(): String = """
       remove <entry>               remove entry (and local package)
       host <entry> [--invite CODE] [--bind ADDR] [--host ADDR] [--seconds N]
                                    host a classic world; prints invite link
-      join <invite-link>           join a hosted world; prints viewer destination
-      discover <host[:port]>       fetch a host's directory announce
+      join <invite-link> [--yes]   show pre-join rating/warnings and join a hosted world
+      discover <host[:port]>       fetch a host's directory announce (maturity-filtered)
+      report <https-url> --target-type <world|peer> --target <id>
+             --category <harassment|misrated_content|malicious_asset|spam|other>
+             [--notes <text>]      sign and submit an Ed25519 abuse report over HTTPS
 
     On first run (when directory.json is absent), explorer automatically seeds a
     validated Classic starter world ("Linkpoint Home") and four preset grid
@@ -375,7 +471,7 @@ internal fun usage(): String = """
 """.trimIndent()
 
 internal fun formatCatalogEntry(e: DirectoryEntry): String = buildString {
-    append("${e.entryId}  [${e.entryKind.label}]  ${e.title}")
+    append("${e.entryId}  [${e.entryKind.label}]  ${DirectoryCatalog.formatSummary(e.toDirectoryListing())}")
     append("\n    ${e.destinationLine()}")
     if (e.description.isNotEmpty()) append("\n    ${e.description}")
     if (e.platformSupport.tierBadge != PlatformTierBadge.UNKNOWN) {
@@ -390,26 +486,41 @@ fun runCli(
     err: PrintStream = System.err,
 ): Int {
     val argv = args.toMutableList()
-    var home = File(System.getProperty("user.home"), ".linkpoint-worlds")
-    var noSeed = false
-    try {
-        val homeIdx = argv.indexOf("--home")
-        if (homeIdx >= 0) {
-            if (homeIdx + 1 >= argv.size) {
-                throw IllegalArgumentException("--home requires a directory")
-            }
-            home = File(argv[homeIdx + 1])
-            argv.removeAt(homeIdx + 1)
-            argv.removeAt(homeIdx)
+    fun takeFlag(name: String): Boolean {
+        var found = false
+        while (argv.remove(name)) {
+            found = true
         }
-        while (argv.remove("--no-seed")) {
-            noSeed = true
+        return found
+    }
+    fun takeOpt(name: String): String? {
+        val i = argv.indexOf(name)
+        if (i >= 0) {
+            require(i + 1 < argv.size) { "option $name requires a value" }
+            val v = argv[i + 1]
+            argv.removeAt(i + 1)
+            argv.removeAt(i)
+            return v
         }
+        return null
+    }
 
-        fun opt(name: String): String? {
-            val i = argv.indexOf(name)
-            return if (i >= 0 && i + 1 < argv.size) argv[i + 1] else null
+    try {
+        val home = File(takeOpt("--home") ?: File(System.getProperty("user.home"), ".linkpoint-worlds").path)
+        val noSeed = takeFlag("--no-seed")
+        val maxMaturityRaw = takeOpt("--max-maturity")
+        val allowUnrated = takeFlag("--allow-unrated")
+        val autoConfirm = takeFlag("--yes") || takeFlag("-y")
+        val maxMaturity = if (maxMaturityRaw != null) {
+            MaturityRating.parseOrNull(maxMaturityRaw)
+                ?: throw IllegalArgumentException("invalid --max-maturity '$maxMaturityRaw' (expected G, M, or A)")
+        } else {
+            MaturityRating.G
         }
+        val preferences = MaturityPreferences(
+            maxMaturity = maxMaturity,
+            allowUnrated = allowUnrated,
+        )
 
         val explorer = ExplorerHome(home)
         val cmd = argv.firstOrNull()
@@ -423,7 +534,8 @@ fun runCli(
             "list" -> {
                 val doc = explorer.load()
                 val query = argv.getOrElse(1) { "" }
-                val entries = doc.search(query)
+                val matched = doc.search(query)
+                val entries = explorer.filterEntries(matched, preferences)
                 if (doc.entries.isEmpty()) {
                     out.println(
                         "catalog is empty — run 'explorer init' to seed starters, " +
@@ -431,8 +543,14 @@ fun runCli(
                             "'explorer add <file>' to import a .lpworld/.oar, " +
                             "or 'explorer add-grid' to bookmark a grid",
                     )
-                } else if (entries.isEmpty()) {
+                } else if (matched.isEmpty()) {
                     out.println("no catalog entries matching '$query'")
+                } else if (entries.isEmpty()) {
+                    out.println(
+                        "all ${matched.size} world(s) hidden by maturity filter " +
+                            "(max=${preferences.maxMaturity.name}, allowUnrated=${preferences.allowUnrated}); " +
+                            "pass --max-maturity M|A or --allow-unrated to show them",
+                    )
                 }
                 for (e in entries) {
                     out.println(formatCatalogEntry(e))
@@ -496,12 +614,11 @@ fun runCli(
                 out.println("  validation: ${entry.verification.validationStatus}")
             }
             "add" -> {
-                val addArgs = argv.drop(1)
-                val allowErrors = "--allow-errors" in addArgs
-                val file = addArgs.firstOrNull { it != "--allow-errors" }
+                val allowErrors = takeFlag("--allow-errors")
+                val file = argv.getOrNull(1)
                     ?: throw IllegalArgumentException("add needs a file")
                 val (entry, note) = explorer.add(File(file), allowErrors = allowErrors)
-                out.println("added ${entry.entryId}  ${entry.title}")
+                out.println("added ${entry.entryId}  ${explorer.formatSummary(entry)}")
                 out.println(note)
             }
             "add-grid" -> {
@@ -527,16 +644,16 @@ fun runCli(
                 val entry = argv.getOrNull(1) ?: throw IllegalArgumentException("host needs an entry")
                 val (host, link) = explorer.host(
                     entry,
-                    inviteCode = opt("--invite"),
-                    bindAddress = opt("--bind") ?: "127.0.0.1",
-                    advertisedHost = opt("--host") ?: "127.0.0.1",
+                    inviteCode = takeOpt("--invite"),
+                    bindAddress = takeOpt("--bind") ?: "127.0.0.1",
+                    advertisedHost = takeOpt("--host") ?: "127.0.0.1",
                 )
                 out.println("hosting '${host.regionName}'")
                 out.println("  login URI : ${host.loginUrl}")
                 out.println("  access    : ${host.config.authModeLabel}")
                 out.println("  invite    : ${link.render()}")
                 out.println("Guests: explorer join <invite link>, or add the login URI as a custom grid in Linkpoint.")
-                val seconds = opt("--seconds")?.toLongOrNull()
+                val seconds = takeOpt("--seconds")?.toLongOrNull()
                 if (seconds != null) {
                     Thread.sleep(seconds * 1000)
                     host.close()
@@ -547,9 +664,35 @@ fun runCli(
             }
             "join" -> {
                 val text = argv.getOrNull(1) ?: throw IllegalArgumentException("join needs an invite link")
-                when (val result = explorer.join(InviteLink.parse(text))) {
+                val link = InviteLink.parse(text)
+                val preview = runCatching { DirectoryClient.fetchFromInvite(link).entries.firstOrNull() }.getOrNull()
+                if (preview != null) {
+                    val listing: DirectoryListing = preview.toDirectoryListing()
+                    out.println("pre-join disclosure: ${DirectoryCatalog.formatSummary(listing)}")
+                    if (listing.contentWarnings.isNotEmpty()) {
+                        out.println("  content warnings: ${listing.contentWarnings.joinToString(", ")}")
+                    }
+                    if (!preferences.permits(listing.maturity, listing.rawMaturity)) {
+                        err.println(
+                            "join aborted: world rating '${listing.maturityDisplayLabel}' exceeds " +
+                                "maturity preferences (max=${preferences.maxMaturity.name}, " +
+                                "allowUnrated=${preferences.allowUnrated}); pass --max-maturity or --allow-unrated",
+                        )
+                        return 2
+                    }
+                    if (!autoConfirm && System.console() != null) {
+                        out.print("Continue joining '${listing.title}'? [y/N]: ")
+                        val answer = readlnOrNull()?.trim()?.lowercase()
+                        if (answer != "y" && answer != "yes") {
+                            out.println("join cancelled by user")
+                            return 0
+                        }
+                    }
+                }
+                when (val result = explorer.join(link)) {
                     is JoinResult.Accepted -> {
                         out.println("joined '${result.entry.title}'")
+                        out.println("  disclosure      : ${explorer.formatSummary(result.entry)}")
                         out.println("  grid destination: ${result.gridName}")
                         out.println("  login URI       : ${result.loginUri}")
                         out.println(
@@ -568,10 +711,38 @@ fun runCli(
                 val host = authority.substringBefore(':')
                 val port = authority.substringAfter(':', "18805")
                 val doc = DirectoryClient.fetchDirectory("http://$host:$port")
-                for (e in doc.entries) {
+                val visible = explorer.filterEntries(doc.entries, preferences)
+                for (e in visible) {
                     out.println(formatCatalogEntry(e))
                 }
-                if (doc.entries.isEmpty()) out.println("host announced no worlds")
+                if (doc.entries.isEmpty()) {
+                    out.println("host announced no worlds")
+                } else if (visible.isEmpty()) {
+                    out.println(
+                        "all ${doc.entries.size} announced world(s) hidden by maturity filter " +
+                            "(max=${preferences.maxMaturity.name}, allowUnrated=${preferences.allowUnrated})",
+                    )
+                }
+            }
+            "report" -> {
+                val endpoint = argv.getOrNull(1)
+                    ?: throw IllegalArgumentException("report needs an HTTPS endpoint URL")
+                val targetType = ReportTargetType.parse(takeOpt("--target-type"))
+                val targetId = takeOpt("--target")
+                    ?: throw IllegalArgumentException("report needs --target <id>")
+                val category = ReportCategory.parse(takeOpt("--category"))
+                val notes = takeOpt("--notes") ?: ""
+                val (report, status) = explorer.submitAbuseReport(
+                    endpointUrl = endpoint,
+                    targetType = targetType,
+                    targetId = targetId,
+                    category = category,
+                    notes = notes,
+                )
+                out.println("abuse report submitted (HTTP $status)")
+                out.println("  reporter : ${report.payload.reporterKey}")
+                out.println("  target   : ${report.payload.targetType.wireName}:${report.payload.targetId}")
+                out.println("  category : ${report.payload.category.wireName}")
             }
             else -> {
                 err.println("unknown command: $cmd\n")
