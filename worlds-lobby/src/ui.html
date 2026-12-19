@@ -635,6 +635,19 @@
           <div>Automatic copy was blocked. Select and press Ctrl+C (or Cmd+C) to copy your invite link:</div>
           <input type="text" id="clipboard-fallback-input" readonly />
         </div>
+        <div id="checkpoints-panel" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
+            <div>
+              <strong style="font-size:14px;">Checkpoints &amp; Rollback</strong>
+              <div style="font-size:12px; color:var(--muted);">Save named snapshots and roll back destructive edits without restarting.</div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; max-width:100%;">
+              <input type="text" id="checkpoint-name-input" aria-label="Checkpoint name (optional)" placeholder="Checkpoint name (optional)" style="flex:1 1 160px; min-width:0; max-width:100%; padding:7px 10px; font-size:13px;" />
+              <button type="button" class="btn-primary" onclick="saveCheckpoint()">Save Checkpoint</button>
+            </div>
+          </div>
+          <div id="checkpoints-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
         <details class="troubleshooting" id="active-troubleshooting">
           <summary>Troubleshooting &amp; Technical Details</summary>
           <div class="diag-grid">
@@ -982,6 +995,29 @@
     async function leaveWorld() {
       await api('/api/leave', {});
       showToast('Left world.');
+      await refreshState();
+    }
+
+    async function saveCheckpoint() {
+      const input = document.getElementById('checkpoint-name-input');
+      const name = input ? input.value.trim() : '';
+      const res = await api('/api/checkpoints/save', name ? { name } : {});
+      if (!res.ok) {
+        showToast(res.error || 'Could not save checkpoint.');
+        return;
+      }
+      if (input) input.value = '';
+      showToast(`Saved checkpoint "${res.checkpoint.name}".`);
+      await refreshState();
+    }
+
+    async function restoreCheckpoint(name) {
+      const res = await api('/api/checkpoints/restore', { name });
+      if (!res.ok) {
+        showToast(res.error || 'Could not restore checkpoint.');
+        return;
+      }
+      showToast(`Restored checkpoint "${name}".`);
       await refreshState();
     }
 
@@ -1618,6 +1654,29 @@
           }
         } else {
           linkRow.style.display = 'none';
+        }
+
+        const cpPanel = document.getElementById('checkpoints-panel');
+        const cpList = document.getElementById('checkpoints-list');
+        if (isHost) {
+          cpPanel.style.display = 'block';
+          const cps = s.checkpoints || [];
+          if (cps.length === 0) {
+            cpList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No checkpoints saved yet. Save a named snapshot before major edits.</div>';
+          } else {
+            cpList.innerHTML = cps.slice().reverse().map(cp => `
+              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
+                <div style="min-width:0; overflow-wrap:anywhere;">
+                  <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
+                  <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
+                  <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
+                </div>
+                <button class="btn-secondary" onclick="restoreCheckpoint('${escapeHtml(cp.name)}')">Restore</button>
+              </div>
+            `).join('');
+          }
+        } else {
+          cpPanel.style.display = 'none';
         }
 
         const diagEl = document.getElementById('diag-summary');

@@ -144,7 +144,8 @@ pub use compat::{
 };
 pub use crdt::{
     peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, CrdtError,
-    IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError, REMOTE_ORIGIN_PREFIX,
+    IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError,
+    DEFAULT_MAX_AUTO_CHECKPOINTS, REMOTE_ORIGIN_PREFIX,
 };
 pub use crdt_worker::{
     CrdtHandle, CrdtWorker, CrdtWorkerConfig, SyncCoalescer, SyncGuard, TryImportError,
@@ -202,7 +203,10 @@ pub use protocol::{
     MAX_DIFF_PAYLOAD_BYTES, MSG_BUILD_INTENT, MSG_INTENT_RESULT, MSG_RETURN_NOTICE,
 };
 pub use protocol::{CreatorRpcTransport, MSG_SCRIPT_RPC};
-pub use report::{deliver_report_http, ReportCategory, ReportTargetType, SignedAbuseReport};
+pub use report::{
+    deliver_report_http, deliver_report_https, deliver_report_https_with_root_certs,
+    ReportCategory, ReportTargetType, SignedAbuseReport,
+};
 pub use runtime::InteractiveItemRuntime;
 pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
@@ -210,7 +214,7 @@ pub use safety::{
 pub use session::{
     read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
     DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionCreatorRpcTransport,
-    SessionStats, SwarmMessage, VoiceFrame, WorldSession,
+    SessionStats, SwarmMessage, VoiceFrame, WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
 };
 pub use social::{
     did_to_endpoint_id, endpoint_id_to_did, FriendCode, FriendRecord, FriendView, FriendsStore,
