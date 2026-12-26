@@ -2,11 +2,12 @@ use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::AtomicU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::Result;
+use bytes::Bytes;
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{presets, RelayMode};
 use iroh::protocol::Router;
@@ -15,15 +16,21 @@ use iroh_gossip::{Event, Gossip, GossipReceiver, TopicId};
 use iroh_tickets::endpoint::EndpointTicket;
 use loro::{ExportMode, LoroDoc, LoroValue};
 use n0_future::Stream;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use worlds_core::acl::current_unix_secs;
 use worlds_core::direct::{
-    new_host_doc, run_host_with_endpoint, run_join_with_endpoint, run_session_with_config,
+    new_host_world, run_host_with_endpoint, run_join_with_endpoint, run_session_with_config,
     DirectConfig, DirectStatus, ALPN,
 };
 use worlds_core::swarm::{
     run_planet_swarm, run_planet_swarm_stream, run_planet_swarm_with_rejoin, SwarmConfig,
     SwarmStatus,
+};
+use worlds_core::{
+    AuthorizedWorldCrdt, DiffKind, ModerationReason, SignedDiffEnvelope,
+    MAX_CRDT_ENVELOPE_FRAME_BYTES,
 };
 
 /// Creates a fast, local-only `iroh::Endpoint` (no external relay or DNS required)
@@ -49,16 +56,25 @@ async fn local_endpoint(
     Ok(builder.bind().await?)
 }
 
-/// Helper to poll a `LoroDoc`'s `"props"` map until `key == expected` or timeout.
-async fn wait_for_prop(doc: &LoroDoc, key: &str, expected: i64, timeout: Duration) -> bool {
+/// Helper to poll an `AuthorizedWorldCrdt`'s `"props"` map until `key == expected` or timeout.
+async fn wait_for_prop(
+    world: &Arc<Mutex<AuthorizedWorldCrdt>>,
+    key: &str,
+    expected: i64,
+    timeout: Duration,
+) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let LoroValue::Map(map) = doc.get_map("props").get_deep_value() {
-            if let Some(LoroValue::I64(v)) = map.get(key) {
-                if *v == expected {
-                    return true;
-                }
+        let matched = {
+            let guard = world.lock().expect("world lock");
+            if let LoroValue::Map(map) = guard.doc.get_map("props").get_deep_value() {
+                matches!(map.get(key), Some(LoroValue::I64(v)) if *v == expected)
+            } else {
+                false
             }
+        };
+        if matched {
+            return true;
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
@@ -106,14 +122,29 @@ async fn wait_for_status<T: Clone>(
 #[tokio::test]
 async fn test_peer_drop_teardown() -> Result<()> {
     let lookup = MemoryLookup::new();
-    let host_ep = local_endpoint(None, vec![ALPN.to_vec()], lookup.clone(), 0).await?;
-    let join_ep = local_endpoint(None, vec![], lookup.clone(), 0).await?;
+    let host_key = SecretKey::generate();
+    let join_key = SecretKey::generate();
+    let host_ep = local_endpoint(
+        Some(host_key.clone()),
+        vec![ALPN.to_vec()],
+        lookup.clone(),
+        0,
+    )
+    .await?;
+    let join_ep = local_endpoint(Some(join_key.clone()), vec![], lookup.clone(), 0).await?;
 
     let host_addr = host_ep.addr();
     lookup.add_endpoint_info(host_addr.clone());
 
-    let host_doc = new_host_doc()?;
-    let join_doc = Arc::new(LoroDoc::new());
+    let host_world = new_host_world(host_key)?;
+    let now = current_unix_secs();
+    let (join_token, _) = host_world
+        .lock()
+        .unwrap()
+        .promote_to_builder(join_ep.id(), 3600, now)?;
+    let mut join_crdt = AuthorizedWorldCrdt::new_joiner(join_key, host_ep.id())?;
+    join_crdt.install_capability_token(join_token, now)?;
+    let join_world = Arc::new(Mutex::new(join_crdt));
     let (status_tx, mut status_rx) = mpsc::unbounded_channel();
 
     let cfg = DirectConfig {
@@ -125,7 +156,7 @@ async fn test_peer_drop_teardown() -> Result<()> {
 
     let host_shutdown = CancellationToken::new();
     let host_ep_clone = host_ep.clone();
-    let host_doc_clone = Arc::clone(&host_doc);
+    let host_world_clone = Arc::clone(&host_world);
     let host_cfg = cfg.clone();
     let host_task = tokio::spawn(async move {
         let incoming = host_ep_clone.accept().await.expect("incoming peer");
@@ -134,7 +165,7 @@ async fn test_peer_drop_teardown() -> Result<()> {
         run_session_with_config(
             "host",
             conn,
-            host_doc_clone,
+            host_world_clone,
             send,
             recv,
             host_shutdown,
@@ -149,13 +180,13 @@ async fn test_peer_drop_teardown() -> Result<()> {
     let join_conn = join_ep.connect(host_addr, ALPN).await?;
     let (join_send, join_recv) = join_conn.open_bi().await?;
     let join_shutdown = CancellationToken::new();
-    let join_doc_clone = Arc::clone(&join_doc);
+    let join_world_clone = Arc::clone(&join_world);
     let join_conn_for_drop = join_conn.clone();
     let join_task = tokio::spawn(async move {
         run_session_with_config(
             "joiner",
             join_conn,
-            join_doc_clone,
+            join_world_clone,
             join_send,
             join_recv,
             join_shutdown,
@@ -167,10 +198,13 @@ async fn test_peer_drop_teardown() -> Result<()> {
     });
 
     // Confirm live sync is working before dropping the peer.
-    join_doc.get_map("props").insert("before_drop", 11_i64)?;
-    join_doc.commit();
+    {
+        let guard = join_world.lock().unwrap();
+        guard.doc.get_map("props").insert("before_drop", 11_i64)?;
+        guard.doc.commit();
+    }
     assert!(
-        wait_for_prop(&host_doc, "before_drop", 11, Duration::from_secs(3)).await,
+        wait_for_prop(&host_world, "before_drop", 11, Duration::from_secs(3)).await,
         "host should receive joiner's prop before disconnect"
     );
 
@@ -239,10 +273,20 @@ async fn test_host_rejoin_and_buffered_edits() -> Result<()> {
         .expect("host bound IPv4 socket");
 
     let host_addr = host_ep1.addr();
+    let host_id = host_ep1.id();
     let cached_ticket = EndpointTicket::new(host_addr.clone());
     lookup.add_endpoint_info(host_addr.clone());
 
-    let host_doc = new_host_doc()?;
+    let join_key = SecretKey::from_bytes(&[78u8; 32]);
+    let peer2_key = SecretKey::from_bytes(&[79u8; 32]);
+    let host_world = new_host_world(host_key.clone())?;
+    let now = current_unix_secs();
+    let (join_token, _) =
+        host_world
+            .lock()
+            .unwrap()
+            .promote_to_builder(join_key.public(), 3600, now)?;
+
     let host_shutdown1 = CancellationToken::new();
     let fast_cfg = DirectConfig {
         initial_backoff: Duration::from_millis(50),
@@ -256,22 +300,24 @@ async fn test_host_rejoin_and_buffered_edits() -> Result<()> {
     // Start host accept loop #1.
     let host_task1 = tokio::spawn(run_host_with_endpoint(
         host_ep1.clone(),
-        Arc::clone(&host_doc),
+        Arc::clone(&host_world),
         host_shutdown1.clone(),
         None,
         fast_cfg.clone(),
     ));
 
     // Start joiner with cached ticket and status channel.
-    let join_ep = local_endpoint(None, vec![], lookup.clone(), 0).await?;
-    let join_doc = Arc::new(LoroDoc::new());
+    let join_ep = local_endpoint(Some(join_key.clone()), vec![], lookup.clone(), 0).await?;
+    let mut join_crdt = AuthorizedWorldCrdt::new_joiner(join_key, host_id)?;
+    join_crdt.install_capability_token(join_token, now)?;
+    let join_world = Arc::new(Mutex::new(join_crdt));
     let join_shutdown = CancellationToken::new();
     let (join_status_tx, mut join_status_rx) = mpsc::unbounded_channel();
 
     let join_task = tokio::spawn(run_join_with_endpoint(
         join_ep.clone(),
         cached_ticket,
-        Arc::clone(&join_doc),
+        Arc::clone(&join_world),
         join_shutdown.clone(),
         Some(join_status_tx),
         fast_cfg.clone(),
@@ -291,9 +337,12 @@ async fn test_host_rejoin_and_buffered_edits() -> Result<()> {
     );
 
     // Sync an initial prop.
-    join_doc.get_map("props").insert("initial_prop", 1_i64)?;
-    join_doc.commit();
-    assert!(wait_for_prop(&host_doc, "initial_prop", 1, Duration::from_secs(3)).await);
+    {
+        let guard = join_world.lock().unwrap();
+        guard.doc.get_map("props").insert("initial_prop", 1_i64)?;
+        guard.doc.commit();
+    }
+    assert!(wait_for_prop(&host_world, "initial_prop", 1, Duration::from_secs(3)).await);
 
     // Close host_ep1 directly (WITHOUT cancelling host_shutdown1) to prove `run_host` exits
     // cleanly on `endpoint.accept() -> None` instead of panicking!
@@ -320,12 +369,16 @@ async fn test_host_rejoin_and_buffered_edits() -> Result<()> {
     );
 
     // Buffer a local edit on the joiner WHILE DISCONNECTED.
-    join_doc
-        .get_map("props")
-        .insert("offline_buffered", 999_i64)?;
-    join_doc.commit();
+    {
+        let guard = join_world.lock().unwrap();
+        guard
+            .doc
+            .get_map("props")
+            .insert("offline_buffered", 999_i64)?;
+        guard.doc.commit();
+    }
 
-    // Restart the host on the same SecretKey + port (same cached EndpointTicket) with the same doc.
+    // Restart the host on the same SecretKey + port (same cached EndpointTicket) with the same world.
     let host_ep2 = local_endpoint(
         Some(host_key),
         vec![ALPN.to_vec()],
@@ -336,17 +389,21 @@ async fn test_host_rejoin_and_buffered_edits() -> Result<()> {
     let host_shutdown2 = CancellationToken::new();
     let host_task2 = tokio::spawn(run_host_with_endpoint(
         host_ep2.clone(),
-        Arc::clone(&host_doc),
+        Arc::clone(&host_world),
         host_shutdown2.clone(),
         None,
         fast_cfg.clone(),
     ));
 
     // Also make an edit on the host so we verify bidirectional merge on reconnect.
-    host_doc
-        .get_map("props")
-        .insert("host_after_restart", 777_i64)?;
-    host_doc.commit();
+    {
+        let guard = host_world.lock().unwrap();
+        guard
+            .doc
+            .get_map("props")
+            .insert("host_after_restart", 777_i64)?;
+        guard.doc.commit();
+    }
 
     // Wait for joiner to reconnect (second Connected event).
     let connected_before = join_events
@@ -374,28 +431,42 @@ async fn test_host_rejoin_and_buffered_edits() -> Result<()> {
 
     // Verify buffered offline edit merged into host and host's new edit merged into joiner!
     assert!(
-        wait_for_prop(&host_doc, "offline_buffered", 999, Duration::from_secs(3)).await,
+        wait_for_prop(&host_world, "offline_buffered", 999, Duration::from_secs(3)).await,
         "host should receive joiner's offline buffered edit after reconnect"
     );
     assert!(
-        wait_for_prop(&join_doc, "host_after_restart", 777, Duration::from_secs(3)).await,
+        wait_for_prop(
+            &join_world,
+            "host_after_restart",
+            777,
+            Duration::from_secs(3)
+        )
+        .await,
         "joiner should receive host's post-restart edit after reconnect"
     );
 
     // Also verify the still-running host accepts a second peer sequentially after a drop.
-    let peer2_ep = local_endpoint(None, vec![], lookup.clone(), 0).await?;
-    let peer2_doc = Arc::new(LoroDoc::new());
+    let peer2_ep = local_endpoint(Some(peer2_key.clone()), vec![], lookup.clone(), 0).await?;
+    let peer2_world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_joiner(
+        peer2_key, host_id,
+    )?));
     let peer2_shutdown = CancellationToken::new();
     let peer2_task = tokio::spawn(run_join_with_endpoint(
         peer2_ep.clone(),
         EndpointTicket::new(host_addr),
-        Arc::clone(&peer2_doc),
+        Arc::clone(&peer2_world),
         peer2_shutdown.clone(),
         None,
         fast_cfg,
     ));
     assert!(
-        wait_for_prop(&peer2_doc, "offline_buffered", 999, Duration::from_secs(3)).await,
+        wait_for_prop(
+            &peer2_world,
+            "offline_buffered",
+            999,
+            Duration::from_secs(3)
+        )
+        .await,
         "second peer should be accepted by host loop and receive merged state"
     );
 
@@ -418,12 +489,16 @@ struct SwarmNode {
     endpoint: Endpoint,
     gossip: Gossip,
     router: Router,
-    doc: Arc<LoroDoc>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
 }
 
-async fn spawn_swarm_node(seed: u8, lookup: MemoryLookup) -> Result<SwarmNode> {
+async fn spawn_swarm_node(
+    seed: u8,
+    lookup: MemoryLookup,
+    host_id: Option<EndpointId>,
+) -> Result<SwarmNode> {
     let key = SecretKey::from_bytes(&[seed; 32]);
-    let endpoint = local_endpoint(Some(key), vec![], lookup.clone(), 0).await?;
+    let endpoint = local_endpoint(Some(key.clone()), vec![], lookup.clone(), 0).await?;
     let gossip = Gossip::builder().spawn(endpoint.clone());
     let router = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
@@ -431,13 +506,17 @@ async fn spawn_swarm_node(seed: u8, lookup: MemoryLookup) -> Result<SwarmNode> {
     let addr = endpoint.addr();
     let id = endpoint.id();
     lookup.add_endpoint_info(addr.clone());
+    let crdt = match host_id {
+        None => AuthorizedWorldCrdt::new_host(key, 42, 64.0)?,
+        Some(hid) => AuthorizedWorldCrdt::new_joiner(key, hid)?,
+    };
     Ok(SwarmNode {
         id,
         addr,
         endpoint,
         gossip,
         router,
-        doc: Arc::new(LoroDoc::new()),
+        world: Arc::new(Mutex::new(crdt)),
     })
 }
 
@@ -463,21 +542,39 @@ fn fast_swarm_config(topic: TopicId) -> SwarmConfig {
 /// Verifies:
 /// - Multi-peer bootstrap tickets (`[host, peer_b]`).
 /// - `Event::NeighborUp` and `Event::NeighborDown` are tracked and surfaced via `SwarmStatus`.
-/// - When the original host departs, surviving peers continue syncing CRDT edits and a new
-///   joiner bootstrapped with `[dead_host, peer_b, peer_c]` joins via the surviving peers.
+/// - When the original host departs, surviving authorized builders continue syncing signed CRDT
+///   edits and a new joiner bootstrapped with `[dead_host, peer_b, peer_c]` fails over to the
+///   surviving peers and receives live signed diffs.
 #[tokio::test]
 async fn test_swarm_host_departure_and_failover() -> Result<()> {
     let lookup = MemoryLookup::new();
     let topic = TopicId::from_bytes([0x11; 32]);
     let cfg = fast_swarm_config(topic);
 
-    let host = spawn_swarm_node(1, lookup.clone()).await?;
-    let peer_b = spawn_swarm_node(2, lookup.clone()).await?;
-    let peer_c = spawn_swarm_node(3, lookup.clone()).await?;
-    let peer_d = spawn_swarm_node(4, lookup.clone()).await?;
+    let host = spawn_swarm_node(1, lookup.clone(), None).await?;
+    let peer_b = spawn_swarm_node(2, lookup.clone(), Some(host.id)).await?;
+    let peer_c = spawn_swarm_node(3, lookup.clone(), Some(host.id)).await?;
+    let peer_d = spawn_swarm_node(4, lookup.clone(), Some(host.id)).await?;
 
-    host.doc.get_map("props").insert("host_seed", 100_i64)?;
-    host.doc.commit();
+    // Host promotes peer_b and peer_c to Builder before departing.
+    {
+        let now = current_unix_secs();
+        let mut h = host.world.lock().unwrap();
+        let (tok_b, _) = h.promote_to_builder(peer_b.id, 3600, now)?;
+        let (tok_c, _) = h.promote_to_builder(peer_c.id, 3600, now)?;
+        peer_b
+            .world
+            .lock()
+            .unwrap()
+            .install_capability_token(tok_b, now)?;
+        peer_c
+            .world
+            .lock()
+            .unwrap()
+            .install_capability_token(tok_c, now)?;
+        h.doc.get_map("props").insert("host_seed", 100_i64)?;
+        h.doc.commit();
+    }
 
     let host_shutdown = CancellationToken::new();
     let b_shutdown = CancellationToken::new();
@@ -486,11 +583,12 @@ async fn test_swarm_host_departure_and_failover() -> Result<()> {
 
     let (b_tx, mut b_rx) = mpsc::unbounded_channel();
     let (c_tx, mut c_rx) = mpsc::unbounded_channel();
+    let (d_tx, mut d_rx) = mpsc::unbounded_channel();
 
     let host_task = tokio::spawn(run_planet_swarm_with_rejoin(
         "host",
         host.id,
-        Arc::clone(&host.doc),
+        Arc::clone(&host.world),
         host.gossip.clone(),
         vec![],
         host_shutdown.clone(),
@@ -501,7 +599,7 @@ async fn test_swarm_host_departure_and_failover() -> Result<()> {
     let b_task = tokio::spawn(run_planet_swarm_with_rejoin(
         "joiner",
         peer_b.id,
-        Arc::clone(&peer_b.doc),
+        Arc::clone(&peer_b.world),
         peer_b.gossip.clone(),
         vec![host.id],
         b_shutdown.clone(),
@@ -510,7 +608,7 @@ async fn test_swarm_host_departure_and_failover() -> Result<()> {
     ));
 
     assert!(
-        wait_for_prop(&peer_b.doc, "host_seed", 100, Duration::from_secs(5)).await,
+        wait_for_prop(&peer_b.world, "host_seed", 100, Duration::from_secs(5)).await,
         "peer_b should sync initial state from host"
     );
 
@@ -518,7 +616,7 @@ async fn test_swarm_host_departure_and_failover() -> Result<()> {
     let c_task = tokio::spawn(run_planet_swarm_with_rejoin(
         "joiner",
         peer_c.id,
-        Arc::clone(&peer_c.doc),
+        Arc::clone(&peer_c.world),
         peer_c.gossip.clone(),
         vec![host.id, peer_b.id],
         c_shutdown.clone(),
@@ -527,7 +625,7 @@ async fn test_swarm_host_departure_and_failover() -> Result<()> {
     ));
 
     assert!(
-        wait_for_prop(&peer_c.doc, "host_seed", 100, Duration::from_secs(5)).await,
+        wait_for_prop(&peer_c.world, "host_seed", 100, Duration::from_secs(5)).await,
         "peer_c should sync initial state via multi-peer bootstrap"
     );
 
@@ -575,32 +673,75 @@ async fn test_swarm_host_departure_and_failover() -> Result<()> {
         "at least one surviving peer should observe NeighborDown for departed host"
     );
 
-    // Surviving peers continue syncing new edits after host departure.
-    peer_b
-        .doc
-        .get_map("props")
-        .insert("after_host_left", 202_i64)?;
-    peer_b.doc.commit();
+    // Surviving authorized builders continue syncing new signed edits after host departure.
+    {
+        let guard = peer_b.world.lock().unwrap();
+        guard
+            .doc
+            .get_map("props")
+            .insert("after_host_left", 202_i64)?;
+        guard.doc.commit();
+    }
     assert!(
-        wait_for_prop(&peer_c.doc, "after_host_left", 202, Duration::from_secs(5)).await,
-        "peer_c should receive edits from peer_b after host departs"
+        wait_for_prop(
+            &peer_c.world,
+            "after_host_left",
+            202,
+            Duration::from_secs(5)
+        )
+        .await,
+        "peer_c should receive signed edits from peer_b after host departs"
     );
 
-    // peer_d joins using multi-peer bootstrap including the dead host + surviving peers!
+    // peer_d rejoins with cached prior world snapshot using multi-peer bootstrap including the dead
+    // host + surviving peers, verifying bootstrap failover and live signed diff propagation!
+    let cached_snapshot = peer_b
+        .world
+        .lock()
+        .unwrap()
+        .doc
+        .export(ExportMode::Snapshot)?;
+    peer_d.world.lock().unwrap().doc.import(&cached_snapshot)?;
     let d_task = tokio::spawn(run_planet_swarm_with_rejoin(
         "joiner",
         peer_d.id,
-        Arc::clone(&peer_d.doc),
+        Arc::clone(&peer_d.world),
         peer_d.gossip.clone(),
         vec![host.id, peer_b.id, peer_c.id],
         d_shutdown.clone(),
-        None,
+        Some(d_tx),
         cfg,
     ));
 
+    let mut d_events = Vec::new();
+    let b_id = peer_b.id;
+    let c_id = peer_c.id;
     assert!(
-        wait_for_prop(&peer_d.doc, "after_host_left", 202, Duration::from_secs(5)).await,
-        "peer_d should fail over to surviving bootstrap peers and sync state"
+        wait_for_status(&mut d_rx, &mut d_events, Duration::from_secs(5), |ev| {
+            matches!(ev, SwarmStatus::NeighborUp { peer, .. } if *peer == b_id || *peer == c_id)
+        })
+        .await,
+        "peer_d should fail over to surviving bootstrap peers: {d_events:?}"
+    );
+
+    // Once peer_d has joined via surviving peers, live signed edits from peer_b propagate to peer_d.
+    {
+        let guard = peer_b.world.lock().unwrap();
+        guard
+            .doc
+            .get_map("props")
+            .insert("live_after_failover", 303_i64)?;
+        guard.doc.commit();
+    }
+    assert!(
+        wait_for_prop(
+            &peer_d.world,
+            "live_after_failover",
+            303,
+            Duration::from_secs(5)
+        )
+        .await,
+        "peer_d should receive live signed diffs from surviving builder peer_b after failover"
     );
 
     // Clean shutdown.
@@ -656,11 +797,14 @@ async fn test_swarm_lagged_resync() -> Result<()> {
     let topic = TopicId::from_bytes([0x22; 32]);
     let cfg = fast_swarm_config(topic);
 
-    let peer_a = spawn_swarm_node(11, lookup.clone()).await?;
-    let peer_b = spawn_swarm_node(12, lookup.clone()).await?;
+    let peer_a = spawn_swarm_node(11, lookup.clone(), None).await?;
+    let peer_b = spawn_swarm_node(12, lookup.clone(), Some(peer_a.id)).await?;
 
-    peer_a.doc.get_map("props").insert("initial", 1_i64)?;
-    peer_a.doc.commit();
+    {
+        let guard = peer_a.world.lock().unwrap();
+        guard.doc.get_map("props").insert("initial", 1_i64)?;
+        guard.doc.commit();
+    }
 
     let (a_sender, a_receiver) = peer_a.gossip.subscribe(topic, vec![]).await?.split();
     let (b_sender, mut b_receiver) = peer_b
@@ -676,7 +820,7 @@ async fn test_swarm_lagged_resync() -> Result<()> {
     let a_task = tokio::spawn(run_planet_swarm(
         "host",
         peer_a.id,
-        Arc::clone(&peer_a.doc),
+        Arc::clone(&peer_a.world),
         a_sender,
         a_receiver,
         a_shutdown.clone(),
@@ -698,7 +842,7 @@ async fn test_swarm_lagged_resync() -> Result<()> {
     let b_task = tokio::spawn(run_planet_swarm_stream(
         "joiner",
         peer_b.id,
-        Arc::clone(&peer_b.doc),
+        Arc::clone(&peer_b.world),
         b_sender,
         wrapped_stream,
         b_neighbors,
@@ -710,23 +854,26 @@ async fn test_swarm_lagged_resync() -> Result<()> {
 
     // Confirm initial sync works.
     assert!(
-        wait_for_prop(&peer_b.doc, "initial", 1, Duration::from_secs(5)).await,
+        wait_for_prop(&peer_b.world, "initial", 1, Duration::from_secs(5)).await,
         "peer_b should sync initial state"
     );
 
     // Simulate lag: drop incoming live diffs on peer_b while peer_a commits a new edit.
     drop_received.store(true, std::sync::atomic::Ordering::Relaxed);
-    peer_a
-        .doc
-        .get_map("props")
-        .insert("missed_during_lag", 1234_i64)?;
-    peer_a.doc.commit();
+    {
+        let guard = peer_a.world.lock().unwrap();
+        guard
+            .doc
+            .get_map("props")
+            .insert("missed_during_lag", 1234_i64)?;
+        guard.doc.commit();
+    }
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     // Confirm peer_b missed the live broadcast.
     assert!(
         !wait_for_prop(
-            &peer_b.doc,
+            &peer_b.world,
             "missed_during_lag",
             1234,
             Duration::from_millis(100)
@@ -753,7 +900,7 @@ async fn test_swarm_lagged_resync() -> Result<()> {
     );
     assert!(
         wait_for_prop(
-            &peer_b.doc,
+            &peer_b.world,
             "missed_during_lag",
             1234,
             Duration::from_secs(5)
@@ -774,26 +921,25 @@ async fn test_swarm_lagged_resync() -> Result<()> {
 /// Test 5: Single-responder delta sync and responder failover on timeout retry.
 ///
 /// Verifies:
-/// - Only the lowest active `EndpointId` replies to `MSG_SYNC_REQ` (not all peers broadcasting
-///   snapshots), and the reply uses `ExportMode::updates(&vv)` (strictly smaller than full
-///   `ExportMode::Snapshot` when the joiner already has prior history).
+/// - Only the lowest active host `EndpointId` replies to `MSG_SYNC_REQ` (not all peers broadcasting
+///   snapshots), and the reply uses host-signed `ExportMode::updates(&vv)` (strictly smaller than
+///   full `ExportMode::Snapshot` when the joiner already has prior history).
 /// - If the elected lowest responder drops/fails to answer before timeout, the joiner retries
-///   with incremented `attempt` and the next active peer answers.
+///   with incremented `attempt` and the next active host peer answers.
 #[tokio::test]
 async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()> {
     let lookup = MemoryLookup::new();
     let topic = TopicId::from_bytes([0x33; 32]);
 
-    // Create 3 swarm peers and sort them by EndpointId so we know exact lowest/middle/highest.
-    let mut nodes = vec![
-        spawn_swarm_node(21, lookup.clone()).await?,
-        spawn_swarm_node(22, lookup.clone()).await?,
-        spawn_swarm_node(23, lookup.clone()).await?,
-    ];
-    nodes.sort_by_key(|n| n.id);
-    let node_highest = nodes.pop().unwrap();
-    let node_middle = nodes.pop().unwrap();
-    let node_lowest = nodes.pop().unwrap();
+    // Pre-sort 3 deterministic seeds by EndpointId so we know exact lowest/middle/highest
+    // before constructing AuthorizedWorldCrdt with `node_lowest` as Host.
+    let mut seeds = [21u8, 22u8, 23u8];
+    seeds.sort_by_key(|&s| SecretKey::from_bytes(&[s; 32]).public());
+    let low_host_id = SecretKey::from_bytes(&[seeds[0]; 32]).public();
+
+    let node_lowest = spawn_swarm_node(seeds[0], lookup.clone(), None).await?;
+    let node_middle = spawn_swarm_node(seeds[1], lookup.clone(), Some(low_host_id)).await?;
+    let node_highest = spawn_swarm_node(seeds[2], lookup.clone(), Some(low_host_id)).await?;
     assert!(node_lowest.id < node_middle.id && node_middle.id < node_highest.id);
 
     // Build a shared doc with sizable base history + one new delta edit.
@@ -822,10 +968,10 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
 
     // Import full state into all 3 swarm peers.
     for node in [&node_lowest, &node_middle, &node_highest] {
-        node.doc.import(&full_snapshot)?;
+        node.world.lock().unwrap().doc.import(&full_snapshot)?;
     }
 
-    // Part 1: Normal single-responder delta sync (lowest active peer answers, others stay silent).
+    // Part 1: Normal single-responder delta sync (lowest active host answers, others stay silent).
     let cfg = fast_swarm_config(topic);
     let low_shutdown = CancellationToken::new();
     let mid_shutdown = CancellationToken::new();
@@ -839,7 +985,7 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     let low_task = tokio::spawn(run_planet_swarm_with_rejoin(
         "host",
         node_lowest.id,
-        Arc::clone(&node_lowest.doc),
+        Arc::clone(&node_lowest.world),
         node_lowest.gossip.clone(),
         vec![],
         low_shutdown.clone(),
@@ -847,9 +993,9 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
         cfg.clone(),
     ));
     let mid_task = tokio::spawn(run_planet_swarm_with_rejoin(
-        "host",
+        "joiner",
         node_middle.id,
-        Arc::clone(&node_middle.doc),
+        Arc::clone(&node_middle.world),
         node_middle.gossip.clone(),
         vec![node_lowest.id],
         mid_shutdown.clone(),
@@ -857,9 +1003,9 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
         cfg.clone(),
     ));
     let high_task = tokio::spawn(run_planet_swarm_with_rejoin(
-        "host",
+        "joiner",
         node_highest.id,
-        Arc::clone(&node_highest.doc),
+        Arc::clone(&node_highest.world),
         node_highest.gossip.clone(),
         vec![node_lowest.id, node_middle.id],
         high_shutdown.clone(),
@@ -891,13 +1037,13 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Joiner J1 already has base_snapshot and needs only the delta (`delta_only_prop`).
-    let joiner1 = spawn_swarm_node(24, lookup.clone()).await?;
-    joiner1.doc.import(&base_snapshot)?;
+    let joiner1 = spawn_swarm_node(24, lookup.clone(), Some(low_host_id)).await?;
+    joiner1.world.lock().unwrap().doc.import(&base_snapshot)?;
     let j1_shutdown = CancellationToken::new();
     let j1_task = tokio::spawn(run_planet_swarm_with_rejoin(
         "joiner",
         joiner1.id,
-        Arc::clone(&joiner1.doc),
+        Arc::clone(&joiner1.world),
         joiner1.gossip.clone(),
         vec![node_lowest.id, node_middle.id, node_highest.id],
         j1_shutdown.clone(),
@@ -906,8 +1052,14 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     ));
 
     assert!(
-        wait_for_prop(&joiner1.doc, "delta_only_prop", 555, Duration::from_secs(5)).await,
-        "joiner1 should receive delta_only_prop via delta sync"
+        wait_for_prop(
+            &joiner1.world,
+            "delta_only_prop",
+            555,
+            Duration::from_secs(5)
+        )
+        .await,
+        "joiner1 should receive delta_only_prop via host-signed delta sync"
     );
 
     // Wait briefly for any erroneous duplicate replies, then drain all responder events.
@@ -948,7 +1100,7 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     assert_eq!(
         low_replies.len(),
         1,
-        "lowest active peer must reply exactly once to joiner1; low={low_replies:?}, mid={mid_replies}, high={high_replies}"
+        "lowest active host peer must reply exactly once to joiner1; low={low_replies:?}, mid={mid_replies}, high={high_replies}"
     );
     assert_eq!(
         mid_replies + high_replies,
@@ -976,20 +1128,30 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     node_middle.router.shutdown().await?;
     node_highest.router.shutdown().await?;
 
-    // Part 2: Elected responder (`lowest`) drops/suppresses reply -> timeout retry elects `middle`.
+    // Part 2: Elected responder (`peer_first`, non-host/suppressed) does not reply -> timeout
+    // retry elects `peer_second` (host), which replies with a host-signed delta.
     let lookup2 = MemoryLookup::new();
     let topic2 = TopicId::from_bytes([0x34; 32]);
-    let mut nodes2 = vec![
-        spawn_swarm_node(31, lookup2.clone()).await?,
-        spawn_swarm_node(32, lookup2.clone()).await?,
-    ];
-    nodes2.sort_by_key(|n| n.id);
-    let peer_second = nodes2.pop().unwrap();
-    let peer_first = nodes2.pop().unwrap();
+    let mut seeds2 = [31u8, 32u8];
+    seeds2.sort_by_key(|&s| SecretKey::from_bytes(&[s; 32]).public());
+    let second_host_id = SecretKey::from_bytes(&[seeds2[1]; 32]).public();
+
+    let peer_first = spawn_swarm_node(seeds2[0], lookup2.clone(), Some(second_host_id)).await?;
+    let peer_second = spawn_swarm_node(seeds2[1], lookup2.clone(), None).await?;
     assert!(peer_first.id < peer_second.id);
 
-    peer_first.doc.import(&full_snapshot)?;
-    peer_second.doc.import(&full_snapshot)?;
+    peer_first
+        .world
+        .lock()
+        .unwrap()
+        .doc
+        .import(&full_snapshot)?;
+    peer_second
+        .world
+        .lock()
+        .unwrap()
+        .doc
+        .import(&full_snapshot)?;
 
     let mut silent_cfg = fast_swarm_config(topic2);
     silent_cfg.suppress_sync_replies = true; // Simulate elected responder dropping before replying.
@@ -1000,9 +1162,9 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     let (second_tx, mut second_rx) = mpsc::unbounded_channel();
 
     let first_task = tokio::spawn(run_planet_swarm_with_rejoin(
-        "host",
+        "joiner",
         peer_first.id,
-        Arc::clone(&peer_first.doc),
+        Arc::clone(&peer_first.world),
         peer_first.gossip.clone(),
         vec![],
         first_shutdown.clone(),
@@ -1012,7 +1174,7 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     let second_task = tokio::spawn(run_planet_swarm_with_rejoin(
         "host",
         peer_second.id,
-        Arc::clone(&peer_second.doc),
+        Arc::clone(&peer_second.world),
         peer_second.gossip.clone(),
         vec![peer_first.id],
         second_shutdown.clone(),
@@ -1033,13 +1195,13 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     );
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    let joiner2 = spawn_swarm_node(33, lookup2.clone()).await?;
+    let joiner2 = spawn_swarm_node(33, lookup2.clone(), Some(second_host_id)).await?;
     let j2_shutdown = CancellationToken::new();
     let (j2_tx, mut j2_rx) = mpsc::unbounded_channel();
     let j2_task = tokio::spawn(run_planet_swarm_with_rejoin(
         "joiner",
         joiner2.id,
-        Arc::clone(&joiner2.doc),
+        Arc::clone(&joiner2.world),
         joiner2.gossip.clone(),
         vec![peer_first.id, peer_second.id],
         j2_shutdown.clone(),
@@ -1048,10 +1210,16 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     ));
 
     // Joiner2 must timeout on attempt 0 (unanswered by peer_first), retry on attempt 1,
-    // and receive the delta from peer_second!
+    // and receive the host-signed delta from peer_second!
     assert!(
-        wait_for_prop(&joiner2.doc, "delta_only_prop", 555, Duration::from_secs(5)).await,
-        "joiner2 should recover via timeout retry selecting the next active peer"
+        wait_for_prop(
+            &joiner2.world,
+            "delta_only_prop",
+            555,
+            Duration::from_secs(5)
+        )
+        .await,
+        "joiner2 should recover via timeout retry selecting the next active host peer"
     );
 
     let mut j2_events = Vec::new();
@@ -1084,5 +1252,252 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     joiner2.router.shutdown().await?;
     peer_first.router.shutdown().await?;
     peer_second.router.shutdown().await?;
+    Ok(())
+}
+
+/// Test 6: Adversarial loopback verification on `run_planet_swarm`.
+///
+/// Sends an unsigned raw Loro update (`marker = "unauth-swarm-test"`), an oversized
+/// `MSG_CRDT_DIFF` frame, and a forged non-host `MSG_SYNC_RESP` from an unauthorized peer
+/// and verifies that all three are dropped with `SwarmStatus::Moderation` and never mutate `LoroDoc`.
+#[tokio::test]
+async fn test_swarm_rejects_unsigned_oversized_and_non_host_frames() -> Result<()> {
+    let lookup = MemoryLookup::new();
+    let topic = TopicId::from_bytes([0x66; 32]);
+    let cfg = fast_swarm_config(topic);
+
+    let max_wire = MAX_CRDT_ENVELOPE_FRAME_BYTES + 1024;
+    let host_key = SecretKey::from_bytes(&[41u8; 32]);
+    let host_ep = local_endpoint(Some(host_key.clone()), vec![], lookup.clone(), 0).await?;
+    let host_gossip = Gossip::builder()
+        .max_message_size(max_wire)
+        .spawn(host_ep.clone());
+    let host_router = Router::builder(host_ep.clone())
+        .accept(iroh_gossip::ALPN, host_gossip.clone())
+        .spawn();
+    lookup.add_endpoint_info(host_ep.addr());
+    let host_id = host_ep.id();
+    let host_world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_host(
+        host_key, 42, 64.0,
+    )?));
+
+    let attacker_key = SecretKey::from_bytes(&[42u8; 32]);
+    let attacker_ep = local_endpoint(Some(attacker_key.clone()), vec![], lookup.clone(), 0).await?;
+    let attacker_gossip = Gossip::builder()
+        .max_message_size(max_wire)
+        .spawn(attacker_ep.clone());
+    let attacker_router = Router::builder(attacker_ep.clone())
+        .accept(iroh_gossip::ALPN, attacker_gossip.clone())
+        .spawn();
+    lookup.add_endpoint_info(attacker_ep.addr());
+
+    let (host_sender, host_receiver) = host_gossip.subscribe(topic, vec![]).await?.split();
+    let (attacker_sender, mut attacker_receiver) = attacker_gossip
+        .subscribe(topic, vec![host_id])
+        .await?
+        .split();
+
+    let host_shutdown = CancellationToken::new();
+    let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+    let host_task = tokio::spawn(run_planet_swarm(
+        "host",
+        host_id,
+        Arc::clone(&host_world),
+        host_sender,
+        host_receiver,
+        host_shutdown.clone(),
+        Some(status_tx),
+        cfg,
+    ));
+
+    attacker_receiver.joined().await?;
+
+    let rogue_doc = LoroDoc::new();
+    rogue_doc
+        .get_map("props")
+        .insert("marker", "unauth-swarm-test")?;
+    rogue_doc.commit();
+    let raw_loro = rogue_doc.export(ExportMode::all_updates())?;
+
+    // 1. Unsigned raw Loro frame on MSG_CRDT_DIFF (0x01) over live gossip.
+    let mut unsigned_frame = Vec::with_capacity(1 + raw_loro.len());
+    unsigned_frame.push(0x01);
+    unsigned_frame.extend_from_slice(&raw_loro);
+    attacker_sender
+        .broadcast(Bytes::from(unsigned_frame))
+        .await?;
+
+    // 2. Oversized MSG_CRDT_DIFF frame exceeding MAX_CRDT_ENVELOPE_FRAME_BYTES over live gossip
+    //    to verify swarm's pre-decode frame size guard.
+    let mut oversized_frame = vec![0u8; 1 + MAX_CRDT_ENVELOPE_FRAME_BYTES + 16];
+    oversized_frame[0] = 0x01;
+    attacker_sender
+        .broadcast(Bytes::from(oversized_frame))
+        .await?;
+
+    // 3. Forged non-host MSG_SYNC_RESP (0x04) carrying an AuthoritativeSnapshot signed by attacker.
+    let forged_env = SignedDiffEnvelope::sign(
+        &attacker_key,
+        DiffKind::AuthoritativeSnapshot,
+        1,
+        None,
+        raw_loro,
+    );
+    let forged_bytes = forged_env.encode()?;
+    let mut forged_sync_resp = Vec::with_capacity(1 + 32 + 8 + 4 + forged_bytes.len());
+    forged_sync_resp.push(0x04);
+    forged_sync_resp.extend_from_slice(host_id.as_bytes());
+    forged_sync_resp.extend_from_slice(&1u64.to_be_bytes());
+    forged_sync_resp.extend_from_slice(&(forged_bytes.len() as u32).to_be_bytes());
+    forged_sync_resp.extend_from_slice(&forged_bytes);
+    attacker_sender
+        .broadcast(Bytes::from(forged_sync_resp))
+        .await?;
+
+    let mut events = Vec::new();
+    assert!(
+        wait_for_status(&mut status_rx, &mut events, Duration::from_secs(5), |ev| {
+            matches!(
+                ev,
+                SwarmStatus::Moderation(m) if m.reason == ModerationReason::InvalidEnvelopeSignature
+            )
+        })
+        .await,
+        "expected InvalidEnvelopeSignature moderation event, got {events:?}"
+    );
+    assert!(
+        wait_for_status(&mut status_rx, &mut events, Duration::from_secs(5), |ev| {
+            matches!(
+                ev,
+                SwarmStatus::Moderation(m) if matches!(m.reason, ModerationReason::PayloadTooLarge { .. })
+            )
+        })
+        .await,
+        "expected PayloadTooLarge moderation event, got {events:?}"
+    );
+    assert!(
+        wait_for_status(&mut status_rx, &mut events, Duration::from_secs(5), |ev| {
+            matches!(
+                ev,
+                SwarmStatus::Moderation(m) if matches!(m.reason, ModerationReason::HostOnlyOperation { .. })
+            )
+        })
+        .await,
+        "expected HostOnlyOperation moderation event for non-host MSG_SYNC_RESP, got {events:?}"
+    );
+
+    assert!(
+        host_world
+            .lock()
+            .unwrap()
+            .doc
+            .get_map("props")
+            .get("marker")
+            .is_none(),
+        "swarm host LoroDoc must not import unsigned raw Loro or forged non-host frames"
+    );
+
+    host_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    attacker_router.shutdown().await?;
+    attacker_ep.close().await;
+    host_router.shutdown().await?;
+    host_ep.close().await;
+    Ok(())
+}
+
+/// Test 7: Adversarial loopback verification on `direct::run_session_with_config`.
+///
+/// Connects an unauthorized peer directly over `direct::ALPN` and writes an unsigned raw Loro
+/// frame (`marker = "unauth-direct-test"`), verifying that it is rejected with
+/// `DirectStatus::Moderation(MalformedLoroBlob)` and does not mutate `LoroDoc`.
+#[tokio::test]
+async fn test_direct_session_rejects_unsigned_raw_loro_frame() -> Result<()> {
+    let lookup = MemoryLookup::new();
+    let host_key = SecretKey::generate();
+    let host_ep = local_endpoint(
+        Some(host_key.clone()),
+        vec![ALPN.to_vec()],
+        lookup.clone(),
+        0,
+    )
+    .await?;
+    let attacker_ep = local_endpoint(None, vec![], lookup.clone(), 0).await?;
+
+    let host_addr = host_ep.addr();
+    lookup.add_endpoint_info(host_addr.clone());
+
+    let host_world = new_host_world(host_key)?;
+    let (status_tx, mut status_rx) = mpsc::unbounded_channel();
+    let host_shutdown = CancellationToken::new();
+    let host_ep_clone = host_ep.clone();
+    let host_world_clone = Arc::clone(&host_world);
+    let host_shutdown_clone = host_shutdown.clone();
+    let cfg = DirectConfig {
+        enable_edit_sim: false,
+        ..Default::default()
+    };
+    let host_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("incoming peer");
+        let conn = incoming.await.expect("handshake");
+        let (send, recv) = conn.accept_bi().await.expect("accept_bi");
+        run_session_with_config(
+            "host",
+            conn,
+            host_world_clone,
+            send,
+            recv,
+            host_shutdown_clone,
+            Some(status_tx),
+            cfg,
+            Arc::new(AtomicU32::new(1)),
+        )
+        .await
+    });
+
+    let conn = attacker_ep.connect(host_addr, ALPN).await?;
+    let (mut send, _recv) = conn.open_bi().await?;
+
+    let rogue_doc = LoroDoc::new();
+    rogue_doc
+        .get_map("props")
+        .insert("marker", "unauth-direct-test")?;
+    rogue_doc.commit();
+    let raw_loro = rogue_doc.export(ExportMode::all_updates())?;
+
+    // Send MSG_CRDT_DIFF (0x01) carrying raw unsigned Loro bytes (no SignedDiffEnvelope).
+    let frame_len = (1 + raw_loro.len()) as u32;
+    send.write_all(&frame_len.to_be_bytes()).await?;
+    send.write_all(&[0x01]).await?;
+    send.write_all(&raw_loro).await?;
+    send.flush().await?;
+
+    let mut events = Vec::new();
+    assert!(
+        wait_for_status(&mut status_rx, &mut events, Duration::from_secs(5), |ev| {
+            matches!(
+                ev,
+                DirectStatus::Moderation(m) if m.reason == ModerationReason::InvalidEnvelopeSignature
+            )
+        })
+        .await,
+        "expected DirectStatus::Moderation(InvalidEnvelopeSignature), got {events:?}"
+    );
+
+    assert!(
+        host_world
+            .lock()
+            .unwrap()
+            .doc
+            .get_map("props")
+            .get("marker")
+            .is_none(),
+        "direct session host LoroDoc must not import unsigned raw Loro frame"
+    );
+
+    host_shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(3), host_task).await;
+    attacker_ep.close().await;
+    host_ep.close().await;
     Ok(())
 }

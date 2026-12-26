@@ -287,6 +287,12 @@ impl WorldCrdt {
             .map_err(|e| CrdtError::Loro(e.to_string()))
     }
 
+    pub fn export_updates_from(&self, vv: &loro::VersionVector) -> Result<Vec<u8>, CrdtError> {
+        self.doc
+            .export(ExportMode::updates(vv))
+            .map_err(|e| CrdtError::Loro(e.to_string()))
+    }
+
     pub fn import_bytes(&self, bytes: &[u8]) -> Result<(), CrdtError> {
         self.doc
             .import(bytes)

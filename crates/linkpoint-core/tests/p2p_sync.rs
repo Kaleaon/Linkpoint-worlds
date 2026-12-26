@@ -1,9 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use iroh::SecretKey;
 use linkpoint_core::{
-    AvatarPacket, AvatarPacketFilter, ManifoldKind, WorldCrdt, WorldEndpoint, WorldInviteLink,
+    AvatarPacket, AvatarPacketFilter, ManifoldKind, NetError, WorldCrdt, WorldEndpoint,
+    WorldInviteLink, ALPN,
 };
+use loro::{ExportMode, LoroDoc, VersionVector};
+use worlds_core::{DiffKind, ModerationReason, SignedDiffEnvelope};
 
 #[tokio::test]
 async fn two_peers_sync_loro_world_seed_and_32_byte_avatar_datagrams() {
@@ -36,6 +40,10 @@ async fn two_peers_sync_loro_world_seed_and_32_byte_avatar_datagrams() {
         )
         .expect("spawn initial host object");
 
+    // 2. Joiner binds local endpoint and receives a host-signed Builder capability token.
+    let joiner_ep = WorldEndpoint::bind_local().await.expect("bind joiner");
+    let joiner_token = host_ep.issue_builder_token(joiner_ep.id(), 3600);
+
     let host_world_clone = Arc::clone(&host_world);
     let host_task = tokio::spawn(async move {
         let mut session = host_ep
@@ -43,7 +51,7 @@ async fn two_peers_sync_loro_world_seed_and_32_byte_avatar_datagrams() {
             .await
             .expect("accept peer");
 
-        // Reliable stream: send initial LoroDoc snapshot and receive joiner's update.
+        // Reliable stream: send initial host-signed LoroDoc snapshot and receive joiner's signed diff.
         session.send_crdt_snapshot().await.expect("send snapshot");
         session
             .recv_and_import_crdt_frame()
@@ -66,15 +74,17 @@ async fn two_peers_sync_loro_world_seed_and_32_byte_avatar_datagrams() {
         (host_ep, joiner_pkt)
     });
 
-    // 2. Joiner connects via the parsed deep-link EndpointTicket with an empty LoroDoc.
-    let joiner_ep = WorldEndpoint::bind_local().await.expect("bind joiner");
+    // Joiner connects via the parsed deep-link EndpointTicket with an empty LoroDoc.
     let joiner_world = Arc::new(WorldCrdt::empty());
     let mut joiner_session = joiner_ep
         .connect_ticket(&parsed_invite.ticket, Arc::clone(&joiner_world))
         .await
         .expect("connect to host");
+    joiner_session
+        .install_capability_token(joiner_token)
+        .expect("install capability token");
 
-    // In QUIC, open_bi() is lazy until the initiator writes; send joiner's initial snapshot
+    // In QUIC, open_bi() is lazy until the initiator writes; send joiner's signed incremental diff
     // (containing a joiner-placed object) so the host's accept_bi() wakes immediately.
     joiner_world
         .spawn_object(
@@ -85,12 +95,15 @@ async fn two_peers_sync_loro_world_seed_and_32_byte_avatar_datagrams() {
             [2.0, 2.0, 2.0],
         )
         .expect("spawn joiner object");
+    let joiner_diff = joiner_world
+        .export_updates_from(&VersionVector::default())
+        .expect("export joiner incremental diff");
     joiner_session
-        .send_crdt_snapshot()
+        .send_crdt_frame(&joiner_diff)
         .await
-        .expect("send joiner snapshot");
+        .expect("send joiner signed diff");
 
-    // Receive host's LoroDoc snapshot and verify world_seed, radius, manifold, and merged scene.
+    // Receive host's signed LoroDoc snapshot and verify world_seed, radius, manifold, and merged scene.
     joiner_session
         .recv_and_import_crdt_frame()
         .await
@@ -134,5 +147,108 @@ async fn two_peers_sync_loro_world_seed_and_32_byte_avatar_datagrams() {
     );
 
     joiner_ep.close().await;
+    host_ep.close().await;
+}
+
+#[tokio::test]
+async fn recv_and_import_crdt_frame_rejects_unsigned_raw_loro_and_non_host_snapshots() {
+    let host_ep = WorldEndpoint::bind_local().await.expect("bind host");
+    let host_addr = host_ep.endpoint().addr();
+    let host_world =
+        Arc::new(WorldCrdt::new(1337, ManifoldKind::Sphere, 64.0).expect("create host world"));
+
+    let host_world_clone = Arc::clone(&host_world);
+    let host_task = tokio::spawn(async move {
+        let mut session = host_ep
+            .accept_peer(host_world_clone)
+            .await
+            .expect("accept attacker");
+
+        // Frame 1: unsigned raw Loro update must be rejected with Moderation(InvalidEnvelopeSignature).
+        let err1 = session
+            .recv_and_import_crdt_frame()
+            .await
+            .expect_err("unsigned raw Loro update must be rejected");
+        assert!(
+            matches!(
+                err1,
+                NetError::Moderation(ref ev)
+                    if ev.reason == ModerationReason::InvalidEnvelopeSignature
+            ),
+            "expected InvalidEnvelopeSignature moderation error, got {err1:?}"
+        );
+
+        // Frame 2: non-host signed AuthoritativeSnapshot must be rejected with HostOnlyOperation.
+        let err2 = session
+            .recv_and_import_crdt_frame()
+            .await
+            .expect_err("non-host snapshot must be rejected");
+        assert!(
+            matches!(
+                err2,
+                NetError::Moderation(ref ev)
+                    if matches!(ev.reason, ModerationReason::HostOnlyOperation { .. })
+            ),
+            "expected HostOnlyOperation moderation error, got {err2:?}"
+        );
+
+        host_ep
+    });
+
+    // Attacker connects directly over raw QUIC ALPN and sends:
+    // (1) raw unsigned Loro bytes containing marker = "unauth-linkpoint-core-test"
+    // (2) a self-signed AuthoritativeSnapshot from a non-host key
+    let attacker_key = SecretKey::generate();
+    let attacker_ep = WorldEndpoint::bind_local_with_key(attacker_key.clone())
+        .await
+        .expect("bind attacker");
+    let conn = attacker_ep
+        .endpoint()
+        .connect(host_addr, ALPN)
+        .await
+        .expect("connect attacker");
+    let (mut send, _recv) = conn.open_bi().await.expect("open_bi");
+
+    let rogue_doc = LoroDoc::new();
+    rogue_doc
+        .get_map("props")
+        .insert("marker", "unauth-linkpoint-core-test")
+        .expect("insert marker");
+    rogue_doc.commit();
+    let raw_loro = rogue_doc
+        .export(ExportMode::all_updates())
+        .expect("export raw loro");
+
+    // Send frame 1: raw unsigned Loro bytes.
+    send.write_all(&(raw_loro.len() as u32).to_be_bytes())
+        .await
+        .expect("write raw len");
+    send.write_all(&raw_loro).await.expect("write raw payload");
+
+    // Send frame 2: forged non-host AuthoritativeSnapshot envelope.
+    let forged_snapshot = SignedDiffEnvelope::sign(
+        &attacker_key,
+        DiffKind::AuthoritativeSnapshot,
+        1,
+        None,
+        raw_loro,
+    );
+    let forged_bytes = forged_snapshot.encode().expect("encode forged snapshot");
+    send.write_all(&(forged_bytes.len() as u32).to_be_bytes())
+        .await
+        .expect("write forged len");
+    send.write_all(&forged_bytes)
+        .await
+        .expect("write forged payload");
+    send.finish().expect("finish attacker stream");
+
+    let host_ep = host_task.await.expect("host task completed");
+
+    assert!(
+        host_world.doc.get_map("props").get("marker").is_none(),
+        "host LoroDoc must not import unsigned raw Loro or forged non-host snapshot"
+    );
+
+    attacker_ep.close().await;
     host_ep.close().await;
 }

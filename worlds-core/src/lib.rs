@@ -136,8 +136,9 @@ pub use crdt_worker::{
 pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
-    WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
-    MSG_CHECKPOINT_RESTORE, MSG_CRDT_DIFF, MSG_SYNC_REQ,
+    WatermarkIssuanceRecord, MAX_CRDT_ENVELOPE_FRAME_BYTES, MAX_DIFF_BYTES, MAX_ENVELOPE_BYTES,
+    MAX_ENVELOPE_OVERHEAD, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT, MSG_CHECKPOINT_RESTORE,
+    MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 pub use error::AssetError;
 pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
@@ -208,7 +209,10 @@ pub use social::{
     SOCIAL_PROTOCOL_VERSION,
 };
 pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
-pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
+pub use verify::{
+    verify_and_import_envelope, verify_envelope_for_doc, ImportOutcome, ModerationEvent,
+    ModerationReason,
+};
 pub use voice::{
     compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
     AdmittedPeers, IncomingVoiceSignal, ListenerPose, LocalMicState, PeerVoiceState,
