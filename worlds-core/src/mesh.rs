@@ -22,17 +22,26 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode};
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
 use iroh_tickets::endpoint::EndpointTicket;
-use loro::{ExportMode, LoroDoc};
 use n0_future::StreamExt;
 use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 
+use crate::acl::current_unix_secs;
 use crate::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
+use crate::crdt::AuthorizedWorldCrdt;
+use crate::envelope::{DiffKind, SignedDiffEnvelope, MAX_CRDT_ENVELOPE_FRAME_BYTES};
 pub use crate::mesh_packet::{
     AvatarPacket, GossipMessage, PresenceHeartbeat, SyncRequest, SyncResponse, TickFilter,
     AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
 };
+use crate::mesh_packet::{MSG_CRDT_DIFF, MSG_SYNC_RESP};
 use crate::swarm::elect_sync_responder;
+use crate::verify::{verify_and_import_envelope, ModerationEvent, ModerationReason};
+
+/// Fixed byte header size of a `SyncResponse` payload (`requester` + `attempt` + `nonce`).
+const SYNC_RESP_HEADER_BYTES: usize = 32 + 4 + 8;
+/// Maximum accepted `MSG_SYNC_RESP` payload bytes before decoding.
+const MAX_SYNC_RESP_FRAME_BYTES: usize = SYNC_RESP_HEADER_BYTES + MAX_CRDT_ENVELOPE_FRAME_BYTES;
 
 /// Default gossip topic ID for a planetoid swarm.
 pub const DEFAULT_PLANET_TOPIC: TopicId = TopicId::from_bytes([7u8; 32]);
@@ -112,6 +121,7 @@ pub struct MeshStats {
     pub presence_received: AtomicU64,
     pub crdt_diffs_sent: AtomicU64,
     pub crdt_diffs_received: AtomicU64,
+    pub crdt_diffs_rejected: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -124,6 +134,7 @@ pub struct MeshStatsSnapshot {
     pub presence_received: u64,
     pub crdt_diffs_sent: u64,
     pub crdt_diffs_received: u64,
+    pub crdt_diffs_rejected: u64,
 }
 
 impl MeshStats {
@@ -137,6 +148,7 @@ impl MeshStats {
             presence_received: self.presence_received.load(Ordering::Relaxed),
             crdt_diffs_sent: self.crdt_diffs_sent.load(Ordering::Relaxed),
             crdt_diffs_received: self.crdt_diffs_received.load(Ordering::Relaxed),
+            crdt_diffs_rejected: self.crdt_diffs_rejected.load(Ordering::Relaxed),
         }
     }
 }
@@ -161,7 +173,8 @@ struct MeshInner {
     my_id: EndpointId,
     endpoint: Endpoint,
     config: MeshConfig,
-    doc: Arc<LoroDoc>,
+    world: Arc<std::sync::Mutex<AuthorizedWorldCrdt>>,
+    moderation_events: std::sync::Mutex<Vec<ModerationEvent>>,
     local_state: RwLock<LocalAvatarState>,
     local_tick: AtomicU32,
     aoi: Mutex<AoiManager<EndpointId>>,
@@ -380,17 +393,20 @@ impl AvatarMeshNode {
     pub async fn spawn(
         config: MeshConfig,
         initial_pos: [f32; 3],
-        doc: Arc<LoroDoc>,
+        world: Arc<std::sync::Mutex<AuthorizedWorldCrdt>>,
         bootstrap_addrs: Vec<EndpointAddr>,
     ) -> Result<Self> {
+        let secret_key = world.lock().unwrap().local_secret();
         let endpoint = if matches!(config.relay_mode, RelayMode::Disabled) {
             Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key)
                 .relay_mode(RelayMode::Disabled)
                 .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?
                 .bind()
                 .await?
         } else {
             Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
                 .relay_mode(config.relay_mode.clone())
                 .bind()
                 .await?
@@ -406,7 +422,8 @@ impl AvatarMeshNode {
             my_id,
             endpoint: endpoint.clone(),
             config: config.clone(),
-            doc: Arc::clone(&doc),
+            world: Arc::clone(&world),
+            moderation_events: std::sync::Mutex::new(Vec::new()),
             local_state: RwLock::new(LocalAvatarState {
                 pos: initial_pos,
                 rot: [0.0, 0.0, 0.0, 1.0],
@@ -452,19 +469,24 @@ impl AvatarMeshNode {
         };
         let (gossip_sender, gossip_receiver) = topic.split();
 
-        // Subscribe to local LoroDoc updates and forward over gossip as MSG_CRDT_DIFF.
+        // Subscribe to local LoroDoc updates and forward over gossip as signed MSG_CRDT_DIFF.
         let (diff_tx, diff_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let crdt_sub = doc.subscribe_local_update(Box::new(move |diff_bytes| {
-            let _ = diff_tx.send(diff_bytes.to_vec());
-            true
-        }));
+        let crdt_sub = {
+            let guard = world.lock().unwrap();
+            guard
+                .doc
+                .subscribe_local_update(Box::new(move |diff_bytes| {
+                    let _ = diff_tx.send(diff_bytes.to_vec());
+                    true
+                }))
+        };
 
         let (sync_trigger_tx, sync_trigger_rx) = mpsc::unbounded_channel::<()>();
         let sync_received = Arc::new(Notify::new());
 
         let tasks = vec![
-            // 1. Outbound CRDT diff broadcaster (gossip)
-            spawn_crdt_sender(gossip_sender.clone(), diff_rx, Arc::clone(&stats)),
+            // 1. Outbound CRDT diff broadcaster (gossip, signed envelopes)
+            spawn_crdt_sender(Arc::clone(&inner), gossip_sender.clone(), diff_rx),
             // 2. Outbound 1–2 Hz coarse presence heartbeat broadcaster (gossip)
             spawn_presence_sender(Arc::clone(&inner), gossip_sender.clone()),
             // 3. Bounded sync requester with exponential backoff (join + Event::Lagged)
@@ -514,8 +536,14 @@ impl AvatarMeshNode {
         Ok(ticket.endpoint_addr().clone())
     }
 
-    pub fn doc(&self) -> &Arc<LoroDoc> {
-        &self.inner.doc
+    pub fn world(&self) -> &Arc<std::sync::Mutex<AuthorizedWorldCrdt>> {
+        &self.inner.world
+    }
+
+    /// Returns a snapshot of moderation events recorded when unauthorized or malformed CRDT frames
+    /// were dropped before `LoroDoc::import`.
+    pub fn moderation_events(&self) -> Vec<ModerationEvent> {
+        self.inner.moderation_events.lock().unwrap().clone()
     }
 
     /// Registers a remote peer's `EndpointAddr` for direct dialing (used when
@@ -613,16 +641,41 @@ impl AvatarMeshNode {
     }
 }
 
+fn record_moderation(inner: &MeshInner, event: ModerationEvent) {
+    eprintln!("{event}");
+    inner
+        .stats
+        .crdt_diffs_rejected
+        .fetch_add(1, Ordering::Relaxed);
+    inner.moderation_events.lock().unwrap().push(event);
+}
+
 fn spawn_crdt_sender(
+    inner: Arc<MeshInner>,
     sender: GossipSender,
     mut diff_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    stats: Arc<MeshStats>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(diff) = diff_rx.recv().await {
-            let msg = GossipMessage::CrdtDiff(diff).encode();
+            let encoded_envelope = {
+                let guard = inner.world.lock().unwrap();
+                match guard.sign_incremental_diff(diff, current_unix_secs()) {
+                    Ok(env) => match env.encode() {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            eprintln!("[CRDT ERR] failed to encode signed diff envelope: {e}");
+                            continue;
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("[EDIT BLOCKED] {e}");
+                        continue;
+                    }
+                }
+            };
+            let msg = GossipMessage::CrdtDiff(encoded_envelope).encode();
             if sender.broadcast(msg).await.is_ok() {
-                stats.crdt_diffs_sent.fetch_add(1, Ordering::Relaxed);
+                inner.stats.crdt_diffs_sent.fetch_add(1, Ordering::Relaxed);
             }
         }
     })
@@ -666,10 +719,14 @@ fn spawn_sync_requester(
                 notified.as_mut().enable();
 
                 inner.last_sync_attempt.store(attempt, Ordering::Relaxed);
+                let version_vector = {
+                    let guard = inner.world.lock().unwrap();
+                    guard.doc.oplog_vv()
+                };
                 let req = SyncRequest {
                     requester: inner.my_id,
                     attempt,
-                    version_vector: inner.doc.oplog_vv(),
+                    version_vector,
                 };
                 let _ = sender.broadcast(GossipMessage::SyncReq(req).encode()).await;
 
@@ -721,18 +778,77 @@ fn spawn_gossip_receiver(
                         let mut neighbors = inner.active_neighbors.write().await;
                         neighbors.insert(msg.delivered_from);
                     }
+                    // Enforce strict CRDT frame size caps BEFORE decoding.
+                    if let Some((&tag, payload)) = msg.content.split_first() {
+                        if tag == MSG_CRDT_DIFF && payload.len() > MAX_CRDT_ENVELOPE_FRAME_BYTES {
+                            record_moderation(
+                                &inner,
+                                ModerationEvent {
+                                    author_id: msg.delivered_from,
+                                    acl_epoch: 0,
+                                    kind: DiffKind::IncrementalDiff,
+                                    reason: ModerationReason::PayloadTooLarge {
+                                        size: payload.len(),
+                                        max: MAX_CRDT_ENVELOPE_FRAME_BYTES,
+                                    },
+                                },
+                            );
+                            continue;
+                        }
+                        if tag == MSG_SYNC_RESP && payload.len() > MAX_SYNC_RESP_FRAME_BYTES {
+                            record_moderation(
+                                &inner,
+                                ModerationEvent {
+                                    author_id: msg.delivered_from,
+                                    acl_epoch: 0,
+                                    kind: DiffKind::AuthoritativeSnapshot,
+                                    reason: ModerationReason::PayloadTooLarge {
+                                        size: payload.len(),
+                                        max: MAX_SYNC_RESP_FRAME_BYTES,
+                                    },
+                                },
+                            );
+                            continue;
+                        }
+                    }
                     let Some(parsed) = GossipMessage::decode(&msg.content) else {
                         continue;
                     };
                     match parsed {
-                        GossipMessage::CrdtDiff(diff) => {
-                            if inner.doc.import(&diff).is_ok() {
-                                inner
-                                    .stats
-                                    .crdt_diffs_received
-                                    .fetch_add(1, Ordering::Relaxed);
+                        GossipMessage::CrdtDiff(diff) => match SignedDiffEnvelope::decode(&diff) {
+                            Ok(envelope) => {
+                                let res = {
+                                    let mut guard = inner.world.lock().unwrap();
+                                    verify_and_import_envelope(
+                                        &mut guard,
+                                        &envelope,
+                                        current_unix_secs(),
+                                    )
+                                };
+                                match res {
+                                    Ok(_outcome) => {
+                                        inner
+                                            .stats
+                                            .crdt_diffs_received
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(mod_event) => {
+                                        record_moderation(&inner, mod_event);
+                                    }
+                                }
                             }
-                        }
+                            Err(_) => {
+                                record_moderation(
+                                    &inner,
+                                    ModerationEvent {
+                                        author_id: msg.delivered_from,
+                                        acl_epoch: 0,
+                                        kind: DiffKind::IncrementalDiff,
+                                        reason: ModerationReason::InvalidEnvelopeSignature,
+                                    },
+                                );
+                            }
+                        },
                         GossipMessage::Presence(hb) => {
                             if hb.origin == inner.my_id {
                                 continue;
@@ -785,16 +901,29 @@ fn spawn_gossip_receiver(
                                 )
                             };
                             if elected == Some(inner.my_id) {
-                                let local_vv = inner.doc.oplog_vv();
-                                let has_new_ops = local_vv.iter().any(|(peer, &counter)| {
-                                    req.version_vector.get(peer).copied().unwrap_or(0) < counter
-                                });
-                                if !has_new_ops {
-                                    continue;
-                                }
-                                if let Ok(delta) =
-                                    inner.doc.export(ExportMode::updates(&req.version_vector))
-                                {
+                                // Only the authoritative host can sign delta resync responses.
+                                let signed_delta = {
+                                    let guard = inner.world.lock().unwrap();
+                                    if guard.is_host() {
+                                        let local_vv = guard.doc.oplog_vv();
+                                        let has_new_ops =
+                                            local_vv.iter().any(|(peer, &counter)| {
+                                                req.version_vector.get(peer).copied().unwrap_or(0)
+                                                    < counter
+                                            });
+                                        if has_new_ops {
+                                            guard
+                                                .export_authoritative_delta(&req.version_vector)
+                                                .ok()
+                                                .and_then(|env| env.encode().ok())
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(delta) = signed_delta {
                                     let resp = SyncResponse {
                                         requester: req.requester,
                                         attempt: req.attempt,
@@ -809,17 +938,56 @@ fn spawn_gossip_receiver(
                             }
                         }
                         GossipMessage::SyncResp(resp) => {
-                            let byte_len = resp.delta.len() as u64;
-                            if inner.doc.import(&resp.delta).is_ok() {
-                                inner
-                                    .stats
-                                    .crdt_diffs_received
-                                    .fetch_add(1, Ordering::Relaxed);
-                                if resp.requester == inner.my_id {
-                                    inner
-                                        .last_sync_bytes_received
-                                        .store(byte_len, Ordering::Relaxed);
-                                    sync_received.notify_waiters();
+                            match SignedDiffEnvelope::decode(&resp.delta) {
+                                Ok(envelope) => {
+                                    let res = {
+                                        let mut guard = inner.world.lock().unwrap();
+                                        if envelope.author_id != guard.host_id() {
+                                            Err(ModerationEvent {
+                                                author_id: envelope.author_id,
+                                                acl_epoch: envelope.acl_epoch,
+                                                kind: envelope.kind,
+                                                reason: ModerationReason::HostOnlyOperation {
+                                                    kind: DiffKind::AuthoritativeSnapshot,
+                                                },
+                                            })
+                                        } else {
+                                            verify_and_import_envelope(
+                                                &mut guard,
+                                                &envelope,
+                                                current_unix_secs(),
+                                            )
+                                        }
+                                    };
+                                    match res {
+                                        Ok(_outcome) => {
+                                            let byte_len = envelope.diff_bytes.len() as u64;
+                                            inner
+                                                .stats
+                                                .crdt_diffs_received
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if resp.requester == inner.my_id {
+                                                inner
+                                                    .last_sync_bytes_received
+                                                    .store(byte_len, Ordering::Relaxed);
+                                                sync_received.notify_waiters();
+                                            }
+                                        }
+                                        Err(mod_event) => {
+                                            record_moderation(&inner, mod_event);
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    record_moderation(
+                                        &inner,
+                                        ModerationEvent {
+                                            author_id: msg.delivered_from,
+                                            acl_epoch: 0,
+                                            kind: DiffKind::AuthoritativeSnapshot,
+                                            reason: ModerationReason::InvalidEnvelopeSignature,
+                                        },
+                                    );
                                 }
                             }
                         }

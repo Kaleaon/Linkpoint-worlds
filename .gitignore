@@ -8,6 +8,10 @@ target/
 build/
 .gradle/
 
+# Node.js
+node_modules/
+npm-debug.log*
+
 # OS metadata
 .DS_Store
 .AppleDouble

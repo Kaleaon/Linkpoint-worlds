@@ -22,7 +22,6 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use bip39::{Language, Mnemonic};
 use hmac::Hmac;
 use iroh::{Endpoint, EndpointId, RelayMap, RelayUrl, SecretKey};
 use parking_lot::RwLock;
@@ -31,6 +30,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use worlds_identity::mnemonic::{RecoveryPhrase, Wordlist};
 use zeroize::Zeroize;
 
 use crate::acl::{current_unix_secs, AclState, CapabilityToken, Role};
@@ -1809,9 +1809,9 @@ impl SessionCore {
         let peer_id = secret.public().to_string();
         let display_name = hot.display_name.clone();
 
-        let mnemonic = Mnemonic::from_entropy_in(Language::English, &raw_seed)
-            .map_err(|e| SessionCoreError::Backup(e.to_string()))?;
-        let recovery_phrase_24 = mnemonic.to_string();
+        let wordlist = Wordlist::official_bip39_english();
+        let recovery_phrase_24 =
+            RecoveryPhrase::from_entropy(raw_seed, &wordlist).to_phrase_string();
 
         let mut salt = [0u8; 16];
         let mut nonce_bytes = [0u8; 12];
@@ -1941,12 +1941,10 @@ impl SessionCore {
                 .map(|w| w.to_lowercase())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let mnemonic = Mnemonic::parse_in_normalized(Language::English, &normalized)
+            let wordlist = Wordlist::official_bip39_english();
+            let phrase = RecoveryPhrase::parse(&normalized, &wordlist)
                 .map_err(|_| SessionCoreError::Backup("invalid 24-word mnemonic".to_string()))?;
-            let entropy = mnemonic.to_entropy();
-            let seed: [u8; 32] = entropy.try_into().map_err(|_| {
-                SessionCoreError::Backup("mnemonic must encode 32 bytes".to_string())
-            })?;
+            let seed: [u8; 32] = *phrase.entropy();
             (seed, backup.display_name.clone())
         } else {
             return Err(SessionCoreError::Backup(
