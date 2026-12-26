@@ -943,3 +943,81 @@ test('CRL HTTP sync: compact JSON, strong ETag, 304 Not Modified, signed delta s
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('HTTP API: public GET /api/listings/:id returns enriched listing with reviews, 404 for unknown, and guards unlisted', async () => {
+  const { server, actors, hub } = createHubServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const allListings = hub.catalogService.searchListings();
+    const target = allListings.find((l) => l.reviews.length > 0);
+    assert.ok(target, 'Expected a seeded listing with reviews');
+
+    // 1. Public unauthenticated GET /api/listings/:id returns 200 with seeded reviews
+    const getRes = await fetch(`${base}/api/listings/${target.listingId}`);
+    assert.equal(getRes.status, 200);
+    const { listing } = await getRes.json();
+    assert.equal(listing.listingId, target.listingId);
+    assert.equal(listing.title, target.title);
+    assert.ok(Array.isArray(listing.reviews) && listing.reviews.length >= 1);
+    assert.equal(listing.reviews[0].buyerName, 'Devon');
+    assert.equal(listing.reviews[0].verifiedPurchase, true);
+
+    // 2. Non-existent listing returns 404 LISTING_NOT_FOUND
+    const notFoundRes = await fetch(`${base}/api/listings/lst_does_not_exist`);
+    assert.equal(notFoundRes.status, 404);
+    const notFoundBody = await notFoundRes.json();
+    assert.equal(notFoundBody.code, 'LISTING_NOT_FOUND');
+
+    // 3. Submitting a review is reflected by GET /api/listings/:id
+    const buyerSession = await authenticateAs(base, actors.buyerMaya);
+    const postRevRes = await fetch(`${base}/api/listings/${target.listingId}/reviews`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({
+        rating: 4,
+        comment: 'Looks great in the storefront preview.',
+        buyerName: 'Maya Explorer',
+      }),
+    });
+    assert.equal(postRevRes.status, 201);
+    const { review } = await postRevRes.json();
+    assert.equal(review.verifiedPurchase, false);
+
+    const updatedRes = await fetch(`${base}/api/listings/${target.listingId}`);
+    assert.equal(updatedRes.status, 200);
+    const updatedBody = await updatedRes.json();
+    assert.equal(updatedBody.listing.reviewCount, listing.reviewCount + 1);
+    assert.equal(updatedBody.listing.reviews[0].reviewId, review.reviewId);
+
+    // 4. Unlisted listing requires creator/operator/prior-buyer auth
+    const creatorSession = await authenticateAs(base, actors.creatorNova);
+    const novaListing = allListings.find((l) => l.creatorDid === actors.creatorNova.did);
+    assert.ok(novaListing);
+
+    const unlistRes = await fetch(`${base}/api/listings/${novaListing.listingId}`, {
+      method: 'PATCH',
+      headers: authHeaders(creatorSession.token),
+      body: JSON.stringify({ status: 'unlisted' }),
+    });
+    assert.equal(unlistRes.status, 200);
+
+    const unauthUnlisted = await fetch(`${base}/api/listings/${novaListing.listingId}`);
+    assert.equal(unauthUnlisted.status, 401);
+
+    const otherUserUnlisted = await fetch(`${base}/api/listings/${novaListing.listingId}`, {
+      headers: authHeaders(buyerSession.token),
+    });
+    assert.equal(otherUserUnlisted.status, 403);
+
+    const creatorUnlisted = await fetch(`${base}/api/listings/${novaListing.listingId}`, {
+      headers: authHeaders(creatorSession.token),
+    });
+    assert.equal(creatorUnlisted.status, 200);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+

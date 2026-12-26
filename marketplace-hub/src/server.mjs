@@ -320,6 +320,37 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         });
       }
 
+      // Single listing detail (public for active listings; creator/operator/prior-buyer for unlisted)
+      const listingGetMatch = pathname.match(/^\/api\/listings\/([^/]+)$/);
+      if (listingGetMatch && method === 'GET') {
+        const listingId = listingGetMatch[1];
+        const listing = hub.catalogService.getListing(listingId);
+        if (!listing) {
+          return sendJson(res, 404, { error: `Listing not found: ${listingId}`, code: 'LISTING_NOT_FOUND' });
+        }
+        if (listing.status === 'unlisted') {
+          const authCheck = authenticateRequest(req);
+          if (!authCheck.valid) {
+            return sendJson(
+              res,
+              401,
+              { error: 'Authentication required to view an unlisted listing', code: 'UNAUTHORIZED' },
+              { 'WWW-Authenticate': 'Bearer' },
+            );
+          }
+          const isCreatorOrOp =
+            req.auth.did === listing.creatorDid || req.auth.role === 'operator';
+          const isPriorBuyer = hub.checkoutService.hasActivePurchase(req.auth.did, listingId);
+          if (!isCreatorOrOp && !isPriorBuyer) {
+            return sendJson(res, 403, {
+              error: 'Not authorized to view this unlisted listing',
+              code: 'FORBIDDEN_CREATOR_MISMATCH',
+            });
+          }
+        }
+        return sendJson(res, 200, { listing });
+      }
+
       // Listing version history (public for active listings; creator/operator/prior-buyer for unlisted)
       const versionsGetMatch = pathname.match(/^\/api\/listings\/([^/]+)\/versions$/);
       if (versionsGetMatch && method === 'GET') {
