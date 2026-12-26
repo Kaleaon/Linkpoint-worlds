@@ -172,52 +172,7 @@ object TextureEntryDecoder {
     }
 
     /** Pure-Kotlin RFC 4648 standard Base64 decoder (ignores ASCII whitespace). */
-    internal fun decodeBase64(input: String): ByteArray? {
-        val cleaned =
-            buildString(input.length) {
-                for (c in input) {
-                    if (c != ' ' && c != '\n' && c != '\r' && c != '\t') append(c)
-                }
-            }
-        if (cleaned.isEmpty()) return ByteArray(0)
-        if (cleaned.length % 4 != 0) return null
-
-        val padding =
-            when {
-                cleaned.endsWith("==") -> 2
-                cleaned.endsWith("=") -> 1
-                else -> 0
-            }
-        val out = ByteArray((cleaned.length / 4) * 3 - padding)
-        var outPos = 0
-        var i = 0
-        while (i < cleaned.length) {
-            val c0 = base64Val(cleaned[i])
-            val c1 = base64Val(cleaned[i + 1])
-            val isLast = i + 4 == cleaned.length
-            val c2 = if (isLast && padding == 2) 0 else base64Val(cleaned[i + 2])
-            val c3 = if (isLast && padding >= 1) 0 else base64Val(cleaned[i + 3])
-            if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return null
-            if (!isLast && (cleaned[i + 2] == '=' || cleaned[i + 3] == '=')) return null
-
-            val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
-            out[outPos++] = ((triple ushr 16) and 0xFF).toByte()
-            if (outPos < out.size) out[outPos++] = ((triple ushr 8) and 0xFF).toByte()
-            if (outPos < out.size) out[outPos++] = (triple and 0xFF).toByte()
-            i += 4
-        }
-        return out
-    }
-
-    private fun base64Val(c: Char): Int =
-        when (c) {
-            in 'A'..'Z' -> c.code - 'A'.code
-            in 'a'..'z' -> c.code - 'a'.code + 26
-            in '0'..'9' -> c.code - '0'.code + 52
-            '+' -> 62
-            '/' -> 63
-            else -> -1
-        }
+    internal fun decodeBase64(input: String): ByteArray? = PureBase64.decodeOrNull(input)
 }
 
 /**

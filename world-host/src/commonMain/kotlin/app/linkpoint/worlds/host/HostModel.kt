@@ -36,6 +36,8 @@ data class HostConfig(
     val coarseLocationIntervalMs: Long = 1_000L,
     /** Inactivity timeout before evicting a silent client with KillObject, in ms. */
     val clientTimeoutMs: Long = 60_000L,
+    /** Optional display/region name override (e.g. from a renamed catalog entry). */
+    val regionNameOverride: String? = null,
 ) {
     val authModeLabel: String
         get() =

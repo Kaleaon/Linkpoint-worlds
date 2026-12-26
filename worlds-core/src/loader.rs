@@ -5,6 +5,7 @@
 
 pub use crate::asset_loader::{
     AssetFailureReason, AssetRenderState, EncryptedAssetLoader, LoadedAsset, PlaceholderKind,
+    UnsupportedGltfExtensionKind,
 };
 
 /// Type alias retained for callers importing `ClientAssetLoader`.

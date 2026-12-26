@@ -45,6 +45,11 @@
 //! - HTTPS invite URLs place encoded payloads strictly in the URL fragment (`#...`).
 //! - User-facing errors and prompts use plain language without protocol jargon.
 
+#[cfg(feature = "uniffi")]
+uniffi::setup_scaffolding!();
+
+// Canonical public subsystems (DECISIONS D11)
+pub mod abi;
 pub mod acl;
 pub mod aoi;
 pub mod asset_loader;
@@ -52,16 +57,19 @@ pub mod authority;
 pub mod avatar;
 pub mod backup;
 pub mod blob;
+#[cfg(feature = "c-abi")]
+pub mod c_abi;
 pub mod chat;
 pub mod checkpoint;
-pub mod controller;
-pub mod crdt;
+pub mod compat;
 pub mod crdt_worker;
 pub mod datagram;
-pub mod direct;
+pub mod directory;
 pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
+#[cfg(feature = "uniffi")]
+pub mod ffi;
 pub mod glb;
 pub mod health;
 pub mod history;
@@ -69,22 +77,23 @@ pub mod identity;
 pub mod inverse_compiler;
 pub mod ipc;
 pub mod loader;
+pub mod manifest;
 pub mod manifold;
 pub mod mesh;
-pub mod mesh_packet;
 pub mod net;
 pub mod p2p_blobs;
 pub mod packet;
-pub mod permissions;
 pub mod prediction;
 pub mod primitive_program;
 pub mod procedural;
 pub mod protocol;
+pub mod remote_wasm;
 pub mod report;
 pub mod runtime;
 pub mod safety;
 pub mod sandbox;
 pub mod session;
+pub mod session_core;
 pub mod session_keys;
 pub mod signed_invite;
 pub mod sim;
@@ -100,19 +109,24 @@ pub mod watermark;
 pub mod world;
 pub mod world_doc;
 
-pub mod abi;
-pub mod manifest;
-pub mod remote_wasm;
+// Internal/consolidated modules re-exported under their canonical owners
+// (`manifold`, `world_doc`, `net::direct`, `mesh`, `acl::permissions`)
+pub(crate) mod controller;
+pub(crate) mod crdt;
+pub(crate) mod direct;
+pub(crate) mod mesh_packet;
+pub(crate) mod permissions;
 
 pub use acl::{AclState, CapabilityToken, Role};
 pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
 pub use asset_loader::{
     AssetFailureReason, AssetRenderState, EncryptedAssetLoader, LoadedAsset, PlaceholderKind,
+    UnsupportedGltfExtensionKind,
 };
 pub use authority::{
     DiffVerifier, HostAuthority, ObjectReturnOutcome, VerifyError, SFU_ESCALATION_THRESHOLD,
 };
-pub use avatar::{AvatarFrame, AvatarPacket};
+pub use avatar::AvatarFrame;
 pub use blob::{
     AssetFormat, AssetHash, CreatorUploadPipeline, EncryptedAssetBlob, EncryptedBlobHeader,
     PublishedAsset,
@@ -124,6 +138,10 @@ pub use chat::{
     SHOUT_RANGE_METERS, STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED,
     STATUS_CHAT_RECIPIENT_NOT_FOUND, TAG_CHAT, WHISPER_RANGE_METERS,
 };
+pub use compat::{
+    AvatarManifest, AvatarRigProfile, CompatError, IdentityMapping, InventoryReceipt,
+    LicensePermissions, LinkpointIdentityClaim, WorldInviteLink, DEEP_LINK_PREFIX, SCHEMA_VERSION,
+};
 pub use crdt::{
     peer_id_for_endpoint, AuthorizedWorldCrdt, CheckpointMeta, CheckpointStore, CrdtError,
     IntoAssetHash, SceneNodeMeta, SpawnObjectParams, WorldCrdt, WorldError,
@@ -134,13 +152,26 @@ pub use crdt_worker::{
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
 pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
+pub use directory::{
+    canonical_entry_signing_message, canonical_feed_signing_message, classify_entry_verification,
+    fetch_http_bytes, format_ed25519_signature, format_verifying_key, is_entry_blocked,
+    parse_ed25519_signature, parse_verifying_key, sign_entry, sign_feed, validate_http_url,
+    verify_entry_signature, verify_feed_signature, DirectoryEntry, DirectoryFeed, DirectoryQuery,
+    EntryKind, GridRef, HttpFetchError, HttpFetchResponse, ManifoldRef, MaturityRating, PackageRef,
+    PlatformSupport, Verification, VerificationState, DEFAULT_DIRECTORY_HTTP_TIMEOUT,
+    DIRECTORY_SCHEMA_VERSION, MAX_DIRECTORY_HTTP_BYTES,
+};
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
-    WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
-    MSG_CHECKPOINT_RESTORE, MSG_CRDT_DIFF, MSG_SYNC_REQ,
+    WatermarkIssuanceRecord, MAX_CRDT_ENVELOPE_FRAME_BYTES, MAX_DIFF_BYTES, MAX_ENVELOPE_BYTES,
+    MAX_ENVELOPE_OVERHEAD, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT, MSG_CHECKPOINT_RESTORE,
+    MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 pub use error::AssetError;
-pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
+pub use glb::{
+    AlphaMode, EmbeddedTexture, GpuUploadBuffer, MeshSubmesh, PbrMaterial, PbrTextureRef,
+    PrimitiveTopology, TextureSampler, VolatileMesh, GLB_MAGIC,
+};
 pub use health::{
     BadgeSeverity, BlockedActionKind, BlockedActionNotice, HealthStatus, ItemHealthBadge,
     ItemStatusBadge, ReconnectAction,
@@ -155,17 +186,15 @@ pub use inverse_compiler::{
 };
 pub use loader::ClientAssetLoader;
 pub use mesh::{
-    AvatarMeshNode, LocalAvatarState, MeshConfig, MeshStats, MeshStatsSnapshot, RemoteAvatarState,
-    DEFAULT_PLANET_TOPIC,
-};
-pub use mesh_packet::{
-    AvatarPacket as MeshAvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter,
-    AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
+    AvatarMeshNode, AvatarPacket as MeshAvatarPacket, GossipMessage, LocalAvatarState, MeshConfig,
+    MeshStats, MeshStatsSnapshot, PresenceHeartbeat, RemoteAvatarState, TickFilter,
+    AVATAR_DATAGRAM_ALPN, DEFAULT_PLANET_TOPIC, MSG_PRESENCE, QUIC_MIN_MTU,
 };
 pub use p2p_blobs::{
     BlobSource, EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm,
     SwarmMetrics as BlobSwarmMetrics, DEFAULT_MAX_CACHE_BYTES,
 };
+pub use packet::{AvatarPacket, AVATAR_PACKET_LEN};
 pub use permissions::{
     ParcelBounds, ParcelRule, PermissionFlags, Role as WorldRole, TerrainEditPolicy, VisitorRules,
     WorldPolicy, PERM_COPY, PERM_DEFAULT_FULL, PERM_LOCKED, PERM_MODIFY, PERM_NONE, PERM_TRANSFER,
@@ -196,9 +225,10 @@ pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
 pub use session::{
-    read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
-    DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionCreatorRpcTransport,
-    SessionStats, SwarmMessage, VoiceFrame, WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
+    parse_peer_id, read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest,
+    BlockingSessionError, BlockingWorldSession, ChatFrame, DatagramChannel, InMemorySwarmHub,
+    PeerRole, RenderedAvatar, SessionCreatorRpcTransport, SessionStats, SwarmMessage, VoiceFrame,
+    WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
 };
 pub use social::{
     did_to_endpoint_id, endpoint_id_to_did, FriendCode, FriendRecord, FriendView, FriendsStore,
@@ -208,7 +238,10 @@ pub use social::{
     SOCIAL_PROTOCOL_VERSION,
 };
 pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
-pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
+pub use verify::{
+    verify_and_import_envelope, verify_envelope_for_doc, ImportOutcome, ModerationEvent,
+    ModerationReason,
+};
 pub use voice::{
     compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
     AdmittedPeers, IncomingVoiceSignal, ListenerPose, LocalMicState, PeerVoiceState,
@@ -220,4 +253,4 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
-pub use world_doc::{PeerProfile, SceneProp};
+pub use world_doc::{AdmissionError, Landmark, PeerProfile, SceneProp, WorldDoc, MAX_LANDMARKS};

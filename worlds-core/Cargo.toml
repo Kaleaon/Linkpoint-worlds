@@ -3,7 +3,17 @@ name = "worlds-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+include = ["/Cargo.toml", "/Cargo.lock", "/README.md", "/build.rs", "/include/**", "/src/**", "/tests/**", "/benches/**"]
 description = "Linkpoint Worlds core: f64 manifold/terrain, avatar packet, Loro world doc with admission, host-signed capability ACLs, host-gated signed intents, permissions, Loro undo, bounded CrdtWorker actor, iroh ticket host/join, DID identity, deep-link invites, passkey backup (canonical Track B core, DECISIONS D11), hardened P2P/gossip lifecycle, AoI direct QUIC datagram avatar mesh, encrypted blob distribution, per-viewer key envelopes, 3D forensic watermarking, hybrid remote WASM runtime with DID-signed local fallback, hybrid client prediction, resilient WASM fallback, encrypted ciphertext cache, session key management (DECISIONS D20), deterministic 30-60 Hz local prediction, QUIC datagram reconciliation, async remote WASM RPC scheduling (DECISIONS D21), Ed25519 signed invite links, serverless P2P session, single-instance IPC, and local world history"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+uniffi = ["dep:uniffi"]
+bindgen-cli = ["uniffi", "uniffi/cli"]
+c-abi = []
 
 [dependencies]
 aes-gcm = "0.10"
@@ -26,6 +36,7 @@ iroh-relay = { version = "=1.7.0", default-features = false, features = ["tls-ri
 iroh-tickets = "=1.0.0"
 loro = "=1.20.0"
 n0-future = "0.3"
+parking_lot = "0.12"
 pbkdf2 = { version = "0.12", features = ["simple"] }
 postcard.workspace = true
 qrcode = "0.14"
@@ -40,6 +51,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = "0.7"
 tracing = "0.1"
+uniffi = { workspace = true, optional = true }
 url = "2"
 wasmi = "0.40"
 webpki-roots = "1"
@@ -53,6 +65,11 @@ rcgen = "0.14"
 tempfile = "3.14"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 wat = "1"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
 
 [[bin]]
 name = "swarm_bench"

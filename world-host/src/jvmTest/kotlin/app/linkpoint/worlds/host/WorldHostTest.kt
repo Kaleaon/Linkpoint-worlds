@@ -1479,6 +1479,46 @@ fun main() {
         )
     }
 
+    // HostConfig.regionNameOverride overrides regionName, grid_info, directory.json, and welcome page.
+    run {
+        val overrideHost =
+            WorldHost(
+                pkg,
+                HostConfig(
+                    port = 18809,
+                    eventQueueTimeoutMs = 100,
+                    regionNameOverride = "Renamed Harbor",
+                ),
+            ).start()
+        try {
+            val base = "http://127.0.0.1:18809"
+            val (_, giBody) = http("GET", "$base/get_grid_info")
+            val gi = giBody.decodeToString()
+            val (_, dirBody) = http("GET", "$base/directory.json")
+            val dir = dirBody.decodeToString()
+            val (_, welcomeBody) = http("GET", "$base/welcome")
+            val welcome = welcomeBody.decodeToString()
+            check(
+                "regionNameOverride updates regionName, get_grid_info, directory.json, and welcome page",
+                overrideHost.regionName == "Renamed Harbor" &&
+                    "<gridname>Renamed Harbor (Linkpoint World)</gridname>" in gi &&
+                    "\"Renamed Harbor\"" in dir &&
+                    "\"Host Test Isle\"" !in dir &&
+                    "<h1>Renamed Harbor</h1>" in welcome &&
+                    pkg.manifest.title == "Host Test Isle",
+                "regionName=${overrideHost.regionName} gi=$gi dir=$dir",
+            )
+        } finally {
+            overrideHost.close()
+        }
+        val blankOverrideHost = WorldHost(pkg, HostConfig(regionNameOverride = "   "))
+        check(
+            "blank regionNameOverride falls back to manifest title",
+            blankOverrideHost.regionName == "Host Test Isle",
+            "regionName=${blankOverrideHost.regionName}",
+        )
+    }
+
     runPureSimulationTests(pkg)
     runMultiClientSimulationTests(pkg)
 
