@@ -214,9 +214,10 @@ pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
 pub use session::{
-    read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
-    DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionCreatorRpcTransport,
-    SessionStats, SwarmMessage, VoiceFrame, WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
+    parse_peer_id, read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest,
+    BlockingSessionError, BlockingWorldSession, ChatFrame, DatagramChannel, InMemorySwarmHub,
+    PeerRole, RenderedAvatar, SessionCreatorRpcTransport, SessionStats, SwarmMessage, VoiceFrame,
+    WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
 };
 pub use social::{
     did_to_endpoint_id, endpoint_id_to_did, FriendCode, FriendRecord, FriendView, FriendsStore,
