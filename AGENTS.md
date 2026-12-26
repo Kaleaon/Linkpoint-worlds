@@ -41,13 +41,17 @@ This runs:
 
 ## Rust workspace verification
 
-Once a `Cargo.toml` workspace or crate is present, verify formatting, strict lints, and tests directly with:
+Once a `Cargo.toml` workspace or crate is present, verify formatting, strict lints, compilation, and tests directly with:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace --all-targets
 cargo test --workspace
+cargo build -p linkpoint-gdext
 ```
+
+For `worlds-core` gossip integration tests (`worlds-core/tests/integration_mesh.rs`), the default gossip topic join timeout is `20` seconds and can be overridden on slow CI runners with `WORLDS_CORE_GOSSIP_JOIN_TIMEOUT_SECS` (positive integer seconds, for example `WORLDS_CORE_GOSSIP_JOIN_TIMEOUT_SECS=30 cargo test -p worlds-core --test integration_mesh`).
 
 ## Module verification harnesses
 
@@ -166,13 +170,14 @@ PY
 
 ### 2. Rust Cargo Checks (run whenever `Cargo.toml` exists at the repository root)
 
-Matches the conditional `rust-ci` job in `.github/workflows/ci.yml`:
+Matches the conditional `rust-ci` and `test-cross-platform` jobs in `.github/workflows/ci.yml`:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo check --workspace --all-targets
 cargo test --workspace
+cargo build -p linkpoint-gdext
 ```
 
 ## CI Guardrails

@@ -10,6 +10,7 @@
 //!   10 Hz (`Mid`), and closed after a grace period when peers leave 50 m or disconnect.
 
 use std::collections::{BTreeSet, HashMap};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -382,10 +383,18 @@ impl AvatarMeshNode {
         doc: Arc<LoroDoc>,
         bootstrap_addrs: Vec<EndpointAddr>,
     ) -> Result<Self> {
-        let endpoint = Endpoint::builder(presets::N0)
-            .relay_mode(config.relay_mode.clone())
-            .bind()
-            .await?;
+        let endpoint = if matches!(config.relay_mode, RelayMode::Disabled) {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?
+                .bind()
+                .await?
+        } else {
+            Endpoint::builder(presets::N0)
+                .relay_mode(config.relay_mode.clone())
+                .bind()
+                .await?
+        };
 
         let my_id = endpoint.id();
         let stats = Arc::new(MeshStats::default());
@@ -694,7 +703,9 @@ fn spawn_gossip_receiver(
                     }
                 }
             }
-            let _ = inner.gossip_joined_tx.send(true);
+            // Persist joined state even when no waiter has subscribed yet
+            // (`watch::Sender::send` drops the update when receiver count is 0).
+            inner.gossip_joined_tx.send_replace(true);
             if request_sync_on_join {
                 let _ = sync_trigger_tx.send(());
             }
@@ -774,6 +785,13 @@ fn spawn_gossip_receiver(
                                 )
                             };
                             if elected == Some(inner.my_id) {
+                                let local_vv = inner.doc.oplog_vv();
+                                let has_new_ops = local_vv.iter().any(|(peer, &counter)| {
+                                    req.version_vector.get(peer).copied().unwrap_or(0) < counter
+                                });
+                                if !has_new_ops {
+                                    continue;
+                                }
                                 if let Ok(delta) =
                                     inner.doc.export(ExportMode::updates(&req.version_vector))
                                 {
