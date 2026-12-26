@@ -66,13 +66,14 @@ bash world-directory/verify.sh
 bash explorer/verify.sh
 ```
 
-Or run each module's Gradle build and verification task (`verifyFormat`, `verifyHost`, `verifyDirectory`, `verifyExplorer`) with JDK 21:
+Or run the root Gradle build and verification tasks (`verifyFormat`, `verifyHost`, `verifyDirectory`, `verifyExplorer`) with JDK 21:
 
 ```sh
-(cd world-format && ./gradlew check)
-(cd world-host && ./gradlew check)
-(cd world-directory && ./gradlew check)
-(cd explorer && ./gradlew check)
+./gradlew check
+./gradlew :world-format:check
+./gradlew :world-host:check
+./gradlew :world-directory:check
+./gradlew :explorer:check
 ```
 
 ## UniFFI Kotlin and Android ARM64 verification

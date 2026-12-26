@@ -44,10 +44,10 @@ bash world-format/verify.sh
 Compiles everything with `kotlinc` and runs the harness; exit code is the
 verdict. No network, no downloads.
 
-Alternatively, run the self-contained Gradle build and verification task (JDK 21):
+Alternatively, run the root Gradle build and verification task (JDK 21):
 
 ```sh
-(cd world-format && ./gradlew check)
+./gradlew :world-format:check
 ```
 
 ## Honest limits (A2)
