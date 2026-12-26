@@ -17,6 +17,7 @@ use crate::crypto::ed25519::Ed25519Keypair;
 use crate::crypto::rng::random_bytes;
 use crate::crypto::sha2::hkdf_sha256;
 use crate::crypto::zeroize_bytes;
+use crate::key_log::IssuanceAnchor;
 use core::fmt;
 
 const VAULT_MAGIC: &[u8; 4] = b"LPV1";
@@ -50,6 +51,7 @@ pub struct StoredReceipt {
     pub issued_at_seq: u64,
     pub issued_at_ts: u64,
     pub signature: [u8; 64],
+    pub anchor: Option<IssuanceAnchor>,
 }
 
 /// Sensitive plaintext payload sealed inside an [`EncryptedVault`].
@@ -132,6 +134,16 @@ impl VaultPayload {
             buf.extend_from_slice(&r.issued_at_seq.to_le_bytes());
             buf.extend_from_slice(&r.issued_at_ts.to_le_bytes());
             buf.extend_from_slice(&r.signature);
+            match &r.anchor {
+                None => buf.push(0),
+                Some(anchor) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&anchor.record_hash);
+                    buf.extend_from_slice(&anchor.anchored_at_seq.to_le_bytes());
+                    buf.extend_from_slice(&anchor.anchored_at_ts.to_le_bytes());
+                    buf.extend_from_slice(&anchor.root_signature);
+                }
+            }
         }
 
         buf.extend_from_slice(&self.latest_log_head_hash);
@@ -168,6 +180,22 @@ impl VaultPayload {
             let issued_at_seq = cursor.read_u64()?;
             let issued_at_ts = cursor.read_u64()?;
             let signature: [u8; 64] = cursor.read_array()?;
+            let anchor = match cursor.read_u8()? {
+                0 => None,
+                1 => {
+                    let record_hash: [u8; 32] = cursor.read_array()?;
+                    let anchored_at_seq = cursor.read_u64()?;
+                    let anchored_at_ts = cursor.read_u64()?;
+                    let root_signature: [u8; 64] = cursor.read_array()?;
+                    Some(IssuanceAnchor {
+                        record_hash,
+                        anchored_at_seq,
+                        anchored_at_ts,
+                        root_signature,
+                    })
+                }
+                _ => return Err(VaultError::CorruptedData),
+            };
             receipts.push(StoredReceipt {
                 receipt_id,
                 buyer_root_did,
@@ -177,6 +205,7 @@ impl VaultPayload {
                 issued_at_seq,
                 issued_at_ts,
                 signature,
+                anchor,
             });
         }
 
@@ -665,6 +694,63 @@ mod tests {
         assert_eq!(
             pk_unlocked.restore_root_keypair().to_did_key(),
             root.to_did_key()
+        );
+    }
+
+    #[test]
+    fn vault_roundtrips_anchored_and_unanchored_receipts() {
+        let root = Ed25519Keypair::from_seed([0x66u8; 32]);
+        let creator_root = Ed25519Keypair::from_seed([0x67u8; 32]);
+        let anchor = IssuanceAnchor::sign(&creator_root, [0xAB; 32], 1, 1_797_000_050);
+
+        let anchored_receipt = StoredReceipt {
+            receipt_id: "rcpt-anchored".to_string(),
+            buyer_root_did: root.to_did_key(),
+            creator_root_did: creator_root.to_did_key(),
+            asset_hash: [0x11; 32],
+            creator_pubkey: [0x22; 32],
+            issued_at_seq: 1,
+            issued_at_ts: 1_797_000_040,
+            signature: [0x33; 64],
+            anchor: Some(anchor),
+        };
+        let unanchored_receipt = StoredReceipt {
+            receipt_id: "rcpt-unanchored".to_string(),
+            buyer_root_did: root.to_did_key(),
+            creator_root_did: creator_root.to_did_key(),
+            asset_hash: [0x44; 32],
+            creator_pubkey: [0x55; 32],
+            issued_at_seq: 2,
+            issued_at_ts: 1_797_000_060,
+            signature: [0x66; 64],
+            anchor: None,
+        };
+
+        let payload = VaultPayload::from_root_keypair(
+            &root,
+            AvatarProfile {
+                display_name: "AnchorTester".to_string(),
+                avatar_asset_hash: [0xaa; 32],
+            },
+            vec![],
+            vec![anchored_receipt.clone(), unanchored_receipt.clone()],
+            [0x12; 32],
+            true,
+            1_797_000_100,
+        );
+        let vault = EncryptedVault::seal_with_passphrase(
+            &payload,
+            "anchor-roundtrip-pass",
+            Argon2idParams::TEST_FAST,
+        )
+        .unwrap();
+        let restored = EncryptedVault::from_bytes(&vault.to_bytes())
+            .unwrap()
+            .unlock(VaultUnlockCredential::Passphrase("anchor-roundtrip-pass"))
+            .unwrap();
+        assert_eq!(
+            restored.receipts,
+            vec![anchored_receipt, unanchored_receipt]
         );
     }
 }
