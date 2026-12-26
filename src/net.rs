@@ -72,6 +72,15 @@ pub enum NetEvent {
     ConnectedToHost {
         remote_id: String,
     },
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        reason: String,
+    },
+    Disconnected {
+        reason: String,
+    },
     PeerJoined {
         peer_slot: u8,
         remote_id: String,
@@ -94,13 +103,48 @@ pub enum NetEvent {
     Error(String),
 }
 
+/// Bounded exponential-backoff configuration for join-mode auto-reconnect.
+///
+/// Defaults match `DirectConfig` in `worlds-core/src/direct.rs`.
+#[derive(Debug, Clone)]
+pub struct ReconnectConfig {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub max_reconnect_attempts: u32,
+    pub connect_timeout: Duration,
+}
+
+impl Default for ReconnectConfig {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(8),
+            max_reconnect_attempts: 6,
+            connect_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl ReconnectConfig {
+    /// Computes bounded exponential backoff delay for a 1-indexed retry attempt.
+    pub fn backoff_for_attempt(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(16);
+        let mult = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.initial_backoff
+            .saturating_mul(mult)
+            .min(self.max_backoff)
+    }
+}
+
 /// Handle held by Bevy (or tests) to interact with the background `iroh` session.
 pub struct NetHandle {
     pub crdt: WorldCrdt,
     world_path: Option<PathBuf>,
     is_host_or_offline: bool,
+    join_ticket: Option<EndpointTicket>,
     checkpoints: Arc<Mutex<LocalCheckpointStore>>,
     restore_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    reconnect_tx: Option<mpsc::UnboundedSender<()>>,
     event_rx: Mutex<std::sync::mpsc::Receiver<NetEvent>>,
     offline_event_tx: Option<std::sync::mpsc::Sender<NetEvent>>,
     avatar_tx: watch::Sender<Option<(AvatarPacket, u32)>>,
@@ -113,16 +157,28 @@ impl NetHandle {
     /// Spawns the networking session on a dedicated Tokio runtime thread using
     /// the default `presets::N0` endpoint (relays + NAT traversal for WAN play).
     pub fn start(mode: NetMode) -> Self {
-        Self::start_with_local_only(mode, false)
+        Self::start_with_options(mode, false, ReconnectConfig::default())
     }
 
     /// Spawns the networking session using a direct local-only `presets::Minimal`
     /// endpoint (ideal for LAN and deterministic offline/CI integration tests).
     pub fn start_local(mode: NetMode) -> Self {
-        Self::start_with_local_only(mode, true)
+        Self::start_with_options(mode, true, ReconnectConfig::default())
     }
 
-    fn start_with_local_only(mode: NetMode, local_only: bool) -> Self {
+    /// Spawns a local-only networking session with custom join reconnect backoff settings.
+    pub fn start_local_with_reconnect_config(
+        mode: NetMode,
+        reconnect_config: ReconnectConfig,
+    ) -> Self {
+        Self::start_with_options(mode, true, reconnect_config)
+    }
+
+    fn start_with_options(
+        mode: NetMode,
+        local_only: bool,
+        reconnect_config: ReconnectConfig,
+    ) -> Self {
         let (is_host_or_offline, world_path) = match &mode {
             NetMode::Host {
                 world_path,
@@ -191,6 +247,16 @@ impl NetHandle {
         } else {
             (None, None)
         };
+        let (reconnect_tx, reconnect_rx) = if matches!(mode, NetMode::Join { .. }) {
+            let (tx, rx) = mpsc::unbounded_channel::<()>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let join_ticket = match &mode {
+            NetMode::Join { ticket } => EndpointTicket::from_str(ticket.trim()).ok(),
+            NetMode::Host { .. } | NetMode::Offline { .. } => None,
+        };
 
         let is_offline = matches!(mode, NetMode::Offline { .. });
         let offline_event_tx = is_offline.then(|| event_tx.clone());
@@ -201,6 +267,7 @@ impl NetHandle {
             });
         } else {
             let thread_crdt = crdt.clone();
+            let thread_ticket = join_ticket.clone();
             std::thread::Builder::new()
                 .name("iroh-net-runtime".into())
                 .spawn(move || {
@@ -222,7 +289,16 @@ impl NetHandle {
                             NetMode::Host { .. } => {
                                 run_host(args, restore_rx.expect("host restore rx")).await
                             }
-                            NetMode::Join { ticket } => run_join(&ticket, args).await,
+                            NetMode::Join { ticket } => {
+                                run_join(
+                                    &ticket,
+                                    thread_ticket,
+                                    args,
+                                    reconnect_rx.expect("join reconnect rx"),
+                                    reconnect_config,
+                                )
+                                .await
+                            }
                             NetMode::Offline { .. } => Ok(()),
                         };
                         if let Err(err) = res {
@@ -237,8 +313,10 @@ impl NetHandle {
             crdt,
             world_path,
             is_host_or_offline,
+            join_ticket,
             checkpoints,
             restore_tx,
+            reconnect_tx,
             event_rx: Mutex::new(event_rx),
             offline_event_tx,
             avatar_tx,
@@ -246,6 +324,20 @@ impl NetHandle {
             chat_tx,
             shutdown_tx: Some(shutdown_tx),
         }
+    }
+
+    /// Returns the parsed join `EndpointTicket` when running in Join mode with a valid ticket.
+    pub fn join_ticket(&self) -> Option<&EndpointTicket> {
+        self.join_ticket.as_ref()
+    }
+
+    /// Requests an immediate manual rejoin attempt when running in Join mode.
+    ///
+    /// Returns `true` when the signal was queued to the background join runtime.
+    pub fn request_reconnect(&self) -> bool {
+        self.reconnect_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(()).is_ok())
     }
 
     /// Returns true when running in Host or Offline mode (eligible for saves and checkpoints).
@@ -956,50 +1048,33 @@ async fn handle_host_peer(
     Ok(())
 }
 
-async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
-    let NetRuntimeArgs {
-        crdt,
-        event_tx,
-        avatar_rx,
-        mut emote_rx,
-        mut chat_rx,
-        mut shutdown_rx,
-        local_only,
-    } = args;
-    let ticket = EndpointTicket::from_str(ticket_str.trim()).context("parse EndpointTicket")?;
-    let endpoint = if local_only {
-        Endpoint::bind(presets::Minimal)
-            .await
-            .context("bind local iroh join endpoint")?
-    } else {
-        Endpoint::bind(presets::N0)
-            .await
-            .context("bind iroh join endpoint")?
-    };
+async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+    }
+}
 
-    let _ = event_tx.send(NetEvent::LocalIdentity {
-        peer_id: endpoint.id().to_string(),
-    });
+enum JoinSessionExit {
+    Shutdown,
+    Dropped(String),
+}
 
-    let conn = endpoint
-        .connect(ticket.endpoint_addr().clone(), ALPN)
-        .await
-        .context("connect to host endpoint")?;
-
+async fn run_join_session(
+    conn: Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    args: &mut NetRuntimeArgs,
+    reconnect_rx: &mut mpsc::UnboundedReceiver<()>,
+) -> JoinSessionExit {
     let host_endpoint_id = conn.remote_id();
-    let remote_id = host_endpoint_id.to_string();
-    println!("[NET] Connected to host: {remote_id}");
-    let _ = event_tx.send(NetEvent::ConnectedToHost { remote_id });
-
-    let (mut send, mut recv) = conn.open_bi().await.context("open reliable CRDT stream")?;
-
-    // Send initial snapshot immediately so QUIC materializes the bidirectional stream
-    // on the wire and wakes the host's `accept_bi()`.
-    let initial_snapshot = crdt.export_snapshot()?;
-    write_tagged_frame(&mut send, MSG_CRDT_DIFF, &initial_snapshot).await?;
 
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
-    let mut diff_rx = crdt.subscribe_local_updates();
+    let mut diff_rx = args.crdt.subscribe_local_updates();
     let diff_out_tx = outbound_tx.clone();
     let diff_forward_task = tokio::spawn(async move {
         while let Some(diff) = diff_rx.recv().await {
@@ -1009,26 +1084,19 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
         }
     });
 
-    let chat_out_tx = outbound_tx.clone();
-    let chat_forward_task = tokio::spawn(async move {
-        while let Some((channel, recipient_slot, body)) = chat_rx.recv().await {
-            if let Some(frame) = encode_chat_request_frame(channel, recipient_slot, &body) {
-                let _ = chat_out_tx.send((MSG_CHAT, frame));
-            }
-        }
-    });
-
     // Send local CRDT diffs and ephemeral chat frames reliably to host.
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         while let Some((tag, frame)) = outbound_rx.recv().await {
-            if write_tagged_frame(&mut send, tag, &frame).await.is_err() {
-                break;
-            }
+            write_tagged_frame(&mut send, tag, &frame)
+                .await
+                .context("write frame to host")?;
         }
+        Ok::<(), anyhow::Error>(())
     });
 
     // Stream local AvatarPacket (32 B or 36 B when flags != 0) at 20 Hz over unreliable datagrams.
     let send_conn = conn.clone();
+    let avatar_rx = args.avatar_rx.clone();
     let avatar_send_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(50));
         let mut last_sent_tick = 0_u32;
@@ -1051,22 +1119,17 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
         }
     });
 
-    // Send local 8-byte EmotePackets immediately over unreliable QUIC datagrams.
-    let emote_send_conn = conn.clone();
-    let emote_send_task = tokio::spawn(async move {
-        while let Some(pkt) = emote_rx.recv().await {
-            let bytes = Bytes::copy_from_slice(&pkt.to_bytes());
-            let _ = emote_send_conn.send_datagram(bytes);
-        }
-    });
-
     // Read unreliable avatar & emote datagrams from host (slot 0) and relayed peers (slots 1..7).
     let recv_conn = conn.clone();
-    let dgram_event_tx = event_tx.clone();
-    let avatar_recv_task = tokio::spawn(async move {
+    let dgram_event_tx = args.event_tx.clone();
+    let mut avatar_recv_task = tokio::spawn(async move {
         let mut last_ticks: HashMap<u8, u32> = HashMap::new();
         let mut last_emote_ticks: HashMap<u8, u32> = HashMap::new();
-        while let Ok(bytes) = recv_conn.read_datagram().await {
+        loop {
+            let bytes = match recv_conn.read_datagram().await {
+                Ok(bytes) => bytes,
+                Err(err) => return Err(anyhow::anyhow!("datagram channel closed: {err}")),
+            };
             let Some(decoded) = AvatarDatagram::decode(&bytes) else {
                 continue;
             };
@@ -1140,35 +1203,69 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
         }
     });
 
+    // Drain any stale manual reconnect requests queued while connecting.
+    while reconnect_rx.try_recv().is_ok() {}
+
     // Read host's initial LoroDoc snapshot, incremental diffs, signed CheckpointRestore, and chat frames.
-    loop {
+    let exit_reason = loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
+            _ = wait_shutdown(&mut args.shutdown_rx) => {
+                break JoinSessionExit::Shutdown;
+            }
+            Some(()) = reconnect_rx.recv() => {
+                // Already connected; ignore redundant manual rejoin triggers.
+            }
+            Some((channel, recipient_slot, body)) = args.chat_rx.recv() => {
+                if let Some(frame) = encode_chat_request_frame(channel, recipient_slot, &body) {
+                    if outbound_tx.send((MSG_CHAT, frame)).is_err() {
+                        break JoinSessionExit::Dropped("stream write channel closed".to_string());
+                    }
                 }
             }
+            Some(pkt) = args.emote_rx.recv() => {
+                let bytes = Bytes::copy_from_slice(&pkt.to_bytes());
+                let _ = conn.send_datagram(bytes);
+            }
+            writer_res = &mut writer_task => {
+                let reason = match writer_res {
+                    Ok(Err(err)) => format!("stream write error: {err}"),
+                    Ok(Ok(())) => "stream writer ended unexpectedly".to_string(),
+                    Err(err) => format!("stream writer failed: {err}"),
+                };
+                break JoinSessionExit::Dropped(reason);
+            }
+            dgram_res = &mut avatar_recv_task => {
+                let reason = match dgram_res {
+                    Ok(Err(err)) => err.to_string(),
+                    Ok(Ok(())) => "datagram stream closed".to_string(),
+                    Err(err) => format!("datagram task failed: {err}"),
+                };
+                break JoinSessionExit::Dropped(reason);
+            }
             frame = read_tagged_frame(&mut recv) => {
-                let Ok((tag, bytes)) = frame else {
-                    break;
+                let (tag, bytes) = match frame {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        break JoinSessionExit::Dropped(format!("stream read error: {err}"));
+                    }
                 };
                 match tag {
                     MSG_CRDT_DIFF => {
-                        if let Err(err) = crdt.import_bytes(&bytes) {
+                        if let Err(err) = args.crdt.import_bytes(&bytes) {
                             eprintln!("[CRDT] failed importing update from host: {err}");
                             continue;
                         }
-                        let _ = event_tx.send(NetEvent::CrdtUpdated);
+                        let _ = args.event_tx.send(NetEvent::CrdtUpdated);
                     }
                     MSG_CHECKPOINT_RESTORE => {
                         match verify_signed_restore(&host_endpoint_id, &bytes) {
                             Ok(snapshot) => {
-                                if let Err(err) = crdt.replace_from_snapshot(snapshot) {
+                                if let Err(err) = args.crdt.replace_from_snapshot(snapshot) {
                                     eprintln!("[CRDT] failed applying host checkpoint restore: {err}");
                                     continue;
                                 }
-                                let _ = event_tx.send(NetEvent::CheckpointRestored);
-                                let _ = event_tx.send(NetEvent::CrdtUpdated);
+                                let _ = args.event_tx.send(NetEvent::CheckpointRestored);
+                                let _ = args.event_tx.send(NetEvent::CrdtUpdated);
                             }
                             Err(err) => {
                                 eprintln!("[MODERATION] dropped invalid checkpoint restore: {err}");
@@ -1178,7 +1275,7 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
                     MSG_CHAT => {
                         if is_chat_frame(&bytes) {
                             if let Some(msg) = decode_chat_delivery_frame(&bytes) {
-                                let _ = event_tx.send(NetEvent::ChatReceived(msg));
+                                let _ = args.event_tx.send(NetEvent::ChatReceived(msg));
                             }
                         }
                     }
@@ -1188,14 +1285,161 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
                 }
             }
         }
-    }
+    };
 
     diff_forward_task.abort();
-    chat_forward_task.abort();
     writer_task.abort();
     avatar_send_task.abort();
-    emote_send_task.abort();
     avatar_recv_task.abort();
+    conn.close(0u32.into(), b"session ended");
+    exit_reason
+}
+
+async fn run_join(
+    ticket_str: &str,
+    parsed_ticket: Option<EndpointTicket>,
+    mut args: NetRuntimeArgs,
+    mut reconnect_rx: mpsc::UnboundedReceiver<()>,
+    reconnect_config: ReconnectConfig,
+) -> Result<()> {
+    let ticket = match parsed_ticket {
+        Some(t) => t,
+        None => EndpointTicket::from_str(ticket_str.trim()).context("parse EndpointTicket")?,
+    };
+    let endpoint = if args.local_only {
+        Endpoint::bind(presets::Minimal)
+            .await
+            .context("bind local iroh join endpoint")?
+    } else {
+        Endpoint::bind(presets::N0)
+            .await
+            .context("bind iroh join endpoint")?
+    };
+
+    let _ = args.event_tx.send(NetEvent::LocalIdentity {
+        peer_id: endpoint.id().to_string(),
+    });
+
+    let mut attempt: u32 = 0;
+
+    loop {
+        if *args.shutdown_rx.borrow() {
+            break;
+        }
+
+        let dial_res = tokio::select! {
+            _ = wait_shutdown(&mut args.shutdown_rx) => break,
+            res = tokio::time::timeout(
+                reconnect_config.connect_timeout,
+                endpoint.connect(ticket.endpoint_addr().clone(), ALPN),
+            ) => res,
+        };
+
+        let conn_res: std::result::Result<(Connection, SendStream, RecvStream), String> =
+            match dial_res {
+                Err(_) => Err(format!(
+                    "connection timed out after {}ms",
+                    reconnect_config.connect_timeout.as_millis()
+                )),
+                Ok(Err(err)) => Err(format!("connect failed: {err}")),
+                Ok(Ok(conn)) => {
+                    let bi_res = tokio::select! {
+                        _ = wait_shutdown(&mut args.shutdown_rx) => break,
+                        res = tokio::time::timeout(reconnect_config.connect_timeout, conn.open_bi()) => res,
+                    };
+                    match bi_res {
+                        Err(_) => {
+                            conn.close(0u32.into(), b"open_bi timeout");
+                            Err("timed out opening CRDT stream".to_string())
+                        }
+                        Ok(Err(err)) => {
+                            conn.close(0u32.into(), b"open_bi error");
+                            Err(format!("open reliable CRDT stream failed: {err}"))
+                        }
+                        Ok(Ok((mut send, recv))) => {
+                            // Send initial snapshot immediately so QUIC materializes the bidirectional
+                            // stream on the wire and wakes the host's `accept_bi()`.
+                            let initial_snapshot = args.crdt.export_snapshot()?;
+                            let init_res = tokio::select! {
+                                _ = wait_shutdown(&mut args.shutdown_rx) => break,
+                                res = write_tagged_frame(&mut send, MSG_CRDT_DIFF, &initial_snapshot) => res,
+                            };
+                            match init_res {
+                                Ok(()) => Ok((conn, send, recv)),
+                                Err(err) => {
+                                    conn.close(0u32.into(), b"initial snapshot error");
+                                    Err(format!("initial snapshot write failed: {err}"))
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+        let drop_reason = match conn_res {
+            Ok((conn, send, recv)) => {
+                let remote_id = conn.remote_id().to_string();
+                println!("[NET] Connected to host: {remote_id}");
+                let _ = args.event_tx.send(NetEvent::ConnectedToHost { remote_id });
+                attempt = 0;
+
+                match run_join_session(conn, send, recv, &mut args, &mut reconnect_rx).await {
+                    JoinSessionExit::Shutdown => break,
+                    JoinSessionExit::Dropped(reason) => reason,
+                }
+            }
+            Err(reason) => reason,
+        };
+
+        if *args.shutdown_rx.borrow() {
+            break;
+        }
+
+        attempt = attempt.saturating_add(1);
+        if attempt <= reconnect_config.max_reconnect_attempts {
+            let delay = reconnect_config.backoff_for_attempt(attempt);
+            let _ = args.event_tx.send(NetEvent::Reconnecting {
+                attempt,
+                max_attempts: reconnect_config.max_reconnect_attempts,
+                delay_ms: delay.as_millis() as u64,
+                reason: drop_reason,
+            });
+            tokio::select! {
+                _ = wait_shutdown(&mut args.shutdown_rx) => break,
+                req = reconnect_rx.recv() => {
+                    if req.is_none() {
+                        break;
+                    }
+                    while reconnect_rx.try_recv().is_ok() {}
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+            continue;
+        }
+
+        let _ = args.event_tx.send(NetEvent::Disconnected {
+            reason: drop_reason,
+        });
+
+        // Stay alive after retries are exhausted so manual Rejoin works without restarting.
+        tokio::select! {
+            _ = wait_shutdown(&mut args.shutdown_rx) => break,
+            req = reconnect_rx.recv() => {
+                if req.is_none() {
+                    break;
+                }
+                while reconnect_rx.try_recv().is_ok() {}
+                attempt = 0;
+                let _ = args.event_tx.send(NetEvent::Reconnecting {
+                    attempt: 1,
+                    max_attempts: reconnect_config.max_reconnect_attempts,
+                    delay_ms: 0,
+                    reason: "manual rejoin requested".to_string(),
+                });
+            }
+        }
+    }
+
     endpoint.close().await;
     Ok(())
 }

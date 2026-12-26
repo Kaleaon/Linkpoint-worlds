@@ -194,6 +194,7 @@ pub fn run_app(mode: NetMode) {
             planet_built_for: None,
             mode_label,
             ticket: None,
+            connection_state: ConnectionState::Connected,
             peer_count: 1,
             status_line: "Initializing...".to_string(),
             selected_kind: PropKind::Cube,
@@ -248,6 +249,7 @@ pub fn run_app(mode: NetMode) {
                 animate_avatars_system,
                 update_remote_nameplates_system,
                 stream_local_avatar_system,
+                disconnect_banner_action_system,
                 update_hud_system,
                 update_chat_hud_system,
             )
@@ -259,12 +261,27 @@ pub fn run_app(mode: NetMode) {
 #[derive(Resource)]
 struct NetResource(NetHandle);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectionState {
+    Connected,
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        reason: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+}
+
 #[derive(Resource)]
 struct WorldState {
     params: PlanetParams,
     planet_built_for: Option<PlanetParams>,
     mode_label: &'static str,
     ticket: Option<String>,
+    connection_state: ConnectionState,
     peer_count: usize,
     status_line: String,
     selected_kind: PropKind,
@@ -370,6 +387,18 @@ struct HudText;
 
 #[derive(Component)]
 struct ChatHudText;
+
+#[derive(Component)]
+struct DisconnectBannerOverlay;
+
+#[derive(Component)]
+struct DisconnectBannerText;
+
+#[derive(Component)]
+struct RejoinButton;
+
+#[derive(Component)]
+struct QuitButton;
 
 #[derive(Component)]
 struct RemoteAvatarMarker {
@@ -553,6 +582,242 @@ fn setup_hud(mut commands: Commands) {
                 TextColor(Color::srgb(0.90, 0.95, 1.0)),
             ));
         });
+
+    // Centered disconnect / auto-reconnect recovery overlay (hidden while connected).
+    commands
+        .spawn((
+            DisconnectBannerOverlay,
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(0.0),
+                left: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.02, 0.03, 0.08, 0.55)),
+            Visibility::Hidden,
+        ))
+        .with_children(|overlay| {
+            overlay
+                .spawn((
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::Center,
+                        row_gap: Val::Px(14.0),
+                        padding: UiRect::all(Val::Px(24.0)),
+                        max_width: Val::Px(540.0),
+                        min_width: Val::Px(360.0),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.07, 0.09, 0.16, 0.96)),
+                ))
+                .with_children(|panel| {
+                    panel.spawn((
+                        DisconnectBannerText,
+                        Text::new("Connection Lost"),
+                        TextFont {
+                            font_size: 16.0,
+                            ..default()
+                        },
+                        TextColor(Color::srgb(1.0, 0.92, 0.90)),
+                    ));
+                    panel
+                        .spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            column_gap: Val::Px(12.0),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            row.spawn((
+                                RejoinButton,
+                                Button,
+                                Node {
+                                    padding: UiRect::axes(Val::Px(18.0), Val::Px(10.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgb(0.16, 0.52, 0.86)),
+                            ))
+                            .with_children(|btn| {
+                                btn.spawn((
+                                    Text::new("Rejoin [R / F6]"),
+                                    TextFont {
+                                        font_size: 15.0,
+                                        ..default()
+                                    },
+                                    TextColor(Color::WHITE),
+                                ));
+                            });
+
+                            row.spawn((
+                                QuitButton,
+                                Button,
+                                Node {
+                                    padding: UiRect::axes(Val::Px(18.0), Val::Px(10.0)),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgb(0.68, 0.20, 0.24)),
+                            ))
+                            .with_children(|btn| {
+                                btn.spawn((
+                                    Text::new("Quit [Esc]"),
+                                    TextFont {
+                                        font_size: 15.0,
+                                        ..default()
+                                    },
+                                    TextColor(Color::WHITE),
+                                ));
+                            });
+                        });
+                });
+        });
+}
+
+fn clear_remote_state(
+    world_state: &mut WorldState,
+    remote_avatars: &mut RemoteAvatars,
+    chat_ui: &mut ChatUiState,
+) {
+    remote_avatars.targets.clear();
+    remote_avatars.peer_ids.clear();
+    remote_avatars.social.clear();
+    chat_ui.typing_peers.clear();
+    chat_ui.dm_target_slot = None;
+    world_state.peer_count = 1;
+}
+
+fn apply_network_event(
+    event: NetEvent,
+    net: &NetHandle,
+    world_state: &mut WorldState,
+    remote_avatars: &mut RemoteAvatars,
+    chat_ui: &mut ChatUiState,
+) {
+    match event {
+        NetEvent::LocalIdentity { peer_id } => {
+            world_state.local_peer_id = Some(peer_id.clone());
+            let preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
+            let _ = net.crdt.set_profile(
+                &peer_id,
+                &PeerProfile {
+                    display_name: world_state.local_display_name.clone(),
+                    avatar_manifest_hash: preset.manifest_hash.map(str::to_string),
+                    capsule_color: preset.capsule_color,
+                },
+            );
+        }
+        NetEvent::Hosting { ticket } => {
+            world_state.ticket = Some(ticket);
+            world_state.connection_state = ConnectionState::Connected;
+            world_state.status_line =
+                "Hosting P2P session (ticket printed to terminal)".to_string();
+        }
+        NetEvent::ConnectedToHost { remote_id } => {
+            let short = &remote_id[..remote_id.len().min(10)];
+            remote_avatars.peer_ids.insert(0, remote_id.clone());
+            world_state.connection_state = ConnectionState::Connected;
+            world_state.status_line = format!("Connected to host {short}...");
+            world_state.peer_count = world_state.peer_count.max(2);
+            world_state.crdt_dirty = true;
+            if chat_ui.dm_target_slot.is_none() {
+                chat_ui.dm_target_slot = Some(0);
+            }
+        }
+        NetEvent::Reconnecting {
+            attempt,
+            max_attempts,
+            delay_ms,
+            reason,
+        } => {
+            clear_remote_state(world_state, remote_avatars, chat_ui);
+            world_state.status_line = if delay_ms == 0 {
+                format!("Reconnecting ({attempt}/{max_attempts}): {reason}")
+            } else {
+                format!("Reconnecting ({attempt}/{max_attempts}) in {delay_ms}ms: {reason}")
+            };
+            world_state.connection_state = ConnectionState::Reconnecting {
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            };
+        }
+        NetEvent::Disconnected { reason } => {
+            clear_remote_state(world_state, remote_avatars, chat_ui);
+            world_state.status_line = format!("Disconnected from host: {reason}");
+            world_state.connection_state = ConnectionState::Disconnected { reason };
+        }
+        NetEvent::PeerJoined {
+            peer_slot,
+            remote_id,
+        } => {
+            let short = &remote_id[..remote_id.len().min(10)];
+            remote_avatars.peer_ids.insert(peer_slot, remote_id.clone());
+            world_state.peer_count = (world_state.peer_count + 1).min(MAX_PEERS);
+            world_state.status_line = format!("Peer #{peer_slot} ({short}...) joined");
+            if chat_ui.dm_target_slot.is_none() {
+                chat_ui.dm_target_slot = Some(peer_slot);
+            }
+        }
+        NetEvent::PeerLeft { peer_slot } => {
+            world_state.peer_count = world_state.peer_count.saturating_sub(1).max(1);
+            remote_avatars.targets.remove(&peer_slot);
+            remote_avatars.peer_ids.remove(&peer_slot);
+            remote_avatars.social.remove(&peer_slot);
+            chat_ui.typing_peers.remove(&peer_slot);
+            if chat_ui.dm_target_slot == Some(peer_slot) {
+                chat_ui.dm_target_slot = remote_avatars.targets.keys().next().copied();
+            }
+            world_state.status_line = format!("Peer #{peer_slot} disconnected");
+        }
+        NetEvent::CrdtUpdated => {
+            if let Some((seed, radius)) = net.crdt.world_params() {
+                world_state.params = PlanetParams { seed, radius };
+            }
+            world_state.crdt_dirty = true;
+            if net.is_host_or_offline() {
+                world_state.mark_autosave_dirty();
+            }
+        }
+        NetEvent::CheckpointRestored => {
+            world_state.selected_prop = None;
+            world_state.crdt_dirty = true;
+            world_state.status_line = "World restored by host checkpoint".to_string();
+        }
+        NetEvent::RemoteAvatar {
+            peer_slot,
+            packet,
+            flags: avatar_flags,
+        } => {
+            let pos = Vec3::from_array(packet.pos);
+            let rot = Quat::from_array(packet.rot).normalize();
+            if pos.is_finite() && rot.is_finite() {
+                remote_avatars.targets.insert(peer_slot, (pos, rot));
+            }
+            if (avatar_flags & flags::TYPING) != 0 {
+                chat_ui.typing_peers.insert(peer_slot);
+            } else {
+                chat_ui.typing_peers.remove(&peer_slot);
+            }
+        }
+        NetEvent::ChatReceived(msg) => {
+            chat_ui.push_message(msg);
+        }
+        NetEvent::RemoteEmote { peer_slot, packet } => {
+            let entry = remote_avatars.social.entry(peer_slot).or_default();
+            entry.voice_active = packet.is_voice_active();
+            let emote = packet.emote();
+            if emote != EmoteKind::None {
+                entry.emote = emote;
+                entry.emote_timer = EMOTE_DURATION_SECS;
+            }
+        }
+        NetEvent::Error(msg) => {
+            world_state.status_line = format!("Network error: {msg}");
+        }
+    }
 }
 
 fn poll_network_events(
@@ -562,103 +827,13 @@ fn poll_network_events(
     mut chat_ui: ResMut<ChatUiState>,
 ) {
     for event in net.0.drain_events() {
-        match event {
-            NetEvent::LocalIdentity { peer_id } => {
-                world_state.local_peer_id = Some(peer_id.clone());
-                let preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
-                let _ = net.0.crdt.set_profile(
-                    &peer_id,
-                    &PeerProfile {
-                        display_name: world_state.local_display_name.clone(),
-                        avatar_manifest_hash: preset.manifest_hash.map(str::to_string),
-                        capsule_color: preset.capsule_color,
-                    },
-                );
-            }
-            NetEvent::Hosting { ticket } => {
-                world_state.ticket = Some(ticket);
-                world_state.status_line =
-                    "Hosting P2P session (ticket printed to terminal)".to_string();
-            }
-            NetEvent::ConnectedToHost { remote_id } => {
-                let short = &remote_id[..remote_id.len().min(10)];
-                remote_avatars.peer_ids.insert(0, remote_id.clone());
-                world_state.status_line = format!("Connected to host {short}...");
-                world_state.peer_count = world_state.peer_count.max(2);
-                world_state.crdt_dirty = true;
-                if chat_ui.dm_target_slot.is_none() {
-                    chat_ui.dm_target_slot = Some(0);
-                }
-            }
-            NetEvent::PeerJoined {
-                peer_slot,
-                remote_id,
-            } => {
-                let short = &remote_id[..remote_id.len().min(10)];
-                remote_avatars.peer_ids.insert(peer_slot, remote_id.clone());
-                world_state.peer_count = (world_state.peer_count + 1).min(MAX_PEERS);
-                world_state.status_line = format!("Peer #{peer_slot} ({short}...) joined");
-                if chat_ui.dm_target_slot.is_none() {
-                    chat_ui.dm_target_slot = Some(peer_slot);
-                }
-            }
-            NetEvent::PeerLeft { peer_slot } => {
-                world_state.peer_count = world_state.peer_count.saturating_sub(1).max(1);
-                remote_avatars.targets.remove(&peer_slot);
-                remote_avatars.peer_ids.remove(&peer_slot);
-                remote_avatars.social.remove(&peer_slot);
-                chat_ui.typing_peers.remove(&peer_slot);
-                if chat_ui.dm_target_slot == Some(peer_slot) {
-                    chat_ui.dm_target_slot = remote_avatars.targets.keys().next().copied();
-                }
-                world_state.status_line = format!("Peer #{peer_slot} disconnected");
-            }
-            NetEvent::CrdtUpdated => {
-                if let Some((seed, radius)) = net.0.crdt.world_params() {
-                    world_state.params = PlanetParams { seed, radius };
-                }
-                world_state.crdt_dirty = true;
-                if net.0.is_host_or_offline() {
-                    world_state.mark_autosave_dirty();
-                }
-            }
-            NetEvent::CheckpointRestored => {
-                world_state.selected_prop = None;
-                world_state.crdt_dirty = true;
-                world_state.status_line = "World restored by host checkpoint".to_string();
-            }
-            NetEvent::RemoteAvatar {
-                peer_slot,
-                packet,
-                flags: avatar_flags,
-            } => {
-                let pos = Vec3::from_array(packet.pos);
-                let rot = Quat::from_array(packet.rot).normalize();
-                if pos.is_finite() && rot.is_finite() {
-                    remote_avatars.targets.insert(peer_slot, (pos, rot));
-                }
-                if (avatar_flags & flags::TYPING) != 0 {
-                    chat_ui.typing_peers.insert(peer_slot);
-                } else {
-                    chat_ui.typing_peers.remove(&peer_slot);
-                }
-            }
-            NetEvent::ChatReceived(msg) => {
-                chat_ui.push_message(msg);
-            }
-            NetEvent::RemoteEmote { peer_slot, packet } => {
-                let entry = remote_avatars.social.entry(peer_slot).or_default();
-                entry.voice_active = packet.is_voice_active();
-                let emote = packet.emote();
-                if emote != EmoteKind::None {
-                    entry.emote = emote;
-                    entry.emote_timer = EMOTE_DURATION_SECS;
-                }
-            }
-            NetEvent::Error(msg) => {
-                world_state.status_line = format!("Network error: {msg}");
-            }
-        }
+        apply_network_event(
+            event,
+            &net.0,
+            &mut world_state,
+            &mut remote_avatars,
+            &mut chat_ui,
+        );
     }
 }
 
@@ -1636,55 +1811,121 @@ fn update_chat_hud_system(
     text.0 = lines.join("\n");
 }
 
+fn disconnect_banner_action_system(
+    (keys, chat_ui): (Res<ButtonInput<KeyCode>>, Res<ChatUiState>),
+    net: Res<NetResource>,
+    mut world_state: ResMut<WorldState>,
+    mut exit_writer: EventWriter<AppExit>,
+    rejoin_q: Query<&Interaction, (Changed<Interaction>, With<RejoinButton>)>,
+    quit_q: Query<&Interaction, (Changed<Interaction>, With<QuitButton>)>,
+) {
+    if world_state.connection_state == ConnectionState::Connected {
+        return;
+    }
+
+    let rejoin_clicked = rejoin_q.iter().any(|i| *i == Interaction::Pressed);
+    let quit_clicked = quit_q.iter().any(|i| *i == Interaction::Pressed);
+    let rejoin_shortcut = !chat_ui.input_active
+        && (keys.just_pressed(KeyCode::KeyR) || keys.just_pressed(KeyCode::F6));
+    let quit_shortcut = !chat_ui.input_active && keys.just_pressed(KeyCode::Escape);
+
+    if rejoin_clicked || rejoin_shortcut {
+        if net.0.request_reconnect() {
+            world_state.status_line = "Manual rejoin requested...".to_string();
+        }
+    } else if quit_clicked || quit_shortcut {
+        exit_writer.send(AppExit::Success);
+    }
+}
+
 fn update_hud_system(
     world_state: Res<WorldState>,
     synced: Res<SyncedProps>,
-    mut hud_q: Query<&mut Text, With<HudText>>,
+    mut hud_q: Query<&mut Text, (With<HudText>, Without<DisconnectBannerText>)>,
+    mut banner_q: Query<&mut Visibility, With<DisconnectBannerOverlay>>,
+    mut banner_text_q: Query<&mut Text, (With<DisconnectBannerText>, Without<HudText>)>,
 ) {
-    let Ok(mut text) = hud_q.get_single_mut() else {
-        return;
-    };
+    if let Ok(mut text) = hud_q.get_single_mut() {
+        let ticket_preview = match &world_state.ticket {
+            Some(t) if t.len() > 38 => format!(
+                "{}...{} (full ticket in stdout)",
+                &t[..22],
+                &t[t.len() - 10..]
+            ),
+            Some(t) => t.clone(),
+            None => "n/a".to_string(),
+        };
 
-    let ticket_preview = match &world_state.ticket {
-        Some(t) if t.len() > 38 => format!(
-            "{}...{} (full ticket in stdout)",
-            &t[..22],
-            &t[t.len() - 10..]
-        ),
-        Some(t) => t.clone(),
-        None => "n/a".to_string(),
-    };
+        let checkpoint_hint = if world_state.mode_label == "JOIN" {
+            ""
+        } else {
+            "\n         Checkpoints: F5 Save  |  F9 Rollback"
+        };
+        let preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
+        let safe_label = if world_state.safe_mode { "ON" } else { "OFF" };
 
-    let checkpoint_hint = if world_state.mode_label == "JOIN" {
-        ""
-    } else {
-        "\n         Checkpoints: F5 Save  |  F9 Rollback"
-    };
-    let preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
-    let safe_label = if world_state.safe_mode { "ON" } else { "OFF" };
+        text.0 = format!(
+            "Linkpoint Worlds [{}]  |  Seed: {}  Radius: {:.1}m  |  Peers: {}/{}  Props: {}\n\
+             Shape: [1] Cube  [2] Sphere  [3] Pillar  (Active: {})\n\
+             Emotes: [4] Wave [5] Nod [6] Cheer [7] Clap [8] Sit [9] Shrug  |  [P] Voice\n\
+             Avatar: [C] {}  |  [V] Safe Mode: {}\n\
+             Move: WASD + Space  |  Orbit: Right-Drag or Q/E/R/F\n\
+             Build: Left-Click/B Place  |  Tab Select  |  M Move  |  X Delete{}\n\
+             Ticket: {}\n\
+             Status: {}",
+            world_state.mode_label,
+            world_state.params.seed,
+            world_state.params.radius,
+            world_state.peer_count,
+            MAX_PEERS,
+            synced.entities.len(),
+            world_state.selected_kind.label(),
+            preset.label,
+            safe_label,
+            checkpoint_hint,
+            ticket_preview,
+            world_state.status_line,
+        );
+    }
 
-    text.0 = format!(
-        "Linkpoint Worlds [{}]  |  Seed: {}  Radius: {:.1}m  |  Peers: {}/{}  Props: {}\n\
-         Shape: [1] Cube  [2] Sphere  [3] Pillar  (Active: {})\n\
-         Emotes: [4] Wave [5] Nod [6] Cheer [7] Clap [8] Sit [9] Shrug  |  [P] Voice\n\
-         Avatar: [C] {}  |  [V] Safe Mode: {}\n\
-         Move: WASD + Space  |  Orbit: Right-Drag or Q/E/R/F\n\
-         Build: Left-Click/B Place  |  Tab Select  |  M Move  |  X Delete{}\n\
-         Ticket: {}\n\
-         Status: {}",
-        world_state.mode_label,
-        world_state.params.seed,
-        world_state.params.radius,
-        world_state.peer_count,
-        MAX_PEERS,
-        synced.entities.len(),
-        world_state.selected_kind.label(),
-        preset.label,
-        safe_label,
-        checkpoint_hint,
-        ticket_preview,
-        world_state.status_line,
-    );
+    if let Ok(mut banner_vis) = banner_q.get_single_mut() {
+        match &world_state.connection_state {
+            ConnectionState::Connected => {
+                *banner_vis = Visibility::Hidden;
+            }
+            ConnectionState::Reconnecting {
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            } => {
+                *banner_vis = Visibility::Visible;
+                if let Ok(mut banner_text) = banner_text_q.get_single_mut() {
+                    let timing = if *delay_ms == 0 {
+                        "Dialing host now...".to_string()
+                    } else {
+                        format!("Retrying in {delay_ms} ms...")
+                    };
+                    banner_text.0 = format!(
+                        "Connection Lost — Reconnecting ({attempt}/{max_attempts})\n\
+                         {timing}\n\
+                         Reason: {reason}\n\
+                         Press [R] or [F6] to Rejoin now, or [Esc] to Quit."
+                    );
+                }
+            }
+            ConnectionState::Disconnected { reason } => {
+                *banner_vis = Visibility::Visible;
+                if let Ok(mut banner_text) = banner_text_q.get_single_mut() {
+                    banner_text.0 = format!(
+                        "Disconnected from Host\n\
+                         Reason: {reason}\n\
+                         Click Rejoin ([R] / [F6]) to reconnect, or Quit ([Esc])."
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1752,5 +1993,232 @@ mod tests {
         assert_eq!(compute_nameplate_alpha(5.0), 1.0);
         assert!(compute_nameplate_alpha(30.0) > 0.0 && compute_nameplate_alpha(30.0) < 1.0);
         assert_eq!(compute_nameplate_alpha(65.0), 0.0);
+    }
+
+    fn make_test_world_state() -> WorldState {
+        WorldState {
+            params: PlanetParams::default(),
+            planet_built_for: None,
+            mode_label: "JOIN",
+            ticket: None,
+            connection_state: ConnectionState::Connected,
+            peer_count: 1,
+            status_line: "Initializing...".to_string(),
+            selected_kind: PropKind::Cube,
+            selected_prop: None,
+            avatar_tick: 1,
+            emote_tick: 1,
+            avatar_send_timer: Timer::from_seconds(0.05, TimerMode::Repeating),
+            crdt_dirty: false,
+            autosave_enabled: false,
+            autosave_pending: false,
+            autosave_timer: Timer::from_seconds(2.0, TimerMode::Once),
+            local_peer_id: None,
+            local_display_name: "Player (JOIN)".to_string(),
+            avatar_preset_idx: 0,
+            max_lod0_triangles: DEFAULT_MAX_LOD0_TRIANGLES,
+            safe_mode: false,
+            local_voice_active: false,
+            local_emote: EmoteKind::None,
+            local_emote_timer: 0.0,
+        }
+    }
+
+    #[test]
+    fn disconnect_and_reconnect_events_clear_remote_state_and_toggle_banner() {
+        let mut net = NetHandle::start(NetMode::Offline {
+            seed: 42,
+            radius: 36.0,
+            world_path: None,
+            no_save: true,
+        });
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.insert_resource(make_test_world_state());
+        app.insert_resource(SyncedProps::default());
+        app.insert_resource(RemoteAvatars::default());
+        app.insert_resource(ChatUiState::default());
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        app.add_event::<AppExit>();
+        app.add_systems(Startup, setup_hud);
+        app.add_systems(Update, (disconnect_banner_action_system, update_hud_system));
+
+        // Insert NetResource after constructing app.
+        app.insert_resource(NetResource(net));
+        app.update();
+
+        let banner_vis = |world: &mut World| -> Visibility {
+            *world
+                .query_filtered::<&Visibility, With<DisconnectBannerOverlay>>()
+                .single(world)
+        };
+        let banner_text = |world: &mut World| -> String {
+            world
+                .query_filtered::<&Text, With<DisconnectBannerText>>()
+                .single(world)
+                .0
+                .clone()
+        };
+
+        // Initially connected: overlay is hidden.
+        assert_eq!(banner_vis(app.world_mut()), Visibility::Hidden);
+
+        // Simulate connected session with remote avatar, emote, and typing indicator.
+        {
+            let mut world_state = app.world_mut().remove_resource::<WorldState>().unwrap();
+            let mut remote_avatars = app.world_mut().remove_resource::<RemoteAvatars>().unwrap();
+            let mut chat_ui = app.world_mut().remove_resource::<ChatUiState>().unwrap();
+            let net_res = app.world_mut().remove_resource::<NetResource>().unwrap();
+
+            apply_network_event(
+                NetEvent::ConnectedToHost {
+                    remote_id: "host-peer-1234567890".to_string(),
+                },
+                &net_res.0,
+                &mut world_state,
+                &mut remote_avatars,
+                &mut chat_ui,
+            );
+            apply_network_event(
+                NetEvent::RemoteAvatar {
+                    peer_slot: 0,
+                    packet: AvatarPacket {
+                        pos: [1.0, 37.0, 2.0],
+                        rot: [0.0, 0.0, 0.0, 1.0],
+                        tick: 10,
+                    },
+                    flags: flags::TYPING,
+                },
+                &net_res.0,
+                &mut world_state,
+                &mut remote_avatars,
+                &mut chat_ui,
+            );
+            apply_network_event(
+                NetEvent::RemoteEmote {
+                    peer_slot: 0,
+                    packet: EmotePacket::new(EmoteKind::Wave, 1, EMOTE_FLAG_VOICE_ACTIVE, 1),
+                },
+                &net_res.0,
+                &mut world_state,
+                &mut remote_avatars,
+                &mut chat_ui,
+            );
+
+            assert_eq!(world_state.peer_count, 2);
+            assert_eq!(remote_avatars.targets.len(), 1);
+            assert_eq!(remote_avatars.peer_ids.len(), 1);
+            assert_eq!(remote_avatars.social.len(), 1);
+            assert!(chat_ui.typing_peers.contains(&0));
+
+            // Transition to Reconnecting: stale remote state must be cleared immediately.
+            apply_network_event(
+                NetEvent::Reconnecting {
+                    attempt: 1,
+                    max_attempts: 6,
+                    delay_ms: 250,
+                    reason: "stream read error: reset".to_string(),
+                },
+                &net_res.0,
+                &mut world_state,
+                &mut remote_avatars,
+                &mut chat_ui,
+            );
+
+            assert_eq!(world_state.peer_count, 1);
+            assert!(remote_avatars.targets.is_empty());
+            assert!(remote_avatars.peer_ids.is_empty());
+            assert!(remote_avatars.social.is_empty());
+            assert!(chat_ui.typing_peers.is_empty());
+            assert!(chat_ui.dm_target_slot.is_none());
+            assert!(world_state.status_line.contains("Reconnecting (1/6)"));
+
+            app.world_mut().insert_resource(world_state);
+            app.world_mut().insert_resource(remote_avatars);
+            app.world_mut().insert_resource(chat_ui);
+            app.world_mut().insert_resource(net_res);
+        }
+
+        app.update();
+        assert_eq!(banner_vis(app.world_mut()), Visibility::Visible);
+        assert!(banner_text(app.world_mut()).contains("Reconnecting (1/6)"));
+
+        // Transition to Disconnected: banner stays visible with failure reason.
+        {
+            let mut world_state = app.world_mut().remove_resource::<WorldState>().unwrap();
+            let mut remote_avatars = app.world_mut().remove_resource::<RemoteAvatars>().unwrap();
+            let mut chat_ui = app.world_mut().remove_resource::<ChatUiState>().unwrap();
+            let net_res = app.world_mut().remove_resource::<NetResource>().unwrap();
+
+            apply_network_event(
+                NetEvent::Disconnected {
+                    reason: "host unavailable".to_string(),
+                },
+                &net_res.0,
+                &mut world_state,
+                &mut remote_avatars,
+                &mut chat_ui,
+            );
+            assert!(world_state
+                .status_line
+                .contains("Disconnected from host: host unavailable"));
+
+            app.world_mut().insert_resource(world_state);
+            app.world_mut().insert_resource(remote_avatars);
+            app.world_mut().insert_resource(chat_ui);
+            app.world_mut().insert_resource(net_res);
+        }
+
+        app.update();
+        assert_eq!(banner_vis(app.world_mut()), Visibility::Visible);
+        assert!(banner_text(app.world_mut()).contains("Disconnected from Host"));
+        assert!(banner_text(app.world_mut()).contains("host unavailable"));
+
+        // Pressing Esc while disconnected emits AppExit::Success.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        {
+            let exit_events = app.world().resource::<Events<AppExit>>();
+            let mut reader = exit_events.get_cursor();
+            assert_eq!(reader.read(exit_events).count(), 1);
+        }
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::Escape);
+
+        // Reconnecting successfully hides the banner again.
+        {
+            let mut world_state = app.world_mut().remove_resource::<WorldState>().unwrap();
+            let mut remote_avatars = app.world_mut().remove_resource::<RemoteAvatars>().unwrap();
+            let mut chat_ui = app.world_mut().remove_resource::<ChatUiState>().unwrap();
+            let net_res = app.world_mut().remove_resource::<NetResource>().unwrap();
+
+            apply_network_event(
+                NetEvent::ConnectedToHost {
+                    remote_id: "host-peer-1234567890".to_string(),
+                },
+                &net_res.0,
+                &mut world_state,
+                &mut remote_avatars,
+                &mut chat_ui,
+            );
+            assert_eq!(world_state.connection_state, ConnectionState::Connected);
+            assert_eq!(world_state.peer_count, 2);
+
+            app.world_mut().insert_resource(world_state);
+            app.world_mut().insert_resource(remote_avatars);
+            app.world_mut().insert_resource(chat_ui);
+            app.world_mut().insert_resource(net_res);
+        }
+
+        app.update();
+        assert_eq!(banner_vis(app.world_mut()), Visibility::Hidden);
+
+        // Clean shutdown of offline NetHandle.
+        net = app.world_mut().remove_resource::<NetResource>().unwrap().0;
+        net.shutdown();
     }
 }

@@ -605,3 +605,212 @@ fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
     peer1.shutdown();
     host.shutdown();
 }
+
+#[test]
+fn join_emits_reconnecting_disconnected_and_rejoin_signal_after_host_shutdown() {
+    use linkpoint_worlds::net::ReconnectConfig;
+
+    let mut host = NetHandle::start_local(NetMode::Host {
+        seed: 4242,
+        radius: 36.0,
+        world_path: None,
+        no_save: true,
+    });
+    let ticket = wait_for_ticket(&host, Duration::from_secs(10));
+
+    let reconnect_cfg = ReconnectConfig {
+        initial_backoff: Duration::from_millis(25),
+        max_backoff: Duration::from_millis(60),
+        max_reconnect_attempts: 3,
+        connect_timeout: Duration::from_millis(250),
+    };
+    let mut peer =
+        NetHandle::start_local_with_reconnect_config(NetMode::Join { ticket }, reconnect_cfg);
+    assert!(peer.join_ticket().is_some());
+
+    let mut connected = false;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            for ev in peer.drain_events() {
+                if matches!(ev, NetEvent::ConnectedToHost { .. }) {
+                    connected = true;
+                }
+            }
+            let _ = host.drain_events();
+            connected && peer.crdt.world_params() == Some((4242, 36.0))
+        }),
+        "peer did not connect and sync initial WorldCrdt from host"
+    );
+
+    // Shut down the host to simulate an abrupt host drop.
+    host.shutdown();
+    drop(host);
+
+    let mut reconnect_attempts: Vec<(u32, u32, u64)> = Vec::new();
+    let mut disconnected_reason: Option<String> = None;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            for ev in peer.drain_events() {
+                match ev {
+                    NetEvent::Reconnecting {
+                        attempt,
+                        max_attempts,
+                        delay_ms,
+                        ..
+                    } => {
+                        reconnect_attempts.push((attempt, max_attempts, delay_ms));
+                    }
+                    NetEvent::Disconnected { reason } => {
+                        disconnected_reason = Some(reason);
+                    }
+                    _ => {}
+                }
+            }
+            disconnected_reason.is_some()
+        }),
+        "peer did not emit Reconnecting and Disconnected after host shutdown (attempts={reconnect_attempts:?})"
+    );
+
+    assert_eq!(reconnect_attempts, vec![(1, 3, 25), (2, 3, 50), (3, 3, 60)]);
+    assert!(
+        disconnected_reason
+            .as_deref()
+            .is_some_and(|r| !r.is_empty()),
+        "Disconnected event should carry a non-empty reason"
+    );
+
+    // Manual rejoin must wake the dormant join loop without restarting the app.
+    assert!(peer.request_reconnect());
+    let mut saw_manual_rejoin = false;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            for ev in peer.drain_events() {
+                if matches!(ev, NetEvent::Reconnecting { attempt: 1, .. }) {
+                    saw_manual_rejoin = true;
+                }
+            }
+            saw_manual_rejoin
+        }),
+        "manual request_reconnect did not wake join runtime after Disconnected"
+    );
+
+    peer.shutdown();
+}
+
+#[test]
+fn join_manual_rejoin_recovers_session_when_host_returns_on_same_ticket() {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use iroh::endpoint::presets;
+    use iroh::{Endpoint, SecretKey};
+    use iroh_tickets::endpoint::EndpointTicket;
+    use linkpoint_worlds::crdt::WorldCrdt;
+    use linkpoint_worlds::net::{ReconnectConfig, MSG_CRDT_DIFF};
+    use linkpoint_worlds::protocol::ALPN;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    let host_secret = SecretKey::generate();
+    let (ticket, host_port) = rt.block_on(async {
+        let ep = Endpoint::builder(presets::Minimal)
+            .secret_key(host_secret.clone())
+            .alpns(vec![ALPN.to_vec()])
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind addr")
+            .bind()
+            .await
+            .expect("bind temp host endpoint");
+        let addr = ep.addr();
+        let port = addr.ip_addrs().next().expect("local ip addr").port();
+        let ticket = EndpointTicket::new(addr).to_string();
+        ep.close().await;
+        drop(ep);
+        (ticket, port)
+    });
+
+    // Start joiner while host is offline so retries exhaust into NetEvent::Disconnected.
+    let reconnect_cfg = ReconnectConfig {
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(40),
+        max_reconnect_attempts: 2,
+        connect_timeout: Duration::from_millis(200),
+    };
+    let mut peer =
+        NetHandle::start_local_with_reconnect_config(NetMode::Join { ticket }, reconnect_cfg);
+
+    let mut saw_disconnected = false;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            for ev in peer.drain_events() {
+                if matches!(ev, NetEvent::Disconnected { .. }) {
+                    saw_disconnected = true;
+                }
+            }
+            saw_disconnected
+        }),
+        "joiner did not reach Disconnected while host was offline"
+    );
+
+    // Bring a host back up on the exact same SecretKey and local UDP port.
+    let (host_stop_tx, mut host_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let host_task = rt.spawn(async move {
+        let ep = Endpoint::builder(presets::Minimal)
+            .secret_key(host_secret)
+            .alpns(vec![ALPN.to_vec()])
+            .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, host_port))
+            .expect("rebind host addr")
+            .bind()
+            .await
+            .expect("rebind host endpoint");
+
+        let crdt = WorldCrdt::new(8888, 42.0);
+        let snapshot = crdt.export_snapshot().expect("export snapshot");
+
+        if let Some(incoming) = ep.accept().await {
+            if let Ok(conn) = incoming.await {
+                if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    // Read client's initial tagged snapshot frame.
+                    let _tag = recv.read_u8().await;
+                    if let Ok(len) = recv.read_u32().await {
+                        let mut buf = vec![0u8; len as usize];
+                        let _ = recv.read_exact(&mut buf).await;
+                    }
+                    // Send host's tagged snapshot frame.
+                    let _ = send.write_u8(MSG_CRDT_DIFF).await;
+                    let _ = send.write_u32(snapshot.len() as u32).await;
+                    let _ = send.write_all(&snapshot).await;
+                    let _ = send.flush().await;
+                    // Keep connection open until test signals stop.
+                    let _ = (&mut host_stop_rx).await;
+                }
+            }
+        }
+        ep.close().await;
+    });
+
+    // Give the rebound host endpoint a moment to enter accept(), then trigger manual rejoin.
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(peer.request_reconnect());
+
+    let mut reconnected = false;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            for ev in peer.drain_events() {
+                if matches!(ev, NetEvent::ConnectedToHost { .. }) {
+                    reconnected = true;
+                }
+            }
+            reconnected && peer.crdt.world_params() == Some((8888, 42.0))
+        }),
+        "manual rejoin did not recover connection and CRDT snapshot (reconnected={reconnected}, params={:?})",
+        peer.crdt.world_params()
+    );
+
+    peer.shutdown();
+    let _ = host_stop_tx.send(());
+    let _ = rt.block_on(host_task);
+}
