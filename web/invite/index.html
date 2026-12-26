@@ -87,6 +87,21 @@
       border-color: rgba(45, 212, 191, 0.4);
       color: #99f6e4;
     }
+    .pill.warning {
+      background: rgba(251, 191, 36, 0.14);
+      border-color: rgba(251, 191, 36, 0.45);
+      color: #fde68a;
+    }
+    .verification-notice {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(251, 191, 36, 0.12);
+      border: 1px solid rgba(251, 191, 36, 0.4);
+      color: #fde68a;
+      font-size: 12px;
+      line-height: 1.5;
+    }
     .actions {
       display: grid;
       gap: 10px;
@@ -220,6 +235,7 @@
       <div class="world-preview">
         <div class="world-title" id="world-name">Loading world…</div>
         <div class="pills" id="world-pills"></div>
+        <div id="verification-notice" class="verification-notice hidden" role="status"></div>
       </div>
 
       <div class="actions">
@@ -259,76 +275,75 @@
     <div id="error-box" class="error-box hidden"></div>
   </main>
 
-  <script>
-    (function () {
-      const MAX_PAYLOAD_BYTES = 4096;
+  <script type="module">
+    import {
+      manifoldDisplayLabel,
+      verifyInviteToken,
+    } from '../shared/invite-verifier.js';
+    import { copyTextWithFallback } from '../shared/clipboard.js';
+
+    (async function () {
       const errorBox = document.getElementById('error-box');
       const validContent = document.getElementById('valid-content');
+      const pillsEl = document.getElementById('world-pills');
+      const verificationNotice = document.getElementById('verification-notice');
+      const openBtn = document.getElementById('open-client-btn');
+      const copyBtn = document.getElementById('copy-link-btn');
+      const copyFallback = document.getElementById('copy-fallback');
+      const copyFallbackInput = document.getElementById('copy-fallback-input');
+      const fallbackStatus = document.getElementById('fallback-status');
 
       function showError(msg) {
         errorBox.textContent = msg;
         errorBox.classList.remove('hidden');
         validContent.classList.add('hidden');
-      }
-
-      function decodeBase64Url(str) {
-        let s = str.replace(/-/g, '+').replace(/_/g, '/');
-        while (s.length % 4 !== 0) s += '=';
-        const bin = atob(s);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return new TextDecoder().decode(bytes);
+        pillsEl.innerHTML = '';
+        openBtn.href = '#';
       }
 
       // Strictly read from URL fragment (#) so invite data never hits server logs.
       const rawHash = (window.location.hash || '').replace(/^#/, '').trim();
-      const payloadToken = rawHash.replace(/^(invite|p|t)=/, '').trim();
+      const result = await verifyInviteToken(rawHash);
 
-      if (!payloadToken) {
-        showError('This invite link is incomplete. Ask your friend to copy a fresh invite link from Linkpoint Worlds.');
-        return;
-      }
-      if (payloadToken.length > MAX_PAYLOAD_BYTES) {
-        showError('This invite link is too large to open. Ask your friend for a fresh invite link.');
-        return;
-      }
-
-      let data;
-      try {
-        data = JSON.parse(decodeBase64Url(payloadToken));
-      } catch (e) {
-        showError('This invite link looks corrupted. Ask your friend for a fresh link.');
+      if (
+        result.status !== 'verified' &&
+        result.status !== 'unverified_browser' &&
+        result.status !== 'legacy'
+      ) {
+        showError(result.message);
         return;
       }
 
-      const isSigned = !!(data && data.v === 1 && data.n && data.m && data.t && data.tp && data.sig);
-      const isLegacy = !!(data && data.v === 1 && data.world_name && data.ticket);
-
-      if (!isSigned && !isLegacy) {
-        showError('This invite link is not supported by this version of Linkpoint Worlds.');
-        return;
-      }
-
+      const payloadToken = result.code;
+      const data = result.payload;
       const customUri = 'linkpoint://join#' + payloadToken;
+      const isSigned = result.kind === 'invite';
       const worldName = isSigned ? String(data.n) : String(data.world_name);
       document.getElementById('world-name').textContent = worldName;
 
-      const pillsEl = document.getElementById('world-pills');
+      pillsEl.innerHTML = '';
       const pills = [];
-      if (isSigned) {
-        const shapeLabel = String(data.m) === 'ring'
-          ? 'Ring World'
-          : String(data.m) === 'sphere'
-            ? 'Sphere Planetoid'
-            : String(data.m);
+      if (result.status === 'verified') {
         pills.push({ text: 'Verified Invite', cls: 'pill privacy' });
-        pills.push({ text: shapeLabel, cls: 'pill' });
+        pills.push({ text: manifoldDisplayLabel(data.m), cls: 'pill' });
         pills.push({ text: Number(data.r || 64) + ' m radius', cls: 'pill' });
+        verificationNotice.classList.add('hidden');
+        verificationNotice.textContent = '';
+      } else if (result.status === 'unverified_browser') {
+        pills.push({ text: 'Unverified in this browser', cls: 'pill warning' });
+        pills.push({ text: manifoldDisplayLabel(data.m), cls: 'pill' });
+        pills.push({ text: Number(data.r || 64) + ' m radius', cls: 'pill' });
+        verificationNotice.textContent = result.message;
+        verificationNotice.classList.remove('hidden');
       } else {
+        // Legacy unsigned invite: never display a Verified Invite badge.
+        pills.push({ text: 'Unsigned Legacy Link', cls: 'pill warning' });
         pills.push({ text: data.mode === 'gossip_swarm' ? 'Group World' : 'Personal World', cls: 'pill' });
         if (data.host_name) {
           pills.push({ text: 'Hosted by ' + String(data.host_name), cls: 'pill' });
         }
+        verificationNotice.textContent = result.message;
+        verificationNotice.classList.remove('hidden');
       }
       pills.push({ text: 'Private Link', cls: 'pill privacy' });
 
@@ -339,39 +354,33 @@
         pillsEl.appendChild(span);
       });
 
-      const openBtn = document.getElementById('open-client-btn');
       openBtn.href = customUri;
 
-      const copyBtn = document.getElementById('copy-link-btn');
-      const copyFallback = document.getElementById('copy-fallback');
-      const copyFallbackInput = document.getElementById('copy-fallback-input');
       copyBtn.addEventListener('click', async () => {
-        const fullUrl = window.location.href;
-        let copied = false;
-        try {
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(fullUrl);
-            copied = true;
-          }
-        } catch (_) {
-          copied = false;
-        }
-        if (copied) {
-          copyFallback.classList.add('hidden');
-          copyBtn.textContent = 'Copied! Paste into Linkpoint Worlds to join';
-          setTimeout(() => {
-            copyBtn.textContent = 'Copy Invite Link';
-          }, 2600);
-        } else {
-          copyFallbackInput.value = fullUrl;
-          copyFallback.classList.remove('hidden');
-          copyFallbackInput.focus();
-          copyFallbackInput.select();
-          copyBtn.textContent = 'Could not copy automatically — use box below';
-        }
+        await copyTextWithFallback(window.location.href, {
+          fallbackContainer: copyFallback,
+          fallbackInput: copyFallbackInput,
+          onSuccess: () => {
+            copyBtn.textContent = 'Copied! Paste into Linkpoint Worlds to join';
+            setTimeout(() => {
+              copyBtn.textContent = 'Copy Invite Link';
+            }, 2600);
+          },
+          onFallback: () => {
+            copyBtn.textContent = 'Could not copy automatically — use box below';
+          },
+        });
       });
 
+      errorBox.classList.add('hidden');
       validContent.classList.remove('hidden');
+
+      // Only auto-launch the desktop app when the invite signature and expiry are verified.
+      if (result.status !== 'verified') {
+        fallbackStatus.textContent =
+          'Automatic app launch is paused because this browser could not verify the invite signature. Click Open in Linkpoint Worlds above to let the desktop app verify it before connecting.';
+        return;
+      }
 
       // Attempt custom URI launch & detect if client did not take focus.
       let clientOpened = false;
@@ -394,7 +403,7 @@
 
       setTimeout(() => {
         if (!clientOpened) {
-          document.getElementById('fallback-status').innerHTML =
+          fallbackStatus.innerHTML =
             'Linkpoint Worlds was not detected on this device. Download the app below and click <strong>Copy Invite Link</strong> to enter this world after install.';
         }
       }, 1400);

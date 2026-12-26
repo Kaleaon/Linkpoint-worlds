@@ -32,6 +32,8 @@ use worlds_core::world_doc::WorldDoc as LoroWorldDoc;
 
 const LOBBY_UI_HTML: &str = include_str!("ui.html");
 const INVITE_FALLBACK_HTML: &str = include_str!("../../web/invite/index.html");
+const SHARED_INVITE_VERIFIER_JS: &str = include_str!("../../web/shared/invite-verifier.js");
+const SHARED_CLIPBOARD_JS: &str = include_str!("../../web/shared/clipboard.js");
 const CLIENT_BINARY_NAME: &str = if cfg!(windows) {
     "linkpoint-worlds.exe"
 } else {
@@ -706,6 +708,18 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             200,
             "text/html; charset=utf-8",
             INVITE_FALLBACK_HTML,
+        ),
+        ("GET", "/shared/invite-verifier.js") => send_http(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            SHARED_INVITE_VERIFIER_JS,
+        ),
+        ("GET", "/shared/clipboard.js") => send_http(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            SHARED_CLIPBOARD_JS,
         ),
         ("GET", "/api/state") => {
             let payload = state.lock().unwrap().state_json_string();
