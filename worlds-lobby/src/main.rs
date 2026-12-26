@@ -3,6 +3,12 @@
 //! launcher, OS `linkpoint://join` custom URI handler, and P2P DID-signed social graph
 //! (`friends.json`, `iroh` presence beacons, Join Friend, Request Invite).
 
+mod directory;
+
+use directory::{
+    default_directory_timeout, default_tile_max_bytes, feeds_list_json, fetch_and_merge_directory,
+    parse_directory_query, parse_query_string, proxy_map_tile, DirectoryManager,
+};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use std::env;
@@ -14,9 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use worlds_core::crdt::CheckpointMeta;
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
-use worlds_core::identity::{Identity, SAFETY_FILE};
+use worlds_core::identity::{
+    HostedWorldPersister, Identity, PersistentDeviceIdentity, SAFETY_FILE,
+};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::manifold::Manifold;
 use worlds_core::net::{bind_host_with_key, bind_local_with_key, HostSession, MAX_PEERS};
@@ -29,9 +36,12 @@ use worlds_core::terrain::PlanetParams;
 use worlds_core::transport::{join_world_from_input, WorldHost};
 use worlds_core::world::{ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS};
 use worlds_core::world_doc::WorldDoc as LoroWorldDoc;
+use worlds_core::CheckpointMeta;
 
 const LOBBY_UI_HTML: &str = include_str!("ui.html");
 const INVITE_FALLBACK_HTML: &str = include_str!("../../web/invite/index.html");
+const SHARED_INVITE_VERIFIER_JS: &str = include_str!("../../web/shared/invite-verifier.js");
+const SHARED_CLIPBOARD_JS: &str = include_str!("../../web/shared/clipboard.js");
 const CLIENT_BINARY_NAME: &str = if cfg!(windows) {
     "linkpoint-worlds.exe"
 } else {
@@ -107,6 +117,7 @@ enum ActiveSession {
     Hosting {
         host: Arc<WorldHost>,
         host_session: Option<HostSession>,
+        persister: Option<HostedWorldPersister>,
         invite: Box<InvitePayload>,
         client: ManagedClient,
     },
@@ -115,6 +126,10 @@ enum ActiveSession {
         invite_uri: String,
         client: ManagedClient,
     },
+}
+
+fn hosted_client_args(ticket: &str) -> Vec<String> {
+    vec!["join".to_string(), ticket.to_string()]
 }
 
 struct PendingDeepLink {
@@ -129,6 +144,8 @@ struct LobbyState {
     runtime: Arc<tokio::runtime::Runtime>,
     identity: Identity,
     signing_key: SigningKey,
+    root_did: String,
+    endpoint_id: String,
     display_name: String,
     https_fallback_base: String,
     state_dir: PathBuf,
@@ -138,6 +155,8 @@ struct LobbyState {
     session: Option<ActiveSession>,
     pending_deep_link: Option<PendingDeepLink>,
     history: WorldHistoryStore,
+    safety: Arc<PeerSafetyStore>,
+    directory: DirectoryManager,
     social: Arc<SocialNode>,
 }
 
@@ -153,6 +172,8 @@ impl LobbyState {
     ) -> Result<Self, String> {
         let identity = Identity::load_or_create(&state_dir, display_name.as_deref())
             .map_err(|e| format!("failed to load persistent identity: {e}"))?;
+        let persistent = PersistentDeviceIdentity::load_or_create(&state_dir, "worlds-lobby")
+            .map_err(|e| format!("failed to load persistent federated device identity: {e}"))?;
         let signing_key = identity.to_signing_key();
         let resolved_name = identity.display_name.clone();
 
@@ -182,10 +203,14 @@ impl LobbyState {
             ))
             .map_err(|e| format!("failed to start iroh social node: {e}"))?;
 
+        let directory = DirectoryManager::load_or_default(&state_dir);
+
         Ok(Self {
             runtime,
             identity,
             signing_key,
+            root_did: persistent.root_did().to_string(),
+            endpoint_id: persistent.endpoint_id(),
             display_name: resolved_name,
             https_fallback_base,
             state_dir,
@@ -195,6 +220,8 @@ impl LobbyState {
             session: None,
             pending_deep_link: None,
             history: WorldHistoryStore::load_or_empty(history_path),
+            safety,
+            directory,
             social: Arc::new(social),
         })
     }
@@ -204,12 +231,16 @@ impl LobbyState {
             match &mut session {
                 ActiveSession::Hosting {
                     host_session,
+                    persister,
                     client,
                     ..
                 } => {
                     client.stop();
                     if let Some(hs) = host_session.take() {
                         self.runtime.block_on(hs.shutdown());
+                    }
+                    if let Some(p) = persister.take() {
+                        let _ = self.runtime.block_on(p.flush());
                     }
                 }
                 ActiveSession::Joined { client, .. } => {
@@ -268,6 +299,7 @@ impl LobbyState {
                 host_session,
                 invite,
                 client,
+                ..
             }) => {
                 let config = host.current_config();
                 let peer_count = host_session
@@ -331,6 +363,8 @@ impl LobbyState {
         let social_snap = self.social.snapshot();
         json!({
             "identity_fingerprint": fingerprint,
+            "root_did": self.root_did,
+            "endpoint_id": self.endpoint_id,
             "session": session_val,
             "invite": invite_val,
             "pending_deep_link": pending_val,
@@ -419,7 +453,10 @@ where
 {
     let mut port: u16 = 7878;
     let mut ipc_socket = default_ipc_socket_path();
-    let mut state_dir = default_data_dir();
+    let mut state_dir = env::var_os("LINKPOINT_WORLDS_STATE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
     let mut display_name: Option<String> = None;
     let mut history_file_override: Option<PathBuf> = None;
     let mut fallback_base = DEFAULT_HTTPS_FALLBACK_BASE.to_string();
@@ -674,7 +711,11 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
         return;
     }
     let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or("/");
+    let (path, raw_query) = match parts[1].split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (parts[1], ""),
+    };
+    let query_params = parse_query_string(raw_query);
 
     let mut content_length: usize = 0;
     loop {
@@ -706,6 +747,18 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             200,
             "text/html; charset=utf-8",
             INVITE_FALLBACK_HTML,
+        ),
+        ("GET", "/shared/invite-verifier.js") => send_http(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            SHARED_INVITE_VERIFIER_JS,
+        ),
+        ("GET", "/shared/clipboard.js") => send_http(
+            &mut stream,
+            200,
+            "application/javascript; charset=utf-8",
+            SHARED_CLIPBOARD_JS,
         ),
         ("GET", "/api/state") => {
             let payload = state.lock().unwrap().state_json_string();
@@ -830,6 +883,33 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             let resp = handle_api_social_vault_import(&state, &body_str);
             send_http(&mut stream, 200, "application/json", &resp);
         }
+        ("GET", "/api/directory") => {
+            let resp = handle_api_directory(&state, &query_params);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("GET", "/api/directory/feeds") => {
+            let resp = handle_api_directory_feeds_list(&state);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("POST", "/api/directory/feeds") => {
+            let resp = handle_api_directory_feeds_post(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("GET", "/api/directory/tile") => match handle_api_directory_tile(&state, &query_params) {
+            Ok(tile) => {
+                send_http_bytes_with_headers(
+                    &mut stream,
+                    200,
+                    &tile.content_type,
+                    &[("Cache-Control", "public, max-age=300")],
+                    &tile.bytes,
+                );
+            }
+            Err((status, msg)) => {
+                let body = api_err(&msg).to_string();
+                send_http(&mut stream, status, "application/json", &body);
+            }
+        },
         _ => send_http(&mut stream, 404, "text/plain", "Not Found"),
     }
 }
@@ -850,7 +930,7 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         .and_then(Value::as_f64)
         .unwrap_or(DEFAULT_WORLD_RADIUS_METERS);
 
-    let (cfg, secret_key, owner_id, local_only, runtime, social) = {
+    let (cfg, secret_key, owner_id, state_dir, local_only, runtime, social) = {
         let mut guard = state.lock().unwrap();
         let owner_pubkey = guard.signing_key.verifying_key().to_bytes();
         let cfg = match WorldConfig::new_random(name, manifold, radius, owner_pubkey) {
@@ -862,6 +942,7 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
             cfg,
             guard.identity.secret_key(),
             guard.identity.id(),
+            guard.state_dir.clone(),
             guard.local_social,
             Arc::clone(&guard.runtime),
             Arc::clone(&guard.social),
@@ -888,8 +969,14 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         &cfg.world_name,
         &owner_id,
     )));
-    let host_session =
-        runtime.block_on(async { HostSession::start(endpoint, world_doc, MAX_PEERS, None) });
+    let (host_session, persister) = runtime.block_on(async {
+        let persister = HostedWorldPersister::spawn(state_dir, Arc::clone(&world_doc));
+        let on_change = persister.on_change_callback();
+        let host_session =
+            HostSession::start(endpoint, Arc::clone(&world_doc), MAX_PEERS, Some(on_change));
+        host_session.set_topic_id(Some(cfg.topic_id));
+        (host_session, persister)
+    });
     let ticket = host_session.ticket();
 
     let (resp, host_for_social) = {
@@ -904,6 +991,7 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
             Err(e) => {
                 drop(guard);
                 runtime.block_on(host_session.shutdown());
+                let _ = runtime.block_on(persister.flush());
                 return api_err(&format!("Could not start world host: {e}"));
             }
         };
@@ -912,13 +1000,7 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         let custom_uri = invite.to_custom_uri();
         let raw_ticket = invite.ticket.clone();
 
-        let client_args = vec![
-            "host".to_string(),
-            "--seed".to_string(),
-            cfg.world_seed.to_string(),
-            "--radius".to_string(),
-            format!("{:.1}", cfg.radius),
-        ];
+        let client_args = hosted_client_args(&raw_ticket);
         let mut client = ManagedClient::spawn(
             guard.client_bin.as_deref(),
             guard.launch_client,
@@ -944,6 +1026,7 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         guard.session = Some(ActiveSession::Hosting {
             host,
             host_session: Some(host_session),
+            persister: Some(persister),
             invite: Box::new(invite),
             client,
         });
@@ -1005,10 +1088,44 @@ fn handle_api_join(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&default_name);
 
-    perform_join(state, input, guest_name)
+    let meta = JoinDisplayMetadata {
+        world_name: val
+            .get("world_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        manifold: val
+            .get("manifold")
+            .and_then(Value::as_str)
+            .and_then(ManifoldKind::from_str_loose),
+        radius: val.get("radius").and_then(Value::as_f64),
+        world_seed: val.get("world_seed").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        }),
+    };
+
+    perform_join_with_metadata(state, input, guest_name, Some(&meta))
+}
+
+struct JoinDisplayMetadata {
+    world_name: Option<String>,
+    manifold: Option<ManifoldKind>,
+    radius: Option<f64>,
+    world_seed: Option<u64>,
 }
 
 fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -> Value {
+    perform_join_with_metadata(state, input, guest_name, None)
+}
+
+fn perform_join_with_metadata(
+    state: &Arc<Mutex<LobbyState>>,
+    input: &str,
+    guest_name: &str,
+    meta: Option<&JoinDisplayMetadata>,
+) -> Value {
     let parsed = match parse_join_input(input) {
         Ok(p) => p,
         Err(e) => return api_err(&e.to_string()),
@@ -1068,10 +1185,16 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
                 }
             } else {
                 let cfg = WorldConfig {
-                    world_name: "Friend's World".to_string(),
-                    manifold: ManifoldKind::Sphere,
-                    radius: DEFAULT_WORLD_RADIUS_METERS,
-                    world_seed: 0,
+                    world_name: meta
+                        .and_then(|m| m.world_name.clone())
+                        .unwrap_or_else(|| "Friend's World".to_string()),
+                    manifold: meta
+                        .and_then(|m| m.manifold)
+                        .unwrap_or(ManifoldKind::Sphere),
+                    radius: meta
+                        .and_then(|m| m.radius)
+                        .unwrap_or(DEFAULT_WORLD_RADIUS_METERS),
+                    world_seed: meta.and_then(|m| m.world_seed).unwrap_or(0),
                     gen_version: 1,
                     topic_id: [0u8; 32],
                     owner_pubkey: ticket.node_id,
@@ -1129,37 +1252,57 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
 }
 
 fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> Value {
-    let mut guard = state.lock().unwrap();
-    let fallback_base = guard.https_fallback_base.clone();
-    if let Some(ActiveSession::Hosting { host, invite, .. }) = &mut guard.session {
-        host.rotate_topic();
-        let next_invite = host.create_invite(None);
-        let cfg = host.current_config();
-        let custom_uri = next_invite.to_custom_uri();
-        let https_url = next_invite.to_https_url(&fallback_base);
-        **invite = next_invite;
-        let _ = guard.history.record_visit(SavedWorldEntry {
-            id: format!("{}:{}", cfg.owner_fingerprint(), cfg.world_seed),
-            world_name: cfg.world_name.clone(),
-            manifold: cfg.manifold,
-            radius: cfg.radius,
-            world_seed: cfg.world_seed,
-            topic_fingerprint: cfg.topic_fingerprint(),
-            host_fingerprint: cfg.owner_fingerprint(),
-            invite_uri: custom_uri.clone(),
-            last_visited: 0,
-            bookmarked: false,
-            is_hosted_by_me: true,
-        });
-        json!({
-            "ok": true,
-            "topic_fingerprint": cfg.topic_fingerprint(),
-            "https_url": https_url,
-            "custom_uri": custom_uri,
-        })
-    } else {
-        api_err("No hosted world is active.")
+    let (resp, social, rt) = {
+        let mut guard = state.lock().unwrap();
+        let fallback_base = guard.https_fallback_base.clone();
+        if let Some(ActiveSession::Hosting {
+            host,
+            host_session,
+            invite,
+            ..
+        }) = &mut guard.session
+        {
+            let Some(hs) = host_session.as_ref() else {
+                return api_err("Live host session is not active.");
+            };
+            let next_topic = host.rotate_topic();
+            hs.rotate_topic(next_topic);
+            let next_invite = host.create_invite(None);
+            let cfg = host.current_config();
+            let custom_uri = next_invite.to_custom_uri();
+            let https_url = next_invite.to_https_url(&fallback_base);
+            **invite = next_invite;
+            let _ = guard.history.record_visit(SavedWorldEntry {
+                id: format!("{}:{}", cfg.owner_fingerprint(), cfg.world_seed),
+                world_name: cfg.world_name.clone(),
+                manifold: cfg.manifold,
+                radius: cfg.radius,
+                world_seed: cfg.world_seed,
+                topic_fingerprint: cfg.topic_fingerprint(),
+                host_fingerprint: cfg.owner_fingerprint(),
+                invite_uri: custom_uri.clone(),
+                last_visited: 0,
+                bookmarked: false,
+                is_hosted_by_me: true,
+            });
+            (
+                json!({
+                    "ok": true,
+                    "topic_fingerprint": cfg.topic_fingerprint(),
+                    "https_url": https_url,
+                    "custom_uri": custom_uri,
+                }),
+                Some(Arc::clone(&guard.social)),
+                Some(Arc::clone(&guard.runtime)),
+            )
+        } else {
+            (api_err("No hosted world is active."), None, None)
+        }
+    };
+    if let (Some(social), Some(rt)) = (social, rt) {
+        rt.block_on(social.broadcast_presence());
     }
+    resp
 }
 
 fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
@@ -1170,7 +1313,14 @@ fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
     let locked = val.get("locked").and_then(Value::as_bool).unwrap_or(true);
     let (resp, social, rt) = {
         let mut guard = state.lock().unwrap();
-        if let Some(ActiveSession::Hosting { host, .. }) = &mut guard.session {
+        if let Some(ActiveSession::Hosting {
+            host, host_session, ..
+        }) = &mut guard.session
+        {
+            let Some(hs) = host_session.as_ref() else {
+                return api_err("Live host session is not active.");
+            };
+            hs.set_locked(locked);
             host.set_locked(locked);
             (
                 json!({
@@ -1364,10 +1514,14 @@ fn handle_api_social_accept_received_invite(state: &Arc<Mutex<LobbyState>>, body
     };
     let request_id = val.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
     let (social, _, display_name) = social_handles(state);
-    let Some(received) = social.take_received_invite(request_id) else {
+    let Some(received) = social.peek_received_invite(request_id) else {
         return json_err("Approved invite not found.");
     };
-    perform_join(state, &received.invite_uri, &display_name).to_string()
+    let result = perform_join(state, &received.invite_uri, &display_name);
+    if result.get("ok").and_then(Value::as_bool) == Some(true) {
+        let _ = social.take_received_invite(request_id);
+    }
+    result.to_string()
 }
 
 fn handle_api_social_dismiss_received_invite(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
@@ -1480,8 +1634,15 @@ fn handle_api_checkpoints_save(state: &Arc<Mutex<LobbyState>>, body: &str) -> Va
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let guard = state.lock().unwrap();
-    if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
-        match host.save_checkpoint(name, automatic) {
+    if let Some(ActiveSession::Hosting {
+        host, host_session, ..
+    }) = &guard.session
+    {
+        let Some(hs) = host_session.as_ref() else {
+            return api_err("Live host session is not active.");
+        };
+        let snapshot_bytes = guard.runtime.block_on(hs.export_snapshot());
+        match host.save_checkpoint_bytes(name, automatic, snapshot_bytes) {
             Ok(meta) => json!({
                 "ok": true,
                 "checkpoint": checkpoint_meta_to_json(&meta),
@@ -1507,19 +1668,136 @@ fn handle_api_checkpoints_restore(state: &Arc<Mutex<LobbyState>>, body: &str) ->
         return api_err("Missing required 'name' field.");
     };
     let guard = state.lock().unwrap();
-    if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
-        match host.restore_checkpoint(name) {
-            Ok((meta, doc)) => json!({
-                "ok": true,
-                "restored": checkpoint_meta_to_json(&meta),
-                "world": doc.config.to_json(),
-                "revision": doc.revision,
-            }),
-            Err(e) => api_err(&e),
+    if let Some(ActiveSession::Hosting {
+        host, host_session, ..
+    }) = &guard.session
+    {
+        let Some(hs) = host_session.as_ref() else {
+            return api_err("Live host session is not active.");
+        };
+        let (meta, snapshot_bytes, next_revision) = match host.get_checkpoint_bytes(name) {
+            Ok(data) => data,
+            Err(e) => return api_err(&e),
+        };
+        let host_secret = guard.identity.secret_key();
+        if let Err(e) = guard.runtime.block_on(hs.restore_checkpoint(
+            &host_secret,
+            &snapshot_bytes,
+            next_revision,
+        )) {
+            return api_err(&format!("Could not restore checkpoint: {e}"));
         }
+        let revision = host.record_checkpoint_restore_revision(next_revision);
+        json!({
+            "ok": true,
+            "restored": checkpoint_meta_to_json(&meta),
+            "world": host.current_config().to_json(),
+            "revision": revision,
+        })
     } else {
         api_err("No hosted world is active.")
     }
+}
+
+fn handle_api_directory(
+    state: &Arc<Mutex<LobbyState>>,
+    query_params: &[(String, String)],
+) -> Value {
+    let query = parse_directory_query(query_params);
+    // Snapshot state under a brief lock so network I/O never blocks /api/state.
+    let (starter_feed, subscriptions, cached_feeds, safety, runtime) = {
+        let guard = state.lock().unwrap();
+        let (starter, subs, cache) = guard.directory.snapshot_for_fetch();
+        (
+            starter,
+            subs,
+            cache,
+            Arc::clone(&guard.safety),
+            Arc::clone(&guard.runtime),
+        )
+    };
+
+    let (response, fresh_cache) = runtime.block_on(fetch_and_merge_directory(
+        starter_feed,
+        subscriptions,
+        cached_feeds,
+        &safety,
+        query,
+        default_directory_timeout(),
+    ));
+
+    if !fresh_cache.is_empty() {
+        state.lock().unwrap().directory.update_cache(fresh_cache);
+    }
+
+    serde_json::to_value(response).unwrap_or_else(|e| api_err(&format!("Serialization error: {e}")))
+}
+
+fn handle_api_directory_feeds_list(state: &Arc<Mutex<LobbyState>>) -> Value {
+    let guard = state.lock().unwrap();
+    feeds_list_json(guard.directory.subscriptions())
+}
+
+fn handle_api_directory_feeds_post(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid JSON: {e}")),
+    };
+    let action = val
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("add")
+        .trim()
+        .to_ascii_lowercase();
+    let url = val.get("url").and_then(Value::as_str).unwrap_or("").trim();
+    if url.is_empty() {
+        return api_err("Missing required 'url' field.");
+    }
+    let name = val.get("name").and_then(Value::as_str);
+
+    let mut guard = state.lock().unwrap();
+    match action.as_str() {
+        "remove" | "delete" | "unsubscribe" => match guard.directory.remove_feed(url) {
+            Ok(removed) => json!({
+                "ok": true,
+                "removed": removed,
+                "feeds": guard.directory.subscriptions(),
+            }),
+            Err(e) => api_err(&e),
+        },
+        "add" | "subscribe" => match guard.directory.add_feed(url, name) {
+            Ok(feed) => json!({
+                "ok": true,
+                "feed": feed,
+                "feeds": guard.directory.subscriptions(),
+            }),
+            Err(e) => api_err(&e),
+        },
+        other => api_err(&format!(
+            "Unsupported action '{other}' (expected 'add' or 'remove')."
+        )),
+    }
+}
+
+fn handle_api_directory_tile(
+    state: &Arc<Mutex<LobbyState>>,
+    query_params: &[(String, String)],
+) -> Result<directory::ProxiedTile, (u16, String)> {
+    let raw_url = query_params
+        .iter()
+        .find(|(k, _)| k == "url")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw_url.is_empty() {
+        return Err((400, "Missing required 'url' query parameter.".to_string()));
+    }
+    let runtime = Arc::clone(&state.lock().unwrap().runtime);
+    runtime.block_on(proxy_map_tile(
+        raw_url,
+        default_tile_max_bytes(),
+        default_directory_timeout(),
+    ))
 }
 
 fn api_err(message: &str) -> Value {
@@ -1529,17 +1807,39 @@ fn api_err(message: &str) -> Value {
     })
 }
 
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
 fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
+    send_http_bytes_with_headers(stream, status, content_type, &[], body.as_bytes());
+}
+
+fn send_http_bytes_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "Error",
     };
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let mut header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {CONTENT_SECURITY_POLICY}\r\nConnection: close\r\n",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes());
+    for (k, v) in extra_headers {
+        header.push_str(&format!("{k}: {v}\r\n"));
+    }
+    header.push_str("\r\n");
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
     let _ = stream.flush();
 }
 
@@ -1603,15 +1903,41 @@ mod tests {
         );
         assert_eq!(host_resp.get("ok").and_then(Value::as_bool), Some(true));
 
-        // Add an initial object and save a named checkpoint.
+        // Add an initial object to the live LoroWorldDoc and save a named checkpoint.
         {
             let guard = state.lock().unwrap();
-            if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
-                host.upsert_scene_object("obj-1", "monument");
+            let owner_id = guard.identity.id();
+            if let Some(ActiveSession::Hosting {
+                host_session: Some(hs),
+                ..
+            }) = &guard.session
+            {
+                guard.runtime.block_on(async {
+                    let mut w = hs.world().lock().await;
+                    w.grant_editor("editor-alice");
+                    w.spawn_object(
+                        None,
+                        "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        [0.0, 65.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0, 1.0, 1.0],
+                        &owner_id,
+                    )
+                    .unwrap();
+                });
             }
         }
         let save_resp = handle_api_checkpoints_save(&state, r#"{"name":"before_grief"}"#);
         assert_eq!(save_resp.get("ok").and_then(Value::as_bool), Some(true));
+        let snap_len = save_resp
+            .get("checkpoint")
+            .and_then(|c| c.get("snapshot_bytes_len"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        assert!(
+            snap_len > 0,
+            "saved LoroWorldDoc snapshot must be non-empty"
+        );
 
         // List checkpoints shows our saved checkpoint.
         let list_resp = handle_api_checkpoints_list(&state);
@@ -1619,29 +1945,178 @@ mod tests {
         let list_json = list_resp.to_string();
         assert!(list_json.contains("before_grief"));
 
-        // Mutate scene and lock the world, then restore checkpoint.
+        // Mutate live LoroWorldDoc, revoke editor, and lock the world via API, then restore checkpoint.
         {
             let guard = state.lock().unwrap();
-            if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
-                host.upsert_scene_object("obj-2", "grief-junk");
-                host.set_locked(true);
+            let owner_id = guard.identity.id();
+            if let Some(ActiveSession::Hosting {
+                host_session: Some(hs),
+                ..
+            }) = &guard.session
+            {
+                guard.runtime.block_on(async {
+                    let mut w = hs.world().lock().await;
+                    w.spawn_object(
+                        None,
+                        "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        [4.0, 65.0, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                        [1.0, 1.0, 1.0],
+                        &owner_id,
+                    )
+                    .unwrap();
+                    w.revoke_editor("editor-alice");
+                });
             }
         }
+        let lock_resp = handle_api_lock(&state, r#"{"locked":true}"#);
+        assert_eq!(lock_resp.get("ok").and_then(Value::as_bool), Some(true));
+
         let restore_resp = handle_api_checkpoints_restore(&state, r#"{"name":"before_grief"}"#);
         assert_eq!(restore_resp.get("ok").and_then(Value::as_bool), Some(true));
 
-        // Scene reverted to obj-1 only, while lock state remained intact.
+        // Live LoroWorldDoc reverted to 1 entity, editor revocation survived, and HostSession stayed locked.
         {
             let guard = state.lock().unwrap();
-            if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
-                let doc = host.current_doc();
-                assert_eq!(doc.scene_objects.len(), 1);
-                assert!(doc.scene_objects.contains_key("obj-1"));
-                assert!(!doc.scene_objects.contains_key("obj-2"));
-                assert!(doc.config.locked);
+            if let Some(ActiveSession::Hosting {
+                host,
+                host_session: Some(hs),
+                ..
+            }) = &guard.session
+            {
+                let (entity_count, alice_can_write) = guard.runtime.block_on(async {
+                    let w = hs.world().lock().await;
+                    (w.scene_entity_count(), w.can_write("editor-alice"))
+                });
+                assert_eq!(entity_count, 1);
+                assert!(
+                    !alice_can_write,
+                    "editor revocation must be preserved across checkpoint restore"
+                );
+                assert!(host.current_config().locked);
+                assert!(hs.is_locked());
             } else {
                 panic!("expected active hosting session");
             }
+        }
+
+        state.lock().unwrap().clear_session();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lobby_state_preserves_device_endpoint_and_root_did_across_restarts() {
+        let state_dir = env::temp_dir().join(format!(
+            "linkpoint-worlds-lobby-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let history_path = state_dir.join("history.json");
+
+        let first = LobbyState::new(
+            state_dir.clone(),
+            None,
+            history_path.clone(),
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+            None,
+            false,
+            true,
+        )
+        .expect("create first lobby state");
+        let first_root_did = first.root_did.clone();
+        let first_endpoint = first.endpoint_id.clone();
+        let first_pub = first.signing_key.verifying_key().to_bytes();
+        assert!(first_root_did.starts_with("did:key:z6Mk"));
+        drop(first);
+
+        let second = LobbyState::new(
+            state_dir.clone(),
+            None,
+            history_path,
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+            None,
+            false,
+            true,
+        )
+        .expect("create second lobby state");
+        assert_eq!(second.root_did, first_root_did);
+        assert_eq!(second.endpoint_id, first_endpoint);
+        assert_eq!(second.signing_key.verifying_key().to_bytes(), first_pub);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn host_uses_join_client_args_and_forwards_lock_and_rotate_topic_to_host_session() {
+        assert_eq!(
+            hosted_client_args("endpoint_ticket_123"),
+            vec!["join".to_string(), "endpoint_ticket_123".to_string()]
+        );
+
+        let dir = unique_temp_dir("access-forward");
+        let state = Arc::new(Mutex::new(
+            LobbyState::new(
+                dir.join("state"),
+                None,
+                dir.join("history.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create lobby state"),
+        ));
+
+        let host_resp = handle_api_host(
+            &state,
+            r#"{"world_name":"Access Test","manifold":"sphere","radius":64}"#,
+        );
+        assert_eq!(host_resp.get("ok").and_then(Value::as_bool), Some(true));
+
+        let initial_topic = {
+            let guard = state.lock().unwrap();
+            let Some(ActiveSession::Hosting {
+                host, host_session, ..
+            }) = &guard.session
+            else {
+                panic!("expected hosting session");
+            };
+            let cfg_topic = host.current_config().topic_id;
+            assert_eq!(host_session.as_ref().unwrap().topic_id(), Some(cfg_topic));
+            assert!(!host_session.as_ref().unwrap().is_locked());
+            cfg_topic
+        };
+
+        let lock_resp = handle_api_lock(&state, r#"{"locked":true}"#);
+        assert_eq!(lock_resp.get("ok").and_then(Value::as_bool), Some(true));
+        {
+            let guard = state.lock().unwrap();
+            let Some(ActiveSession::Hosting {
+                host, host_session, ..
+            }) = &guard.session
+            else {
+                panic!("expected hosting session");
+            };
+            assert!(host.current_config().locked);
+            assert!(host_session.as_ref().unwrap().is_locked());
+        }
+
+        let rotate_resp = handle_api_rotate_topic(&state);
+        assert_eq!(rotate_resp.get("ok").and_then(Value::as_bool), Some(true));
+        {
+            let guard = state.lock().unwrap();
+            let Some(ActiveSession::Hosting {
+                host, host_session, ..
+            }) = &guard.session
+            else {
+                panic!("expected hosting session");
+            };
+            let rotated_topic = host.current_config().topic_id;
+            assert_ne!(rotated_topic, initial_topic);
+            assert_eq!(
+                host_session.as_ref().unwrap().topic_id(),
+                Some(rotated_topic)
+            );
         }
 
         state.lock().unwrap().clear_session();
@@ -1776,5 +2251,253 @@ mod tests {
         assert_eq!(pdl.get("kind").and_then(Value::as_str), Some("raw_ticket"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accept_received_invite_retains_invite_on_join_error_and_removes_on_success() {
+        let host_dir = unique_temp_dir("accept-invite-host");
+        let guest_dir = unique_temp_dir("accept-invite-guest");
+
+        let host_state = Arc::new(Mutex::new(
+            LobbyState::new(
+                host_dir.join("state"),
+                Some("HostAlice".to_string()),
+                host_dir.join("history.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create host lobby"),
+        ));
+        let guest_state = Arc::new(Mutex::new(
+            LobbyState::new(
+                guest_dir.join("state"),
+                Some("GuestBob".to_string()),
+                guest_dir.join("history.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create guest lobby"),
+        ));
+
+        let (host_social, host_rt, _) = social_handles(&host_state);
+        let (guest_social, guest_rt, _) = social_handles(&guest_state);
+
+        // Establish mutual friendship.
+        let host_code = host_social.friend_code().encode();
+        let host_did = host_social.did().to_string();
+        let guest_did = guest_social.did().to_string();
+        guest_rt
+            .block_on(guest_social.send_friend_request(&host_code, None))
+            .expect("send friend request");
+        host_rt
+            .block_on(host_social.accept_friend_request(&guest_did, false))
+            .expect("accept friend request");
+
+        // Host starts a TCP-backed WorldHost so perform_join exercises join_world_from_input.
+        let host_signing_key = host_state.lock().unwrap().signing_key.clone();
+        let cfg = WorldConfig::new_random(
+            "Atomic Cove",
+            ManifoldKind::Sphere,
+            64.0,
+            host_signing_key.verifying_key().to_bytes(),
+        )
+        .expect("create world config");
+        let tcp_host = Arc::new(
+            WorldHost::start(host_signing_key, cfg, "127.0.0.1:0").expect("start tcp world host"),
+        );
+        host_rt.block_on(host_social.set_hosted_world(Some(Arc::clone(&tcp_host))));
+
+        let req_id_fail = guest_rt
+            .block_on(guest_social.request_invite(&host_did, Some("First try".into())))
+            .expect("request invite 1");
+        host_rt
+            .block_on(host_social.respond_invite_request(&req_id_fail, true))
+            .expect("approve invite 1");
+
+        // Rotate the host's topic so perform_join fails for the first invite.
+        tcp_host.rotate_topic();
+
+        let fail_body = serde_json::json!({ "request_id": req_id_fail }).to_string();
+        let fail_resp_str = handle_api_social_accept_received_invite(&guest_state, &fail_body);
+        let fail_resp: Value = serde_json::from_str(&fail_resp_str).expect("parse fail resp");
+        assert_eq!(fail_resp.get("ok").and_then(Value::as_bool), Some(false));
+
+        // The failed invite MUST still be present in /api/state for retry or dismissal.
+        let state_after_fail: Value =
+            serde_json::from_str(&guest_state.lock().unwrap().state_json_string())
+                .expect("parse guest state");
+        let received_after_fail = state_after_fail
+            .get("received_invites")
+            .and_then(Value::as_array)
+            .expect("received_invites array");
+        assert!(
+            received_after_fail
+                .iter()
+                .any(|inv| inv.get("request_id").and_then(Value::as_str) == Some(&req_id_fail)),
+            "approved invite must remain in /api/state after perform_join failure"
+        );
+
+        // Now request and approve a fresh valid invite; accepting it must succeed and remove it.
+        let req_id_ok = guest_rt
+            .block_on(guest_social.request_invite(&host_did, Some("Second try".into())))
+            .expect("request invite 2");
+        host_rt
+            .block_on(host_social.respond_invite_request(&req_id_ok, true))
+            .expect("approve invite 2");
+
+        let ok_body = serde_json::json!({ "request_id": req_id_ok }).to_string();
+        let ok_resp_str = handle_api_social_accept_received_invite(&guest_state, &ok_body);
+        let ok_resp: Value = serde_json::from_str(&ok_resp_str).expect("parse ok resp");
+        assert_eq!(ok_resp.get("ok").and_then(Value::as_bool), Some(true));
+
+        let state_after_ok: Value =
+            serde_json::from_str(&guest_state.lock().unwrap().state_json_string())
+                .expect("parse guest state after ok");
+        let received_after_ok = state_after_ok
+            .get("received_invites")
+            .and_then(Value::as_array)
+            .expect("received_invites array");
+        assert!(
+            !received_after_ok
+                .iter()
+                .any(|inv| inv.get("request_id").and_then(Value::as_str) == Some(&req_id_ok)),
+            "approved invite must be removed once perform_join succeeds"
+        );
+
+        host_state.lock().unwrap().clear_session();
+        guest_state.lock().unwrap().clear_session();
+        let _ = std::fs::remove_dir_all(&host_dir);
+        let _ = std::fs::remove_dir_all(&guest_dir);
+    }
+
+    #[test]
+    fn directory_api_lists_starter_catalog_manages_feeds_and_joins_verified_world() {
+        let dir = unique_temp_dir("dir-api");
+        let state = Arc::new(Mutex::new(
+            LobbyState::new(
+                dir.join("state"),
+                None,
+                dir.join("history.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create lobby state"),
+        ));
+
+        // 1. Default query returns G-rated starter catalog entries offline
+        let resp = handle_api_directory(&state, &[]);
+        assert_eq!(resp.get("ok").and_then(Value::as_bool), Some(true));
+        let entries = resp
+            .get("entries")
+            .and_then(Value::as_array)
+            .expect("entries array");
+        assert!(!entries.is_empty());
+        // M-rated Twilight Observatory Lounge should be hidden by default
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.get("title").and_then(Value::as_str)
+                    == Some("Twilight Observatory Lounge"))
+        );
+
+        // 2. Opting into M maturity reveals the M-rated world
+        let resp_m = handle_api_directory(&state, &[("maturity".into(), "G,M".into())]);
+        let entries_m = resp_m
+            .get("entries")
+            .and_then(Value::as_array)
+            .expect("entries_m array");
+        assert!(
+            entries_m
+                .iter()
+                .any(|e| e.get("title").and_then(Value::as_str)
+                    == Some("Twilight Observatory Lounge"))
+        );
+
+        // 3. Manage community feeds (rejects file://, accepts http://, removes cleanly)
+        let bad_feed = handle_api_directory_feeds_post(&state, r#"{"url":"file:///etc/passwd"}"#);
+        assert_eq!(bad_feed.get("ok").and_then(Value::as_bool), Some(false));
+
+        let add_feed = handle_api_directory_feeds_post(
+            &state,
+            r#"{"url":"http://127.0.0.1:1/v1/worlds/index.json","name":"Offline Community"}"#,
+        );
+        assert_eq!(add_feed.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            handle_api_directory_feeds_list(&state)
+                .get("feeds")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
+            Some(1)
+        );
+
+        let rm_feed = handle_api_directory_feeds_post(
+            &state,
+            r#"{"action":"remove","url":"http://127.0.0.1:1/v1/worlds/index.json"}"#,
+        );
+        assert_eq!(rm_feed.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(rm_feed.get("removed").and_then(Value::as_bool), Some(true));
+
+        // 4. Joining a Verified manifold starter world transitions lobby to ActiveSession::Joined
+        let meadow = entries
+            .iter()
+            .find(|e| e.get("title").and_then(Value::as_str) == Some("Meadow Asteroid"))
+            .expect("Meadow Asteroid present");
+        assert_eq!(
+            meadow.get("verification_state").and_then(Value::as_str),
+            Some("verified")
+        );
+        let ticket = meadow
+            .get("manifold")
+            .and_then(|m| m.get("ticket"))
+            .and_then(Value::as_str)
+            .expect("manifold ticket");
+
+        let join_body = json!({
+            "input": ticket,
+            "world_name": "Meadow Asteroid",
+            "manifold": "sphere",
+            "radius": 64.0,
+            "world_seed": "42",
+        })
+        .to_string();
+        let join_resp = handle_api_join(&state, &join_body);
+        assert_eq!(join_resp.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            join_resp
+                .get("world")
+                .and_then(|w| w.get("world_name"))
+                .and_then(Value::as_str),
+            Some("Meadow Asteroid")
+        );
+
+        state.lock().unwrap().clear_session();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_http_includes_security_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let handle = thread::spawn(move || {
+            let (mut server_stream, _) = listener.accept().expect("accept");
+            send_http(&mut server_stream, 200, "text/html; charset=utf-8", "ok");
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).expect("read response");
+        handle.join().expect("join");
+
+        assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(raw.contains("\r\nX-Content-Type-Options: nosniff\r\n"));
+        assert!(raw.contains("\r\nContent-Security-Policy: default-src 'self';"));
+        assert!(raw.ends_with("\r\n\r\nok"));
     }
 }

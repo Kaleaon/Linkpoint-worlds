@@ -13,8 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use loro::{
-    EncodedBlobMode, ExportMode, IdSpan, ImportBlobMetadata, LoroDoc, LoroEncodeError, LoroValue,
-    Subscription, TreeID, VersionVector,
+    ExportMode, IdSpan, LoroDoc, LoroEncodeError, LoroValue, Subscription, TreeID, VersionVector,
 };
 use tokio::sync::mpsc;
 
@@ -35,6 +34,17 @@ pub struct SceneProp {
 
 pub const MAX_DIFF_BYTES: usize = 1024 * 1024;
 pub const MAX_SCENE_ENTITIES: usize = 10_000;
+pub const MAX_LANDMARKS: usize = 256;
+pub const MAX_LANDMARK_NAME_BYTES: usize = 64;
+
+/// A persistent named teleport landmark stored in `WorldDoc`'s `"landmarks"` LoroMap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Landmark {
+    pub name: String,
+    pub pos: [f64; 3],
+    pub rot: [f32; 4],
+    pub creator_id: String,
+}
 
 /// Number of voxels in a 16×16×16 chunk (12-bit local index: `0..=4095`).
 pub const CHUNK_VOXEL_COUNT: usize = 4096;
@@ -228,6 +238,8 @@ pub enum AdmissionError {
     DiffTooLarge { bytes: usize },
     /// Import would push the scene past the entity cap.
     TooManyEntities { count: usize },
+    /// Import would push the world past the landmark count cap.
+    TooManyLandmarks { count: usize },
     /// Transform component is NaN or infinite.
     NonFiniteTransform,
     /// Loro rejected the bytes.
@@ -245,6 +257,12 @@ impl std::fmt::Display for AdmissionError {
             }
             AdmissionError::TooManyEntities { count } => {
                 write!(f, "refused: scene would hold {count} entities")
+            }
+            AdmissionError::TooManyLandmarks { count } => {
+                write!(
+                    f,
+                    "refused: world would hold {count} landmarks (cap {MAX_LANDMARKS})"
+                )
             }
             AdmissionError::NonFiniteTransform => {
                 write!(f, "refused: non-finite transform component")
@@ -287,6 +305,7 @@ impl WorldDoc {
         let _ = doc.get_tree("scene");
         let _ = doc.get_map("terrain");
         let _ = doc.get_map("profile");
+        let _ = doc.get_map("landmarks");
         doc.commit();
         Self {
             doc,
@@ -347,6 +366,7 @@ impl WorldDoc {
         if count > MAX_SCENE_ENTITIES {
             return Err(AdmissionError::TooManyEntities { count });
         }
+        validate_landmarks_on_doc(&fresh)?;
         if !self.owner.is_empty() {
             let world_map = fresh.get_map("world");
             let _ = world_map.insert("owner", self.owner.as_str());
@@ -354,6 +374,17 @@ impl WorldDoc {
         }
         self.doc = fresh;
         Ok(())
+    }
+
+    /// Atomically replace the underlying `LoroDoc` with an already-validated
+    /// `LoroDoc` instance while preserving `owner` and `editors`.
+    pub fn replace_doc(&mut self, fresh: LoroDoc) {
+        if !self.owner.is_empty() {
+            let world_map = fresh.get_map("world");
+            let _ = world_map.insert("owner", self.owner.as_str());
+            fresh.commit();
+        }
+        self.doc = fresh;
     }
 
     /// Granted editor ids (host-side admission state; persisted by the
@@ -545,6 +576,112 @@ impl WorldDoc {
         self.doc.get_tree("scene").nodes().len()
     }
 
+    pub fn landmark_count(&self) -> usize {
+        match self.doc.get_map("landmarks").get_deep_value() {
+            LoroValue::Map(map) => map.len(),
+            _ => 0,
+        }
+    }
+
+    /// Save or overwrite a named teleport landmark in the `"landmarks"` `LoroMap`.
+    /// Rejects non-finite coordinates, empty/oversized names, or exceeding `MAX_LANDMARKS`.
+    pub fn save_landmark(
+        &self,
+        name: &str,
+        pos: [f64; 3],
+        rot: [f32; 4],
+        creator_id: &str,
+    ) -> Result<Landmark, AdmissionError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_LANDMARK_NAME_BYTES
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(AdmissionError::ImportFailed(
+                "invalid landmark name".to_string(),
+            ));
+        }
+        if !pos.iter().all(|v| v.is_finite()) || !rot.iter().all(|v| v.is_finite()) {
+            return Err(AdmissionError::NonFiniteTransform);
+        }
+        let landmarks = self.doc.get_map("landmarks");
+        if landmarks.get(trimmed).is_none() {
+            let count = self.landmark_count();
+            if count >= MAX_LANDMARKS {
+                return Err(AdmissionError::TooManyLandmarks { count: count + 1 });
+            }
+        }
+        let entry = landmarks
+            .ensure_mergeable_map(trimmed)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let _ = entry.insert("name", trimmed);
+        let _ = entry.insert("pos", pack_f64s(&pos));
+        let _ = entry.insert("rot", pack_f32s(&rot));
+        let _ = entry.insert("creator", creator_id);
+        self.doc.commit();
+        Ok(Landmark {
+            name: trimmed.to_string(),
+            pos,
+            rot,
+            creator_id: creator_id.to_string(),
+        })
+    }
+
+    /// Read a named landmark from the `"landmarks"` `LoroMap`.
+    pub fn get_landmark(&self, name: &str) -> Option<Landmark> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let landmarks = self.doc.get_map("landmarks");
+        let loro::ValueOrContainer::Container(loro::Container::Map(entry)) =
+            landmarks.get(trimmed)?
+        else {
+            return None;
+        };
+        let LoroValue::Map(map) = entry.get_deep_value() else {
+            return None;
+        };
+        decode_landmark_entry(trimmed, &map)
+    }
+
+    /// List all valid landmarks in the `"landmarks"` `LoroMap`, sorted by name.
+    pub fn list_landmarks(&self) -> Vec<Landmark> {
+        let landmarks = self.doc.get_map("landmarks");
+        let LoroValue::Map(root) = landmarks.get_deep_value() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (key, val) in root.iter() {
+            let LoroValue::Map(map) = val else {
+                continue;
+            };
+            if let Some(lm) = decode_landmark_entry(key, map) {
+                out.push(lm);
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// Delete a named landmark from the `"landmarks"` `LoroMap`.
+    pub fn delete_landmark(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let landmarks = self.doc.get_map("landmarks");
+        if landmarks.get(trimmed).is_none() {
+            return false;
+        }
+        if landmarks.delete(trimmed).is_ok() {
+            self.doc.commit();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Spawn a scene object. Transforms are atomic LWW binary blobs per
     /// component (`pos` 24 B little-endian `f64` / `rot` 16 B `f32` / `scale` 12 B `f32`),
     /// never lists, so concurrent move/rotate merge cleanly. Non-finite coordinates are rejected.
@@ -581,6 +718,23 @@ impl WorldDoc {
         let tree = self.doc.get_tree("scene");
         let _ = tree.mov(node, new_parent);
         self.doc.commit();
+    }
+
+    /// Delete a scene object node from the `"scene"` tree.
+    pub fn remove_object(&self, node: TreeID) -> bool {
+        let tree = self.doc.get_tree("scene");
+        if tree.delete(node).is_ok() {
+            self.doc.commit();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Locate a scene node by its canonical `TreeID` string representation (`"counter@peer"`).
+    pub fn find_node_by_id(&self, node_id: &str) -> Option<TreeID> {
+        let tree = self.doc.get_tree("scene");
+        tree.nodes().into_iter().find(|n| n.to_string() == node_id)
     }
 
     /// Update an object's `f64` world-space position (stored as a 24-byte little-endian blob).
@@ -750,39 +904,26 @@ impl WorldDoc {
         }
 
         // Decode and verify the blob header/checksum before touching `self.doc`.
-        let meta = LoroDoc::decode_import_blob_meta(bytes, true)
+        let _meta = LoroDoc::decode_import_blob_meta(bytes, true)
             .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
 
-        // Fast path: each new `LoroTree` node requires at least one unique
-        // operation ID. When the blob is a non-shallow update or snapshot,
-        // there are no buffered out-of-order pending updates in `self.doc`,
-        // and adding every unseen operation as a new entity still stays within
-        // `MAX_SCENE_ENTITIES`, we can import directly without forking.
-        let max_new_ops = max_new_ops_for_doc(&self.doc.oplog_vv(), &meta);
+        // Validate on a fork first so a hostile diff cannot balloon scene entities,
+        // exceed the landmark count cap, or inject non-finite landmark coordinates.
+        // `LoroDoc::fork()` does not copy buffered out-of-order pending updates, so
+        // replay them onto the fork before testing `bytes`.
         let pending_updates = self.doc.export_pending_updates();
-        let can_skip_fork = matches!(
-            meta.mode,
-            EncodedBlobMode::Updates | EncodedBlobMode::Snapshot
-        ) && matches!(pending_updates, Ok(None))
-            && self.scene_entity_count().saturating_add(max_new_ops) <= MAX_SCENE_ENTITIES;
-
-        if !can_skip_fork {
-            // Validate on a fork first so a hostile diff cannot balloon the
-            // real document before we count entities. `LoroDoc::fork()` does not
-            // copy buffered out-of-order pending updates, so replay them onto
-            // the fork before testing `bytes`.
-            let fork = self.doc.fork();
-            if let Ok(Some(ref pending)) = pending_updates {
-                fork.import(pending)
-                    .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
-            }
-            fork.import(bytes)
+        let fork = self.doc.fork();
+        if let Ok(Some(ref pending)) = pending_updates {
+            fork.import(pending)
                 .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
-            let count = fork.get_tree("scene").nodes().len();
-            if count > MAX_SCENE_ENTITIES {
-                return Err(AdmissionError::TooManyEntities { count });
-            }
         }
+        fork.import(bytes)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let count = fork.get_tree("scene").nodes().len();
+        if count > MAX_SCENE_ENTITIES {
+            return Err(AdmissionError::TooManyEntities { count });
+        }
+        validate_landmarks_on_doc(&fork)?;
 
         self.doc
             .import(bytes)
@@ -841,23 +982,96 @@ impl WorldDoc {
     }
 }
 
-fn max_new_ops_for_doc(doc_vv: &VersionVector, meta: &ImportBlobMetadata) -> usize {
-    let mut total = 0usize;
-    for (&peer_id, &end_counter) in meta.partial_end_vv.iter() {
-        let start_counter = meta
-            .partial_start_vv
-            .get(&peer_id)
-            .copied()
-            .unwrap_or(0)
-            .max(0);
-        let known_counter = doc_vv.get(&peer_id).copied().unwrap_or(0).max(0);
-        let lower = start_counter.max(known_counter);
-        if end_counter > lower {
-            let delta = (end_counter as i64 - lower as i64) as usize;
-            total = total.saturating_add(delta);
+fn validate_landmarks_on_doc(doc: &LoroDoc) -> Result<(), AdmissionError> {
+    let LoroValue::Map(root) = doc.get_map("landmarks").get_deep_value() else {
+        return Ok(());
+    };
+    if root.len() > MAX_LANDMARKS {
+        return Err(AdmissionError::TooManyLandmarks { count: root.len() });
+    }
+    for val in root.values() {
+        let LoroValue::Map(entry) = val else {
+            continue;
+        };
+        if let Some(pos_val) = entry.get("pos") {
+            let pos = unpack_value_f64s::<3>(pos_val).or_else(|| {
+                unpack_value_f32s::<3>(pos_val).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+            });
+            let Some(pos) = pos else {
+                return Err(AdmissionError::NonFiniteTransform);
+            };
+            if !pos.iter().all(|v| v.is_finite()) {
+                return Err(AdmissionError::NonFiniteTransform);
+            }
+        }
+        if let Some(rot_val) = entry.get("rot") {
+            let Some(rot) = unpack_value_f32s::<4>(rot_val) else {
+                return Err(AdmissionError::NonFiniteTransform);
+            };
+            if !rot.iter().all(|v| v.is_finite()) {
+                return Err(AdmissionError::NonFiniteTransform);
+            }
         }
     }
-    total
+    Ok(())
+}
+
+fn decode_landmark_entry(fallback_name: &str, map: &loro::LoroMapValue) -> Option<Landmark> {
+    let name = match map.get("name") {
+        Some(LoroValue::String(s)) if !s.trim().is_empty() => s.to_string(),
+        _ => fallback_name.to_string(),
+    };
+    let pos = map
+        .get("pos")
+        .and_then(|v| {
+            unpack_value_f64s::<3>(v).or_else(|| {
+                unpack_value_f32s::<3>(v).map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+            })
+        })
+        .filter(|p| p.iter().all(|v| v.is_finite()))?;
+    let rot = map
+        .get("rot")
+        .and_then(unpack_value_f32s::<4>)
+        .filter(|r| r.iter().all(|v| v.is_finite()))
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let creator_id = match map.get("creator") {
+        Some(LoroValue::String(s)) => s.to_string(),
+        _ => String::new(),
+    };
+    Some(Landmark {
+        name,
+        pos,
+        rot,
+        creator_id,
+    })
+}
+
+fn unpack_value_f32s<const N: usize>(val: &LoroValue) -> Option<[f32; N]> {
+    let LoroValue::Binary(bytes) = val else {
+        return None;
+    };
+    if bytes.len() != N * 4 {
+        return None;
+    }
+    let mut arr = [0.0f32; N];
+    for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        arr[i] = f32::from_le_bytes(*chunk);
+    }
+    Some(arr)
+}
+
+fn unpack_value_f64s<const N: usize>(val: &LoroValue) -> Option<[f64; N]> {
+    let LoroValue::Binary(bytes) = val else {
+        return None;
+    };
+    if bytes.len() != N * 8 {
+        return None;
+    }
+    let mut arr = [0.0f64; N];
+    for (i, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+        arr[i] = f64::from_le_bytes(*chunk);
+    }
+    Some(arr)
 }
 
 fn read_meta_string(meta: &loro::LoroMap, key: &str) -> Option<String> {
@@ -1401,7 +1615,7 @@ mod tests {
             .expect("shallow snapshot export");
 
         let meta = LoroDoc::decode_import_blob_meta(&shallow_bytes, true).unwrap();
-        assert_eq!(meta.mode, EncodedBlobMode::ShallowSnapshot);
+        assert_eq!(meta.mode, loro::EncodedBlobMode::ShallowSnapshot);
 
         // Fresh empty LoroDoc owned by "owner-key" so importing the shallow
         // snapshot would materialize all MAX_SCENE_ENTITIES + 1 nodes if not forked.
@@ -1420,5 +1634,96 @@ mod tests {
             }
         );
         assert_eq!(host.scene_entity_count(), 0);
+    }
+
+    #[test]
+    fn landmark_admission_enforces_editor_permissions_finite_coords_and_count_cap() {
+        let mut host = test_world(77);
+        host.grant_editor("editor-key");
+
+        // Clone host into peer doc.
+        let peer_doc = LoroDoc::new();
+        peer_doc.import(&host.export_snapshot()).unwrap();
+        let peer = WorldDoc::from_doc(peer_doc);
+
+        let vv0 = peer.version_vector();
+        peer.save_landmark(
+            "Plaza",
+            [0.0, 66.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            "editor-key",
+        )
+        .unwrap();
+        let valid_diff = peer.export_updates_since(&vv0).unwrap();
+
+        // Non-editor guest cannot mutate landmarks.
+        let err = host.import_diff("guest-key", &valid_diff).unwrap_err();
+        assert!(matches!(err, AdmissionError::NotEditor { .. }));
+        assert_eq!(host.landmark_count(), 0);
+
+        // Authorized editor succeeds.
+        host.import_diff("editor-key", &valid_diff).unwrap();
+        assert_eq!(host.landmark_count(), 1);
+        assert_eq!(host.get_landmark("Plaza").unwrap().creator_id, "editor-key");
+
+        // Malicious editor diff injecting NaN landmark coordinates is rejected without mutating host.
+        let bad_doc = LoroDoc::new();
+        bad_doc.import(&host.export_snapshot()).unwrap();
+        let vv_bad = bad_doc.oplog_vv();
+        {
+            let lm_map = bad_doc.get_map("landmarks");
+            let entry = lm_map.ensure_mergeable_map("BadSpot").unwrap();
+            entry.insert("name", "BadSpot").unwrap();
+            entry
+                .insert("pos", pack_f64s(&[f64::NAN, 66.0, 0.0]))
+                .unwrap();
+            entry
+                .insert("rot", pack_f32s(&[0.0, 0.0, 0.0, 1.0]))
+                .unwrap();
+            bad_doc.commit();
+        }
+        let bad_diff = bad_doc.export(ExportMode::updates(&vv_bad)).unwrap();
+        let err = host.import_diff("editor-key", &bad_diff).unwrap_err();
+        assert_eq!(err, AdmissionError::NonFiniteTransform);
+        assert!(host.get_landmark("BadSpot").is_none());
+
+        // Exceeding MAX_LANDMARKS is rejected without mutating host.
+        let cap_doc = LoroDoc::new();
+        cap_doc.import(&host.export_snapshot()).unwrap();
+        let vv_cap = cap_doc.oplog_vv();
+        {
+            let lm_map = cap_doc.get_map("landmarks");
+            for i in 0..=MAX_LANDMARKS {
+                let key = format!("LM-{i}");
+                let entry = lm_map.ensure_mergeable_map(&key).unwrap();
+                entry.insert("name", key.as_str()).unwrap();
+                entry
+                    .insert("pos", pack_f64s(&[i as f64, 66.0, 0.0]))
+                    .unwrap();
+                entry
+                    .insert("rot", pack_f32s(&[0.0, 0.0, 0.0, 1.0]))
+                    .unwrap();
+            }
+            cap_doc.commit();
+        }
+        let cap_diff = cap_doc.export(ExportMode::updates(&vv_cap)).unwrap();
+        let err = host.import_diff("editor-key", &cap_diff).unwrap_err();
+        assert!(matches!(err, AdmissionError::TooManyLandmarks { .. }));
+        assert_eq!(host.landmark_count(), 1);
+    }
+
+    #[test]
+    fn legacy_snapshot_without_landmarks_root_loads_cleanly() {
+        let legacy = LoroDoc::new();
+        let world = legacy.get_map("world");
+        world.insert("owner", "owner-key").unwrap();
+        legacy.commit();
+
+        let doc = WorldDoc::from_doc(legacy);
+        assert_eq!(doc.landmark_count(), 0);
+        assert!(doc.list_landmarks().is_empty());
+        doc.save_landmark("Spawn", [0.0, 65.0, 0.0], [0.0, 0.0, 0.0, 1.0], "owner-key")
+            .expect("initialize landmarks root on demand");
+        assert_eq!(doc.landmark_count(), 1);
     }
 }

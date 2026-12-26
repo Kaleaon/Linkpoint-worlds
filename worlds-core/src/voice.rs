@@ -10,10 +10,10 @@
 //! - Unadmitted peers are rejected before any signaling payload is accepted.
 //! - No Second Life credentials, SL voice servers, or SL identity claims are ever used.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
@@ -1360,6 +1360,344 @@ fn rotate_vec3_by_quat(v: [f32; 3], q: [f32; 4]) -> [f32; 3] {
     ]
 }
 
+// ---- Ephemeral QUIC Voice Datagram Codec & Spatial Audio DSP ----
+
+/// 4-byte magic prefix identifying an ephemeral [`VoiceDatagram`] carrying an Opus audio frame.
+pub const VOICE_DATAGRAM_MAGIC: [u8; 4] = [b'L', b'P', b'V', 0x01];
+
+/// Direct voice datagram header size (`4B magic + 1B mode + 4B seq + 2B len`).
+pub const VOICE_DATAGRAM_DIRECT_HEADER_BYTES: usize = 11;
+
+/// Relayed voice datagram header size (`4B magic + 1B mode + 32B EndpointId + 4B seq + 2B len`).
+pub const VOICE_DATAGRAM_RELAYED_HEADER_BYTES: usize = 43;
+
+/// Maximum Opus frame payload bytes carried in a single unreliable voice datagram.
+pub const MAX_VOICE_OPUS_BYTES: usize = 512;
+
+const VOICE_MODE_DIRECT: u8 = 0x00;
+const VOICE_MODE_RELAYED: u8 = 0x01;
+
+/// Canonical Opus sample rate (48 kHz).
+pub const VOICE_SAMPLE_RATE: u32 = 48_000;
+
+/// 20 ms mono frame size at 48 kHz (`48_000 * 0.020 = 960`).
+pub const VOICE_FRAME_SAMPLES: usize = 960;
+
+/// Default RMS threshold for local voice activity detection (VAD).
+pub const VAD_RMS_THRESHOLD: f32 = 0.015;
+
+/// Number of 20 ms hangover frames kept active after RMS drops below threshold (200 ms).
+pub const VAD_HANGOVER_FRAMES: u8 = 10;
+
+/// Number of buffered frames before starting playback for a peer (40 ms jitter buffer).
+pub const JITTER_PREBUFFER_FRAMES: usize = 2;
+
+/// Maximum buffered frames per peer to keep latency bounded.
+pub const MAX_JITTER_FRAMES: usize = 12;
+
+/// How long a remote peer's speaking indicator remains active after the last received frame.
+pub const REMOTE_SPEAKING_TIMEOUT: Duration = Duration::from_millis(350);
+
+/// Ephemeral unreliable QUIC voice datagram carrying a single Opus audio frame.
+///
+/// Never written into `WorldDoc` / `LoroDoc`. Relayed frames carry the sender's
+/// 32-byte authenticated Ed25519 `EndpointId` stamped by the host from the
+/// sender's QUIC connection (never trusted from client payloads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceDatagram {
+    Direct {
+        sequence: u32,
+        opus_frame: Vec<u8>,
+    },
+    Relayed {
+        origin: EndpointId,
+        sequence: u32,
+        opus_frame: Vec<u8>,
+    },
+}
+
+impl VoiceDatagram {
+    /// Returns `true` if `buf` starts with [`VOICE_DATAGRAM_MAGIC`].
+    pub fn is_voice_datagram(buf: &[u8]) -> bool {
+        buf.len() >= VOICE_DATAGRAM_MAGIC.len() && buf[..4] == VOICE_DATAGRAM_MAGIC
+    }
+
+    /// Encodes a direct client-to-host voice datagram.
+    pub fn encode_direct(sequence: u32, opus_frame: &[u8]) -> Option<Vec<u8>> {
+        if opus_frame.is_empty() || opus_frame.len() > MAX_VOICE_OPUS_BYTES {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(VOICE_DATAGRAM_DIRECT_HEADER_BYTES + opus_frame.len());
+        buf.extend_from_slice(&VOICE_DATAGRAM_MAGIC);
+        buf.push(VOICE_MODE_DIRECT);
+        buf.extend_from_slice(&sequence.to_le_bytes());
+        buf.extend_from_slice(&(opus_frame.len() as u16).to_le_bytes());
+        buf.extend_from_slice(opus_frame);
+        Some(buf)
+    }
+
+    /// Encodes a host-relayed voice datagram stamped with the authenticated sender `origin`.
+    pub fn encode_relayed(
+        origin: &EndpointId,
+        sequence: u32,
+        opus_frame: &[u8],
+    ) -> Option<Vec<u8>> {
+        if opus_frame.is_empty() || opus_frame.len() > MAX_VOICE_OPUS_BYTES {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(VOICE_DATAGRAM_RELAYED_HEADER_BYTES + opus_frame.len());
+        buf.extend_from_slice(&VOICE_DATAGRAM_MAGIC);
+        buf.push(VOICE_MODE_RELAYED);
+        buf.extend_from_slice(origin.as_bytes());
+        buf.extend_from_slice(&sequence.to_le_bytes());
+        buf.extend_from_slice(&(opus_frame.len() as u16).to_le_bytes());
+        buf.extend_from_slice(opus_frame);
+        Some(buf)
+    }
+
+    /// Decodes a [`VoiceDatagram`], returning `None` if malformed, empty, or oversized.
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if !Self::is_voice_datagram(buf) || buf.len() < VOICE_DATAGRAM_DIRECT_HEADER_BYTES {
+            return None;
+        }
+        match buf[4] {
+            VOICE_MODE_DIRECT => {
+                let sequence = u32::from_le_bytes(buf[5..9].try_into().ok()?);
+                let payload_len = u16::from_le_bytes([buf[9], buf[10]]) as usize;
+                if payload_len == 0
+                    || payload_len > MAX_VOICE_OPUS_BYTES
+                    || buf.len() != VOICE_DATAGRAM_DIRECT_HEADER_BYTES + payload_len
+                {
+                    return None;
+                }
+                Some(Self::Direct {
+                    sequence,
+                    opus_frame: buf[VOICE_DATAGRAM_DIRECT_HEADER_BYTES..].to_vec(),
+                })
+            }
+            VOICE_MODE_RELAYED => {
+                if buf.len() < VOICE_DATAGRAM_RELAYED_HEADER_BYTES {
+                    return None;
+                }
+                let origin = EndpointId::from_bytes(buf[5..37].try_into().ok()?).ok()?;
+                let sequence = u32::from_le_bytes(buf[37..41].try_into().ok()?);
+                let payload_len = u16::from_le_bytes([buf[41], buf[42]]) as usize;
+                if payload_len == 0
+                    || payload_len > MAX_VOICE_OPUS_BYTES
+                    || buf.len() != VOICE_DATAGRAM_RELAYED_HEADER_BYTES + payload_len
+                {
+                    return None;
+                }
+                Some(Self::Relayed {
+                    origin,
+                    sequence,
+                    opus_frame: buf[VOICE_DATAGRAM_RELAYED_HEADER_BYTES..].to_vec(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Returns `true` if `sender_pos` and `target_pos` are within `max_distance` meters
+/// for host-side voice datagram culling.
+///
+/// When either peer has not yet reported a position, returns `true` so initial
+/// frames are not dropped before the first avatar datagram arrives.
+pub fn within_voice_range(
+    sender_pos: Option<[f32; 3]>,
+    target_pos: Option<[f32; 3]>,
+    max_distance: f32,
+) -> bool {
+    if !max_distance.is_finite() || max_distance <= 0.0 {
+        return false;
+    }
+    let (Some(a), Some(b)) = (sender_pos, target_pos) else {
+        return true;
+    };
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    dist_sq.is_finite() && dist_sq <= max_distance * max_distance
+}
+
+/// Computes root-mean-square amplitude of a PCM sample slice.
+pub fn compute_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let v = if s.is_finite() { s as f64 } else { 0.0 };
+            v * v
+        })
+        .sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+/// Simple RMS voice activity detector with hangover smoothing.
+#[derive(Debug, Clone)]
+pub struct VadDetector {
+    threshold: f32,
+    hangover_frames: u8,
+    remaining_hangover: u8,
+}
+
+impl Default for VadDetector {
+    fn default() -> Self {
+        Self::new(VAD_RMS_THRESHOLD, VAD_HANGOVER_FRAMES)
+    }
+}
+
+impl VadDetector {
+    pub fn new(threshold: f32, hangover_frames: u8) -> Self {
+        Self {
+            threshold,
+            hangover_frames,
+            remaining_hangover: 0,
+        }
+    }
+
+    /// Evaluates one 20 ms mono frame and returns `true` while speech is active.
+    pub fn process_frame(&mut self, pcm: &[f32]) -> bool {
+        let rms = compute_rms(pcm);
+        if rms >= self.threshold {
+            self.remaining_hangover = self.hangover_frames;
+            true
+        } else if self.remaining_hangover > 0 {
+            self.remaining_hangover -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.remaining_hangover = 0;
+    }
+}
+
+/// Result of popping one 20 ms slot from [`PeerJitterBuffer`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum JitterPop {
+    Frame(Vec<u8>),
+    Conceal,
+    Idle,
+}
+
+/// Bounded sequence-ordered per-peer jitter buffer.
+#[derive(Debug, Default)]
+pub struct PeerJitterBuffer {
+    frames: BTreeMap<u32, Vec<u8>>,
+    next_seq: Option<u32>,
+    primed: bool,
+    consecutive_misses: u8,
+    last_received: Option<Instant>,
+}
+
+impl PeerJitterBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts an incoming Opus frame at `sequence`, dropping stale or overflow frames.
+    pub fn push(&mut self, sequence: u32, opus_frame: Vec<u8>, now: Instant) {
+        if opus_frame.is_empty() {
+            return;
+        }
+        self.last_received = Some(now);
+        if let Some(expected) = self.next_seq {
+            if sequence.wrapping_sub(expected) > (u32::MAX / 2) {
+                return;
+            }
+        }
+        self.frames.insert(sequence, opus_frame);
+        while self.frames.len() > MAX_JITTER_FRAMES {
+            if let Some((&oldest_seq, _)) = self.frames.iter().next() {
+                self.frames.remove(&oldest_seq);
+                if self.next_seq.is_some_and(|n| n <= oldest_seq) {
+                    self.next_seq = Some(oldest_seq.wrapping_add(1));
+                }
+            }
+        }
+        if !self.primed && self.frames.len() >= JITTER_PREBUFFER_FRAMES {
+            self.primed = true;
+            if self.next_seq.is_none() {
+                self.next_seq = self.frames.keys().next().copied();
+            }
+        }
+    }
+
+    /// Pops the next frame to decode for this 20 ms tick.
+    pub fn pop_next(&mut self) -> JitterPop {
+        if !self.primed {
+            return JitterPop::Idle;
+        }
+        let Some(expected) = self.next_seq else {
+            self.primed = false;
+            return JitterPop::Idle;
+        };
+        if let Some(frame) = self.frames.remove(&expected) {
+            self.next_seq = Some(expected.wrapping_add(1));
+            self.consecutive_misses = 0;
+            JitterPop::Frame(frame)
+        } else if !self.frames.is_empty() && self.consecutive_misses < 2 {
+            self.next_seq = Some(expected.wrapping_add(1));
+            self.consecutive_misses += 1;
+            JitterPop::Conceal
+        } else if let Some((&next_available, _)) = self.frames.iter().next() {
+            let frame = self.frames.remove(&next_available).unwrap_or_default();
+            self.next_seq = Some(next_available.wrapping_add(1));
+            self.consecutive_misses = 0;
+            JitterPop::Frame(frame)
+        } else if self.consecutive_misses < 2 {
+            self.consecutive_misses += 1;
+            JitterPop::Conceal
+        } else {
+            self.primed = false;
+            self.next_seq = None;
+            self.consecutive_misses = 0;
+            JitterPop::Idle
+        }
+    }
+
+    /// Returns `true` if audio arrived recently enough to keep the speaker halo lit.
+    pub fn is_recently_active(&self, now: Instant) -> bool {
+        self.last_received
+            .is_some_and(|t| now.saturating_duration_since(t) <= REMOTE_SPEAKING_TIMEOUT)
+    }
+}
+
+/// Mixes decoded mono 960-sample peer streams into interleaved stereo `[L, R, ...]`
+/// using equal-power panning from [`SpatialAudioParams`].
+pub fn mix_spatial_stereo(sources: &[(&[f32], SpatialAudioParams)]) -> Vec<f32> {
+    let mut stereo = vec![0.0_f32; VOICE_FRAME_SAMPLES * 2];
+    for &(mono, spatial) in sources {
+        if spatial.gain <= 1e-5 || !spatial.gain.is_finite() {
+            continue;
+        }
+        let pan = if spatial.pan.is_finite() {
+            spatial.pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let left_gain = spatial.gain * ((1.0 - pan) * 0.5).sqrt();
+        let right_gain = spatial.gain * ((1.0 + pan) * 0.5).sqrt();
+
+        let n = mono.len().min(VOICE_FRAME_SAMPLES);
+        for (i, &sample) in mono.iter().take(n).enumerate() {
+            stereo[i * 2] += sample * left_gain;
+            stereo[i * 2 + 1] += sample * right_gain;
+        }
+    }
+    for s in &mut stereo {
+        *s = s.clamp(-1.0, 1.0);
+    }
+    stereo
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,5 +1777,114 @@ mod tests {
         );
         assert_eq!(beyond_max.gain, 0.0);
         assert_eq!(silenced.gain, 0.0);
+    }
+
+    #[test]
+    fn voice_datagram_round_trip_and_validation() {
+        let opus = vec![0xF8, 0xFF, 0xFE, 0x10, 0x20];
+        let direct = VoiceDatagram::encode_direct(42, &opus).expect("encode direct");
+        assert!(VoiceDatagram::is_voice_datagram(&direct));
+        assert_eq!(
+            VoiceDatagram::decode(&direct),
+            Some(VoiceDatagram::Direct {
+                sequence: 42,
+                opus_frame: opus.clone(),
+            })
+        );
+
+        let origin = iroh::SecretKey::generate().public();
+        let relayed = VoiceDatagram::encode_relayed(&origin, 99, &opus).expect("encode relayed");
+        assert!(VoiceDatagram::is_voice_datagram(&relayed));
+        assert_eq!(
+            VoiceDatagram::decode(&relayed),
+            Some(VoiceDatagram::Relayed {
+                origin,
+                sequence: 99,
+                opus_frame: opus,
+            })
+        );
+
+        // Reject empty and oversized frames.
+        assert!(VoiceDatagram::encode_direct(1, &[]).is_none());
+        assert!(VoiceDatagram::encode_direct(1, &vec![0u8; MAX_VOICE_OPUS_BYTES + 1]).is_none());
+        assert!(VoiceDatagram::encode_relayed(&origin, 1, &[]).is_none());
+        assert!(
+            VoiceDatagram::encode_relayed(&origin, 1, &vec![0u8; MAX_VOICE_OPUS_BYTES + 1])
+                .is_none()
+        );
+
+        // Reject truncated or bad magic frames.
+        assert!(VoiceDatagram::decode(&[0u8; 48]).is_none());
+        assert!(VoiceDatagram::decode(&direct[..direct.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn within_voice_range_respects_boundaries_and_missing_positions() {
+        assert!(within_voice_range(
+            Some([0.0, 0.0, 0.0]),
+            Some([48.0, 0.0, 0.0]),
+            48.0
+        ));
+        assert!(!within_voice_range(
+            Some([0.0, 0.0, 0.0]),
+            Some([48.1, 0.0, 0.0]),
+            48.0
+        ));
+        assert!(within_voice_range(None, Some([100.0, 0.0, 0.0]), 48.0));
+        assert!(!within_voice_range(
+            Some([0.0, 0.0, 0.0]),
+            Some([0.0, 0.0, 0.0]),
+            0.0
+        ));
+    }
+
+    #[test]
+    fn vad_detector_applies_threshold_and_hangover() {
+        let mut vad = VadDetector::new(0.05, 2);
+        let silence = vec![0.0_f32; VOICE_FRAME_SAMPLES];
+        let speech = vec![0.2_f32; VOICE_FRAME_SAMPLES];
+
+        assert!(!vad.process_frame(&silence));
+        assert!(vad.process_frame(&speech));
+        // 2 hangover frames stay active after speech stops.
+        assert!(vad.process_frame(&silence));
+        assert!(vad.process_frame(&silence));
+        assert!(!vad.process_frame(&silence));
+    }
+
+    #[test]
+    fn peer_jitter_buffer_orders_prebuffers_and_conceals() {
+        let mut jb = PeerJitterBuffer::new();
+        let now = Instant::now();
+
+        // Single frame is not yet primed.
+        jb.push(10, vec![1], now);
+        assert_eq!(jb.pop_next(), JitterPop::Idle);
+
+        // Out-of-order second frame primes and plays in sequence order.
+        jb.push(12, vec![3], now);
+        assert_eq!(jb.pop_next(), JitterPop::Frame(vec![1]));
+        // Seq 11 is missing -> PLC conceal.
+        assert_eq!(jb.pop_next(), JitterPop::Conceal);
+        assert_eq!(jb.pop_next(), JitterPop::Frame(vec![3]));
+        assert!(jb.is_recently_active(now));
+    }
+
+    #[test]
+    fn mix_spatial_stereo_applies_equal_power_panning() {
+        let mono = vec![0.5_f32; VOICE_FRAME_SAMPLES];
+        let right_only = SpatialAudioParams {
+            gain: 1.0,
+            pan: 1.0,
+            distance: 2.0,
+            local_dir: [1.0, 0.0, 0.0],
+        };
+        let stereo = mix_spatial_stereo(&[(&mono, right_only)]);
+        assert_eq!(stereo.len(), VOICE_FRAME_SAMPLES * 2);
+        assert!(stereo[0].abs() < 1e-5, "left channel should be silent");
+        assert!(
+            (stereo[1] - 0.5).abs() < 1e-5,
+            "right channel should carry full signal"
+        );
     }
 }

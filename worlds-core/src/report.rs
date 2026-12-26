@@ -1,5 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -164,27 +164,43 @@ fn is_loopback_host(host: &str) -> bool {
         .unwrap_or(false)
 }
 
+static DEFAULT_TLS_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+/// Returns the cached default `rustls::ClientConfig` populated with `webpki_roots`.
+pub fn default_tls_client_config() -> Arc<ClientConfig> {
+    Arc::clone(DEFAULT_TLS_CLIENT_CONFIG.get_or_init(|| {
+        let mut store = RootCertStore::empty();
+        store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = ClientConfig::builder_with_provider(iroh_relay::tls::default_provider())
+            .with_safe_default_protocol_versions()
+            .expect("failed to configure default TLS protocol versions")
+            .with_root_certificates(store)
+            .with_no_client_auth();
+        Arc::new(config)
+    }))
+}
+
 async fn write_and_parse_http_post<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     host_header: &str,
     path_and_query: &str,
     body: &str,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<u16> {
     let req = format!(
         "POST {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 
-    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+    tokio::time::timeout_at(deadline, stream.write_all(req.as_bytes()))
         .await
         .map_err(|_| anyhow!("timed out writing report request"))??;
-    tokio::time::timeout(timeout, stream.flush())
+    tokio::time::timeout_at(deadline, stream.flush())
         .await
         .map_err(|_| anyhow!("timed out flushing report request"))??;
 
     let mut resp = Vec::new();
-    tokio::time::timeout(timeout, stream.read_to_end(&mut resp))
+    tokio::time::timeout_at(deadline, stream.read_to_end(&mut resp))
         .await
         .map_err(|_| anyhow!("timed out reading report response"))??;
 
@@ -259,9 +275,13 @@ pub async fn deliver_report_https_with_root_certs(
     };
     let body = report.to_json_string()?;
 
+    let deadline = tokio::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
+
     let lookup_target = format!("{host}:{port}");
     let addrs: Vec<SocketAddr> =
-        tokio::time::timeout(timeout, tokio::net::lookup_host(&lookup_target))
+        tokio::time::timeout_at(deadline, tokio::net::lookup_host(&lookup_target))
             .await
             .map_err(|_| anyhow!("timed out resolving report endpoint '{lookup_target}'"))??
             .collect();
@@ -269,37 +289,34 @@ pub async fn deliver_report_https_with_root_certs(
         bail!("failed to resolve report endpoint host '{lookup_target}'");
     }
 
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect(addrs.as_slice()))
+    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addrs.as_slice()))
         .await
         .map_err(|_| anyhow!("timed out connecting to report endpoint '{lookup_target}'"))??;
 
     if use_tls {
-        let root_store = match custom_roots {
-            Some(store) => store,
-            None => {
-                let mut store = RootCertStore::empty();
-                store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                store
-            }
+        let tls_config = match custom_roots {
+            Some(root_store) => Arc::new(
+                ClientConfig::builder_with_provider(iroh_relay::tls::default_provider())
+                    .with_safe_default_protocol_versions()
+                    .context("failed to configure TLS protocol versions")?
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth(),
+            ),
+            None => default_tls_client_config(),
         };
-        let tls_config = ClientConfig::builder_with_provider(iroh_relay::tls::default_provider())
-            .with_safe_default_protocol_versions()
-            .context("failed to configure TLS protocol versions")?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(tls_config));
+        let connector = TlsConnector::from(tls_config);
         let clean_host = host.trim_start_matches('[').trim_end_matches(']');
         let server_name = ServerName::try_from(clean_host.to_string())
             .map_err(|_| anyhow!("invalid TLS server name '{clean_host}'"))?;
-        let tls_stream = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
+        let tls_stream = tokio::time::timeout_at(deadline, connector.connect(server_name, tcp))
             .await
             .map_err(|_| anyhow!("timed out completing TLS handshake with '{clean_host}'"))?
             .with_context(|| {
                 format!("TLS certificate/hostname verification failed for '{clean_host}'")
             })?;
-        write_and_parse_http_post(tls_stream, &host_header, &path_and_query, &body, timeout).await
+        write_and_parse_http_post(tls_stream, &host_header, &path_and_query, &body, deadline).await
     } else {
-        write_and_parse_http_post(tcp, &host_header, &path_and_query, &body, timeout).await
+        write_and_parse_http_post(tcp, &host_header, &path_and_query, &body, deadline).await
     }
 }
 
@@ -318,4 +335,166 @@ pub async fn deliver_report_http(
     };
     let url = format!("http://{endpoint_addr}{normalized_path}");
     deliver_report_https(&url, report, timeout).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::ServerConfig;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    fn sample_report() -> SignedAbuseReport {
+        let secret = SecretKey::from_bytes(&[42u8; 32]);
+        SignedAbuseReport::sign(
+            &secret,
+            ReportTargetType::World,
+            "world-report-unit-test",
+            ReportCategory::Spam,
+            "unit test abuse report",
+            1_734_123_456_789,
+        )
+        .expect("sign sample report")
+    }
+
+    #[test]
+    fn default_tls_client_config_is_cached_in_once_lock() {
+        let first = default_tls_client_config();
+        let second = default_tls_client_config();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "default_tls_client_config should reuse the same Arc<ClientConfig>"
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_report_https_works_with_default_cached_config_and_custom_roots() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Connection 1: client uses default WebPKI roots -> TLS handshake rejected by client.
+            if let Ok((tcp, _)) = listener.accept().await {
+                let _ = acceptor.accept(tcp).await;
+            }
+            // Connection 2: client uses custom_roots -> succeeds with HTTP 202.
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.expect("TLS accept");
+            let mut buf = vec![0u8; 8192];
+            let n = tls.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed = SignedAbuseReport::from_json_str(body).expect("valid report JSON");
+            parsed.verify().expect("valid Ed25519 signature");
+            let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let report = sample_report();
+        let url = format!("https://localhost:{port}/v1/reports");
+
+        // 1. Default cached ClientConfig (None) rejects unknown self-signed cert.
+        let default_err =
+            deliver_report_https_with_root_certs(&url, &report, Duration::from_secs(3), None)
+                .await
+                .expect_err("self-signed cert must fail against default cached WebPKI roots");
+        assert!(
+            default_err
+                .to_string()
+                .contains("TLS certificate/hostname verification failed"),
+            "unexpected default-roots error: {default_err}"
+        );
+
+        // 2. Custom roots succeed with HTTP 202.
+        let mut custom_roots = RootCertStore::empty();
+        custom_roots.add(cert_der).unwrap();
+        let status = deliver_report_https_with_root_certs(
+            &url,
+            &report,
+            Duration::from_secs(3),
+            Some(custom_roots),
+        )
+        .await
+        .expect("custom roots HTTPS delivery should succeed");
+        assert_eq!(status, 202);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_stage_slow_server_enforces_single_shared_deadline() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
+        let server_config =
+            ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await {
+                // Stage 1 stall: delay 300ms before completing TLS handshake.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                    // Stage 2 stall: delay another 400ms before responding.
+                    // With a shared 500ms deadline, total elapsed must fail at ~500ms,
+                    // NOT 300ms + 500ms = 800ms.
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let mut custom_roots = RootCertStore::empty();
+        custom_roots.add(cert_der).unwrap();
+        let report = sample_report();
+        let url = format!("https://localhost:{port}/v1/reports");
+
+        let started = tokio::time::Instant::now();
+        let err = deliver_report_https_with_root_certs(
+            &url,
+            &report,
+            Duration::from_millis(500),
+            Some(custom_roots),
+        )
+        .await
+        .expect_err("multi-stage stall must exceed single shared deadline");
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.to_string()
+                .contains("timed out reading report response"),
+            "expected stage-specific response timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "expected single shared 500ms deadline (+ tolerance), but took {:?}",
+            elapsed
+        );
+    }
 }

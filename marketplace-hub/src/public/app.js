@@ -1,5 +1,6 @@
 import { blake3Hex } from '../crypto/blake3.mjs';
 import { createTabsController } from './components/tabs.js';
+import { renderListPreservingFocus } from './components/list-focus.js';
 import { announceStatus, announceAlert } from './announcer.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -107,8 +108,97 @@ async function encryptAssetInBrowser(rawBytes, aad = 'linkpoint-worlds-asset-v1'
     blake3Hash: blake3Hex(blobBytes),
     sizeBytes: blobBytes.length,
     keyBase64Url: bytesToBase64Url(rawKey),
-    encryptedBlobBase64: bytesToBase64(blobBytes),
+    get encryptedBlobBase64() {
+      return bytesToBase64(blobBytes);
+    },
   };
+}
+
+function detect3dAssetFormat(bytes, fileName = '') {
+  if (!bytes || bytes.length < 4) {
+    throw new Error('Selected 3D file is empty or too small to be a valid 3D asset.');
+  }
+  const lowerName = String(fileName || '').toLowerCase();
+  const ext = lowerName.includes('.') ? lowerName.slice(lowerName.lastIndexOf('.')) : '';
+
+  // GLB / VRM binary header: "glTF" (0x67 0x6C 0x54 0x46)
+  if (bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46) {
+    return ext === '.vrm' ? 'vrm' : 'glb';
+  }
+
+  // Binary FBX header: "Kaydara FBX Binary"
+  const fbxBinaryPrefix = 'Kaydara FBX Binary';
+  if (bytes.length >= fbxBinaryPrefix.length) {
+    let matchesBinaryFbx = true;
+    for (let i = 0; i < fbxBinaryPrefix.length; i += 1) {
+      if (bytes[i] !== fbxBinaryPrefix.charCodeAt(i)) {
+        matchesBinaryFbx = false;
+        break;
+      }
+    }
+    if (matchesBinaryFbx) return 'fbx';
+  }
+
+  // Inspect leading UTF-8 text for ASCII FBX or JSON glTF
+  const headText = new TextDecoder('utf-8', { fatal: false })
+    .decode(bytes.subarray(0, Math.min(bytes.length, 512)))
+    .trimStart();
+  if (headText.startsWith('; FBX ')) {
+    return 'fbx';
+  }
+  if (headText.startsWith('{') && headText.includes('"asset"') && headText.includes('"version"')) {
+    return 'gltf';
+  }
+
+  throw new Error(
+    'Unsupported or invalid 3D file. Please upload a valid .glb, .gltf, .vrm, or .fbx asset.',
+  );
+}
+
+function detectImageMimeInBrowser(bytes) {
+  if (!bytes || bytes.length < 8) return null;
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function parseTagsInput(raw) {
+  return String(raw || '')
+    .split(',')
+    .map((t) => t.trim().replace(/^#+/, '').toLowerCase())
+    .filter(Boolean);
+}
+
+function formatFileSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 const state = {
@@ -133,11 +223,135 @@ const state = {
   demoAnimPaused: false,
   demoAnimAngle: 0,
   demoAccentColor: '#38bdf8',
-  demoOpener: null,
-  demoSkipFocusRestore: false,
   activeDemoListingId: null,
   activeGiftListingId: null,
+  galleryTitle: '',
+  galleryImages: [],
+  galleryIndex: 0,
 };
+
+const dialogRegistry = new WeakMap();
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function getDialogFocusableElements(dialogEl) {
+  return Array.from(dialogEl.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (el) => el instanceof HTMLElement && !el.hidden && el.offsetParent !== null,
+  );
+}
+
+function findByDataset(containerId, dataKey, expectedValue) {
+  const container = document.getElementById(containerId);
+  if (!container) return null;
+  for (const btn of container.querySelectorAll('button')) {
+    if (btn.dataset?.[dataKey] === expectedValue) return btn;
+  }
+  return null;
+}
+
+function handleDialogClose(event) {
+  const dialogEl = event.currentTarget;
+  const meta = dialogRegistry.get(dialogEl);
+  if (!meta) return;
+  const { opener, skipFocusRestore, fallbackFocus, onClose } = meta;
+  meta.opener = null;
+  meta.skipFocusRestore = false;
+  meta.fallbackFocus = null;
+  meta.onClose = null;
+  if (typeof onClose === 'function') {
+    onClose();
+  }
+  if (!skipFocusRestore) {
+    if (opener?.isConnected && typeof opener.focus === 'function') {
+      opener.focus();
+    } else {
+      const fallback = typeof fallbackFocus === 'function' ? fallbackFocus() : null;
+      if (fallback?.isConnected && typeof fallback.focus === 'function') {
+        fallback.focus();
+      }
+    }
+  }
+}
+
+function setupDialog(dialogEl) {
+  if (!dialogEl || dialogRegistry.has(dialogEl)) return;
+  dialogRegistry.set(dialogEl, {
+    opener: null,
+    skipFocusRestore: false,
+    fallbackFocus: null,
+    onClose: null,
+  });
+  dialogEl.addEventListener('close', handleDialogClose);
+  dialogEl.addEventListener('click', (event) => {
+    if (event.target === dialogEl) {
+      closeDialog(dialogEl);
+    }
+  });
+  dialogEl.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab' || !dialogEl.open) return;
+    const focusables = getDialogFocusableElements(dialogEl);
+    if (!focusables.length) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !dialogEl.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dialogEl.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+}
+
+function openDialog(
+  dialogEl,
+  { openerEl = document.activeElement, initialFocusEl = null, fallbackFocus = null, onClose = null } = {},
+) {
+  if (!dialogEl) return;
+  setupDialog(dialogEl);
+  const meta = dialogRegistry.get(dialogEl);
+  const opener = openerEl instanceof HTMLElement ? openerEl : document.activeElement;
+  meta.opener = opener instanceof HTMLElement ? opener : null;
+  meta.skipFocusRestore = false;
+  meta.fallbackFocus = fallbackFocus;
+  meta.onClose = onClose;
+  if (!dialogEl.open) {
+    dialogEl.showModal();
+  }
+  const target =
+    initialFocusEl instanceof HTMLElement
+      ? initialFocusEl
+      : dialogEl.querySelector('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+  target?.focus();
+}
+
+function closeDialog(dialogEl, { skipFocusRestore = false } = {}) {
+  if (!dialogEl) return;
+  const meta = dialogRegistry.get(dialogEl);
+  if (meta) {
+    meta.skipFocusRestore = Boolean(skipFocusRestore);
+  }
+  if (dialogEl.open) {
+    dialogEl.close();
+  } else if (meta?.onClose) {
+    const onClose = meta.onClose;
+    meta.onClose = null;
+    onClose();
+  }
+}
 
 const fmtUsd = (cents) => `$${(cents / 100).toFixed(2)}`;
 
@@ -272,6 +486,59 @@ async function api(path, options = {}) {
   return data;
 }
 
+async function uploadEncryptedBlob(encrypted, assetFormat) {
+  const res = await fetch('/api/blobs', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      ...(state.authToken ? { Authorization: `Bearer ${state.authToken}` } : {}),
+      'X-Content-Key': encrypted.keyBase64Url,
+      'X-Asset-Format': assetFormat,
+    },
+    body: encrypted.blobBytes,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `Blob upload failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+async function uploadMediaImage(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const mimeType = detectImageMimeInBrowser(bytes);
+  if (!mimeType) {
+    throw new Error(`"${file.name}" is not a valid PNG, JPEG, or WebP image.`);
+  }
+  const res = await fetch('/api/media', {
+    method: 'POST',
+    headers: {
+      'Content-Type': mimeType,
+      ...(state.authToken ? { Authorization: `Bearer ${state.authToken}` } : {}),
+    },
+    body: bytes,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `Image upload failed (HTTP ${res.status})`);
+  }
+  return data.media;
+}
+
+function renderSelectedFileBadges(inputEl, previewContainer) {
+  if (!inputEl || !previewContainer) return;
+  clearChildren(previewContainer);
+  const files = Array.from(inputEl.files || []);
+  for (const file of files) {
+    previewContainer.appendChild(
+      el('span', {
+        className: 'badge',
+        text: `${file.name} (${formatFileSize(file.size)})`,
+      }),
+    );
+  }
+}
+
 async function authenticateBrowserSession() {
   state.identity = await generateBrowserDidIdentity();
   const challenge = await api('/api/auth/challenge', {
@@ -368,18 +635,31 @@ function switchRole(role, { tabId = null, focus = false } = {}) {
   switchTab(tabId || state.activeTabByRole[state.activeRole], { focus });
 }
 
-async function setDevInspectorOpen(open) {
-  state.devInspectorOpen = Boolean(open);
+async function setDevInspectorOpen(open, { focus = true } = {}) {
+  const nextOpen = Boolean(open);
   const drawer = document.getElementById('devInspectorDrawer');
   const toggleBtn = document.getElementById('devInspectorToggle');
+  const closeBtn = document.getElementById('closeDevInspectorBtn');
+  const focusWasInsideDrawer = Boolean(
+    drawer && document.activeElement && drawer.contains(document.activeElement),
+  );
+
+  state.devInspectorOpen = nextOpen;
   drawer.classList.toggle('hidden', !state.devInspectorOpen);
   drawer.setAttribute('aria-hidden', String(!state.devInspectorOpen));
   toggleBtn.setAttribute('aria-expanded', String(state.devInspectorOpen));
 
   if (state.devInspectorOpen) {
     renderDevInspectorStaticInfo();
+    if (focus) {
+      closeBtn?.focus();
+    }
     await Promise.all([loadCreatorNodeToggles(), loadVerifierView()]);
-    drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (state.devInspectorOpen) {
+      drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  } else if (focus && focusWasInsideDrawer) {
+    toggleBtn?.focus();
   }
 }
 
@@ -468,16 +748,14 @@ async function init() {
   });
 
   // Buyer Checkout & Modals
-  const demoModal = document.getElementById('demoModal');
+  setupDialog(document.getElementById('demoModal'));
+  setupDialog(document.getElementById('giftModal'));
+  setupDialog(document.getElementById('editListingModal'));
+  setupDialog(document.getElementById('publishVersionModal'));
+
   document.getElementById('checkoutBtn').addEventListener('click', handleBuyerCheckout);
   document.getElementById('toggleDemoAnimBtn').addEventListener('click', toggleDemoAnimation);
   document.getElementById('closeDemoBtn').addEventListener('click', () => closeDemoModal());
-  demoModal.addEventListener('close', handleDemoModalClose);
-  demoModal.addEventListener('click', (event) => {
-    if (event.target === demoModal) {
-      closeDemoModal();
-    }
-  });
   document.getElementById('demoBuyNowBtn').addEventListener('click', async () => {
     if (state.activeDemoListingId) {
       await addToCart(state.activeDemoListingId, null);
@@ -486,39 +764,37 @@ async function init() {
     }
   });
   // Gift Modal
-  document.getElementById('closeGiftBtn').addEventListener('click', closeGiftModal);
-  document.getElementById('cancelGiftBtn').addEventListener('click', closeGiftModal);
-  document.getElementById('giftModal').addEventListener('click', (e) => {
-    if (e.target.id === 'giftModal') closeGiftModal();
-  });
+  document.getElementById('closeGiftBtn').addEventListener('click', () => closeGiftModal());
+  document.getElementById('cancelGiftBtn').addEventListener('click', () => closeGiftModal());
   document.getElementById('giftForm').addEventListener('submit', handleConfirmGift);
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeGiftModal();
-      closeEditListingModal();
-      closePublishVersionModal();
-    }
-  });
 
   // Creator Studio
   document.getElementById('pubPrice').addEventListener('input', () => updateLiveFeePreview({ announce: true }));
   document.getElementById('publishForm').addEventListener('submit', handlePublishListing);
+  document.getElementById('pubThumbnailFile')?.addEventListener('change', (e) => {
+    renderSelectedFileBadges(e.currentTarget, document.getElementById('pubThumbnailPreview'));
+  });
+  document.getElementById('pubGalleryFiles')?.addEventListener('change', (e) => {
+    renderSelectedFileBadges(e.currentTarget, document.getElementById('pubGalleryPreview'));
+  });
   document.getElementById('ledgerCreatorSelect').addEventListener('change', loadCreatorPayouts);
 
-  // Edit Listing & Publish Version Modals
-  document.getElementById('closeEditListingBtn')?.addEventListener('click', closeEditListingModal);
-  document.getElementById('cancelEditListingBtn')?.addEventListener('click', closeEditListingModal);
-  document.getElementById('editListingModal')?.addEventListener('click', (e) => {
-    if (e.target.id === 'editListingModal') closeEditListingModal();
+  // Gallery Modal
+  const galleryModal = document.getElementById('galleryModal');
+  document.getElementById('closeGalleryBtn')?.addEventListener('click', closeGalleryModal);
+  document.getElementById('galleryPrevBtn')?.addEventListener('click', () => stepGalleryModal(-1));
+  document.getElementById('galleryNextBtn')?.addEventListener('click', () => stepGalleryModal(1));
+  galleryModal?.addEventListener('click', (event) => {
+    if (event.target === galleryModal) closeGalleryModal();
   });
+
+  // Edit Listing & Publish Version Modals
+  document.getElementById('closeEditListingBtn')?.addEventListener('click', () => closeEditListingModal());
+  document.getElementById('cancelEditListingBtn')?.addEventListener('click', () => closeEditListingModal());
   document.getElementById('editListingForm')?.addEventListener('submit', handleSaveListingEdit);
 
-  document.getElementById('closePublishVersionBtn')?.addEventListener('click', closePublishVersionModal);
-  document.getElementById('cancelPublishVersionBtn')?.addEventListener('click', closePublishVersionModal);
-  document.getElementById('publishVersionModal')?.addEventListener('click', (e) => {
-    if (e.target.id === 'publishVersionModal') closePublishVersionModal();
-  });
+  document.getElementById('closePublishVersionBtn')?.addEventListener('click', () => closePublishVersionModal());
+  document.getElementById('cancelPublishVersionBtn')?.addEventListener('click', () => closePublishVersionModal());
   document.getElementById('publishVersionForm')?.addEventListener('submit', handlePublishListingVersion);
 
   // Developer Inspector
@@ -538,7 +814,7 @@ async function init() {
   // Open Developer Inspector automatically when ?dev=1 is present
   const urlParams = new URLSearchParams(window.location.search);
   if (urlParams.get('dev') === '1') {
-    await setDevInspectorOpen(true);
+    await setDevInspectorOpen(true, { focus: false });
   }
 }
 
@@ -610,6 +886,49 @@ async function loadCatalog({ announce = false } = {}) {
     ];
     const ratingText = l.averageRating ? `★ ${l.averageRating} (${l.reviewCount})` : 'No reviews yet';
     const isFree = l.priceCents === 0;
+    const allImages = [];
+    if (l.thumbnailUrl) allImages.push(l.thumbnailUrl);
+    for (const imgUrl of l.galleryImages || []) {
+      if (imgUrl && !allImages.includes(imgUrl)) allImages.push(imgUrl);
+    }
+    const formatLabel = String(l.assetFormat || 'glb').toUpperCase();
+
+    const thumbSection = el(
+      'div',
+      { className: 'listing-thumb-wrap' },
+      allImages.length > 0
+        ? el(
+            'button',
+            {
+              className: 'listing-thumb-btn',
+              attrs: {
+                type: 'button',
+                'aria-label': `View gallery for ${l.title}`,
+              },
+              onClick: () => openGalleryModal(l, 0),
+            },
+            el('img', {
+              className: 'listing-thumb',
+              attrs: {
+                src: allImages[0],
+                alt: `${l.title} cover preview`,
+                loading: 'lazy',
+              },
+            }),
+            allImages.length > 1
+              ? el('span', {
+                  className: 'listing-gallery-count',
+                  text: `${allImages.length} photos`,
+                })
+              : null,
+          )
+        : el(
+            'div',
+            { className: 'listing-thumb-placeholder' },
+            el('span', { className: 'badge', text: `${formatLabel} 3D` }),
+            el('span', { text: l.category }),
+          ),
+    );
 
     const card = el(
       'article',
@@ -617,6 +936,7 @@ async function loadCatalog({ announce = false } = {}) {
       el(
         'div',
         {},
+        thumbSection,
         el(
           'div',
           { className: 'listing-header' },
@@ -638,15 +958,46 @@ async function loadCatalog({ announce = false } = {}) {
           'div',
           { className: 'tags', style: { marginTop: '8px' } },
           isFree ? el('span', { className: 'badge green', text: 'Free' }) : null,
+          el('span', { className: 'badge', text: formatLabel }),
           el('span', { className: 'badge', text: l.maturityRating }),
           perms.map((p) => el('span', { className: 'badge purple', text: p })),
           l.wasmScriptId ? el('span', { className: 'badge amber', text: 'Interactive' }) : null,
           el('span', { className: 'badge green', text: 'Verified Creator' }),
         ),
+        Array.isArray(l.tags) && l.tags.length > 0
+          ? el(
+              'div',
+              { className: 'tag-list' },
+              l.tags.map((tag) =>
+                el('button', {
+                  className: 'tag-badge',
+                  attrs: { type: 'button', 'aria-label': `Filter by tag ${tag}` },
+                  dataset: { tag },
+                  text: `#${tag}`,
+                  onClick: () => {
+                    const searchInput = document.getElementById('searchQuery');
+                    if (searchInput) {
+                      searchInput.value = tag;
+                      loadCatalog({ announce: true });
+                    }
+                  },
+                }),
+              ),
+            )
+          : null,
       ),
       el(
         'div',
         { className: 'card-actions' },
+        allImages.length > 0
+          ? el('button', {
+              className: 'btn ghost',
+              attrs: { type: 'button' },
+              dataset: { gallery: l.listingId },
+              text: allImages.length > 1 ? `Gallery (${allImages.length})` : 'Inspect Image',
+              onClick: () => openGalleryModal(l, 0),
+            })
+          : null,
         l.demoEnabled
           ? el('button', {
               className: 'btn secondary',
@@ -665,11 +1016,99 @@ async function loadCatalog({ announce = false } = {}) {
           className: 'btn',
           dataset: { gift: l.listingId },
           text: 'Gift',
-          onClick: () => openGiftModal(l.listingId),
+          onClick: (event) => openGiftModal(l.listingId, event.currentTarget),
         }),
       ),
     );
     grid.appendChild(card);
+  }
+}
+
+function openGalleryModal(listing, startIndex = 0) {
+  const modal = document.getElementById('galleryModal');
+  if (!modal) return;
+  const images = [];
+  if (listing.thumbnailUrl) images.push(listing.thumbnailUrl);
+  for (const imgUrl of listing.galleryImages || []) {
+    if (imgUrl && !images.includes(imgUrl)) images.push(imgUrl);
+  }
+  if (!images.length) return;
+
+  state.galleryTitle = listing.title;
+  state.galleryImages = images;
+  state.galleryIndex = Math.max(0, Math.min(startIndex, images.length - 1));
+
+  document.getElementById('galleryModalTitle').textContent = listing.title;
+  document.getElementById('galleryModalMeta').textContent = `${listing.storefrontName} • ${listing.category}`;
+  renderGalleryModalFrame();
+
+  if (!modal.open && typeof modal.showModal === 'function') {
+    modal.showModal();
+  }
+  document.getElementById('closeGalleryBtn')?.focus();
+}
+
+function closeGalleryModal() {
+  const modal = document.getElementById('galleryModal');
+  if (modal?.open && typeof modal.close === 'function') {
+    modal.close();
+  }
+}
+
+function stepGalleryModal(delta) {
+  if (!state.galleryImages.length) return;
+  const len = state.galleryImages.length;
+  state.galleryIndex = (state.galleryIndex + delta + len) % len;
+  renderGalleryModalFrame();
+}
+
+function renderGalleryModalFrame() {
+  const images = state.galleryImages;
+  if (!images.length) return;
+  const activeImg = document.getElementById('galleryActiveImage');
+  const counterEl = document.getElementById('galleryCounter');
+  const prevBtn = document.getElementById('galleryPrevBtn');
+  const nextBtn = document.getElementById('galleryNextBtn');
+  const stripEl = document.getElementById('galleryThumbStrip');
+
+  const currentUrl = images[state.galleryIndex];
+  if (activeImg) {
+    activeImg.setAttribute('src', currentUrl);
+    activeImg.setAttribute('alt', `${state.galleryTitle} — image ${state.galleryIndex + 1} of ${images.length}`);
+  }
+  if (counterEl) {
+    counterEl.textContent = `${state.galleryIndex + 1} / ${images.length}`;
+  }
+  const hasMultiple = images.length > 1;
+  if (prevBtn) prevBtn.disabled = !hasMultiple;
+  if (nextBtn) nextBtn.disabled = !hasMultiple;
+
+  if (stripEl) {
+    clearChildren(stripEl);
+    images.forEach((url, idx) => {
+      stripEl.appendChild(
+        el(
+          'button',
+          {
+            className: `gallery-strip-btn${idx === state.galleryIndex ? ' active' : ''}`,
+            attrs: {
+              type: 'button',
+              'aria-label': `Show image ${idx + 1} of ${images.length}`,
+            },
+            onClick: () => {
+              state.galleryIndex = idx;
+              renderGalleryModalFrame();
+            },
+          },
+          el('img', {
+            attrs: {
+              src: url,
+              alt: `${state.galleryTitle} thumbnail ${idx + 1}`,
+            },
+          }),
+        ),
+      );
+    });
   }
 }
 
@@ -686,8 +1125,6 @@ async function openDemoModal(listingId, openerEl = document.activeElement) {
     const listing = state.listings.find((l) => l.listingId === listingId);
     const listingTitle = listing?.title || listingId;
     state.activeDemoListingId = listingId;
-    state.demoOpener = opener instanceof HTMLElement ? opener : null;
-    state.demoSkipFocusRestore = false;
     const perms = listing
       ? [
           listing.permissions.copy ? 'Copy' : 'No-Copy',
@@ -715,10 +1152,14 @@ async function openDemoModal(listingId, openerEl = document.activeElement) {
     canvas.textContent = `${canvasDesc}.`;
 
     const demoModal = document.getElementById('demoModal');
-    if (!demoModal.open) {
-      demoModal.showModal();
-    }
-    document.getElementById('closeDemoBtn').focus();
+    openDialog(demoModal, {
+      openerEl: opener,
+      initialFocusEl: document.getElementById('closeDemoBtn'),
+      fallbackFocus: () => document.getElementById('searchQuery'),
+      onClose: () => {
+        stopDemoAnimation();
+      },
+    });
     startDemoCanvas(listing?.previewMeshSpec?.accentColor || '#38bdf8');
   } catch (err) {
     showToast(err.message, true);
@@ -814,34 +1255,14 @@ function toggleDemoAnimation() {
   }
 }
 
-function handleDemoModalClose() {
-  stopDemoAnimation();
-  const opener = state.demoOpener;
-  const skipRestore = state.demoSkipFocusRestore;
-  state.demoOpener = null;
-  state.demoSkipFocusRestore = false;
-  if (!skipRestore) {
-    if (opener?.isConnected) {
-      opener.focus();
-    } else {
-      document.getElementById('searchQuery')?.focus();
-    }
-  }
-}
-
 function closeDemoModal({ skipFocusRestore = false } = {}) {
-  state.demoSkipFocusRestore = skipFocusRestore;
-  const demoModal = document.getElementById('demoModal');
-  if (demoModal.open) {
-    demoModal.close();
-  } else {
-    stopDemoAnimation();
-  }
+  closeDialog(document.getElementById('demoModal'), { skipFocusRestore });
 }
 
-function openGiftModal(listingId) {
+function openGiftModal(listingId, openerEl = document.activeElement) {
   const listing = state.listings.find((l) => l.listingId === listingId);
-  if (!listing) return;
+  const modal = document.getElementById('giftModal');
+  if (!listing || !modal) return;
   state.activeGiftListingId = listingId;
 
   const contacts = getGiftContacts();
@@ -852,12 +1273,19 @@ function openGiftModal(listingId) {
   }
 
   document.getElementById('giftModalItemSummary').textContent = `${listing.title} (${fmtUsd(listing.priceCents)}) — Select a recipient below.`;
-  document.getElementById('giftModal').classList.remove('hidden');
+  openDialog(modal, {
+    openerEl,
+    initialFocusEl: selectEl,
+    fallbackFocus: () =>
+      findByDataset('catalogGrid', 'gift', listingId) || document.getElementById('searchQuery'),
+    onClose: () => {
+      state.activeGiftListingId = null;
+    },
+  });
 }
 
-function closeGiftModal() {
-  state.activeGiftListingId = null;
-  document.getElementById('giftModal').classList.add('hidden');
+function closeGiftModal({ skipFocusRestore = false } = {}) {
+  closeDialog(document.getElementById('giftModal'), { skipFocusRestore });
 }
 
 async function handleConfirmGift(e) {
@@ -913,16 +1341,83 @@ function renderCart() {
   const totalsEl = document.getElementById('checkoutTotals');
   const paymentMethodField = document.getElementById('paymentMethodField');
   const checkoutBtn = document.getElementById('checkoutBtn');
-  clearChildren(listEl);
   clearChildren(totalsEl);
 
+  renderListPreservingFocus(listEl, () => {
+    clearChildren(listEl);
+
+    if (!state.cart.items.length) {
+      listEl.appendChild(
+        el('p', {
+          className: 'muted',
+          attrs: { tabindex: '-1', 'data-empty-state': 'cart' },
+          text: 'Your cart is empty. Browse the Catalog to try on items or add them to your cart.',
+        }),
+      );
+      return;
+    }
+
+    for (const i of state.cart.items) {
+      const recipientName = resolveDisplayName(i.recipientDid);
+      const isFree = i.priceCents === 0;
+      const card = el(
+        'div',
+        { className: 'status-card', style: { marginBottom: '10px' } },
+        el(
+          'div',
+          { className: 'row-between' },
+          el(
+            'div',
+            {},
+            el('strong', { text: i.title }),
+            el(
+              'div',
+              { className: 'muted' },
+              `${i.storefrontName} • `,
+              i.giftToDid ? 'Gift for: ' : 'For: ',
+              el('strong', { text: recipientName }),
+              i.giftToDid ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
+              isFree ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
+            ),
+          ),
+          el(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+            el('span', {
+              className: isFree ? 'price free' : 'price',
+              text: isFree ? 'FREE' : fmtUsd(i.priceCents),
+            }),
+            el('button', {
+              className: 'btn danger',
+              dataset: { removeCart: i.cartItemId },
+              text: 'Remove',
+              onClick: async () => {
+                try {
+                  const { cart } = await api(
+                    `/api/cart/items/${encodeURIComponent(i.cartItemId)}`,
+                    { method: 'DELETE' },
+                  );
+                  state.cart = cart;
+                  renderCart();
+                  const remaining = cart.itemCount || 0;
+                  const remainingText =
+                    remaining === 0
+                      ? 'Cart is now empty.'
+                      : `${remaining} ${remaining === 1 ? 'item' : 'items'} remaining in cart.`;
+                  announceStatus(`Removed ${i.title || 'item'} from cart. ${remainingText}`);
+                } catch (err) {
+                  showToast(err.message, true);
+                }
+              },
+            }),
+          ),
+        ),
+      );
+      listEl.appendChild(card);
+    }
+  });
+
   if (!state.cart.items.length) {
-    listEl.appendChild(
-      el('p', {
-        className: 'muted',
-        text: 'Your cart is empty. Browse the Catalog to try on items or add them to your cart.',
-      }),
-    );
     appendChildren(totalsEl, [
       el(
         'div',
@@ -945,65 +1440,6 @@ function renderCart() {
   const isFreeCart = state.cart.totalCents === 0;
   if (paymentMethodField) paymentMethodField.classList.toggle('hidden', isFreeCart);
   checkoutBtn.textContent = isFreeCart ? 'Claim Free Items' : 'Complete Purchase';
-
-  for (const i of state.cart.items) {
-    const recipientName = resolveDisplayName(i.recipientDid);
-    const isFree = i.priceCents === 0;
-    const card = el(
-      'div',
-      { className: 'status-card', style: { marginBottom: '10px' } },
-      el(
-        'div',
-        { className: 'row-between' },
-        el(
-          'div',
-          {},
-          el('strong', { text: i.title }),
-          el(
-            'div',
-            { className: 'muted' },
-            `${i.storefrontName} • `,
-            i.giftToDid ? 'Gift for: ' : 'For: ',
-            el('strong', { text: recipientName }),
-            i.giftToDid ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
-            isFree ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
-          ),
-        ),
-        el(
-          'div',
-          { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-          el('span', {
-            className: isFree ? 'price free' : 'price',
-            text: isFree ? 'FREE' : fmtUsd(i.priceCents),
-          }),
-          el('button', {
-            className: 'btn danger',
-            dataset: { removeCart: i.cartItemId },
-            text: 'Remove',
-            onClick: async () => {
-              try {
-                const { cart } = await api(
-                  `/api/cart/items/${encodeURIComponent(i.cartItemId)}`,
-                  { method: 'DELETE' },
-                );
-                state.cart = cart;
-                renderCart();
-                const remaining = cart.itemCount || 0;
-                const remainingText =
-                  remaining === 0
-                    ? 'Cart is now empty.'
-                    : `${remaining} ${remaining === 1 ? 'item' : 'items'} remaining in cart.`;
-                announceStatus(`Removed ${i.title || 'item'} from cart. ${remainingText}`);
-              } catch (err) {
-                showToast(err.message, true);
-              }
-            },
-          }),
-        ),
-      ),
-    );
-    listEl.appendChild(card);
-  }
 
   const itemLabel = state.cart.itemCount === 1 ? '1 item' : `${state.cart.itemCount} items`;
   appendChildren(totalsEl, [
@@ -1115,102 +1551,105 @@ async function loadOrders() {
   state.inventory = data.inventory;
 
   const listEl = document.getElementById('inventoryList');
-  clearChildren(listEl);
+  renderListPreservingFocus(listEl, () => {
+    clearChildren(listEl);
 
-  if (!state.inventory.length) {
-    listEl.appendChild(
-      el('div', {
-        className: 'card muted',
-        text: "You haven't purchased any items yet. Browse the Catalog to find something you like.",
-      }),
-    );
-    return;
-  }
-
-  for (const lic of state.inventory) {
-    const ownedVer = lic.ownedVersion || 1;
-    const latestVer = lic.latestVersion || ownedVer;
-    const versions = Array.isArray(lic.availableVersions) && lic.availableVersions.length
-      ? [...lic.availableVersions].sort((a, b) => b.version - a.version)
-      : [{ version: ownedVer, releaseNotes: 'Installed version' }];
-
-    const versionSelect = el('select', {
-      className: 'version-select',
-      attrs: { 'aria-label': `Select version to redeliver for ${lic.listingTitle}` },
-    });
-    for (const v of versions) {
-      const tags = [];
-      if (v.version === latestVer) tags.push('Latest');
-      if (v.version === ownedVer) tags.push('Installed');
-      const suffix = tags.length ? ` (${tags.join(', ')})` : '';
-      versionSelect.appendChild(createOption(String(v.version), `v${v.version}${suffix}`));
+    if (!state.inventory.length) {
+      listEl.appendChild(
+        el('div', {
+          className: 'card muted',
+          attrs: { tabindex: '-1', 'data-empty-state': 'inventory' },
+          text: "You haven't purchased any items yet. Browse the Catalog to find something you like.",
+        }),
+      );
+      return;
     }
-    versionSelect.value = String(latestVer);
 
-    const card = el(
-      'div',
-      { className: 'card' },
-      el(
+    for (const lic of state.inventory) {
+      const ownedVer = lic.ownedVersion || 1;
+      const latestVer = lic.latestVersion || ownedVer;
+      const versions = Array.isArray(lic.availableVersions) && lic.availableVersions.length
+        ? [...lic.availableVersions].sort((a, b) => b.version - a.version)
+        : [{ version: ownedVer, releaseNotes: 'Installed version' }];
+
+      const versionSelect = el('select', {
+        className: 'version-select',
+        attrs: { 'aria-label': `Select version to redeliver for ${lic.listingTitle}` },
+      });
+      for (const v of versions) {
+        const tags = [];
+        if (v.version === latestVer) tags.push('Latest');
+        if (v.version === ownedVer) tags.push('Installed');
+        const suffix = tags.length ? ` (${tags.join(', ')})` : '';
+        versionSelect.appendChild(createOption(String(v.version), `v${v.version}${suffix}`));
+      }
+      versionSelect.value = String(latestVer);
+
+      const card = el(
         'div',
-        { className: 'row-between' },
+        { className: 'card' },
         el(
           'div',
-          {},
+          { className: 'row-between' },
           el(
-            'h3',
-            { style: { margin: '0' } },
-            `${lic.listingTitle} `,
-            el('span', {
-              className: `badge ${lic.revoked ? 'red' : 'green'}`,
-              text: lic.revoked ? 'Refunded' : 'Active',
+            'div',
+            {},
+            el(
+              'h3',
+              { style: { margin: '0' } },
+              `${lic.listingTitle} `,
+              el('span', {
+                className: `badge ${lic.revoked ? 'red' : 'green'}`,
+                text: lic.revoked ? 'Refunded' : 'Active',
+              }),
+              ' ',
+              el('span', { className: 'badge', text: `v${ownedVer}` }),
+              lic.updateAvailable
+                ? [' ', el('span', { className: 'badge amber', text: `Update Available (v${latestVer})` })]
+                : null,
+              lic.listingStatus === 'unlisted'
+                ? [' ', el('span', { className: 'badge', text: 'Unlisted' })]
+                : null,
+              lic.priceCents === 0 ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
+              lic.isGift ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
+            ),
+            el(
+              'p',
+              { className: 'muted' },
+              `Order ${lic.orderId} • Owner: `,
+              el('strong', { text: resolveDisplayName(lic.buyerDid) }),
+            ),
+          ),
+          el(
+            'div',
+            { className: 'card-actions' },
+            versions.length > 1 ? versionSelect : null,
+            el('button', {
+              className: 'btn primary',
+              dataset: { redeliver: lic.licenseId },
+              text: lic.updateAvailable ? `Update to v${latestVer}` : 'Redeliver Item',
+              onClick: () => handleRedelivery(lic.licenseId, Number(versionSelect.value) || null),
             }),
-            ' ',
-            el('span', { className: 'badge', text: `v${ownedVer}` }),
-            lic.updateAvailable
-              ? [' ', el('span', { className: 'badge amber', text: `Update Available (v${latestVer})` })]
+            !lic.revoked && lic.priceCents > 0
+              ? el('button', {
+                  className: 'btn danger',
+                  dataset: { refund: lic.licenseId },
+                  text: 'Request Refund',
+                  onClick: () => handleRefund(lic.licenseId),
+                })
               : null,
-            lic.listingStatus === 'unlisted'
-              ? [' ', el('span', { className: 'badge', text: 'Unlisted' })]
-              : null,
-            lic.priceCents === 0 ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
-            lic.isGift ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
-          ),
-          el(
-            'p',
-            { className: 'muted' },
-            `Order ${lic.orderId} • Owner: `,
-            el('strong', { text: resolveDisplayName(lic.buyerDid) }),
           ),
         ),
         el(
-          'div',
-          { className: 'card-actions' },
-          versions.length > 1 ? versionSelect : null,
-          el('button', {
-            className: 'btn primary',
-            dataset: { redeliver: lic.licenseId },
-            text: lic.updateAvailable ? `Update to v${latestVer}` : 'Redeliver Item',
-            onClick: () => handleRedelivery(lic.licenseId, Number(versionSelect.value) || null),
-          }),
-          !lic.revoked && lic.priceCents > 0
-            ? el('button', {
-                className: 'btn danger',
-                dataset: { refund: lic.licenseId },
-                text: 'Request Refund',
-                onClick: () => handleRefund(lic.licenseId),
-              })
-            : null,
+          'details',
+          { style: { marginTop: '10px' } },
+          el('summary', { text: 'Receipt details' }),
+          renderCodeBlock(lic.receipt, `Receipt JSON for ${lic.listingTitle}`),
         ),
-      ),
-      el(
-        'details',
-        { style: { marginTop: '10px' } },
-        el('summary', { text: 'Receipt details' }),
-        renderCodeBlock(lic.receipt, `Receipt JSON for ${lic.listingTitle}`),
-      ),
-    );
-    listEl.appendChild(card);
-  }
+      );
+      listEl.appendChild(card);
+    }
+  });
 }
 
 async function handleRedelivery(licenseId, version = null) {
@@ -1329,15 +1768,23 @@ async function handlePublishListing(e) {
       transfer: document.getElementById('pubTransfer').checked,
     };
     const demoEnabled = document.getElementById('pubDemo').checked;
+    const tags = parseTagsInput(document.getElementById('pubTags')?.value || '');
 
-    const rawMeshBytes = new TextEncoder().encode(`synthetic-mesh:${title}`);
+    const assetFileInput = document.getElementById('pubAssetFile');
+    const assetFile = assetFileInput?.files?.[0];
+    if (!assetFile) {
+      throw new Error('Please select a 3D asset file (.glb, .gltf, .vrm, or .fbx) to publish.');
+    }
+
+    const rawMeshBytes = new Uint8Array(await assetFile.arrayBuffer());
+    const assetFormat = detect3dAssetFormat(rawMeshBytes, assetFile.name);
     const encrypted = await encryptAssetInBrowser(rawMeshBytes);
     const provenanceManifest = await signObjectInBrowser(
       {
         schema: 'linkpoint.worlds/provenance/v1',
         creatorDid: state.identity.did,
         assetHash: encrypted.blake3Hash,
-        assetFormat: 'glb',
+        assetFormat,
         encrypted: true,
         encryptedSizeBytes: encrypted.sizeBytes,
         title,
@@ -1349,6 +1796,22 @@ async function handlePublishListing(e) {
       state.identity,
     );
 
+    const uploadedBlob = await uploadEncryptedBlob(encrypted, assetFormat);
+
+    let thumbnailUrl = null;
+    const thumbFile = document.getElementById('pubThumbnailFile')?.files?.[0];
+    if (thumbFile) {
+      const uploadedThumb = await uploadMediaImage(thumbFile);
+      thumbnailUrl = uploadedThumb.url;
+    }
+
+    const galleryImages = [];
+    const galleryFiles = Array.from(document.getElementById('pubGalleryFiles')?.files || []).slice(0, 8);
+    for (const imgFile of galleryFiles) {
+      const uploadedImg = await uploadMediaImage(imgFile);
+      galleryImages.push(uploadedImg.url);
+    }
+
     const { listing } = await api('/api/listings', {
       method: 'POST',
       body: JSON.stringify({
@@ -1359,14 +1822,20 @@ async function handlePublishListing(e) {
         priceCents,
         permissions,
         demoEnabled,
-        assetFormat: 'glb',
-        encryptedBlobBase64: encrypted.encryptedBlobBase64,
-        contentKeyBase64Url: encrypted.keyBase64Url,
+        assetFormat,
+        assetHash: uploadedBlob.blake3Hash,
         provenanceManifest,
+        tags,
+        thumbnailUrl,
+        galleryImages,
       }),
     });
-    showToast(`Published "${listing.title}" to the marketplace!`);
+    showToast(`Published "${listing.title}" (${assetFormat.toUpperCase()}) to the marketplace!`);
     document.getElementById('publishForm').reset();
+    const thumbPreview = document.getElementById('pubThumbnailPreview');
+    const galleryPreview = document.getElementById('pubGalleryPreview');
+    if (thumbPreview) clearChildren(thumbPreview);
+    if (galleryPreview) clearChildren(galleryPreview);
     updateLiveFeePreview();
     await Promise.all([loadCatalog(), loadCreatorListings()]);
   } catch (err) {
@@ -1380,82 +1849,88 @@ async function loadCreatorListings() {
   try {
     const data = await api('/api/listings?includeUnlisted=true');
     state.creatorListings = data.listings || [];
-    clearChildren(listEl);
+    renderListPreservingFocus(listEl, () => {
+      clearChildren(listEl);
 
-    if (!state.creatorListings.length) {
-      listEl.appendChild(
-        el('p', {
-          className: 'muted',
-          text: 'No listings published from your storefront yet. Use the form above to publish your first item.',
-        }),
-      );
-      return;
-    }
+      if (!state.creatorListings.length) {
+        listEl.appendChild(
+          el('p', {
+            className: 'muted',
+            attrs: { tabindex: '-1', 'data-empty-state': 'creator-listings' },
+            text: 'No listings published from your storefront yet. Use the form above to publish your first item.',
+          }),
+        );
+        return;
+      }
 
-    for (const l of state.creatorListings) {
-      const isUnlisted = l.status === 'unlisted';
-      const isFree = l.priceCents === 0;
-      const card = el(
-        'div',
-        { className: `status-card${isUnlisted ? ' unlisted' : ''}` },
-        el(
+      for (const l of state.creatorListings) {
+        const isUnlisted = l.status === 'unlisted';
+        const isFree = l.priceCents === 0;
+        const card = el(
           'div',
-          { className: 'row-between' },
+          { className: `status-card${isUnlisted ? ' unlisted' : ''}` },
           el(
             'div',
-            {},
-            el('strong', { text: l.title }),
-            ' ',
-            el('span', { className: 'badge', text: `v${l.currentVersion || 1}` }),
-            ' ',
-            el('span', {
-              className: `badge ${isUnlisted ? 'amber' : 'green'}`,
-              text: isUnlisted ? 'Unlisted' : 'Active',
-            }),
+            { className: 'row-between' },
             el(
               'div',
-              { className: 'muted' },
-              `${l.category} • ${l.maturityRating} • ${isFree ? 'FREE' : fmtUsd(l.priceCents)}`,
+              {},
+              el('strong', { text: l.title }),
+              ' ',
+              el('span', { className: 'badge', text: `v${l.currentVersion || 1}` }),
+              ' ',
+              el('span', {
+                className: `badge ${isUnlisted ? 'amber' : 'green'}`,
+                text: isUnlisted ? 'Unlisted' : 'Active',
+              }),
+              el(
+                'div',
+                { className: 'muted' },
+                `${l.category} • ${l.maturityRating} • ${isFree ? 'FREE' : fmtUsd(l.priceCents)}`,
+              ),
+            ),
+            el(
+              'div',
+              { className: 'card-actions' },
+              el('button', {
+                className: 'btn secondary',
+                dataset: { editListing: l.listingId },
+                text: 'Edit',
+                onClick: (event) => openEditListingModal(l.listingId, event.currentTarget),
+              }),
+              el('button', {
+                className: 'btn primary',
+                dataset: { publishVersion: l.listingId },
+                text: 'Publish Update',
+                onClick: (event) => openPublishVersionModal(l.listingId, event.currentTarget),
+              }),
+              el('button', {
+                className: isUnlisted ? 'btn secondary' : 'btn danger',
+                dataset: { toggleStatus: l.listingId },
+                text: isUnlisted ? 'Relist' : 'Unlist',
+                onClick: () => handleToggleListingStatus(l.listingId, isUnlisted ? 'active' : 'unlisted'),
+              }),
             ),
           ),
-          el(
-            'div',
-            { className: 'card-actions' },
-            el('button', {
-              className: 'btn secondary',
-              dataset: { editListing: l.listingId },
-              text: 'Edit',
-              onClick: () => openEditListingModal(l.listingId),
-            }),
-            el('button', {
-              className: 'btn primary',
-              dataset: { publishVersion: l.listingId },
-              text: 'Publish Update',
-              onClick: () => openPublishVersionModal(l.listingId),
-            }),
-            el('button', {
-              className: isUnlisted ? 'btn secondary' : 'btn danger',
-              dataset: { toggleStatus: l.listingId },
-              text: isUnlisted ? 'Relist' : 'Unlist',
-              onClick: () => handleToggleListingStatus(l.listingId, isUnlisted ? 'active' : 'unlisted'),
-            }),
-          ),
-        ),
-      );
-      listEl.appendChild(card);
-    }
+        );
+        listEl.appendChild(card);
+      }
+    });
   } catch (err) {
     showToast(err.message, true);
   }
 }
 
-function openEditListingModal(listingId) {
+function openEditListingModal(listingId, openerEl = document.activeElement) {
   const listing = state.creatorListings.find((l) => l.listingId === listingId);
   const modal = document.getElementById('editListingModal');
   if (!listing || !modal) return;
   state.editingListingId = listingId;
-  document.getElementById('editTitle').value = listing.title;
+  const titleInput = document.getElementById('editTitle');
+  titleInput.value = listing.title;
   document.getElementById('editDesc').value = listing.description || '';
+  const editTagsEl = document.getElementById('editTags');
+  if (editTagsEl) editTagsEl.value = (listing.tags || []).join(', ');
   document.getElementById('editCategory').value = listing.category;
   document.getElementById('editMaturity').value = listing.maturityRating;
   document.getElementById('editPrice').value = (listing.priceCents / 100).toFixed(2);
@@ -1463,12 +1938,19 @@ function openEditListingModal(listingId) {
   document.getElementById('editModify').checked = Boolean(listing.permissions?.modify);
   document.getElementById('editTransfer').checked = Boolean(listing.permissions?.transfer);
   document.getElementById('editDemo').checked = Boolean(listing.demoEnabled);
-  modal.classList.remove('hidden');
+  openDialog(modal, {
+    openerEl,
+    initialFocusEl: titleInput,
+    fallbackFocus: () =>
+      findByDataset('creatorListingsList', 'editListing', listingId) || document.getElementById('pubTitle'),
+    onClose: () => {
+      state.editingListingId = null;
+    },
+  });
 }
 
-function closeEditListingModal() {
-  state.editingListingId = null;
-  document.getElementById('editListingModal')?.classList.add('hidden');
+function closeEditListingModal({ skipFocusRestore = false } = {}) {
+  closeDialog(document.getElementById('editListingModal'), { skipFocusRestore });
 }
 
 async function handleSaveListingEdit(e) {
@@ -1481,6 +1963,7 @@ async function handleSaveListingEdit(e) {
       body: JSON.stringify({
         title: document.getElementById('editTitle').value.trim(),
         description: document.getElementById('editDesc').value.trim(),
+        tags: parseTagsInput(document.getElementById('editTags')?.value || ''),
         category: document.getElementById('editCategory').value,
         maturityRating: document.getElementById('editMaturity').value,
         priceCents: Math.round(Number(document.getElementById('editPrice').value) * 100),
@@ -1492,9 +1975,9 @@ async function handleSaveListingEdit(e) {
         demoEnabled: document.getElementById('editDemo').checked,
       }),
     });
+    await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
     closeEditListingModal();
     showToast('Listing updated!');
-    await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1513,22 +1996,31 @@ async function handleToggleListingStatus(listingId, nextStatus) {
   }
 }
 
-function openPublishVersionModal(listingId) {
+function openPublishVersionModal(listingId, openerEl = document.activeElement) {
   const listing = state.creatorListings.find((l) => l.listingId === listingId);
   const modal = document.getElementById('publishVersionModal');
   if (!listing || !modal) return;
   state.versioningListingId = listingId;
   const nextVer = (listing.currentVersion || 1) + 1;
   document.getElementById('publishVersionSummary').textContent = `${listing.title} — Publishing v${nextVer}`;
-  document.getElementById('verReleaseNotes').value = '';
+  const releaseNotesInput = document.getElementById('verReleaseNotes');
+  releaseNotesInput.value = '';
   document.getElementById('verWasmScriptId').value = listing.wasmScriptId || '';
-  document.getElementById('verMeshPayload').value = `mesh-revision-v${nextVer}`;
-  modal.classList.remove('hidden');
+  const verAssetFile = document.getElementById('verAssetFile');
+  if (verAssetFile) verAssetFile.value = '';
+  openDialog(modal, {
+    openerEl,
+    initialFocusEl: releaseNotesInput,
+    fallbackFocus: () =>
+      findByDataset('creatorListingsList', 'publishVersion', listingId) || document.getElementById('pubTitle'),
+    onClose: () => {
+      state.versioningListingId = null;
+    },
+  });
 }
 
-function closePublishVersionModal() {
-  state.versioningListingId = null;
-  document.getElementById('publishVersionModal')?.classList.add('hidden');
+function closePublishVersionModal({ skipFocusRestore = false } = {}) {
+  closeDialog(document.getElementById('publishVersionModal'), { skipFocusRestore });
 }
 
 async function handlePublishListingVersion(e) {
@@ -1539,16 +2031,20 @@ async function handlePublishListingVersion(e) {
   try {
     const releaseNotes = document.getElementById('verReleaseNotes').value.trim();
     const wasmScriptId = document.getElementById('verWasmScriptId').value.trim() || null;
-    const meshPayload = document.getElementById('verMeshPayload').value.trim();
+    const assetFile = document.getElementById('verAssetFile')?.files?.[0];
+    if (!assetFile) {
+      throw new Error('Please select an updated 3D asset file (.glb, .gltf, .vrm, or .fbx).');
+    }
 
-    const rawMeshBytes = new TextEncoder().encode(`synthetic-mesh:${listing.title}:${meshPayload}`);
+    const rawMeshBytes = new Uint8Array(await assetFile.arrayBuffer());
+    const assetFormat = detect3dAssetFormat(rawMeshBytes, assetFile.name);
     const encrypted = await encryptAssetInBrowser(rawMeshBytes);
     const provenanceManifest = await signObjectInBrowser(
       {
         schema: 'linkpoint.worlds/provenance/v1',
         creatorDid: state.identity.did,
         assetHash: encrypted.blake3Hash,
-        assetFormat: listing.assetFormat || 'glb',
+        assetFormat,
         encrypted: true,
         encryptedSizeBytes: encrypted.sizeBytes,
         title: listing.title,
@@ -1560,20 +2056,21 @@ async function handlePublishListingVersion(e) {
       state.identity,
     );
 
+    const uploadedBlob = await uploadEncryptedBlob(encrypted, assetFormat);
+
     const { version } = await api(`/api/listings/${encodeURIComponent(listing.listingId)}/versions`, {
       method: 'POST',
       body: JSON.stringify({
-        assetFormat: listing.assetFormat || 'glb',
-        encryptedBlobBase64: encrypted.encryptedBlobBase64,
-        contentKeyBase64Url: encrypted.keyBase64Url,
+        assetFormat,
+        assetHash: uploadedBlob.blake3Hash,
         provenanceManifest,
         wasmScriptId,
         releaseNotes,
       }),
     });
-    closePublishVersionModal();
-    showToast(`Published v${version.version} for "${listing.title}"!`);
     await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
+    closePublishVersionModal();
+    showToast(`Published v${version.version} (${assetFormat.toUpperCase()}) for "${listing.title}"!`);
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1670,37 +2167,43 @@ async function loadCreatorPayouts() {
 async function loadCreatorNodeToggles() {
   const bootstrapFresh = await api('/api/bootstrap');
   const toggleEl = document.getElementById('creatorNodeToggles');
-  clearChildren(toggleEl);
+  renderListPreservingFocus(
+    toggleEl,
+    () => {
+      clearChildren(toggleEl);
 
-  for (const sf of bootstrapFresh.storefronts) {
-    const btn = el(
-      'button',
-      {
-        className: 'btn',
-        dataset: { toggleNode: sf.creatorDid, online: String(sf.creatorNodeOnline) },
-        onClick: async () => {
-          const noteEl = document.getElementById('devNodeResult');
-          try {
-            const nextOnline = btn.dataset.online !== 'true';
-            await api('/api/creators/node-status', {
-              method: 'POST',
-              body: JSON.stringify({ creatorDid: btn.dataset.toggleNode, online: nextOnline }),
-            });
-            noteEl.textContent = `Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}.`;
-            showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
-            await loadCreatorNodeToggles();
-          } catch (err) {
-            noteEl.textContent = `Server response: ${err.message}`;
-            showToast(err.message, true);
-          }
-        },
-      },
-      el('span', { className: `dot ${sf.creatorNodeOnline ? 'online' : 'offline'}` }),
-      ` ${sf.name} Node: `,
-      el('strong', { text: sf.creatorNodeOnline ? 'ONLINE' : 'OFFLINE' }),
-    );
-    toggleEl.appendChild(btn);
-  }
+      for (const sf of bootstrapFresh.storefronts) {
+        const btn = el(
+          'button',
+          {
+            className: 'btn',
+            dataset: { toggleNode: sf.creatorDid, online: String(sf.creatorNodeOnline) },
+            onClick: async () => {
+              const noteEl = document.getElementById('devNodeResult');
+              try {
+                const nextOnline = btn.dataset.online !== 'true';
+                await api('/api/creators/node-status', {
+                  method: 'POST',
+                  body: JSON.stringify({ creatorDid: btn.dataset.toggleNode, online: nextOnline }),
+                });
+                noteEl.textContent = `Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}.`;
+                showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
+                await loadCreatorNodeToggles();
+              } catch (err) {
+                noteEl.textContent = `Server response: ${err.message}`;
+                showToast(err.message, true);
+              }
+            },
+          },
+          el('span', { className: `dot ${sf.creatorNodeOnline ? 'online' : 'offline'}` }),
+          ` ${sf.name} Node: `,
+          el('strong', { text: sf.creatorNodeOnline ? 'ONLINE' : 'OFFLINE' }),
+        );
+        toggleEl.appendChild(btn);
+      }
+    },
+    { fallbackTarget: toggleEl },
+  );
 }
 
 async function handleRunPayout() {

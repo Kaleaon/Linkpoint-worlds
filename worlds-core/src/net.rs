@@ -7,47 +7,66 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointId, SecretKey};
+use iroh::{Endpoint, EndpointId, SecretKey, Signature};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use crate::chat::{
     decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
-    within_chat_range, ChatChannel, ChatMessage, ChatRateLimiter, CHAT_INBOX_CAPACITY,
-    STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED, STATUS_CHAT_RECIPIENT_NOT_FOUND,
+    sanitize_chat_body, within_chat_range, ChatChannel, ChatMessage, ChatRateLimiter,
+    CHAT_INBOX_CAPACITY, STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED,
+    STATUS_CHAT_RECIPIENT_NOT_FOUND,
 };
+#[cfg(feature = "extras")]
 use crate::envelope::{DiffKind, SignedDiffEnvelope};
 use crate::packet::{flags, is_newer_tick, AvatarPacket};
 use crate::safety::PeerSafetyStore;
+#[cfg(feature = "gossip")]
 use crate::session::WorldSession;
+#[cfg(feature = "extras")]
+use crate::voice::{within_voice_range, VoiceConfig, VoiceDatagram};
+#[cfg(feature = "extras")]
+use crate::world::TopicId;
+#[cfg(not(feature = "extras"))]
+pub type TopicId = [u8; 32];
 use crate::world_doc::WorldDoc;
+
+/// Hardened 1-to-1 P2P host/join lifecycle re-exported under canonical `net`.
+#[cfg(feature = "extras")]
+pub mod direct {
+    pub use crate::direct::*;
+}
 
 /// Bounded capacity of the remote avatar pose stream. Slow consumers drop older
 /// poses rather than blocking network receive or growing memory unboundedly.
 pub const AVATAR_CHANNEL_CAPACITY: usize = 256;
 
+/// Bounded capacity of the remote voice datagram stream. Slow consumers drop older
+/// frames rather than blocking network receive or growing memory unboundedly.
+pub const VOICE_CHANNEL_CAPACITY: usize = 256;
+
 pub const ALPN: &[u8] = b"linkpoint-worlds/1";
 
-const TAG_SNAPSHOT: u8 = 0x01;
-const TAG_DIFF: u8 = 0x02;
-const TAG_STATUS: u8 = 0x03;
+pub const TAG_SNAPSHOT: u8 = 0x01;
+pub const TAG_DIFF: u8 = 0x02;
+pub const TAG_STATUS: u8 = 0x03;
 /// Joiner -> host, first frame: encoded Loro version vector. Host answers
 /// TAG_DELTA when it can diff against it, TAG_SNAPSHOT otherwise
 /// (version-vector exchange salvaged from Stitch `sync`, D11).
-const TAG_VV: u8 = 0x04;
-const TAG_DELTA: u8 = 0x05;
+pub const TAG_VV: u8 = 0x04;
+pub const TAG_DELTA: u8 = 0x05;
 /// Host -> joiner, empty first frame: makes the host-opened QUIC stream
 /// visible so the joiner can answer with TAG_VV (a stream with no data
 /// is invisible to the peer; waiting for VV first would deadlock).
-const TAG_HELLO: u8 = 0x06;
+pub const TAG_HELLO: u8 = 0x06;
 /// Joiner -> host: display name (UTF-8). Host records it in the profile
 /// map keyed by the connection's authenticated id and fans out
 /// `origin\nname` to the other peers; a name is never self-keyed.
-const TAG_PROFILE: u8 = 0x07;
+pub const TAG_PROFILE: u8 = 0x07;
 /// Bidirectional ephemeral in-world text chat (`docs/SUBSYSTEM-SPECS.md` §1.4).
 /// Never written to `WorldDoc` CRDT; host stamps `conn.remote_id()` and UTC
 /// `timestamp_ms`, enforces sanitization/length/rate limits, and filters by
@@ -56,6 +75,127 @@ pub const TAG_CHAT: u8 = crate::chat::TAG_CHAT;
 /// Host -> peers: host-signed `SignedDiffEnvelope` with `DiffKind::CheckpointRestore`.
 /// Peers verify the host's Ed25519 signature and atomically replace their `WorldDoc`.
 const TAG_CHECKPOINT_RESTORE: u8 = 0x09;
+/// Optional joiner -> host access-control credentials sent immediately after
+/// `TAG_HELLO` and before `TAG_VV` to validate active `topic_id` and explicit
+/// host-approved invite tokens when the world is locked or topic-gated.
+const TAG_AUTH: u8 = 0x0A;
+/// Host -> peers: host-signed raw checkpoint restore frame (`[32B host][64B sig][snapshot]`),
+/// available even when `worlds-core` is compiled with `default-features = false`.
+const TAG_RAW_CHECKPOINT_RESTORE: u8 = 0x0B;
+const RAW_RESTORE_DOMAIN: &[u8] = b"linkpoint-worlds:checkpoint-restore:v1";
+
+fn encode_raw_checkpoint_restore(host_secret: &SecretKey, snapshot: &[u8]) -> Vec<u8> {
+    let author_id = host_secret.public();
+    let mut signing_buf = Vec::with_capacity(RAW_RESTORE_DOMAIN.len() + snapshot.len());
+    signing_buf.extend_from_slice(RAW_RESTORE_DOMAIN);
+    signing_buf.extend_from_slice(snapshot);
+    let sig = host_secret.sign(&signing_buf);
+
+    let mut payload = Vec::with_capacity(32 + 64 + snapshot.len());
+    payload.extend_from_slice(author_id.as_bytes());
+    payload.extend_from_slice(&sig.to_bytes());
+    payload.extend_from_slice(snapshot);
+    payload
+}
+
+fn verify_raw_checkpoint_restore<'a>(expected_host: &str, payload: &'a [u8]) -> Option<&'a [u8]> {
+    if payload.len() < 96 {
+        return None;
+    }
+    let author_bytes: [u8; 32] = payload[..32].try_into().ok()?;
+    let sig_bytes: [u8; 64] = payload[32..96].try_into().ok()?;
+    let snapshot = &payload[96..];
+
+    let author_id = EndpointId::from_bytes(&author_bytes).ok()?;
+    if author_id.to_string() != expected_host {
+        return None;
+    }
+    let mut signing_buf = Vec::with_capacity(RAW_RESTORE_DOMAIN.len() + snapshot.len());
+    signing_buf.extend_from_slice(RAW_RESTORE_DOMAIN);
+    signing_buf.extend_from_slice(snapshot);
+    let sig = Signature::from_bytes(&sig_bytes);
+    author_id.verify(&signing_buf, &sig).ok()?;
+    Some(snapshot)
+}
+
+/// Tag byte identifying an 8-byte ephemeral emote datagram.
+pub const EMOTE_DATAGRAM_TAG: u8 = 0xE1;
+/// Wire length of a direct ephemeral emote datagram.
+pub const EMOTE_DATAGRAM_LEN: usize = 8;
+/// Wire length of a host-relayed emote datagram (`[32B origin EndpointId][8B emote]`).
+pub const RELAYED_EMOTE_LEN: usize = 32 + EMOTE_DATAGRAM_LEN;
+
+const MAX_AUTH_TOKEN_BYTES: usize = 512;
+
+/// Access-control credentials presented by a joining peer during the `iroh` handshake.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinAuth {
+    /// Expected active world topic ID from the signed invite.
+    pub topic_id: Option<TopicId>,
+    /// Optional explicit host-approved token (for example, an approved invite signature
+    /// or local-client host token) permitting entry even when the world is locked.
+    pub token: Option<String>,
+}
+
+impl JoinAuth {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut flags = 0u8;
+        if self.topic_id.is_some() {
+            flags |= 0x01;
+        }
+        if self.token.is_some() {
+            flags |= 0x02;
+        }
+        let mut buf = Vec::with_capacity(
+            1 + if self.topic_id.is_some() { 32 } else { 0 }
+                + self.token.as_ref().map_or(0, String::len),
+        );
+        buf.push(flags);
+        if let Some(topic) = self.topic_id {
+            buf.extend_from_slice(&topic);
+        }
+        if let Some(token) = &self.token {
+            buf.extend_from_slice(token.as_bytes());
+        }
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, BoxError> {
+        let Some(&flags) = bytes.first() else {
+            return Err("empty auth frame".into());
+        };
+        if flags & !0x03 != 0 {
+            return Err("unknown auth frame flags".into());
+        }
+        let mut offset = 1usize;
+        let topic_id = if flags & 0x01 != 0 {
+            if bytes.len() < offset + 32 {
+                return Err("truncated topic_id in auth frame".into());
+            }
+            let mut topic = [0u8; 32];
+            topic.copy_from_slice(&bytes[offset..offset + 32]);
+            offset += 32;
+            Some(topic)
+        } else {
+            None
+        };
+        let token = if flags & 0x02 != 0 {
+            let token_bytes = &bytes[offset..];
+            if token_bytes.is_empty() || token_bytes.len() > MAX_AUTH_TOKEN_BYTES {
+                return Err("invalid auth token length".into());
+            }
+            let text = std::str::from_utf8(token_bytes)
+                .map_err(|_| -> BoxError { "auth token is not valid UTF-8".into() })?;
+            Some(text.to_string())
+        } else {
+            if offset != bytes.len() {
+                return Err("trailing bytes in auth frame".into());
+            }
+            None
+        };
+        Ok(Self { topic_id, token })
+    }
+}
 
 /// Default bound on concurrently hosted peers (B2 host loop).
 pub const MAX_PEERS: usize = 16;
@@ -83,6 +223,22 @@ pub fn decode_relayed(buf: &[u8]) -> Option<(String, AvatarPacket)> {
     let origin = EndpointId::from_bytes(buf[..32].try_into().ok()?).ok()?;
     let pkt = AvatarPacket::decode(&buf[32..])?;
     Some((origin.to_string(), pkt))
+}
+
+pub fn encode_relayed_emote(origin: &EndpointId, payload: &[u8; EMOTE_DATAGRAM_LEN]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(RELAYED_EMOTE_LEN);
+    buf.extend_from_slice(origin.as_bytes());
+    buf.extend_from_slice(payload);
+    buf
+}
+
+pub fn decode_relayed_emote(buf: &[u8]) -> Option<(String, [u8; EMOTE_DATAGRAM_LEN])> {
+    if buf.len() != RELAYED_EMOTE_LEN || buf[32] != EMOTE_DATAGRAM_TAG {
+        return None;
+    }
+    let origin = EndpointId::from_bytes(buf[..32].try_into().ok()?).ok()?;
+    let payload: [u8; EMOTE_DATAGRAM_LEN] = buf[32..RELAYED_EMOTE_LEN].try_into().ok()?;
+    Some((origin.to_string(), payload))
 }
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -172,7 +328,7 @@ pub fn ticket_for(endpoint: &Endpoint) -> String {
     EndpointTicket::new(endpoint.addr()).to_string()
 }
 
-async fn write_frame(
+pub async fn write_frame(
     send: &mut iroh::endpoint::SendStream,
     tag: u8,
     payload: &[u8],
@@ -183,7 +339,7 @@ async fn write_frame(
     Ok(())
 }
 
-async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, Vec<u8>), BoxError> {
+pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, Vec<u8>), BoxError> {
     let tag = recv.read_u8().await?;
     let len = recv.read_u32().await? as usize;
     if len > crate::world_doc::MAX_DIFF_BYTES * 8 {
@@ -192,6 +348,96 @@ async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, Vec<u8
     let mut buf = vec![0u8; len];
     recv.read_exact(&mut buf).await?;
     Ok((tag, buf))
+}
+
+async fn host_handshake_with_access(
+    conn: &Connection,
+    state: &HostState,
+    peer: &str,
+) -> Result<(SendStream, RecvStream), BoxError> {
+    // Host opens the stream: a QUIC bi-stream is invisible to the peer
+    // until data flows, so joiner-open + host-accept deadlocks on snapshot.
+    let (mut send, mut recv) = conn.open_bi().await?;
+
+    write_frame(&mut send, TAG_HELLO, &[]).await?;
+
+    // Read optional TAG_AUTH followed by TAG_VV (bounded wait; a peer that
+    // sends nothing gets a snapshot when unlocked/un-gated, never a hang).
+    let (auth, peer_vv) = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
+        .await
+    {
+        Ok(Ok((TAG_AUTH, auth_bytes))) => {
+            let parsed = match JoinAuth::decode(&auth_bytes) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = write_frame(&mut send, TAG_STATUS, b"invalid auth").await;
+                    let _ = send.finish();
+                    conn.close(3u32.into(), b"invalid auth");
+                    return Err(e);
+                }
+            };
+            let vv = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await
+            {
+                Ok(Ok((TAG_VV, bytes))) => Some(bytes),
+                _ => None,
+            };
+            (Some(parsed), vv)
+        }
+        Ok(Ok((TAG_VV, bytes))) => (None, Some(bytes)),
+        _ => (None, None),
+    };
+
+    // Enforce live lock and active topic_id policy after reading optional TAG_AUTH.
+    let rejection: Option<(u32, &'static [u8], &'static str)> = {
+        let policy = state.access.lock().unwrap_or_else(|e| e.into_inner());
+        let is_allowed_peer =
+            peer == state.host_id.to_string() || policy.allowed_peers.contains(peer);
+        let has_approved_token = auth
+            .as_ref()
+            .and_then(|a| a.token.as_deref())
+            .map(|t| policy.approved_tokens.contains(t))
+            .unwrap_or(false);
+
+        if policy.locked && !is_allowed_peer && !has_approved_token {
+            Some((2, b"world locked", "world locked"))
+        } else if let Some(expected_topic) = policy.topic_id {
+            if !is_allowed_peer && !has_approved_token {
+                let presented_topic = auth.as_ref().and_then(|a| a.topic_id);
+                if presented_topic != Some(expected_topic) {
+                    Some((3, b"topic rotated", "topic rotated"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((code, reason, err_msg)) = rejection {
+        let _ = write_frame(&mut send, TAG_STATUS, reason).await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(50), send.stopped()).await;
+        conn.close(code.into(), reason);
+        return Err(err_msg.into());
+    }
+
+    let (tag, payload) = {
+        let w = state.world.lock().await;
+        match peer_vv.as_deref().and_then(|vv| w.export_updates_since(vv)) {
+            Some(delta) => (TAG_DELTA, delta),
+            None => (TAG_SNAPSHOT, w.export_snapshot()),
+        }
+    };
+    tokio::time::timeout(
+        INITIAL_SYNC_WRITE_TIMEOUT,
+        write_frame(&mut send, tag, &payload),
+    )
+    .await
+    .map_err(|_| -> BoxError { "timed out writing initial sync frame".into() })??;
+    Ok((send, recv))
 }
 
 async fn host_handshake(
@@ -240,6 +486,15 @@ async fn join_handshake(
     ticket: &str,
     doc: &WorldDoc,
 ) -> Result<JoinHandshake, BoxError> {
+    join_handshake_with_auth(endpoint, ticket, doc, None).await
+}
+
+async fn join_handshake_with_auth(
+    endpoint: &Endpoint,
+    ticket: &str,
+    doc: &WorldDoc,
+    auth: Option<&JoinAuth>,
+) -> Result<JoinHandshake, BoxError> {
     let ticket = EndpointTicket::from_str(ticket)?;
     let conn = endpoint
         .connect(ticket.endpoint_addr().clone(), ALPN)
@@ -251,8 +506,15 @@ async fn join_handshake(
     if tag != TAG_HELLO {
         return Err(format!("expected hello frame, got tag {tag}").into());
     }
+    if let Some(auth) = auth {
+        write_frame(&mut send, TAG_AUTH, &auth.encode()).await?;
+    }
     write_frame(&mut send, TAG_VV, &doc.version_vector()).await?;
     let (tag, initial) = read_frame(&mut recv).await?;
+    if tag == TAG_STATUS {
+        let reason = String::from_utf8_lossy(&initial).to_string();
+        return Err(reason.into());
+    }
     if tag != TAG_SNAPSHOT && tag != TAG_DELTA {
         return Err(format!("expected snapshot/delta frame, got tag {tag}").into());
     }
@@ -465,11 +727,34 @@ fn now_utc_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Lifecycle events emitted by [`HostSession`] for interactive host shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEvent {
+    PeerJoined(String),
+    PeerLeft(String),
+    DiffAdmitted(String),
+}
+
+#[derive(Debug, Default)]
+struct HostAccessPolicy {
+    locked: bool,
+    topic_id: Option<TopicId>,
+    allowed_peers: HashSet<String>,
+    approved_tokens: HashSet<String>,
+}
+
 struct HostState {
+    host_id: EndpointId,
     world: Arc<Mutex<WorldDoc>>,
     peers: Mutex<HashMap<String, PeerHandle>>,
+    host_pos: Mutex<Option<[f32; 3]>>,
     max_peers: usize,
     on_change: Option<OnWorldChanged>,
+    avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
+    emote_tx: broadcast::Sender<(String, [u8; EMOTE_DATAGRAM_LEN])>,
+    chat_tx: broadcast::Sender<ChatMessage>,
+    event_tx: broadcast::Sender<HostEvent>,
+    access: std::sync::Mutex<HostAccessPolicy>,
 }
 
 impl HostState {
@@ -494,6 +779,9 @@ impl HostState {
     /// with the sender's authenticated endpoint id.
     async fn relay_datagram(&self, origin: &EndpointId, pkt: &AvatarPacket) {
         let origin_id = origin.to_string();
+        if *origin == self.host_id {
+            *self.host_pos.lock().await = Some(pkt.pos);
+        }
         let targets: Vec<Connection> = {
             let mut peers = self.peers.lock().await;
             if let Some(sender_handle) = peers.get_mut(&origin_id) {
@@ -511,6 +799,52 @@ impl HostState {
         }
     }
 
+    /// Relay an 8-byte emote datagram to every peer except its sender, stamped
+    /// with the sender's authenticated endpoint id.
+    async fn relay_emote(&self, origin: &EndpointId, payload: &[u8; EMOTE_DATAGRAM_LEN]) {
+        let origin_id = origin.to_string();
+        let targets: Vec<Connection> = {
+            let peers = self.peers.lock().await;
+            peers
+                .iter()
+                .filter(|(id, _)| id.as_str() != origin_id)
+                .map(|(_, h)| h.conn.clone())
+                .collect()
+        };
+        let bytes = bytes::Bytes::from(encode_relayed_emote(origin, payload));
+        for conn in targets {
+            let _ = conn.send_datagram(bytes.clone());
+        }
+    }
+
+    /// Relay an ephemeral Opus voice datagram to connected peers within
+    /// `VoiceConfig::default().max_distance`, stamped with the sender's
+    /// authenticated endpoint id. Never touches `WorldDoc`.
+    #[cfg(feature = "extras")]
+    async fn relay_voice_datagram(&self, origin: &EndpointId, sequence: u32, opus_frame: &[u8]) {
+        let Some(encoded) = VoiceDatagram::encode_relayed(origin, sequence, opus_frame) else {
+            return;
+        };
+        let origin_id = origin.to_string();
+        let max_distance = VoiceConfig::default().max_distance;
+        let targets: Vec<Connection> = {
+            let peers = self.peers.lock().await;
+            let sender_pos = peers.get(&origin_id).and_then(|h| h.last_pos);
+            peers
+                .iter()
+                .filter(|(id, h)| {
+                    id.as_str() != origin_id
+                        && within_voice_range(sender_pos, h.last_pos, max_distance)
+                })
+                .map(|(_, h)| h.conn.clone())
+                .collect()
+        };
+        let bytes = bytes::Bytes::from(encoded);
+        for conn in targets {
+            let _ = conn.send_datagram(bytes.clone());
+        }
+    }
+
     /// Route an authenticated `TAG_CHAT` message to either proximity peers within range
     /// (`Whisper`, `Say`, `Shout`) or strictly to the target recipient + sender echo (`DirectMessage`).
     /// Returns `Err(status_message)` when a DM recipient is not connected.
@@ -519,19 +853,26 @@ impl HostState {
             return Err(STATUS_CHAT_INVALID);
         };
         let sender_key = msg.sender.to_string();
+        let host_pos = *self.host_pos.lock().await;
 
         let targets: Vec<Arc<Mutex<SendStream>>> = match msg.channel {
             ChatChannel::DirectMessage => {
                 let Some(recipient_id) = msg.recipient else {
                     return Err(STATUS_CHAT_INVALID);
                 };
+                if recipient_id == self.host_id || msg.sender == self.host_id {
+                    let _ = self.chat_tx.send(msg.clone());
+                }
                 let recipient_key = recipient_id.to_string();
                 let peers = self.peers.lock().await;
-                let Some(recipient_handle) = peers.get(&recipient_key) else {
-                    return Err(STATUS_CHAT_RECIPIENT_NOT_FOUND);
-                };
-                let mut list = vec![recipient_handle.send.clone()];
-                if recipient_id != msg.sender {
+                let mut list = Vec::new();
+                if recipient_id != self.host_id {
+                    let Some(recipient_handle) = peers.get(&recipient_key) else {
+                        return Err(STATUS_CHAT_RECIPIENT_NOT_FOUND);
+                    };
+                    list.push(recipient_handle.send.clone());
+                }
+                if recipient_id != msg.sender && msg.sender != self.host_id {
                     if let Some(sender_handle) = peers.get(&sender_key) {
                         list.push(sender_handle.send.clone());
                     }
@@ -540,13 +881,22 @@ impl HostState {
             }
             ChatChannel::Whisper | ChatChannel::Say | ChatChannel::Shout => {
                 let peers = self.peers.lock().await;
-                let sender_pos = peers.get(&sender_key).and_then(|h| h.last_pos);
+                let sender_pos = if msg.sender == self.host_id {
+                    host_pos
+                } else {
+                    peers.get(&sender_key).and_then(|h| h.last_pos)
+                };
+                if msg.sender == self.host_id
+                    || within_chat_range(msg.channel, sender_pos, host_pos)
+                {
+                    let _ = self.chat_tx.send(msg.clone());
+                }
                 peers
                     .iter()
                     .filter(|(id, h)| {
-                        id.as_str() != sender_key
-                            && h.endpoint_id != msg.sender
-                            && within_chat_range(msg.channel, sender_pos, h.last_pos)
+                        id.as_str() == sender_key
+                            || h.endpoint_id == msg.sender
+                            || within_chat_range(msg.channel, sender_pos, h.last_pos)
                     })
                     .map(|(_, h)| h.send.clone())
                     .collect()
@@ -578,11 +928,23 @@ impl HostSession {
         max_peers: usize,
         on_change: Option<OnWorldChanged>,
     ) -> Self {
+        let (avatar_tx, _) = broadcast::channel::<(String, AvatarPacket)>(AVATAR_CHANNEL_CAPACITY);
+        let (emote_tx, _) =
+            broadcast::channel::<(String, [u8; EMOTE_DATAGRAM_LEN])>(AVATAR_CHANNEL_CAPACITY);
+        let (chat_tx, _) = broadcast::channel::<ChatMessage>(CHAT_INBOX_CAPACITY);
+        let (event_tx, _) = broadcast::channel::<HostEvent>(64);
         let state = Arc::new(HostState {
+            host_id: endpoint.id(),
             world,
             peers: Mutex::new(HashMap::new()),
+            host_pos: Mutex::new(None),
             max_peers,
             on_change,
+            avatar_tx,
+            emote_tx,
+            chat_tx,
+            event_tx,
+            access: std::sync::Mutex::new(HostAccessPolicy::default()),
         });
         let accept_ep = endpoint.clone();
         let accept_state = state.clone();
@@ -611,9 +973,173 @@ impl HostSession {
         self.state.peers.lock().await.len()
     }
 
+    /// Subscribe to validated 48-byte avatar datagrams received from connected guests.
+    pub fn subscribe_avatars(&self) -> broadcast::Receiver<(String, AvatarPacket)> {
+        self.state.avatar_tx.subscribe()
+    }
+
+    /// Subscribe to 8-byte ephemeral emote datagrams received from connected guests.
+    pub fn subscribe_emotes(&self) -> broadcast::Receiver<(String, [u8; EMOTE_DATAGRAM_LEN])> {
+        self.state.emote_tx.subscribe()
+    }
+
+    /// Subscribe to authenticated `TAG_CHAT` messages visible to the host.
+    pub fn subscribe_chat(&self) -> broadcast::Receiver<ChatMessage> {
+        self.state.chat_tx.subscribe()
+    }
+
+    /// Subscribe to peer join/leave and admitted diff events on this host.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
+        self.state.event_tx.subscribe()
+    }
+
+    /// Broadcast the host's own 48-byte avatar packet to all connected guests,
+    /// stamped with the host's authenticated `EndpointId`.
+    pub async fn broadcast_avatar(&self, pkt: &AvatarPacket) {
+        self.state.relay_datagram(&self.state.host_id, pkt).await;
+    }
+
+    /// Broadcast the host's own 8-byte ephemeral emote datagram to all connected guests,
+    /// stamped with the host's authenticated `EndpointId`.
+    pub async fn broadcast_emote(&self, payload: &[u8; EMOTE_DATAGRAM_LEN]) {
+        self.state.relay_emote(&self.state.host_id, payload).await;
+    }
+
+    /// Send an authenticated `TAG_CHAT` message originating from the host.
+    pub async fn send_chat(
+        &self,
+        channel: ChatChannel,
+        recipient: Option<EndpointId>,
+        body: &str,
+    ) -> Result<(), BoxError> {
+        let text = sanitize_chat_body(body)?;
+        let msg = ChatMessage {
+            channel,
+            sender: self.state.host_id,
+            recipient,
+            timestamp_ms: now_utc_ms(),
+            text,
+        };
+        self.state
+            .route_chat(&msg)
+            .await
+            .map_err(|status| -> BoxError { status.into() })
+    }
+
+    /// Fan out a local host CRDT diff to all connected guests.
+    pub async fn broadcast_diff(&self, diff: &[u8]) {
+        self.state.fan_out("", TAG_DIFF, diff).await;
+    }
+
+    /// Grant editor privileges to `peer` on the host's `WorldDoc` (D5 admission).
+    pub async fn grant_editor(&self, peer: &str) {
+        self.state.world.lock().await.grant_editor(peer);
+    }
+
+    /// Host-only: replace the hosted `WorldDoc` with `fresh_doc` (preserving `owner`
+    /// and `editors`), persist via `on_change`, and broadcast a host-signed checkpoint
+    /// restore frame to all connected peers. Works without the `extras` feature.
+    pub async fn restore_checkpoint_with_doc(
+        &self,
+        host_secret: &SecretKey,
+        fresh_doc: loro::LoroDoc,
+    ) -> Result<(), BoxError> {
+        let authoritative_bytes = {
+            let mut w = self.state.world.lock().await;
+            w.replace_doc(fresh_doc);
+            w.export_snapshot()
+        };
+        if let Some(on_change) = &self.state.on_change {
+            on_change();
+        }
+        let payload = encode_raw_checkpoint_restore(host_secret, &authoritative_bytes);
+        self.state
+            .fan_out("", TAG_RAW_CHECKPOINT_RESTORE, &payload)
+            .await;
+        Ok(())
+    }
+
+    /// Lock or unlock the hosted world. When locked, new unapproved connections
+    /// are rejected during the `iroh` handshake while the host's own identity
+    /// key and explicitly allowed peers/tokens remain permitted.
+    pub fn set_locked(&self, locked: bool) {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .locked = locked;
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .locked
+    }
+
+    /// Set or clear the active invite `topic_id` enforced on incoming connections.
+    pub fn set_topic_id(&self, topic_id: Option<TopicId>) {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .topic_id = topic_id;
+    }
+
+    pub fn topic_id(&self) -> Option<TopicId> {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .topic_id
+    }
+
+    /// Rotate the active `topic_id` to `next_topic` and clear any previously
+    /// approved invite tokens so older invite links are immediately rejected.
+    pub fn rotate_topic(&self, next_topic: TopicId) {
+        let mut policy = self.state.access.lock().unwrap_or_else(|e| e.into_inner());
+        policy.topic_id = Some(next_topic);
+        policy.approved_tokens.clear();
+    }
+
+    /// Authorize a specific peer endpoint ID (e.g. a local 3D client identity)
+    /// to connect even when the world is locked or topic-gated.
+    pub fn allow_peer(&self, peer_id: impl Into<String>) {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allowed_peers
+            .insert(peer_id.into());
+    }
+
+    /// Register an explicit host-approved token (e.g. an approved invite
+    /// signature or local client token) that bypasses the lock gate until
+    /// `rotate_topic` is called.
+    pub fn approve_token(&self, token: impl Into<String>) {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .approved_tokens
+            .insert(token.into());
+    }
+
+    /// Access the live `LoroWorldDoc` managed by this host session.
+    pub fn world(&self) -> &Arc<Mutex<WorldDoc>> {
+        &self.state.world
+    }
+
+    /// Export a full `LoroWorldDoc` binary snapshot from the live hosted world.
+    pub async fn export_snapshot(&self) -> Vec<u8> {
+        self.state.world.lock().await.export_snapshot()
+    }
+
     /// Host-only: atomically restore the hosted world from `snapshot_bytes` while
     /// preserving current editor grants/revocations, persist via `on_change`, and
     /// broadcast a host-signed `DiffKind::CheckpointRestore` envelope to all connected peers.
+    #[cfg(feature = "extras")]
     pub async fn restore_checkpoint(
         &self,
         host_secret: &SecretKey,
@@ -656,7 +1182,17 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
         conn.close(1u32.into(), b"world full");
         return;
     }
-    let Ok((send, mut recv)) = host_handshake(&conn, &state.world).await else {
+    // Fast-path reject when locked and no explicit host-approved tokens exist.
+    {
+        let policy = state.access.lock().unwrap_or_else(|e| e.into_inner());
+        let is_allowed_peer =
+            peer == state.host_id.to_string() || policy.allowed_peers.contains(&peer);
+        if policy.locked && !is_allowed_peer && policy.approved_tokens.is_empty() {
+            conn.close(2u32.into(), b"world locked");
+            return;
+        }
+    }
+    let Ok((send, mut recv)) = host_handshake_with_access(&conn, &state, &peer).await else {
         return;
     };
     let send = Arc::new(Mutex::new(send));
@@ -669,18 +1205,38 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
             last_pos: None,
         },
     );
+    let _ = state.event_tx.send(HostEvent::PeerJoined(peer.clone()));
 
-    // Avatar datagrams: validate finite/quaternion norm and monotonic tick,
-    // then relay origin-stamped from the authenticated connection.
+    // Avatar & emote datagrams: validate finite/quaternion norm and monotonic tick,
+    // then relay origin-stamped from the authenticated connection and notify host subscribers.
     let dgram_state = state.clone();
     let dgram_conn = conn.clone();
     let dgrams = tokio::spawn(async move {
         let mut last_tick: Option<u32> = None;
         while let Ok(bytes) = dgram_conn.read_datagram().await {
+            #[cfg(feature = "extras")]
+            if VoiceDatagram::is_voice_datagram(&bytes) {
+                if let Some(VoiceDatagram::Direct {
+                    sequence,
+                    opus_frame,
+                }) = VoiceDatagram::decode(&bytes)
+                {
+                    dgram_state
+                        .relay_voice_datagram(&peer_id, sequence, &opus_frame)
+                        .await;
+                }
+                continue;
+            }
             if let Some(pkt) = AvatarPacket::decode(&bytes) {
                 if is_newer_tick(last_tick, pkt.tick) {
                     last_tick = Some(pkt.tick);
+                    let _ = dgram_state.avatar_tx.send((peer_id.to_string(), pkt));
                     dgram_state.relay_datagram(&peer_id, &pkt).await;
+                }
+            } else if bytes.len() == EMOTE_DATAGRAM_LEN && bytes[0] == EMOTE_DATAGRAM_TAG {
+                if let Ok(payload) = <[u8; EMOTE_DATAGRAM_LEN]>::try_from(bytes.as_ref()) {
+                    let _ = dgram_state.emote_tx.send((peer_id.to_string(), payload));
+                    dgram_state.relay_emote(&peer_id, &payload).await;
                 }
             }
         }
@@ -710,6 +1266,7 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
                     let _ = write_frame(&mut s, TAG_STATUS, status.as_bytes()).await;
                 }
                 if accepted {
+                    let _ = state.event_tx.send(HostEvent::DiffAdmitted(peer.clone()));
                     state.fan_out(&peer, TAG_DIFF, &payload).await;
                 }
             }
@@ -731,7 +1288,7 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
                     }
                 }
             }
-            TAG_CHECKPOINT_RESTORE => {
+            TAG_CHECKPOINT_RESTORE | TAG_RAW_CHECKPOINT_RESTORE => {
                 // Host-only operation: reject any checkpoint restore attempt from non-host peers.
                 let mut s = send.lock().await;
                 let _ = write_frame(
@@ -773,6 +1330,7 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
         }
     }
     state.peers.lock().await.remove(&peer);
+    let _ = state.event_tx.send(HostEvent::PeerLeft(peer));
     dgrams.abort();
     conn.close(0u32.into(), b"bye");
 }
@@ -788,14 +1346,24 @@ pub struct PeerSession {
     pub initial_bytes: usize,
     pub snapshot_entities: usize,
     pub doc: Arc<Mutex<WorldDoc>>,
+    #[cfg(feature = "gossip")]
     world_session: Arc<WorldSession>,
+    #[cfg(not(feature = "gossip"))]
+    chat_inbox: Arc<std::sync::Mutex<std::collections::VecDeque<ChatMessage>>>,
     conn: Connection,
     send: Arc<Mutex<SendStream>>,
     status_rx: Mutex<mpsc::Receiver<String>>,
+    diff_tx: broadcast::Sender<()>,
+    restore_tx: broadcast::Sender<loro::LoroDoc>,
     chat_tx: broadcast::Sender<ChatMessage>,
     chat_rx: Mutex<broadcast::Receiver<ChatMessage>>,
     avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
     avatar_rx: Mutex<broadcast::Receiver<(String, AvatarPacket)>>,
+    emote_tx: broadcast::Sender<(String, [u8; EMOTE_DATAGRAM_LEN])>,
+    #[cfg(feature = "extras")]
+    voice_tx: broadcast::Sender<(String, u32, Vec<u8>)>,
+    #[cfg(feature = "extras")]
+    voice_rx: Mutex<broadcast::Receiver<(String, u32, Vec<u8>)>>,
 }
 
 impl PeerSession {
@@ -805,7 +1373,19 @@ impl PeerSession {
         doc: WorldDoc,
         display_name: Option<&str>,
     ) -> Result<Self, BoxError> {
-        Self::join_with_safety(endpoint, ticket, doc, display_name, None).await
+        Self::join_with_safety_and_auth(endpoint, ticket, doc, display_name, None, None).await
+    }
+
+    /// Join a hosted world presenting explicit access-control credentials
+    /// (active `topic_id` and/or host-approved token) during the `iroh` handshake.
+    pub async fn join_with_auth(
+        endpoint: &Endpoint,
+        ticket: &str,
+        doc: WorldDoc,
+        display_name: Option<&str>,
+        auth: Option<JoinAuth>,
+    ) -> Result<Self, BoxError> {
+        Self::join_with_safety_and_auth(endpoint, ticket, doc, display_name, None, auth).await
     }
 
     /// Join a hosted world with an optional local [`PeerSafetyStore`].
@@ -818,6 +1398,19 @@ impl PeerSession {
         display_name: Option<&str>,
         safety: Option<Arc<crate::safety::PeerSafetyStore>>,
     ) -> Result<Self, BoxError> {
+        Self::join_with_safety_and_auth(endpoint, ticket, doc, display_name, safety, None).await
+    }
+
+    /// Join a hosted world with both an optional [`PeerSafetyStore`] and
+    /// optional [`JoinAuth`] credentials.
+    pub async fn join_with_safety_and_auth(
+        endpoint: &Endpoint,
+        ticket: &str,
+        doc: WorldDoc,
+        display_name: Option<&str>,
+        safety: Option<Arc<crate::safety::PeerSafetyStore>>,
+        auth: Option<JoinAuth>,
+    ) -> Result<Self, BoxError> {
         let JoinHandshake {
             conn,
             host,
@@ -826,13 +1419,18 @@ impl PeerSession {
             delta,
             initial_bytes,
             snapshot_entities,
-        } = join_handshake(endpoint, ticket, &doc).await?;
+        } = join_handshake_with_auth(endpoint, ticket, &doc, auth.as_ref()).await?;
         // Re-wrap so owner reflects the imported document.
-        let shared_world = Arc::new(WorldDoc::from_doc(doc.doc().clone()));
         let safety_store = safety
             .clone()
             .unwrap_or_else(|| Arc::new(PeerSafetyStore::new()));
-        let world_session = Arc::new(WorldSession::new(shared_world, safety_store));
+        #[cfg(feature = "gossip")]
+        let world_session = {
+            let shared_world = Arc::new(WorldDoc::from_doc(doc.doc().clone()));
+            Arc::new(WorldSession::new(shared_world, safety_store.clone()))
+        };
+        #[cfg(not(feature = "gossip"))]
+        let chat_inbox = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let doc = Arc::new(Mutex::new(WorldDoc::from_doc(doc.doc().clone())));
         if let Some(name) = display_name {
             write_frame(&mut send, TAG_PROFILE, name.as_bytes()).await?;
@@ -840,10 +1438,19 @@ impl PeerSession {
         let send = Arc::new(Mutex::new(send));
 
         let (status_tx, status_rx) = mpsc::channel::<String>(32);
+        let (diff_tx, _) = broadcast::channel::<()>(64);
+        let (restore_tx, _) = broadcast::channel::<loro::LoroDoc>(16);
         let (chat_tx, chat_rx) = broadcast::channel::<ChatMessage>(CHAT_INBOX_CAPACITY);
         let reader_doc = doc.clone();
+        let reader_diff_tx = diff_tx.clone();
+        let reader_restore_tx = restore_tx.clone();
         let expected_host = host.clone();
+        #[cfg(feature = "gossip")]
         let reader_session = world_session.clone();
+        #[cfg(not(feature = "gossip"))]
+        let reader_chat_inbox = chat_inbox.clone();
+        #[cfg(not(feature = "gossip"))]
+        let reader_safety = safety_store.clone();
         let reader_chat_tx = chat_tx.clone();
         tokio::spawn(async move {
             while let Ok((tag, payload)) = read_frame(&mut recv).await {
@@ -852,8 +1459,11 @@ impl PeerSession {
                     // apply admitted state, they do not re-adjudicate it.
                     TAG_DIFF => {
                         let d = reader_doc.lock().await;
-                        let _ = d.import_snapshot_as_guest(&payload);
+                        if d.import_snapshot_as_guest(&payload).is_ok() {
+                            let _ = reader_diff_tx.send(());
+                        }
                     }
+                    #[cfg(feature = "extras")]
                     TAG_CHECKPOINT_RESTORE => {
                         if let Ok(envelope) = SignedDiffEnvelope::decode(&payload) {
                             if envelope.kind == DiffKind::CheckpointRestore
@@ -861,7 +1471,21 @@ impl PeerSession {
                                 && envelope.verify_signature().is_ok()
                             {
                                 let mut d = reader_doc.lock().await;
-                                let _ = d.replace_from_checkpoint_snapshot(&envelope.diff_bytes);
+                                if d.replace_from_checkpoint_snapshot(&envelope.diff_bytes)
+                                    .is_ok()
+                                {
+                                    let _ = reader_restore_tx.send(d.doc().clone());
+                                }
+                            }
+                        }
+                    }
+                    TAG_RAW_CHECKPOINT_RESTORE => {
+                        if let Some(snapshot) =
+                            verify_raw_checkpoint_restore(&expected_host, &payload)
+                        {
+                            let mut d = reader_doc.lock().await;
+                            if d.replace_from_checkpoint_snapshot(snapshot).is_ok() {
+                                let _ = reader_restore_tx.send(d.doc().clone());
                             }
                         }
                     }
@@ -880,7 +1504,25 @@ impl PeerSession {
                     }
                     TAG_CHAT => {
                         if let Ok(msg) = decode_chat_delivery(&payload) {
-                            if reader_session.ingest_chat_message(msg.clone()) {
+                            #[cfg(feature = "gossip")]
+                            let accepted = reader_session.ingest_chat_message(msg.clone());
+                            #[cfg(not(feature = "gossip"))]
+                            let accepted = {
+                                if reader_safety.is_blocked(msg.sender)
+                                    || reader_safety.is_muted(msg.sender)
+                                {
+                                    false
+                                } else {
+                                    if let Ok(mut inbox) = reader_chat_inbox.lock() {
+                                        if inbox.len() >= CHAT_INBOX_CAPACITY {
+                                            inbox.pop_front();
+                                        }
+                                        inbox.push_back(msg.clone());
+                                    }
+                                    true
+                                }
+                            };
+                            if accepted {
                                 let _ = reader_chat_tx.send(msg);
                             }
                         }
@@ -892,11 +1534,36 @@ impl PeerSession {
 
         let (avatar_tx, avatar_rx) =
             broadcast::channel::<(String, AvatarPacket)>(AVATAR_CHANNEL_CAPACITY);
+        let (emote_tx, _) =
+            broadcast::channel::<(String, [u8; EMOTE_DATAGRAM_LEN])>(AVATAR_CHANNEL_CAPACITY);
+        #[cfg(feature = "extras")]
+        let (voice_tx, voice_rx) =
+            broadcast::channel::<(String, u32, Vec<u8>)>(VOICE_CHANNEL_CAPACITY);
         let dgram_tx = avatar_tx.clone();
+        let dgram_emote_tx = emote_tx.clone();
+        #[cfg(feature = "extras")]
+        let voice_dgram_tx = voice_tx.clone();
         let dgram_conn = conn.clone();
         tokio::spawn(async move {
             let mut last_ticks: HashMap<String, u32> = HashMap::new();
             while let Ok(bytes) = dgram_conn.read_datagram().await {
+                #[cfg(feature = "extras")]
+                if VoiceDatagram::is_voice_datagram(&bytes) {
+                    if let Some(VoiceDatagram::Relayed {
+                        origin,
+                        sequence,
+                        opus_frame,
+                    }) = VoiceDatagram::decode(&bytes)
+                    {
+                        if let Some(store) = &safety {
+                            if store.is_chat_or_voice_suppressed(origin) {
+                                continue;
+                            }
+                        }
+                        let _ = voice_dgram_tx.send((origin.to_string(), sequence, opus_frame));
+                    }
+                    continue;
+                }
                 if let Some((origin, pkt)) = decode_relayed(&bytes) {
                     if let Some(store) = &safety {
                         if store.is_blocked_key_str(&origin) {
@@ -909,6 +1576,13 @@ impl PeerSession {
                         // Bounded broadcast never blocks; slow consumers lag and drop oldest poses.
                         let _ = dgram_tx.send((origin, pkt));
                     }
+                } else if let Some((origin, payload)) = decode_relayed_emote(&bytes) {
+                    if let Some(store) = &safety {
+                        if store.is_blocked_key_str(&origin) {
+                            continue;
+                        }
+                    }
+                    let _ = dgram_emote_tx.send((origin, payload));
                 }
             }
         });
@@ -919,19 +1593,52 @@ impl PeerSession {
             initial_bytes,
             snapshot_entities,
             doc,
+            #[cfg(feature = "gossip")]
             world_session,
+            #[cfg(not(feature = "gossip"))]
+            chat_inbox,
             conn,
             send,
             status_rx: Mutex::new(status_rx),
+            diff_tx,
+            restore_tx,
             chat_tx,
             chat_rx: Mutex::new(chat_rx),
             avatar_tx,
             avatar_rx: Mutex::new(avatar_rx),
+            emote_tx,
+            #[cfg(feature = "extras")]
+            voice_tx,
+            #[cfg(feature = "extras")]
+            voice_rx: Mutex::new(voice_rx),
         })
+    }
+
+    /// Subscribe to notifications whenever the host fans out an admitted CRDT diff.
+    pub fn subscribe_diffs(&self) -> broadcast::Receiver<()> {
+        self.diff_tx.subscribe()
+    }
+
+    /// Subscribe to host-signed checkpoint rollback replacements.
+    pub fn subscribe_checkpoint_restores(&self) -> broadcast::Receiver<loro::LoroDoc> {
+        self.restore_tx.subscribe()
+    }
+
+    /// Subscribe to relayed 8-byte ephemeral emote datagrams from host and other peers.
+    pub fn subscribe_emotes(&self) -> broadcast::Receiver<(String, [u8; EMOTE_DATAGRAM_LEN])> {
+        self.emote_tx.subscribe()
+    }
+
+    /// Send an 8-byte ephemeral emote datagram to the host for relay.
+    pub fn send_emote(&self, payload: &[u8; EMOTE_DATAGRAM_LEN]) -> Result<(), BoxError> {
+        self.conn
+            .send_datagram(bytes::Bytes::copy_from_slice(payload))?;
+        Ok(())
     }
 
     /// Access the client-side [`WorldSession`] coordinating `PeerSafetyStore` filtering
     /// and the bounded 256-entry chat inbox.
+    #[cfg(feature = "gossip")]
     pub fn world_session(&self) -> &Arc<WorldSession> {
         &self.world_session
     }
@@ -960,7 +1667,17 @@ impl PeerSession {
     /// Non-blocking drain of all accepted `TAG_CHAT` messages from `WorldSession`.
     /// Messages from muted or blocked senders are already dropped at ingress.
     pub fn drain_chat(&self) -> Vec<ChatMessage> {
-        self.world_session.drain_chat_messages()
+        #[cfg(feature = "gossip")]
+        {
+            self.world_session.drain_chat_messages()
+        }
+        #[cfg(not(feature = "gossip"))]
+        {
+            self.chat_inbox
+                .lock()
+                .map(|mut inbox| inbox.drain(..).collect())
+                .unwrap_or_default()
+        }
     }
 
     /// Subscribe to the bounded async stream of accepted `TAG_CHAT` messages.
@@ -990,7 +1707,6 @@ impl PeerSession {
             _ => None,
         }
     }
-
     /// Send a CRDT diff for host admission; returns the host's verdict.
     pub async fn send_diff(&self, diff: &[u8]) -> Result<String, BoxError> {
         {
@@ -1008,6 +1724,39 @@ impl PeerSession {
         self.conn
             .send_datagram(bytes::Bytes::copy_from_slice(&pkt.encode()))?;
         Ok(())
+    }
+
+    /// Sends an ephemeral Opus voice frame over the unreliable QUIC datagram channel.
+    /// Rejects empty or oversized (`> MAX_VOICE_OPUS_BYTES`) frames.
+    #[cfg(feature = "extras")]
+    pub fn send_voice_frame(&self, sequence: u32, opus_frame: &[u8]) -> Result<(), BoxError> {
+        let encoded = VoiceDatagram::encode_direct(sequence, opus_frame)
+            .ok_or("voice frame empty or exceeds MAX_VOICE_OPUS_BYTES")?;
+        self.conn.send_datagram(bytes::Bytes::from(encoded))?;
+        Ok(())
+    }
+
+    /// Subscribe to the bounded async stream of decoded, host-origin-stamped remote voice frames.
+    /// Slow subscribers drop older frames (`RecvError::Lagged`) rather than growing memory.
+    #[cfg(feature = "extras")]
+    pub fn subscribe_voice(&self) -> broadcast::Receiver<(String, u32, Vec<u8>)> {
+        self.voice_tx.subscribe()
+    }
+
+    /// Next relayed voice datagram: `(origin endpoint id, sequence, opus_frame)`.
+    /// Frames from muted or blocked peers (when a `PeerSafetyStore` was supplied)
+    /// are suppressed at ingress.
+    #[cfg(feature = "extras")]
+    pub async fn recv_voice(&self, window: Duration) -> Option<(String, u32, Vec<u8>)> {
+        let mut rx = self.voice_rx.lock().await;
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(frame)) => return Some(frame),
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return None,
+            }
+        }
     }
 
     /// Subscribe to the bounded async stream of decoded, tick-ordered remote avatar poses.
@@ -1044,9 +1793,11 @@ impl PeerSession {
 // ---- Framed MSG_SCRIPT_RPC transport over iroh bi-streams ----
 
 /// ALPN protocol identifier for creator-hosted `MSG_SCRIPT_RPC` streams.
+#[cfg(feature = "extras")]
 pub const SCRIPT_RPC_ALPN: &[u8] = b"linkpoint-script-rpc/1";
 
 /// Writes a length-prefixed `WireFrame` (starting with `MSG_SCRIPT_RPC`) to an `iroh` stream.
+#[cfg(feature = "extras")]
 pub async fn write_script_rpc_frame(
     send: &mut SendStream,
     frame_bytes: &[u8],
@@ -1073,6 +1824,7 @@ pub async fn write_script_rpc_frame(
 }
 
 /// Reads a length-prefixed `MSG_SCRIPT_RPC` `WireFrame` from an `iroh` receive stream.
+#[cfg(feature = "extras")]
 pub async fn read_script_rpc_frame(
     recv: &mut iroh::endpoint::RecvStream,
 ) -> Result<Vec<u8>, crate::protocol::ProtocolError> {
@@ -1102,6 +1854,7 @@ pub async fn read_script_rpc_frame(
 /// Serves a single incoming `SCRIPT_RPC_ALPN` connection on a creator node endpoint,
 /// decoding the `WireFrame::ScriptRpc` request, invoking `handler`, and writing the
 /// framed `MSG_SCRIPT_RPC` response back over the bi-stream.
+#[cfg(feature = "extras")]
 pub async fn serve_script_rpc_once<F>(
     endpoint: &Endpoint,
     handler: F,
@@ -1143,6 +1896,7 @@ where
 /// `submit_batch` spawns an asynchronous task onto the active Tokio runtime and
 /// deposits decoded [`crate::abi::AsyncWasmResponse`] values into a non-blocking
 /// inbox so the 30–60 Hz local prediction loop never blocks.
+#[cfg(feature = "extras")]
 #[derive(Clone)]
 pub struct IrohCreatorRpcTransport {
     endpoint: Endpoint,
@@ -1150,6 +1904,7 @@ pub struct IrohCreatorRpcTransport {
     inbox: Arc<std::sync::Mutex<std::collections::VecDeque<crate::abi::AsyncWasmResponse>>>,
 }
 
+#[cfg(feature = "extras")]
 impl IrohCreatorRpcTransport {
     pub fn new(endpoint: Endpoint, timeout: Duration) -> Self {
         Self {
@@ -1164,6 +1919,7 @@ impl IrohCreatorRpcTransport {
     }
 }
 
+#[cfg(feature = "extras")]
 impl crate::protocol::CreatorRpcTransport for IrohCreatorRpcTransport {
     fn submit_batch(
         &mut self,
