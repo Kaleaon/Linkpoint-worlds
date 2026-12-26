@@ -244,11 +244,15 @@ pub use verify::{
     ModerationReason,
 };
 pub use voice::{
-    compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
-    AdmittedPeers, IncomingVoiceSignal, ListenerPose, LocalMicState, PeerVoiceState,
-    SpatialAudioParams, VoiceConfig, VoiceConnectionStatus, VoiceSession, VoiceSignalPayload,
-    VoiceSignalingHandler, VoiceSignalingMetrics, VoiceState, DEFAULT_MAX_SIGNAL_BYTES,
-    DEFAULT_MAX_VOICE_PEERS, VOICE_SIGNAL_ALPN,
+    compute_rms, compute_spatial_audio, mix_spatial_stereo, read_voice_signal_frame,
+    send_voice_signal, send_voice_signals, within_voice_range, AdmittedPeers, IncomingVoiceSignal,
+    JitterPop, ListenerPose, LocalMicState, PeerJitterBuffer, PeerVoiceState, SpatialAudioParams,
+    VadDetector, VoiceConfig, VoiceConnectionStatus, VoiceDatagram, VoiceSession,
+    VoiceSignalPayload, VoiceSignalingHandler, VoiceSignalingMetrics, VoiceState,
+    DEFAULT_MAX_SIGNAL_BYTES, DEFAULT_MAX_VOICE_PEERS, JITTER_PREBUFFER_FRAMES, MAX_JITTER_FRAMES,
+    MAX_VOICE_OPUS_BYTES, REMOTE_SPEAKING_TIMEOUT, VAD_HANGOVER_FRAMES, VAD_RMS_THRESHOLD,
+    VOICE_DATAGRAM_DIRECT_HEADER_BYTES, VOICE_DATAGRAM_MAGIC, VOICE_DATAGRAM_RELAYED_HEADER_BYTES,
+    VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE, VOICE_SIGNAL_ALPN,
 };
 pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,

@@ -28,9 +28,10 @@ use tracing::{debug, warn};
 use crate::abi::{AsyncWasmResponse, LocalSimSnapshot, LocalTickInput};
 use crate::authority::{DiffVerifier, HostAuthority};
 use crate::backup::{
-    commit_verified_restore, decrypt_with_passkey_prf, restore_from_recovery_kit_file,
-    restore_from_recovery_phrase, BackupError, PasskeyBackupEnvelope, PlayerAssetState,
-    RecoveryKitFile, VerifiedRestore,
+    commit_verified_restore, decrypt_with_passkey_prf, import_legacy_recovery_kit,
+    restore_from_recovery_phrase, restore_from_vault_bytes, BackupError, BackupGate,
+    BackupGateError, PasskeyBackupEnvelope, PlayerAssetState, ProtectedAction, RecoveryKitFile,
+    VerifiedRestore,
 };
 use crate::chat::{ChatChannel, ChatMessage, CHAT_INBOX_CAPACITY};
 use crate::crdt_worker::{CrdtHandle, CrdtWorker};
@@ -172,6 +173,7 @@ pub struct WorldClient {
     created_on_launch: bool,
     display_name: String,
     onboarding_phase: OnboardingPhase,
+    backup_gate: BackupGate,
     completed_sessions: u32,
     active_session: Option<ActiveWorldSession>,
     redirect_base: String,
@@ -191,10 +193,25 @@ impl WorldClient {
             created_on_launch,
             display_name: display_name.into(),
             onboarding_phase: OnboardingPhase::ReadyToExplore,
+            backup_gate: BackupGate::new(),
             completed_sessions: 0,
             active_session: None,
             redirect_base: DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
         })
+    }
+
+    pub fn backup_gate(&self) -> &BackupGate {
+        &self.backup_gate
+    }
+
+    pub fn backup_gate_mut(&mut self) -> &mut BackupGate {
+        &mut self.backup_gate
+    }
+
+    /// Enforces [`BackupGate`] only for paid marketplace purchases or creator
+    /// asset uploads; free world exploration is never blocked.
+    pub fn check_backup_gate(&self, action: ProtectedAction) -> Result<(), BackupGateError> {
+        self.backup_gate.check_action(action)
     }
 
     pub fn identity(&self) -> &DidIdentity {
@@ -363,7 +380,7 @@ impl WorldClient {
         Ok(verified)
     }
 
-    /// Restores identity on the start screen from a 12-word recovery phrase.
+    /// Restores identity on the start screen from a 24-word BIP-39 recovery phrase.
     pub fn restore_with_phrase<F>(
         &mut self,
         phrase: &str,
@@ -380,7 +397,28 @@ impl WorldClient {
         Ok(verified)
     }
 
-    /// Restores identity on the start screen from a passphrase-encrypted `.lpkey.json` file.
+    /// Restores identity on the start screen from a canonical `lpvault/v1`
+    /// passphrase-encrypted vault blob.
+    pub fn restore_with_vault<F>(
+        &mut self,
+        vault_bytes: &[u8],
+        passphrase: &str,
+        load_state_for_did: F,
+    ) -> Result<VerifiedRestore, BackupError>
+    where
+        F: FnOnce(&str) -> Option<PlayerAssetState>,
+    {
+        let (restored_id, _payload) = restore_from_vault_bytes(vault_bytes, passphrase)?;
+        let verified =
+            commit_verified_restore(restored_id, self.keychain.as_ref(), load_state_for_did)?;
+        self.identity = verified.identity.clone();
+        self.onboarding_phase = OnboardingPhase::IdentityProtected;
+        Ok(verified)
+    }
+
+    /// Restores identity in read-only migration mode from a deprecated
+    /// `linkpoint-recovery-kit-v1` (`.lpkey.json`) file, attaching a plain-language
+    /// warning guiding immediate upgrade to `lpvault/v1`.
     pub fn restore_with_recovery_kit<F>(
         &mut self,
         kit: &RecoveryKitFile,
@@ -390,11 +428,15 @@ impl WorldClient {
     where
         F: FnOnce(&str) -> Option<PlayerAssetState>,
     {
-        let restored_id = restore_from_recovery_kit_file(kit, passphrase)?;
-        let verified =
-            commit_verified_restore(restored_id, self.keychain.as_ref(), load_state_for_did)?;
+        let migrated = import_legacy_recovery_kit(kit, passphrase)?;
+        let mut verified = commit_verified_restore(
+            migrated.identity,
+            self.keychain.as_ref(),
+            load_state_for_did,
+        )?;
+        verified.migration_warning = Some(migrated.migration_warning);
         self.identity = verified.identity.clone();
-        self.onboarding_phase = OnboardingPhase::IdentityProtected;
+        self.onboarding_phase = OnboardingPhase::PromptIdentityBackup;
         Ok(verified)
     }
 }
@@ -500,7 +542,7 @@ impl CreatorRpcTransport for SessionCreatorRpcTransport {
 pub struct WorldSession {
     pub safety: Arc<PeerSafetyStore>,
     pub world: Arc<WorldDoc>,
-    voice: Option<Arc<VoiceSession>>,
+    voice: RwLock<Option<Arc<VoiceSession>>>,
     avatars: RwLock<HashMap<EndpointId, PeerAvatarRecord>>,
     chat_inbox: RwLock<VecDeque<ChatMessage>>,
     voice_inbox: RwLock<Vec<VoiceFrame>>,
@@ -529,7 +571,7 @@ impl WorldSession {
         Self {
             safety,
             world,
-            voice: None,
+            voice: RwLock::new(None),
             avatars: RwLock::new(HashMap::new()),
             chat_inbox: RwLock::new(VecDeque::with_capacity(CHAT_INBOX_CAPACITY)),
             voice_inbox: RwLock::new(Vec::new()),
@@ -639,14 +681,20 @@ impl WorldSession {
 
     /// Attach a [`VoiceSession`] so local mute/unmute/block/unblock actions synchronize
     /// spatial voice muting and signaling admission immediately.
-    pub fn with_voice_session(mut self, voice: Arc<VoiceSession>) -> Self {
-        self.voice = Some(voice);
+    pub fn with_voice_session(self, voice: Arc<VoiceSession>) -> Self {
+        *self.voice.write().unwrap() = Some(voice);
         self
+    }
+
+    /// Attach or replace the [`VoiceSession`] on an existing [`WorldSession`] (for example,
+    /// after asynchronous QUIC `Endpoint::bind` completes off the UI thread).
+    pub fn attach_voice_session(&self, voice: Arc<VoiceSession>) {
+        *self.voice.write().unwrap() = Some(voice);
     }
 
     /// Returns the attached [`VoiceSession`], if any.
     pub fn voice_session(&self) -> Option<Arc<VoiceSession>> {
-        self.voice.as_ref().map(Arc::clone)
+        self.voice.read().unwrap().as_ref().map(Arc::clone)
     }
 
     /// Configure a full HTTPS (or loopback HTTP) abuse report endpoint URL.
@@ -680,7 +728,7 @@ impl WorldSession {
     /// and synchronizes `VoiceSession::set_peer_muted` without holding `PeerSafetyStore` locks.
     pub fn mute_peer(&self, peer: EndpointId) {
         self.safety.mute_peer(peer);
-        if let Some(voice) = &self.voice {
+        if let Some(voice) = self.voice_session() {
             voice.set_peer_muted(peer, true);
         }
     }
@@ -688,7 +736,7 @@ impl WorldSession {
     pub fn unmute_peer(&self, peer: EndpointId) {
         self.safety.unmute_peer(peer);
         let still_blocked = self.safety.is_blocked(peer);
-        if let Some(voice) = &self.voice {
+        if let Some(voice) = self.voice_session() {
             voice.set_peer_muted(peer, still_blocked);
         }
     }
@@ -699,7 +747,7 @@ impl WorldSession {
     pub fn block_peer(&self, peer: EndpointId) {
         self.safety.block_peer(peer);
         self.avatars.write().unwrap().remove(&peer);
-        if let Some(voice) = &self.voice {
+        if let Some(voice) = self.voice_session() {
             voice.revoke_peer(&peer);
         }
     }
@@ -707,7 +755,7 @@ impl WorldSession {
     pub fn unblock_peer(&self, peer: EndpointId) {
         self.safety.unblock_peer(peer);
         let still_muted = self.safety.is_muted(peer);
-        if let Some(voice) = &self.voice {
+        if let Some(voice) = self.voice_session() {
             if !still_muted {
                 voice.set_peer_muted(peer, false);
             }

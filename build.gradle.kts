@@ -14,15 +14,17 @@ subprojects {
             jvmToolchain(21)
             sourceSets {
                 named("main") {
-                    val mainDirs = listOf("src/commonMain/kotlin", "src/jvmMain/kotlin")
-                        .filter { project.file(it).isDirectory }
+                    val mainDirs =
+                        listOf("src/commonMain/kotlin", "src/jvmMain/kotlin")
+                            .filter { project.file(it).isDirectory }
                     if (mainDirs.isNotEmpty()) {
                         kotlin.srcDirs(mainDirs)
                     }
                 }
                 named("test") {
-                    val testDirs = listOf("src/jvmTest/kotlin")
-                        .filter { project.file(it).isDirectory }
+                    val testDirs =
+                        listOf("src/jvmTest/kotlin")
+                            .filter { project.file(it).isDirectory }
                     if (testDirs.isNotEmpty()) {
                         kotlin.srcDirs(testDirs)
                     }
