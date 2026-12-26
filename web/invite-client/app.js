@@ -1,6 +1,8 @@
 /**
  * Linkpoint Worlds — Interactive Onboarding, Deep-Link Invites, and Passkey DID Backup Client.
  */
+import { copyTextWithFallback } from "../shared/clipboard.js";
+
 (function () {
   const C = window.LinkpointCrypto;
   const QR = window.LinkpointQR;
@@ -155,16 +157,37 @@
     return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   }
 
-  async function buildHostInvite(worldName, _hostName, _mode) {
-    const payload = await C.createSignedInvite(state.identity, {
-      worldName,
+  const HOST_MODE_PRESETS = Object.freeze({
+    direct: {
       manifold: "sphere",
       radius: 64,
-      expiresAt: Math.floor(Date.now() / 1000) + 60 * 60 * 6,
+      ttlSecs: 60 * 60 * 2,
+      summary:
+        "Personal invite (64 m Sphere Planetoid, 2-hour link). Protocol v1 uses the same secure link format for 1-on-1 and group sessions; share privately with one friend.",
+    },
+    gossip_swarm: {
+      manifold: "ring",
+      radius: 256,
+      ttlSecs: 60 * 60 * 6,
+      summary:
+        "Group invite (256 m Ring World, 6-hour link). Protocol v1 uses the same secure link format for 1-on-1 and group sessions; share with your group.",
+    },
+  });
+
+  async function buildHostInvite(worldName, _hostName, mode) {
+    const preset =
+      mode === "gossip_swarm"
+        ? HOST_MODE_PRESETS.gossip_swarm
+        : HOST_MODE_PRESETS.direct;
+    const payload = await C.createSignedInvite(state.identity, {
+      worldName,
+      manifold: preset.manifold,
+      radius: preset.radius,
+      expiresAt: Math.floor(Date.now() / 1000) + preset.ttlSecs,
     });
     const redirectBase = new URL("../invite/index.html", window.location.href).href;
     const links = C.buildInviteLinks(payload, redirectBase);
-    return { payload, links };
+    return { payload, links, modeSummary: preset.summary };
   }
 
   function setInvitePanelOpen(isOpen) {
@@ -196,6 +219,8 @@
 
     if (s.isHost && s.invite) {
       document.getElementById("invite-https-preview").textContent = s.invite.links.httpsFragmentUrl;
+      document.getElementById("invite-mode-note").textContent = s.invite.modeSummary || "";
+      document.getElementById("invite-copy-fallback").classList.add("hidden");
       document.getElementById("btn-open-redirect-preview").href = s.invite.links.httpsFragmentUrl;
       document.getElementById("invite-qr-container").innerHTML = QR.renderQrSvg(
         s.invite.links.httpsFragmentUrl
@@ -271,6 +296,7 @@
 
   // Backup modal helpers
   async function openBackupModal(initialTab = "passkey", triggerEl = null) {
+    document.getElementById("phrase-copy-fallback").classList.add("hidden");
     switchBackupTab(initialTab);
     backupModalCtrl.open(triggerEl);
     const phrase = await C.exportRecoveryPhrase(state.identity.seedBytes);
@@ -413,10 +439,13 @@
     document.getElementById("btn-copy-invite-link").addEventListener("click", async () => {
       if (!state.activeSession || !state.activeSession.invite) return;
       const url = state.activeSession.invite.links.httpsFragmentUrl;
-      try {
-        await navigator.clipboard.writeText(url);
-      } catch (_) {}
-      showToast("Invite link copied! Share it with friends to join in one click.");
+      await copyTextWithFallback(url, {
+        fallbackContainer: document.getElementById("invite-copy-fallback"),
+        fallbackInput: document.getElementById("invite-copy-fallback-input"),
+        onSuccess: () => {
+          showToast("Invite link copied! Share it with friends to join in one click.");
+        },
+      });
     });
 
     document.getElementById("btn-join-world").addEventListener("click", () => {
@@ -456,10 +485,13 @@
 
     document.getElementById("btn-copy-phrase").addEventListener("click", async () => {
       const phrase = document.getElementById("recovery-phrase-grid").dataset.phrase || "";
-      try {
-        await navigator.clipboard.writeText(phrase);
-      } catch (_) {}
-      showToast("12-word recovery phrase copied.");
+      await copyTextWithFallback(phrase, {
+        fallbackContainer: document.getElementById("phrase-copy-fallback"),
+        fallbackInput: document.getElementById("phrase-copy-fallback-input"),
+        onSuccess: () => {
+          showToast("12-word recovery phrase copied.");
+        },
+      });
     });
 
     document.getElementById("btn-confirm-phrase-saved").addEventListener("click", () => {

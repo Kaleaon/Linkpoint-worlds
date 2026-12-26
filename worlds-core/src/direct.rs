@@ -10,25 +10,34 @@
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_tickets::endpoint::EndpointTicket;
-use loro::{ExportMode, LoroDoc};
+use loro::LoroDoc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::acl::{current_unix_secs, CapabilityToken};
+use crate::crdt::AuthorizedWorldCrdt;
+use crate::envelope::{
+    DiffKind, SignedDiffEnvelope, MAX_CRDT_ENVELOPE_FRAME_BYTES, MSG_CAPABILITY_GRANT,
+    MSG_CRDT_DIFF, MSG_SYNC_REQ,
+};
+use crate::verify::{verify_and_import_envelope, ModerationEvent, ModerationReason};
+
 /// Application-layer protocol identifier for 1-to-1 P2P planet sessions.
 pub const ALPN: &[u8] = b"planet-mvp/1";
 
-/// Maximum accepted CRDT frame payload size (16 MiB) to guard against corrupt length prefixes.
-const MAX_CRDT_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum accepted CRDT frame payload size (`MAX_DIFF_BYTES` + envelope overhead)
+/// to guard against corrupt or oversized length prefixes.
+const MAX_CRDT_FRAME_BYTES: usize = MAX_CRDT_ENVELOPE_FRAME_BYTES;
 
 pub use crate::avatar::AvatarPacket;
 
@@ -55,6 +64,7 @@ pub enum DirectStatus {
         peer: Option<EndpointId>,
         reason: String,
     },
+    Moderation(ModerationEvent),
     Failed {
         reason: String,
     },
@@ -111,13 +121,24 @@ pub fn new_host_doc() -> Result<Arc<LoroDoc>> {
     Ok(doc)
 }
 
+/// Creates a default `AuthorizedWorldCrdt` initialized as the Host with planet `world` metadata.
+pub fn new_host_world(host_secret: SecretKey) -> Result<Arc<Mutex<AuthorizedWorldCrdt>>> {
+    Ok(Arc::new(Mutex::new(AuthorizedWorldCrdt::new_host(
+        host_secret,
+        42,
+        50.0,
+    )?)))
+}
+
 /// Hosts a 1-to-1 P2P planet using the default `presets::N0` iroh endpoint.
 pub async fn run_host(
     shutdown: CancellationToken,
     status_tx: Option<mpsc::UnboundedSender<DirectStatus>>,
     config: DirectConfig,
 ) -> Result<()> {
+    let host_secret = SecretKey::generate();
     let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(host_secret.clone())
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await?;
@@ -132,17 +153,17 @@ pub async fn run_host(
         },
     );
 
-    let doc = new_host_doc()?;
-    run_host_with_endpoint(endpoint, doc, shutdown, status_tx, config).await
+    let world = new_host_world(host_secret)?;
+    run_host_with_endpoint(endpoint, world, shutdown, status_tx, config).await
 }
 
-/// Runs the host accept loop on a pre-bound `Endpoint` and shared `LoroDoc`.
+/// Runs the host accept loop on a pre-bound `Endpoint` and shared `AuthorizedWorldCrdt`.
 ///
 /// Accepts reconnecting peers in a loop and exits cleanly when `endpoint.accept()` returns `None`
 /// or `shutdown` is cancelled.
 pub async fn run_host_with_endpoint(
     endpoint: Endpoint,
-    doc: Arc<LoroDoc>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
     shutdown: CancellationToken,
     status_tx: Option<mpsc::UnboundedSender<DirectStatus>>,
     config: DirectConfig,
@@ -186,7 +207,7 @@ pub async fn run_host_with_endpoint(
                     }
                 };
 
-                let session_doc = Arc::clone(&doc);
+                let session_world = Arc::clone(&world);
                 let session_shutdown = shutdown.child_token();
                 let session_status = status_tx.clone();
                 let session_cfg = config.clone();
@@ -196,7 +217,7 @@ pub async fn run_host_with_endpoint(
                     if let Err(e) = run_session_with_config(
                         "host",
                         conn,
-                        session_doc,
+                        session_world,
                         send,
                         recv,
                         session_shutdown,
@@ -226,20 +247,28 @@ pub async fn run_join(
     config: DirectConfig,
 ) -> Result<()> {
     let ticket = EndpointTicket::from_str(ticket_str).context("invalid endpoint ticket")?;
-    let endpoint = Endpoint::bind(presets::N0).await?;
-    let doc = Arc::new(LoroDoc::new());
-    run_join_with_endpoint(endpoint, ticket, doc, shutdown, status_tx, config).await
+    let host_id = ticket.endpoint_addr().id;
+    let joiner_secret = SecretKey::generate();
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(joiner_secret.clone())
+        .bind()
+        .await?;
+    let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_joiner(
+        joiner_secret,
+        host_id,
+    )?));
+    run_join_with_endpoint(endpoint, ticket, world, shutdown, status_tx, config).await
 }
 
-/// Joins a host using a pre-bound `Endpoint`, cached `EndpointTicket`, and persistent `LoroDoc`.
+/// Joins a host using a pre-bound `Endpoint`, cached `EndpointTicket`, and persistent `AuthorizedWorldCrdt`.
 ///
 /// Reuses the cached `EndpointTicket` across bounded exponential-backoff retries, emits status
-/// callbacks on connect/disconnect/reconnect, and preserves local CRDT edits buffered in `doc`
+/// callbacks on connect/disconnect/reconnect, and preserves local CRDT edits buffered in `world`
 /// while disconnected so they merge cleanly after reconnect.
 pub async fn run_join_with_endpoint(
     endpoint: Endpoint,
     ticket: EndpointTicket,
-    doc: Arc<LoroDoc>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
     shutdown: CancellationToken,
     status_tx: Option<mpsc::UnboundedSender<DirectStatus>>,
     config: DirectConfig,
@@ -317,7 +346,7 @@ pub async fn run_join_with_endpoint(
         let session_res = run_session_with_config(
             "joiner",
             conn,
-            Arc::clone(&doc),
+            Arc::clone(&world),
             send,
             recv,
             shutdown.child_token(),
@@ -394,7 +423,7 @@ async fn wait_for_reconnect(
 pub async fn run_session(
     role: &'static str,
     conn: Connection,
-    doc: Arc<LoroDoc>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
     send: SendStream,
     recv: RecvStream,
     shutdown: CancellationToken,
@@ -403,7 +432,7 @@ pub async fn run_session(
     run_session_with_config(
         role,
         conn,
-        doc,
+        world,
         send,
         recv,
         shutdown,
@@ -417,13 +446,16 @@ pub async fn run_session(
 /// Runs a coordinated session across `crdt_writer`, `crdt_reader`, `edit_sim`, and
 /// `run_datagram_loop` using a shared `CancellationToken`.
 ///
+/// Every CRDT frame exchanged over the reliable stream is wrapped in a `SignedDiffEnvelope`
+/// and validated via `verify_and_import_envelope` before calling `LoroDoc::import`.
+///
 /// Any transport error in any sibling task cancels the shared token, joins all sibling tasks
 /// cleanly (preventing zombie tasks), emits `DirectStatus::Disconnected`, and propagates the error.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_session_with_config(
     role: &'static str,
     conn: Connection,
-    doc: Arc<LoroDoc>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
     mut send: SendStream,
     mut recv: RecvStream,
     shutdown: CancellationToken,
@@ -434,50 +466,112 @@ pub async fn run_session_with_config(
     let peer = conn.remote_id();
     let session_token = shutdown.child_token();
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (framed_tx, mut framed_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
-    let sub = doc.subscribe_local_update(Box::new(move |diff_bytes| {
-        let _ = tx.send(diff_bytes.to_vec());
-        true
-    }));
+    let sub = {
+        let guard = world.lock().unwrap();
+        guard
+            .doc
+            .subscribe_local_update(Box::new(move |diff_bytes| {
+                let _ = tx.send(diff_bytes.to_vec());
+                true
+            }))
+    };
 
-    // Exchange initial snapshot (includes any edits buffered while disconnected).
-    let snapshot = doc
-        .export(ExportMode::Snapshot)
-        .map_err(|e| anyhow!("failed to export initial snapshot: {e}"))?;
-    if let Err(e) = write_crdt_frame(&mut send, &snapshot).await {
-        drop(sub);
-        let reason = format!("initial snapshot send failed: {e}");
-        emit_status(
-            &status_tx,
-            DirectStatus::Disconnected {
-                peer: Some(peer),
-                reason: reason.clone(),
-            },
-        );
-        return Err(anyhow!(reason));
+    // Exchange initial signed handshake:
+    // - Host sends its signed AuthoritativeSnapshot.
+    // - Joiner sends MSG_SYNC_REQ (waking host accept_bi) plus any authorized offline-buffered
+    //   local updates signed with its CapabilityToken.
+    let initial_frames: Vec<Vec<u8>> = {
+        let guard = world.lock().unwrap();
+        if guard.is_host() {
+            let snap_env = guard
+                .export_authoritative_snapshot()
+                .map_err(|e| anyhow!("failed to export initial authoritative snapshot: {e}"))?;
+            let framed = snap_env
+                .encode_framed()
+                .map_err(|e| anyhow!("failed to encode initial snapshot envelope: {e}"))?;
+            vec![framed]
+        } else {
+            let mut frames = vec![vec![MSG_SYNC_REQ]];
+            if guard.local_role().can_write() {
+                if let Ok(Some(local_delta)) = guard.export_local_updates() {
+                    if let Ok(env) = guard.sign_incremental_diff(local_delta, current_unix_secs()) {
+                        if let Ok(framed) = env.encode_framed() {
+                            frames.push(framed);
+                        }
+                    }
+                }
+            }
+            frames
+        }
+    };
+
+    for frame in initial_frames {
+        if let Err(e) = write_crdt_frame(&mut send, &frame).await {
+            drop(sub);
+            let reason = format!("initial handshake frame send failed: {e}");
+            emit_status(
+                &status_tx,
+                DirectStatus::Disconnected {
+                    peer: Some(peer),
+                    reason: reason.clone(),
+                },
+            );
+            return Err(anyhow!(reason));
+        }
     }
 
+    let writer_world = Arc::clone(&world);
     let writer_token = session_token.clone();
     let crdt_writer = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = writer_token.cancelled() => return Ok(()),
+                maybe_framed = framed_rx.recv() => {
+                    let Some(frame) = maybe_framed else {
+                        return Ok(());
+                    };
+                    if let Err(e) = write_crdt_frame(&mut send, &frame).await {
+                        writer_token.cancel();
+                        return Err(anyhow!("CRDT framed write failed: {e}"));
+                    }
+                    println!("[CRDT SEND] {} bytes (framed)", frame.len());
+                }
                 maybe_diff = rx.recv() => {
                     let Some(diff) = maybe_diff else {
                         return Ok(());
                     };
-                    if let Err(e) = write_crdt_frame(&mut send, &diff).await {
+                    let framed = {
+                        let guard = writer_world.lock().unwrap();
+                        match guard.sign_incremental_diff(diff, current_unix_secs()) {
+                            Ok(env) => match env.encode_framed() {
+                                Ok(bytes) => bytes,
+                                Err(e) => {
+                                    eprintln!("[CRDT ERR] failed to encode signed diff envelope: {e}");
+                                    continue;
+                                }
+                            },
+                            Err(e) => {
+                                eprintln!("[EDIT BLOCKED] {e}");
+                                continue;
+                            }
+                        }
+                    };
+                    if let Err(e) = write_crdt_frame(&mut send, &framed).await {
                         writer_token.cancel();
                         return Err(anyhow!("CRDT stream write failed: {e}"));
                     }
-                    println!("[CRDT SEND] {} bytes", diff.len());
+                    println!("[CRDT SEND] {} bytes", framed.len());
                 }
             }
         }
     });
 
-    let recv_doc = Arc::clone(&doc);
+    let recv_world = Arc::clone(&world);
     let reader_token = session_token.clone();
+    let reader_status = status_tx.clone();
+    let reader_framed_tx = framed_tx.clone();
     let crdt_reader = tokio::spawn(async move {
         loop {
             let len = tokio::select! {
@@ -491,10 +585,21 @@ pub async fn run_session_with_config(
                 }
             };
 
-            if len > MAX_CRDT_FRAME_BYTES {
+            if len == 0 || len > MAX_CRDT_FRAME_BYTES {
+                let mod_event = ModerationEvent {
+                    author_id: peer,
+                    acl_epoch: 0,
+                    kind: DiffKind::IncrementalDiff,
+                    reason: ModerationReason::PayloadTooLarge {
+                        size: len,
+                        max: MAX_CRDT_FRAME_BYTES,
+                    },
+                };
+                eprintln!("{mod_event}");
+                emit_status(&reader_status, DirectStatus::Moderation(mod_event));
                 reader_token.cancel();
                 return Err(anyhow!(
-                    "CRDT frame length {len} exceeds maximum {MAX_CRDT_FRAME_BYTES}"
+                    "CRDT frame length {len} invalid or exceeds maximum {MAX_CRDT_FRAME_BYTES}"
                 ));
             }
 
@@ -509,19 +614,92 @@ pub async fn run_session_with_config(
                 }
             }
 
-            if let Err(e) = recv_doc.import(&buf) {
-                eprintln!("[CRDT ERR] failed to import diff: {e}");
-            } else {
-                println!(
-                    "[CRDT RECV] {} bytes -> scene props: {:?}",
-                    len,
-                    recv_doc.get_map("props").get_deep_value()
-                );
+            let Some((&tag, payload)) = buf.split_first() else {
+                continue;
+            };
+
+            match tag {
+                MSG_CRDT_DIFF => match SignedDiffEnvelope::decode(payload) {
+                    Ok(envelope) => {
+                        let res = {
+                            let mut guard = recv_world.lock().unwrap();
+                            verify_and_import_envelope(&mut guard, &envelope, current_unix_secs())
+                        };
+                        match res {
+                            Ok(outcome) => {
+                                let props_val = {
+                                    let guard = recv_world.lock().unwrap();
+                                    guard.doc.get_map("props").get_deep_value()
+                                };
+                                println!(
+                                    "[CRDT RECV] verified & applied {outcome:?} -> scene props: {props_val:?}"
+                                );
+                            }
+                            Err(mod_event) => {
+                                eprintln!("{mod_event}");
+                                emit_status(&reader_status, DirectStatus::Moderation(mod_event));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let mod_event = ModerationEvent {
+                            author_id: peer,
+                            acl_epoch: 0,
+                            kind: DiffKind::IncrementalDiff,
+                            reason: ModerationReason::InvalidEnvelopeSignature,
+                        };
+                        eprintln!(
+                            "[MODERATION] dropped unsigned or malformed MSG_CRDT_DIFF ({} bytes) before LoroDoc::import",
+                            payload.len()
+                        );
+                        emit_status(&reader_status, DirectStatus::Moderation(mod_event));
+                    }
+                },
+                MSG_CAPABILITY_GRANT => {
+                    if let Ok(token) = CapabilityToken::decode(payload) {
+                        let mut guard = recv_world.lock().unwrap();
+                        if token.grantee_id == guard.local_id() {
+                            if let Err(e) =
+                                guard.install_capability_token(token, current_unix_secs())
+                            {
+                                eprintln!("[MODERATION] rejected capability grant: {e}");
+                            }
+                        }
+                    }
+                }
+                MSG_SYNC_REQ => {
+                    let snap_framed = {
+                        let guard = recv_world.lock().unwrap();
+                        if guard.is_host() {
+                            guard
+                                .export_authoritative_snapshot()
+                                .ok()
+                                .and_then(|env| env.encode_framed().ok())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(framed) = snap_framed {
+                        let _ = reader_framed_tx.send(framed);
+                    }
+                }
+                _ => {
+                    let mod_event = ModerationEvent {
+                        author_id: peer,
+                        acl_epoch: 0,
+                        kind: DiffKind::IncrementalDiff,
+                        reason: ModerationReason::InvalidEnvelopeSignature,
+                    };
+                    eprintln!(
+                        "[MODERATION] dropped unknown or unauthenticated CRDT frame (tag=0x{tag:02x}, {len} bytes) before LoroDoc::import"
+                    );
+                    emit_status(&reader_status, DirectStatus::Moderation(mod_event));
+                }
             }
         }
     });
 
-    let edit_doc = Arc::clone(&doc);
+    let edit_world = Arc::clone(&world);
     let edit_token = session_token.clone();
     let edit_interval = config.edit_interval;
     let enable_edit_sim = config.enable_edit_sim;
@@ -537,11 +715,14 @@ pub async fn run_session_with_config(
             tokio::select! {
                 _ = edit_token.cancelled() => return Ok(()),
                 _ = interval.tick() => {
-                    let count = edit_counter.fetch_add(1, Ordering::Relaxed);
-                    let props = edit_doc.get_map("props");
-                    let key = format!("{role}_prop_{count}");
-                    let _ = props.insert(&key, count as i64);
-                    edit_doc.commit();
+                    let guard = edit_world.lock().unwrap();
+                    if guard.local_role().can_write() {
+                        let count = edit_counter.fetch_add(1, Ordering::Relaxed);
+                        let props = guard.doc.get_map("props");
+                        let key = format!("{role}_prop_{count}");
+                        let _ = props.insert(&key, count as i64);
+                        guard.doc.commit();
+                    }
                 }
             }
         }

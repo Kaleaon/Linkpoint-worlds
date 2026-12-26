@@ -1063,3 +1063,430 @@ fn into_gpu_upload_buffer_moves_mesh_buffers_without_reallocation() {
     assert_eq!(gpu.texture_bytes.len(), tex_len);
     assert_eq!(gpu.texture_bytes.capacity(), tex_cap);
 }
+
+fn build_test_glb(json: &serde_json::Value, bin_bytes: &[u8]) -> Vec<u8> {
+    let mut json_bytes = serde_json::to_vec(json).unwrap();
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(0x20);
+    }
+    let bin_padded_len = (bin_bytes.len() + 3) & !3;
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_padded_len;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&GLB_MAGIC);
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin_padded_len as u32).to_le_bytes());
+    out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+    out.extend_from_slice(bin_bytes);
+    while out.len() < total_len {
+        out.push(0x00);
+    }
+    out
+}
+
+#[test]
+fn indexed_multi_node_pbr_glb_roundtrip_and_forensic_watermark_extraction() {
+    use worlds_core::{AlphaMode, PbrTextureRef, PrimitiveTopology};
+
+    // Build a 64-vertex indexed grid mesh (32 verts per node * 2 nodes = 64 verts >= 48 required
+    // for 144-bit watermark).
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(32);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(32);
+    let mut tangents: Vec<[f32; 4]> = Vec::with_capacity(32);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(32);
+    for row in 0..4usize {
+        for col in 0..8usize {
+            let x = col as f32 * 0.5;
+            let y = row as f32 * 0.5;
+            positions.push([x, y, 0.0]);
+            normals.push([0.0, 0.0, 1.0]);
+            tangents.push([1.0, 0.0, 0.0, 1.0]);
+            uvs.push([col as f32 / 7.0, row as f32 / 3.0]);
+        }
+    }
+    let mut indices: Vec<u16> = Vec::new();
+    for row in 0..3u16 {
+        for col in 0..7u16 {
+            let i0 = row * 8 + col;
+            let i1 = i0 + 1;
+            let i2 = i0 + 8;
+            let i3 = i2 + 1;
+            indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+        }
+    }
+
+    let albedo_png = b"\x89PNG\r\n\x1a\nprop-albedo";
+    let normal_png = b"\x89PNG\r\n\x1a\nprop-normal";
+    let mr_png = b"\x89PNG\r\n\x1a\nprop-mr";
+    let ao_png = b"\x89PNG\r\n\x1a\nprop-ao";
+    let emissive_png = b"\x89PNG\r\n\x1a\nprop-emissive";
+
+    let mut bin = Vec::new();
+    let pos_off = bin.len();
+    for p in &positions {
+        for c in p {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let pos_len = bin.len() - pos_off;
+
+    let norm_off = bin.len();
+    for n in &normals {
+        for c in n {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let norm_len = bin.len() - norm_off;
+
+    let tan_off = bin.len();
+    for t in &tangents {
+        for c in t {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let tan_len = bin.len() - tan_off;
+
+    let uv_off = bin.len();
+    for uv in &uvs {
+        for c in uv {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let uv_len = bin.len() - uv_off;
+
+    let idx_off = bin.len();
+    for idx in &indices {
+        bin.extend_from_slice(&idx.to_le_bytes());
+    }
+    let idx_len = bin.len() - idx_off;
+
+    let tex_albedo_off = bin.len();
+    bin.extend_from_slice(albedo_png);
+    let tex_normal_off = bin.len();
+    bin.extend_from_slice(normal_png);
+    let tex_mr_off = bin.len();
+    bin.extend_from_slice(mr_png);
+    let tex_ao_off = bin.len();
+    bin.extend_from_slice(ao_png);
+    let tex_emissive_off = bin.len();
+    bin.extend_from_slice(emissive_png);
+
+    let json = serde_json::json!({
+        "asset": { "version": "2.0", "generator": "Blender 4.2 glTF I/O" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [
+            {
+                "name": "PropRoot",
+                "translation": [5.0, 1.0, 0.0],
+                "mesh": 0,
+                "children": [1]
+            },
+            {
+                "name": "PropTrim",
+                "translation": [0.0, 2.0, 3.0],
+                "mesh": 1
+            }
+        ],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": norm_off, "byteLength": norm_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": tan_off, "byteLength": tan_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len, "target": 34963 },
+            { "buffer": 0, "byteOffset": tex_albedo_off, "byteLength": albedo_png.len() },
+            { "buffer": 0, "byteOffset": tex_normal_off, "byteLength": normal_png.len() },
+            { "buffer": 0, "byteOffset": tex_mr_off, "byteLength": mr_png.len() },
+            { "buffer": 0, "byteOffset": tex_ao_off, "byteLength": ao_png.len() },
+            { "buffer": 0, "byteOffset": tex_emissive_off, "byteLength": emissive_png.len() }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 32, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5126, "count": 32, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": 32, "type": "VEC4" },
+            { "bufferView": 3, "componentType": 5126, "count": 32, "type": "VEC2" },
+            { "bufferView": 4, "componentType": 5123, "count": indices.len(), "type": "SCALAR" }
+        ],
+        "images": [
+            { "bufferView": 5, "mimeType": "image/png" },
+            { "bufferView": 6, "mimeType": "image/png" },
+            { "bufferView": 7, "mimeType": "image/png" },
+            { "bufferView": 8, "mimeType": "image/png" },
+            { "bufferView": 9, "mimeType": "image/png" }
+        ],
+        "textures": [
+            { "source": 0 },
+            { "source": 1 },
+            { "source": 2 },
+            { "source": 3 },
+            { "source": 4 }
+        ],
+        "materials": [
+            {
+                "name": "BodyPbr",
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": 0 },
+                    "metallicRoughnessTexture": { "index": 2 }
+                },
+                "normalTexture": { "index": 1 },
+                "occlusionTexture": { "index": 3 },
+                "emissiveTexture": { "index": 4 },
+                "alphaMode": "OPAQUE"
+            },
+            {
+                "name": "TrimPbr",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.9, 0.8, 0.2, 1.0],
+                    "metallicFactor": 0.9,
+                    "roughnessFactor": 0.2
+                },
+                "alphaMode": "BLEND"
+            }
+        ],
+        "meshes": [
+            {
+                "name": "BodyMesh",
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1, "TANGENT": 2, "TEXCOORD_0": 3 },
+                    "indices": 4,
+                    "mode": 4,
+                    "material": 0
+                }]
+            },
+            {
+                "name": "TrimMesh",
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1, "TANGENT": 2, "TEXCOORD_0": 3 },
+                    "indices": 4,
+                    "mode": 4,
+                    "material": 1
+                }]
+            }
+        ]
+    });
+
+    let glb_bytes = build_test_glb(&json, &bin);
+    let base_mesh = VolatileMesh::from_glb_bytes(&glb_bytes).expect("parse multi-part PBR GLB");
+
+    let creator = IdentityKeypair::from_seed([0xC1; 32]);
+    let authority_id = IdentityKeypair::from_seed([0xC2; 32]);
+    let viewer = IdentityKeypair::from_seed([0xC3; 32]);
+
+    let published = CreatorUploadPipeline::publish_glb(&creator, &glb_bytes, BASE_TIME)
+        .expect("publish multi-part PBR GLB");
+
+    let mut swarm = IrohBlobsSwarm::new();
+    swarm.publish_on_origin(published.serialized_blob.clone());
+
+    let mut authority = LicenseAuthority::new(authority_id, 300);
+    authority.register_asset(
+        published.asset_hash,
+        published.content_encryption_key.clone(),
+    );
+    let session = ViewerSessionKeypair::generate();
+    let (envelope, _) = authority
+        .issue_envelope(
+            &published.asset_hash,
+            &viewer.did(),
+            &session.public_key_bytes(),
+            None,
+            BASE_TIME,
+        )
+        .unwrap();
+
+    let loader = ClientAssetLoader::new(viewer.did(), session, None);
+    let loaded = loader
+        .load_by_hash(&published.asset_hash, &mut swarm, &envelope, BASE_TIME + 5)
+        .expect("load multi-part PBR GLB");
+    let gpu = &loaded.gpu_buffer;
+
+    // Verify geometry, transforms, indices, normals, tangents, and submeshes survived.
+    assert_eq!(gpu.vertex_positions.len(), 64);
+    assert_eq!(gpu.normals.len(), 64);
+    assert_eq!(gpu.tangents.len(), 64);
+    assert_eq!(gpu.uvs.len(), 64);
+    assert_eq!(gpu.indices.len(), indices.len() * 2);
+    assert_eq!(gpu.submeshes.len(), 2);
+    assert_eq!(gpu.submeshes[0].node_name.as_deref(), Some("PropRoot"));
+    assert_eq!(gpu.submeshes[0].material_index, Some(0));
+    assert_eq!(gpu.submeshes[0].topology, PrimitiveTopology::Triangles);
+    assert_eq!(gpu.submeshes[1].node_name.as_deref(), Some("PropTrim"));
+    assert_eq!(gpu.submeshes[1].vertex_offset, 32);
+    assert_eq!(gpu.submeshes[1].index_offset, indices.len());
+    assert_eq!(gpu.submeshes[1].material_index, Some(1));
+
+    // Verify world transform applied to PropTrim (parent [5,1,0] + child [0,2,3] = [5,3,3]).
+    assert!((gpu.vertex_positions[32][0] - 5.0).abs() < 1e-3);
+    assert!((gpu.vertex_positions[32][1] - 3.0).abs() < 1e-3);
+    assert!((gpu.vertex_positions[32][2] - 3.0).abs() < 1e-3);
+
+    // Verify all 5 PBR textures and both materials survived into GpuUploadBuffer.
+    assert_eq!(gpu.textures.len(), 5);
+    assert_eq!(gpu.textures[0].bytes, albedo_png);
+    assert_eq!(gpu.textures[1].bytes, normal_png);
+    assert_eq!(gpu.textures[2].bytes, mr_png);
+    assert_eq!(gpu.textures[3].bytes, ao_png);
+    assert_eq!(gpu.textures[4].bytes, emissive_png);
+    assert_eq!(gpu.materials.len(), 2);
+    assert_eq!(
+        gpu.materials[0].emissive_texture,
+        Some(PbrTextureRef {
+            texture_index: 4,
+            tex_coord: 0
+        })
+    );
+    assert_eq!(gpu.materials[1].alpha_mode, AlphaMode::Blend);
+
+    // Verify perceptual hash stability and exact forensic watermark extraction.
+    let watermarked_phash = compute_perceptual_3d_hash(&gpu.vertex_positions);
+    assert_eq!(watermarked_phash, published.perceptual_hash);
+
+    let extracted = extract_watermark(
+        &base_mesh.positions,
+        &gpu.vertex_positions,
+        published.asset_hash.as_bytes(),
+    )
+    .expect("forensic watermark extraction must succeed on indexed multi-part GLB");
+    assert_eq!(
+        extracted.watermark_id,
+        envelope.payload.watermark_patch.watermark_id
+    );
+}
+
+#[test]
+fn encrypted_loader_fails_fast_on_draco_and_quantized_glb_with_export_guidance() {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+    use worlds_core::{AssetFormat, EncryptedBlobHeader, UnsupportedGltfExtensionKind};
+
+    let creator = IdentityKeypair::from_seed([0xD1; 32]);
+    let authority_id = IdentityKeypair::from_seed([0xD2; 32]);
+    let viewer = IdentityKeypair::from_seed([0xD3; 32]);
+    let mut authority = LicenseAuthority::new(authority_id, 300);
+
+    let cases = [
+        (
+            "KHR_draco_mesh_compression",
+            UnsupportedGltfExtensionKind::DracoMeshCompression,
+            "Draco",
+        ),
+        (
+            "KHR_mesh_quantization",
+            UnsupportedGltfExtensionKind::MeshQuantization,
+            "quantization",
+        ),
+    ];
+
+    let placeholder = PlaceholderKind::BoundingBox {
+        half_extents: Vec3d::new(1.0, 1.0, 1.0),
+    };
+
+    for (idx, (ext_name, expected_kind, expected_hint_word)) in cases.into_iter().enumerate() {
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": [ext_name],
+            "extensionsRequired": [ext_name],
+            "accessors": [{ "componentType": 5126, "count": 3, "type": "VEC3" }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        });
+        let glb_bytes = build_test_glb(&json, &[]);
+
+        // Upload pipeline also fails fast with UnsupportedGltfExtension.
+        let upload_err = CreatorUploadPipeline::publish_glb(&creator, &glb_bytes, BASE_TIME)
+            .err()
+            .expect("upload must reject unsupported required extension");
+        assert!(matches!(
+            upload_err,
+            AssetError::UnsupportedGltfExtension { ref extension, .. } if extension == ext_name
+        ));
+
+        // Wrap inside a validly signed encrypted blob to exercise the client loader path.
+        let cek = zeroize::Zeroizing::new([0x50 + idx as u8; 32]);
+        let nonce = [0x60 + idx as u8; 12];
+        let header = EncryptedBlobHeader {
+            magic: *b"LPWA",
+            version: 1,
+            creator_did: creator.did(),
+            creator_public_key: creator.public_key_bytes(),
+            aead_nonce: nonce,
+            plaintext_len: glb_bytes.len() as u64,
+            format: AssetFormat::Glb,
+            perceptual_hash: [0u8; 32],
+            created_at_unix: BASE_TIME,
+        };
+        let header_bytes = bincode::serialize(&header).unwrap();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*cek));
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &glb_bytes,
+                    aad: &header_bytes,
+                },
+            )
+            .unwrap();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"linkpoint-worlds:encrypted-base-blob:v1");
+        hasher.update(&(header_bytes.len() as u64).to_le_bytes());
+        hasher.update(&header_bytes);
+        hasher.update(&(ciphertext.len() as u64).to_le_bytes());
+        hasher.update(&ciphertext);
+        let creator_signature = creator.sign(hasher.finalize().as_bytes());
+        let blob = EncryptedAssetBlob {
+            header,
+            ciphertext,
+            creator_signature,
+        };
+        let serialized = blob.to_bytes().unwrap();
+        let asset_hash = AssetHash::compute(&serialized);
+
+        authority.register_asset(asset_hash, cek);
+        let session = ViewerSessionKeypair::generate();
+        let (envelope, _) = authority
+            .issue_envelope(
+                &asset_hash,
+                &viewer.did(),
+                &session.public_key_bytes(),
+                None,
+                BASE_TIME,
+            )
+            .unwrap();
+
+        let mut loader = EncryptedAssetLoader::spawn_for_asset(
+            asset_hash,
+            placeholder,
+            serialized.len(),
+            viewer.did(),
+            session,
+            None,
+        );
+        loader.on_stream_chunk(&serialized);
+        let err = loader
+            .on_stream_complete_encrypted(FetchSource::Origin, &envelope, BASE_TIME + 5)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AssetError::UnsupportedGltfExtension { ref extension, .. } if extension == ext_name
+        ));
+
+        let expected_reason = AssetFailureReason::UnsupportedGltfExtension(expected_kind);
+        assert_eq!(
+            loader.render_state(),
+            AssetRenderState::Failed {
+                kind: placeholder,
+                reason: expected_reason,
+                retryable: false,
+            }
+        );
+        assert!(!expected_reason.is_retryable());
+        let msg = expected_reason.user_message();
+        assert!(
+            msg.contains(ext_name) && msg.contains(expected_hint_word),
+            "expected export guidance for {ext_name}, got: {msg}"
+        );
+    }
+}
