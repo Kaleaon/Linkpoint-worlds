@@ -91,6 +91,21 @@
       border: 1px solid var(--border);
       color: var(--muted);
     }
+    button.pill {
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      line-height: inherit;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    button.pill:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
     .pill.live {
       color: var(--teal);
       border-color: rgba(45, 212, 191, 0.4);
@@ -596,7 +611,7 @@
         </div>
       </div>
       <div class="header-meta">
-        <span class="pill" id="profile-pill" style="cursor:pointer;" onclick="copyText(currentState && currentState.did ? currentState.did : (currentState && currentState.identity_fingerprint ? currentState.identity_fingerprint : ''), 'Player ID copied!')" title="Click to copy your player ID">Profile: loading…</span>
+        <button type="button" class="pill" id="profile-pill" onclick="copyText(currentState && currentState.did ? currentState.did : (currentState && currentState.identity_fingerprint ? currentState.identity_fingerprint : ''), 'Player ID copied!')" title="Click to copy your player ID">Profile: loading…</button>
         <span class="pill" id="presence-pill">
           <span class="status-dot online" id="local-status-dot"></span>
           <select class="status-select" id="presence-select" aria-label="Presence Status" onchange="setPresenceStatus(this.value)" style="border:none;background:transparent;padding:0 4px;">
@@ -806,7 +821,7 @@
     let selectedManifold = 'sphere';
     let historyFilter = 'all';
     let currentState = null;
-    let lastHistorySnapshotKey = null;
+    const reconcileSnapshots = new WeakMap();
     let lastActiveMetaKey = null;
     let lastIpcModalKey = null;
     let ipcModalReturnFocusEl = null;
@@ -1243,6 +1258,532 @@
       return did.length > 22 ? `${did.slice(0, 14)}…${did.slice(-6)}` : did;
     }
 
+    function syncChildren(parent, desiredChildren) {
+      const desiredSet = new Set(desiredChildren);
+      for (const child of Array.from(parent.children)) {
+        if (!desiredSet.has(child)) {
+          child.remove();
+        }
+      }
+      desiredChildren.forEach((child, index) => {
+        const currentAtIdx = parent.children[index] || null;
+        if (currentAtIdx !== child) {
+          parent.insertBefore(child, currentAtIdx);
+        }
+      });
+    }
+
+    function findActionButton(row, action) {
+      if (!row) return null;
+      const buttons = Array.from(row.querySelectorAll('button:not([disabled])'));
+      if (action) {
+        const match = buttons.find(btn => btn.dataset && btn.dataset.action === action);
+        if (match) return match;
+      }
+      return buttons[0] || null;
+    }
+
+    function resolveFallbackElement(fallbackOption) {
+      const target = typeof fallbackOption === 'function' ? fallbackOption() : fallbackOption;
+      return (target && target.isConnected && typeof target.focus === 'function') ? target : null;
+    }
+
+    function reconcileKeyedList(container, items, options) {
+      if (!container) return false;
+      const {
+        getKey,
+        createItem,
+        updateItem,
+        emptyMessage = null,
+        getFallbackFocus = null,
+      } = options;
+      const snapshotKey = options.snapshotKey !== undefined
+        ? options.snapshotKey
+        : JSON.stringify({ items, emptyMessage: items.length === 0 ? emptyMessage : null });
+      if (reconcileSnapshots.get(container) === snapshotKey) {
+        return false;
+      }
+      reconcileSnapshots.set(container, snapshotKey);
+
+      const activeEl = document.activeElement;
+      const hadFocusInside = Boolean(activeEl && container.contains(activeEl));
+      let focusedRow = null;
+      if (hadFocusInside) {
+        let node = activeEl;
+        while (node && node !== container) {
+          if (node.parentElement === container && node.dataset && node.dataset.key !== undefined) {
+            focusedRow = node;
+            break;
+          }
+          node = node.parentElement;
+        }
+      }
+      const focusedKey = focusedRow ? focusedRow.dataset.key : null;
+      const focusedAction = (focusedRow && activeEl && activeEl.dataset) ? (activeEl.dataset.action || null) : null;
+      const existingRows = Array.from(container.children).filter(
+        child => child.dataset && child.dataset.key !== undefined
+      );
+      const focusedIndex = focusedRow ? existingRows.indexOf(focusedRow) : -1;
+
+      if (items.length === 0) {
+        if (emptyMessage) {
+          let emptyEl = container.querySelector(':scope > .empty-state');
+          for (const child of Array.from(container.children)) {
+            if (child !== emptyEl) {
+              child.remove();
+            }
+          }
+          if (!emptyEl) {
+            emptyEl = document.createElement('div');
+            emptyEl.className = 'empty-state';
+            container.appendChild(emptyEl);
+          }
+          if (emptyEl.textContent !== emptyMessage) {
+            emptyEl.textContent = emptyMessage;
+          }
+        } else {
+          for (const child of Array.from(container.children)) {
+            child.remove();
+          }
+        }
+        if (hadFocusInside) {
+          const fallback = resolveFallbackElement(getFallbackFocus);
+          if (fallback) {
+            fallback.focus({ preventScroll: true });
+          }
+        }
+        return true;
+      }
+
+      for (const child of Array.from(container.children)) {
+        if (!child.dataset || child.dataset.key === undefined) {
+          child.remove();
+        }
+      }
+
+      const existingByKey = new Map();
+      for (const row of existingRows) {
+        existingByKey.set(row.dataset.key, row);
+      }
+
+      const nextKeys = new Set(items.map(item => String(getKey(item))));
+      for (const [key, row] of existingByKey.entries()) {
+        if (!nextKeys.has(key)) {
+          row.remove();
+          existingByKey.delete(key);
+        }
+      }
+
+      items.forEach((item, index) => {
+        const key = String(getKey(item));
+        let row = existingByKey.get(key);
+        if (row) {
+          updateItem(row, item);
+        } else {
+          row = createItem(item);
+          row.dataset.key = key;
+          existingByKey.set(key, row);
+        }
+        const currentAtIdx = container.children[index] || null;
+        if (currentAtIdx !== row) {
+          container.insertBefore(row, currentAtIdx);
+        }
+      });
+
+      if (hadFocusInside) {
+        if (focusedKey !== null && nextKeys.has(focusedKey)) {
+          if (activeEl && activeEl.isConnected && container.contains(activeEl)) {
+            if (document.activeElement !== activeEl) {
+              activeEl.focus({ preventScroll: true });
+            }
+          } else {
+            const survivingRow = existingByKey.get(focusedKey);
+            const targetBtn = findActionButton(survivingRow, focusedAction);
+            if (targetBtn) {
+              targetBtn.focus({ preventScroll: true });
+            } else {
+              const fallback = resolveFallbackElement(getFallbackFocus);
+              if (fallback) fallback.focus({ preventScroll: true });
+            }
+          }
+        } else {
+          const remainingRows = Array.from(container.children).filter(
+            child => child.dataset && child.dataset.key !== undefined
+          );
+          let targetBtn = null;
+          if (remainingRows.length > 0) {
+            const clampedIdx = Math.min(Math.max(focusedIndex, 0), remainingRows.length - 1);
+            targetBtn = findActionButton(remainingRows[clampedIdx], focusedAction);
+            if (!targetBtn) {
+              for (let offset = 1; offset < remainingRows.length && !targetBtn; offset++) {
+                if (clampedIdx + offset < remainingRows.length) {
+                  targetBtn = findActionButton(remainingRows[clampedIdx + offset], focusedAction);
+                }
+                if (!targetBtn && clampedIdx - offset >= 0) {
+                  targetBtn = findActionButton(remainingRows[clampedIdx - offset], focusedAction);
+                }
+              }
+            }
+          }
+          if (targetBtn) {
+            targetBtn.focus({ preventScroll: true });
+          } else {
+            const fallback = resolveFallbackElement(getFallbackFocus);
+            if (fallback) fallback.focus({ preventScroll: true });
+          }
+        }
+      }
+      return true;
+    }
+
+    function createSocialBanner(item) {
+      const banner = document.createElement('div');
+      banner.className = 'request-banner';
+
+      const info = document.createElement('div');
+      const strong = document.createElement('strong');
+      const detail = document.createElement('div');
+      detail.style.fontSize = '12px';
+      detail.style.color = 'var(--muted)';
+      detail.style.marginTop = '2px';
+
+      const codeEl = document.createElement('code');
+      const suffixNode = document.createTextNode('');
+      if (item.kind === 'received-inv') {
+        detail.textContent = 'Scoped Ed25519-signed invite ready to join.';
+      } else {
+        detail.appendChild(codeEl);
+        detail.appendChild(suffixNode);
+      }
+
+      info.appendChild(strong);
+      info.appendChild(detail);
+
+      const actions = document.createElement('div');
+      actions.className = 'actions-row';
+      actions.style.marginTop = '0';
+
+      if (item.kind === 'friend-req') {
+        const acceptTrustBtn = document.createElement('button');
+        acceptTrustBtn.type = 'button';
+        acceptTrustBtn.className = 'btn-primary';
+        acceptTrustBtn.dataset.action = 'accept-trust';
+        acceptTrustBtn.textContent = 'Accept & Trust';
+        acceptTrustBtn.addEventListener('click', () => {
+          if (banner._item) acceptFriendRequest(banner._item.peer_did, true);
+        });
+
+        const acceptBtn = document.createElement('button');
+        acceptBtn.type = 'button';
+        acceptBtn.className = 'btn-secondary';
+        acceptBtn.dataset.action = 'accept';
+        acceptBtn.textContent = 'Accept';
+        acceptBtn.addEventListener('click', () => {
+          if (banner._item) acceptFriendRequest(banner._item.peer_did, false);
+        });
+
+        const declineBtn = document.createElement('button');
+        declineBtn.type = 'button';
+        declineBtn.className = 'btn-danger';
+        declineBtn.dataset.action = 'decline';
+        declineBtn.textContent = 'Decline';
+        declineBtn.addEventListener('click', () => {
+          if (banner._item) rejectFriendRequest(banner._item.peer_did);
+        });
+
+        actions.appendChild(acceptTrustBtn);
+        actions.appendChild(acceptBtn);
+        actions.appendChild(declineBtn);
+      } else if (item.kind === 'invite-req') {
+        banner.className = 'request-banner invite-req';
+
+        const approveBtn = document.createElement('button');
+        approveBtn.type = 'button';
+        approveBtn.className = 'btn-primary';
+        approveBtn.dataset.action = 'approve-invite';
+        approveBtn.textContent = 'Approve Invite';
+        approveBtn.addEventListener('click', () => {
+          if (banner._item) respondInviteRequest(banner._item.request_id, true);
+        });
+
+        const declineBtn = document.createElement('button');
+        declineBtn.type = 'button';
+        declineBtn.className = 'btn-danger';
+        declineBtn.dataset.action = 'decline-invite';
+        declineBtn.textContent = 'Decline';
+        declineBtn.addEventListener('click', () => {
+          if (banner._item) respondInviteRequest(banner._item.request_id, false);
+        });
+
+        actions.appendChild(approveBtn);
+        actions.appendChild(declineBtn);
+      } else {
+        banner.className = 'request-banner approved-inv';
+
+        const joinBtn = document.createElement('button');
+        joinBtn.type = 'button';
+        joinBtn.className = 'btn-primary';
+        joinBtn.dataset.action = 'join-received-invite';
+        joinBtn.textContent = 'Join World';
+        joinBtn.addEventListener('click', () => {
+          if (banner._item) acceptReceivedInvite(banner._item.request_id);
+        });
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'btn-secondary';
+        dismissBtn.dataset.action = 'dismiss-received-invite';
+        dismissBtn.textContent = 'Dismiss';
+        dismissBtn.addEventListener('click', () => {
+          if (banner._item) dismissReceivedInvite(banner._item.request_id);
+        });
+
+        actions.appendChild(joinBtn);
+        actions.appendChild(dismissBtn);
+      }
+
+      banner.appendChild(info);
+      banner.appendChild(actions);
+
+      banner._strongEl = strong;
+      banner._codeEl = codeEl;
+      banner._suffixNode = suffixNode;
+
+      updateSocialBanner(banner, item);
+      return banner;
+    }
+
+    function updateSocialBanner(banner, item) {
+      banner._item = item;
+      if (item.kind === 'friend-req') {
+        const title = `Friend Request from ${item.display_name}`;
+        if (banner._strongEl.textContent !== title) {
+          banner._strongEl.textContent = title;
+        }
+        const didText = shortDid(item.peer_did);
+        if (banner._codeEl.textContent !== didText) {
+          banner._codeEl.textContent = didText;
+        }
+        const suffix = item.note ? ` · "${item.note}"` : '';
+        if (banner._suffixNode.textContent !== suffix) {
+          banner._suffixNode.textContent = suffix;
+        }
+      } else if (item.kind === 'invite-req') {
+        const title = `Invite Request from ${item.requester_name}`;
+        if (banner._strongEl.textContent !== title) {
+          banner._strongEl.textContent = title;
+        }
+        const didText = shortDid(item.peer_did);
+        if (banner._codeEl.textContent !== didText) {
+          banner._codeEl.textContent = didText;
+        }
+        const suffix = item.message ? ` · "${item.message}"` : '';
+        if (banner._suffixNode.textContent !== suffix) {
+          banner._suffixNode.textContent = suffix;
+        }
+      } else {
+        const title = `${item.host_name} approved your invite to "${item.world_name}"`;
+        if (banner._strongEl.textContent !== title) {
+          banner._strongEl.textContent = title;
+        }
+      }
+    }
+
+    function createFriendRow(item) {
+      const row = document.createElement('div');
+      row.className = 'history-item';
+
+      const info = document.createElement('div');
+      info.className = 'history-info';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'friend-row-title';
+
+      const dotEl = document.createElement('span');
+      dotEl.className = 'status-dot offline';
+
+      const nameEl = document.createElement('strong');
+
+      const small = document.createElement('small');
+      const didCodeEl = document.createElement('code');
+      small.appendChild(didCodeEl);
+
+      info.appendChild(titleRow);
+      info.appendChild(small);
+      row.appendChild(info);
+
+      row._titleRow = titleRow;
+      row._dotEl = dotEl;
+      row._nameEl = nameEl;
+      row._didCodeEl = didCodeEl;
+
+      if (item.kind === 'outgoing') {
+        row.style.opacity = '0.8';
+        const pendingPill = document.createElement('span');
+        pendingPill.className = 'pill';
+        pendingPill.textContent = 'Pending Acceptance';
+        titleRow.appendChild(dotEl);
+        titleRow.appendChild(nameEl);
+        titleRow.appendChild(pendingPill);
+      } else {
+        const statusPill = document.createElement('span');
+        const worldPill = document.createElement('span');
+        worldPill.className = 'pill';
+        const trustedPill = document.createElement('span');
+        trustedPill.className = 'pill live';
+        trustedPill.textContent = 'Trusted';
+
+        const actions = document.createElement('div');
+        actions.className = 'actions-row';
+        actions.style.marginTop = '0';
+
+        const blockedPill = document.createElement('span');
+        blockedPill.className = 'pill locked';
+        blockedPill.textContent = 'Blocked';
+
+        const joinBtn = document.createElement('button');
+        joinBtn.type = 'button';
+        joinBtn.className = 'btn-primary';
+        joinBtn.dataset.action = 'join-friend';
+        joinBtn.textContent = 'Join Friend';
+        joinBtn.addEventListener('click', () => {
+          if (row._item) joinFriend(row._item.friend.peer_did);
+        });
+
+        const requestInviteBtn = document.createElement('button');
+        requestInviteBtn.type = 'button';
+        requestInviteBtn.className = 'btn-warn';
+        requestInviteBtn.dataset.action = 'request-invite';
+        requestInviteBtn.textContent = 'Request Invite';
+        requestInviteBtn.addEventListener('click', () => {
+          if (row._item) requestInvite(row._item.friend.peer_did);
+        });
+
+        const trustBtn = document.createElement('button');
+        trustBtn.type = 'button';
+        trustBtn.className = 'btn-secondary';
+        trustBtn.dataset.action = 'toggle-trust';
+        trustBtn.addEventListener('click', () => {
+          if (row._item) toggleTrustPeer(row._item.friend.peer_did, !row._item.friend.trusted);
+        });
+
+        const blockBtn = document.createElement('button');
+        blockBtn.type = 'button';
+        blockBtn.dataset.action = 'toggle-block';
+        blockBtn.addEventListener('click', () => {
+          if (row._item) toggleBlockPeer(row._item.friend.peer_did, !row._item.friend.blocked);
+        });
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'btn-secondary';
+        removeBtn.dataset.action = 'remove-friend';
+        removeBtn.textContent = 'Remove';
+        removeBtn.addEventListener('click', () => {
+          if (row._item) removeFriend(row._item.friend.peer_did);
+        });
+
+        row.appendChild(actions);
+
+        row._statusPill = statusPill;
+        row._worldPill = worldPill;
+        row._trustedPill = trustedPill;
+        row._actionsEl = actions;
+        row._blockedPill = blockedPill;
+        row._joinBtn = joinBtn;
+        row._requestInviteBtn = requestInviteBtn;
+        row._trustBtn = trustBtn;
+        row._blockBtn = blockBtn;
+        row._removeBtn = removeBtn;
+      }
+
+      updateFriendRow(row, item);
+      return row;
+    }
+
+    function updateFriendRow(row, item) {
+      row._item = item;
+      if (item.kind === 'outgoing') {
+        const out = item.req;
+        const name = String(out.display_name || '');
+        if (row._nameEl.textContent !== name) {
+          row._nameEl.textContent = name;
+        }
+        const didText = shortDid(out.peer_did);
+        if (row._didCodeEl.textContent !== didText) {
+          row._didCodeEl.textContent = didText;
+        }
+        return;
+      }
+
+      const f = item.friend;
+      const st = f.blocked ? 'offline' : (f.status || 'offline');
+      const dotClass = `status-dot ${st}`;
+      if (row._dotEl.className !== dotClass) {
+        row._dotEl.className = dotClass;
+      }
+      const name = String(f.display_name || '');
+      if (row._nameEl.textContent !== name) {
+        row._nameEl.textContent = name;
+      }
+      const statusClass = `pill status-${st}`;
+      if (row._statusPill.className !== statusClass) {
+        row._statusPill.className = statusClass;
+      }
+      const statusLabel = formatStatusLabel(st);
+      if (row._statusPill.textContent !== statusLabel) {
+        row._statusPill.textContent = statusLabel;
+      }
+
+      const titleChildren = [row._dotEl, row._nameEl, row._statusPill];
+      if (f.world_title && !f.blocked) {
+        const worldText = `In: ${f.world_title}`;
+        if (row._worldPill.textContent !== worldText) {
+          row._worldPill.textContent = worldText;
+        }
+        titleChildren.push(row._worldPill);
+      }
+      if (f.trusted && !f.blocked) {
+        titleChildren.push(row._trustedPill);
+      }
+      syncChildren(row._titleRow, titleChildren);
+
+      const didText = shortDid(f.peer_did);
+      if (row._didCodeEl.textContent !== didText) {
+        row._didCodeEl.textContent = didText;
+      }
+
+      const actionChildren = [];
+      if (f.blocked) {
+        actionChildren.push(row._blockedPill);
+      } else if (f.joinability === 'open') {
+        actionChildren.push(row._joinBtn);
+      } else if (f.joinability === 'request_invite') {
+        actionChildren.push(row._requestInviteBtn);
+      }
+
+      if (!f.blocked) {
+        const trustLabel = f.trusted ? 'Untrust' : 'Trust';
+        if (row._trustBtn.textContent !== trustLabel) {
+          row._trustBtn.textContent = trustLabel;
+        }
+        actionChildren.push(row._trustBtn);
+      }
+
+      const blockClass = f.blocked ? 'btn-secondary' : 'btn-danger';
+      if (row._blockBtn.className !== blockClass) {
+        row._blockBtn.className = blockClass;
+      }
+      const blockLabel = f.blocked ? 'Unblock' : 'Block';
+      if (row._blockBtn.textContent !== blockLabel) {
+        row._blockBtn.textContent = blockLabel;
+      }
+      actionChildren.push(row._blockBtn);
+      actionChildren.push(row._removeBtn);
+
+      syncChildren(row._actionsEl, actionChildren);
+    }
+
     function renderSocial() {
       if (!currentState) return;
       const status = currentState.presence_status || 'online';
@@ -1251,127 +1792,92 @@
         selectEl.value = status;
       }
       const dotEl = document.getElementById('local-status-dot');
-      if (dotEl) {
-        dotEl.className = `status-dot ${status}`;
+      const dotClass = `status-dot ${status}`;
+      if (dotEl && dotEl.className !== dotClass) {
+        dotEl.className = dotClass;
       }
       const codeEl = document.getElementById('my-friend-code');
-      if (codeEl && currentState.friend_code) {
+      if (codeEl && currentState.friend_code && codeEl.textContent !== currentState.friend_code) {
         codeEl.textContent = currentState.friend_code;
       }
 
+      const getFriendInputFallback = () => document.getElementById('friend-code-input');
+
       // Render pending friend requests, incoming invite requests, and approved invites.
-      const banners = [];
+      const bannerItems = [];
       const pendingFriends = (currentState.pending_friend_requests || []).filter(r => !r.outgoing);
       for (const req of pendingFriends) {
-        banners.push(`
-          <div class="request-banner">
-            <div>
-              <strong>Friend Request from ${escapeHtml(req.display_name)}</strong>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">
-                <code>${escapeHtml(shortDid(req.peer_did))}</code>${req.note ? ` · "${escapeHtml(req.note)}"` : ''}
-              </div>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              <button class="btn-primary" onclick="acceptFriendRequest('${escapeHtml(req.peer_did)}', true)">Accept &amp; Trust</button>
-              <button class="btn-secondary" onclick="acceptFriendRequest('${escapeHtml(req.peer_did)}', false)">Accept</button>
-              <button class="btn-danger" onclick="rejectFriendRequest('${escapeHtml(req.peer_did)}')">Decline</button>
-            </div>
-          </div>
-        `);
+        bannerItems.push({
+          kind: 'friend-req',
+          key: `friend-req:${req.peer_did}`,
+          peer_did: req.peer_did,
+          display_name: req.display_name,
+          note: req.note || '',
+        });
       }
 
       const inviteReqs = currentState.pending_invite_requests || [];
       for (const req of inviteReqs) {
-        banners.push(`
-          <div class="request-banner invite-req">
-            <div>
-              <strong>Invite Request from ${escapeHtml(req.requester_name)}</strong>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">
-                <code>${escapeHtml(shortDid(req.peer_did))}</code>${req.message ? ` · "${escapeHtml(req.message)}"` : ''}
-              </div>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              <button class="btn-primary" onclick="respondInviteRequest('${escapeHtml(req.request_id)}', true)">Approve Invite</button>
-              <button class="btn-danger" onclick="respondInviteRequest('${escapeHtml(req.request_id)}', false)">Decline</button>
-            </div>
-          </div>
-        `);
+        bannerItems.push({
+          kind: 'invite-req',
+          key: `invite-req:${req.request_id}`,
+          request_id: req.request_id,
+          peer_did: req.peer_did,
+          requester_name: req.requester_name,
+          message: req.message || '',
+        });
       }
 
       const receivedInvs = currentState.received_invites || [];
       for (const inv of receivedInvs) {
-        banners.push(`
-          <div class="request-banner approved-inv">
-            <div>
-              <strong>${escapeHtml(inv.host_name)} approved your invite to "${escapeHtml(inv.world_name)}"</strong>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">Scoped Ed25519-signed invite ready to join.</div>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              <button class="btn-primary" onclick="acceptReceivedInvite('${escapeHtml(inv.request_id)}')">Join World</button>
-              <button class="btn-secondary" onclick="dismissReceivedInvite('${escapeHtml(inv.request_id)}')">Dismiss</button>
-            </div>
-          </div>
-        `);
+        bannerItems.push({
+          kind: 'received-inv',
+          key: `received-inv:${inv.request_id}`,
+          request_id: inv.request_id,
+          host_name: inv.host_name,
+          world_name: inv.world_name,
+        });
       }
-      document.getElementById('social-banners').innerHTML = banners.join('');
+
+      reconcileKeyedList(document.getElementById('social-banners'), bannerItems, {
+        snapshotKey: JSON.stringify(bannerItems),
+        getKey: item => item.key,
+        createItem: createSocialBanner,
+        updateItem: updateSocialBanner,
+        emptyMessage: null,
+        getFallbackFocus: getFriendInputFallback,
+      });
 
       // Render Friends Roster
       const friends = currentState.friends || [];
       const outgoing = (currentState.pending_friend_requests || []).filter(r => r.outgoing);
-      document.getElementById('friends-count-pill').textContent = `${friends.length} Friend${friends.length === 1 ? '' : 's'}`;
-
-      const listEl = document.getElementById('friends-list');
-      if (friends.length === 0 && outgoing.length === 0) {
-        listEl.innerHTML = '<div class="empty-state">No friends yet. Copy your Friend Code above and share it with a friend to connect.</div>';
-        return;
+      const friendsCountText = `${friends.length} Friend${friends.length === 1 ? '' : 's'}`;
+      const friendsCountEl = document.getElementById('friends-count-pill');
+      if (friendsCountEl && friendsCountEl.textContent !== friendsCountText) {
+        friendsCountEl.textContent = friendsCountText;
       }
 
-      const rows = friends.map(f => {
-        const st = f.blocked ? 'offline' : (f.status || 'offline');
-        const joinBtn = f.blocked
-          ? '<span class="pill locked">Blocked</span>'
-          : f.joinability === 'open'
-            ? `<button class="btn-primary" onclick="joinFriend('${escapeHtml(f.peer_did)}')">Join Friend</button>`
-            : f.joinability === 'request_invite'
-              ? `<button class="btn-warn" onclick="requestInvite('${escapeHtml(f.peer_did)}')">Request Invite</button>`
-              : '';
-        return `
-          <div class="history-item">
-            <div class="history-info">
-              <div class="friend-row-title">
-                <span class="status-dot ${st}"></span>
-                <strong>${escapeHtml(f.display_name)}</strong>
-                <span class="pill status-${st}">${formatStatusLabel(st)}</span>
-                ${f.world_title && !f.blocked ? `<span class="pill">In: ${escapeHtml(f.world_title)}</span>` : ''}
-                ${f.trusted && !f.blocked ? '<span class="pill live">Trusted</span>' : ''}
-              </div>
-              <small><code>${escapeHtml(shortDid(f.peer_did))}</code></small>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              ${joinBtn}
-              ${!f.blocked ? `<button class="btn-secondary" onclick="toggleTrustPeer('${escapeHtml(f.peer_did)}', ${!f.trusted})">${f.trusted ? 'Untrust' : 'Trust'}</button>` : ''}
-              <button class="${f.blocked ? 'btn-secondary' : 'btn-danger'}" onclick="toggleBlockPeer('${escapeHtml(f.peer_did)}', ${!f.blocked})">${f.blocked ? 'Unblock' : 'Block'}</button>
-              <button class="btn-secondary" onclick="removeFriend('${escapeHtml(f.peer_did)}')">Remove</button>
-            </div>
-          </div>
-        `;
+      const friendItems = [
+        ...friends.map(friend => ({
+          kind: 'friend',
+          key: `friend:${friend.peer_did}`,
+          friend,
+        })),
+        ...outgoing.map(req => ({
+          kind: 'outgoing',
+          key: `outgoing:${req.peer_did}`,
+          req,
+        })),
+      ];
+
+      reconcileKeyedList(document.getElementById('friends-list'), friendItems, {
+        snapshotKey: JSON.stringify(friendItems),
+        getKey: item => item.key,
+        createItem: createFriendRow,
+        updateItem: updateFriendRow,
+        emptyMessage: 'No friends yet. Copy your Friend Code above and share it with a friend to connect.',
+        getFallbackFocus: getFriendInputFallback,
       });
-
-      for (const out of outgoing) {
-        rows.push(`
-          <div class="history-item" style="opacity:0.8;">
-            <div class="history-info">
-              <div class="friend-row-title">
-                <span class="status-dot offline"></span>
-                <strong>${escapeHtml(out.display_name)}</strong>
-                <span class="pill">Pending Acceptance</span>
-              </div>
-              <small><code>${escapeHtml(shortDid(out.peer_did))}</code></small>
-            </div>
-          </div>
-        `);
-      }
-      listEl.innerHTML = rows.join('');
     }
 
     function escapeHtml(str) {
@@ -1471,7 +1977,7 @@
       if (row._bookmarkBtn.getAttribute('aria-pressed') !== bookmarkPressed) {
         row._bookmarkBtn.setAttribute('aria-pressed', bookmarkPressed);
       }
-      const bookmarkLabel = `Bookmark ${worldName}`;
+      const bookmarkLabel = bookmarked ? `Bookmarked ${worldName}` : `Bookmark ${worldName}`;
       if (row._bookmarkBtn.getAttribute('aria-label') !== bookmarkLabel) {
         row._bookmarkBtn.setAttribute('aria-label', bookmarkLabel);
       }
@@ -1482,116 +1988,28 @@
       }
     }
 
-    function renderHistoryEmptyState(list, message, hadFocusedRow) {
-      let emptyEl = list.querySelector(':scope > .empty-state');
-      for (const child of Array.from(list.children)) {
-        if (child !== emptyEl) {
-          child.remove();
-        }
-      }
-      if (!emptyEl) {
-        emptyEl = document.createElement('div');
-        emptyEl.className = 'empty-state';
-        list.appendChild(emptyEl);
-      }
-      if (emptyEl.textContent !== message) {
-        emptyEl.textContent = message;
-      }
-      if (hadFocusedRow) {
-        const activeTab = getActiveHistoryTab();
-        if (activeTab) activeTab.focus();
-      }
-    }
-
     function renderHistory() {
       const list = document.getElementById('history-list');
       const history = (currentState && Array.isArray(currentState.history)) ? currentState.history : [];
-      const snapshotKey = JSON.stringify({ filter: historyFilter, history });
-      if (snapshotKey === lastHistorySnapshotKey) {
-        return;
-      }
-      lastHistorySnapshotKey = snapshotKey;
-
-      const activeEl = document.activeElement;
-      const focusedRow = (activeEl && list.contains(activeEl)) ? activeEl.closest('.history-item') : null;
-      const focusedId = focusedRow ? focusedRow.dataset.worldId : null;
-      const focusedAction = (focusedRow && activeEl && activeEl.dataset) ? activeEl.dataset.action : null;
-      const existingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
-      const focusedIndex = focusedRow ? existingRows.indexOf(focusedRow) : -1;
-
-      if (history.length === 0) {
-        renderHistoryEmptyState(
-          list,
-          'No worlds visited yet. Create or join a world above to save it here.',
-          focusedId !== null
-        );
-        return;
-      }
-
       const items = historyFilter === 'bookmarked'
         ? history.filter(h => h.bookmarked)
         : history;
+      const emptyMessage = history.length === 0
+        ? 'No worlds visited yet. Create or join a world above to save it here.'
+        : 'No bookmarked worlds yet. Click ☆ on any recent world to bookmark it.';
 
-      if (items.length === 0) {
-        renderHistoryEmptyState(
-          list,
-          'No bookmarked worlds yet. Click ☆ on any recent world to bookmark it.',
-          focusedId !== null
-        );
-        return;
-      }
-
-      for (const emptyEl of Array.from(list.querySelectorAll(':scope > .empty-state'))) {
-        emptyEl.remove();
-      }
-
-      const existingById = new Map();
-      for (const row of existingRows) {
-        existingById.set(row.dataset.worldId, row);
-      }
-
-      const nextIds = new Set(items.map(item => String(item.id)));
-      for (const [id, row] of existingById.entries()) {
-        if (!nextIds.has(id)) {
-          row.remove();
-          existingById.delete(id);
-        }
-      }
-
-      items.forEach((item, index) => {
-        const id = String(item.id);
-        let row = existingById.get(id);
-        if (row) {
-          updateHistoryRow(row, item);
-        } else {
-          row = createHistoryRow(item);
-        }
-        const currentAtIdx = list.children[index] || null;
-        if (currentAtIdx !== row) {
-          list.insertBefore(row, currentAtIdx);
-        }
+      reconcileKeyedList(list, items, {
+        snapshotKey: JSON.stringify({
+          filter: historyFilter,
+          emptyMessage: items.length === 0 ? emptyMessage : null,
+          items,
+        }),
+        getKey: item => String(item.id),
+        createItem: createHistoryRow,
+        updateItem: updateHistoryRow,
+        emptyMessage,
+        getFallbackFocus: getActiveHistoryTab,
       });
-
-      if (focusedId !== null) {
-        if (nextIds.has(focusedId)) {
-          if (activeEl && activeEl.isConnected && document.activeElement !== activeEl) {
-            activeEl.focus({ preventScroll: true });
-          }
-        } else {
-          const remainingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
-          if (remainingRows.length > 0) {
-            const targetRow = remainingRows[Math.min(Math.max(focusedIndex, 0), remainingRows.length - 1)];
-            const targetBtn = (focusedAction && targetRow.querySelector(`button[data-action="${focusedAction}"]`))
-              || targetRow.querySelector('button');
-            if (targetBtn) {
-              targetBtn.focus();
-            }
-          } else {
-            const activeTab = getActiveHistoryTab();
-            if (activeTab) activeTab.focus();
-          }
-        }
-      }
     }
 
     function renderState() {
