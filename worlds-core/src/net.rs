@@ -26,6 +26,11 @@ use crate::safety::PeerSafetyStore;
 use crate::session::WorldSession;
 use crate::world_doc::WorldDoc;
 
+/// Hardened 1-to-1 P2P host/join lifecycle re-exported under canonical `net`.
+pub mod direct {
+    pub use crate::direct::*;
+}
+
 /// Bounded capacity of the remote avatar pose stream. Slow consumers drop older
 /// poses rather than blocking network receive or growing memory unboundedly.
 pub const AVATAR_CHANNEL_CAPACITY: usize = 256;
@@ -990,7 +995,6 @@ impl PeerSession {
             _ => None,
         }
     }
-
     /// Send a CRDT diff for host admission; returns the host's verdict.
     pub async fn send_diff(&self, diff: &[u8]) -> Result<String, BoxError> {
         {

@@ -1,3 +1,10 @@
+//! Versioned Linkpoint Compatibility Contract schemas (`SCHEMA_VERSION = 1`).
+//!
+//! Ported from the retired `linkpoint-core` crate into canonical `worlds-core`
+//! so `Linkpoint-Android`, iOS, desktop, and XR clients share one exact contract
+//! for DID-to-Linkpoint identity mappings, portable avatar manifests,
+//! cryptographic inventory receipts, and `linkpoint://world/join?v=1&...` deep links.
+
 use std::collections::HashSet;
 use std::str::FromStr;
 
@@ -5,7 +12,7 @@ use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::manifold::ManifoldKind;
+use crate::manifold::Manifold;
 
 /// Current version of the Linkpoint Compatibility Contract schemas.
 ///
@@ -121,7 +128,7 @@ impl IdentityMapping {
     }
 }
 
-/// Rig profile for portable avatars across Godot 4 and `Linkpoint-Android`.
+/// Rig profile for portable avatars across Filament and `Linkpoint-Android` shells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AvatarRigProfile {
@@ -377,8 +384,8 @@ impl InventoryReceipt {
     }
 }
 
-/// Versioned deep link wrapping an `iroh` `EndpointTicket` for `Linkpoint-Android`
-/// and Godot 4 clients.
+/// Versioned deep link wrapping an `iroh` `EndpointTicket` for `Linkpoint-Android`,
+/// iOS, desktop, and XR clients.
 ///
 /// URI format:
 /// `linkpoint://world/join?v=1&ticket=<EndpointTicket>&world_id=<id>&manifold=<sphere|ring|flat>&name=<percent-encoded>`
@@ -387,7 +394,7 @@ pub struct WorldInviteLink {
     pub schema_version: u32,
     pub world_id: String,
     pub world_name: String,
-    pub manifold: ManifoldKind,
+    pub manifold: Manifold,
     pub ticket: String,
 }
 
@@ -395,7 +402,7 @@ impl WorldInviteLink {
     pub fn new(
         world_id: impl Into<String>,
         world_name: impl Into<String>,
-        manifold: ManifoldKind,
+        manifold: Manifold,
         ticket: &EndpointTicket,
     ) -> Self {
         Self {
@@ -552,9 +559,10 @@ impl WorldInviteLink {
             .or_else(|| val.get("manifold"))
             .and_then(|v| v.as_str())
         {
-            Some(m) => ManifoldKind::parse(m)
-                .ok_or_else(|| CompatError::InvalidDeepLink(uri.to_string()))?,
-            None => ManifoldKind::Sphere,
+            Some(m) => {
+                Manifold::parse(m).ok_or_else(|| CompatError::InvalidDeepLink(uri.to_string()))?
+            }
+            None => Manifold::Sphere,
         };
 
         let link = Self {
@@ -572,7 +580,7 @@ impl WorldInviteLink {
         let mut version: Option<u32> = None;
         let mut ticket: Option<String> = None;
         let mut world_id: Option<String> = None;
-        let mut manifold = ManifoldKind::Sphere;
+        let mut manifold = Manifold::Sphere;
         let mut world_name = String::new();
 
         for pair in query.split('&') {
@@ -594,12 +602,12 @@ impl WorldInviteLink {
                 "ticket" => ticket = Some(decoded),
                 "world_id" => world_id = Some(decoded),
                 "manifold" => {
-                    manifold = ManifoldKind::parse(&decoded)
+                    manifold = Manifold::parse(&decoded)
                         .ok_or_else(|| CompatError::InvalidDeepLink(uri.to_string()))?;
                 }
                 "name" => world_name = decoded,
                 _ => {
-                    // Forward-compatible: ignore unknown query parameters
+                    // Forward-compatible: ignore unknown query parameters.
                 }
             }
         }
@@ -794,7 +802,7 @@ mod tests {
     fn world_invite_link_emits_canonical_and_parses_all_three_uri_forms() {
         let secret = iroh::SecretKey::generate();
         let ticket = EndpointTicket::new(iroh::EndpointAddr::new(secret.public()));
-        let invite = WorldInviteLink::new("world-99", "Aurora Ring", ManifoldKind::Ring, &ticket);
+        let invite = WorldInviteLink::new("world-99", "Aurora Ring", Manifold::Ring, &ticket);
 
         // 1. Canonical linkpoint://join#<payload>
         let canonical = invite.to_deep_link_uri().expect("canonical URI");

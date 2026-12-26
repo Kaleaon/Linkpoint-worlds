@@ -409,7 +409,7 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Test and package linkpoint-worlds crate
+      - name: Test and package worlds-core crate
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -440,11 +440,11 @@ jobs:
           fi
 
           rm -rf target/package
-          cargo test --locked -p linkpoint-worlds
-          cargo package --locked -p linkpoint-worlds
+          cargo test --locked -p worlds-core --lib
+          cargo package --locked -p worlds-core
 
           shopt -s nullglob
-          crates=( target/package/linkpoint-worlds-*.crate )
+          crates=( target/package/worlds-core-*.crate )
           if [ "${#crates[@]}" -ne 1 ] || [ ! -s "${crates[0]}" ]; then
             echo "Expected exactly one non-empty .crate archive in target/package/, found ${#crates[@]}" >&2
             exit 1
@@ -553,7 +553,7 @@ jobs:
             fi
             crate_rel="${crate_entry#"${CRATE_PREFIX}"}"
             case "$crate_rel" in
-              Cargo.toml | Cargo.toml.orig | Cargo.lock | README.md | .cargo_vcs_info.json | src/* | tests/*)
+              Cargo.toml | Cargo.toml.orig | Cargo.lock | README.md | .cargo_vcs_info.json | build.rs | include/* | src/* | tests/* | benches/*)
                 ;;
               *)
                 echo "Unexpected file in ${CRATE_BASENAME}: ${crate_rel}" >&2

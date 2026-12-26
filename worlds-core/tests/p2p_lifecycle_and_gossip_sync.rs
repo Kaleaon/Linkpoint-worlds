@@ -17,7 +17,7 @@ use loro::{ExportMode, LoroDoc, LoroValue};
 use n0_future::Stream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use worlds_core::direct::{
+use worlds_core::net::direct::{
     new_host_doc, run_host_with_endpoint, run_join_with_endpoint, run_session_with_config,
     DirectConfig, DirectStatus, ALPN,
 };
