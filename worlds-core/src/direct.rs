@@ -1,6 +1,6 @@
 //! Section 6: Hardened 1-to-1 P2P networking (`iroh` + `loro` live diffs + datagrams).
 //!
-//! Preserves the existing `ALPN`, 32-byte `AvatarPacket` wire format, and `LoroDoc` CRDT schema
+//! Preserves the canonical `ALPN`, 48-byte `AvatarPacket` wire format, and `LoroDoc` CRDT schema
 //! (`world` and `props` maps) while adding:
 //! - Loop-based `run_host` that accepts reconnecting peers and exits cleanly on `None`.
 //! - Bounded exponential-backoff `run_join` reusing the cached `EndpointTicket` with status events.
@@ -30,16 +30,13 @@ use crate::envelope::{
     DiffKind, SignedDiffEnvelope, MAX_CRDT_ENVELOPE_FRAME_BYTES, MSG_CAPABILITY_GRANT,
     MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
+pub use crate::net::ALPN;
+pub use crate::packet::{AvatarPacket, AVATAR_PACKET_LEN};
 use crate::verify::{verify_and_import_envelope, ModerationEvent, ModerationReason};
-
-/// Application-layer protocol identifier for 1-to-1 P2P planet sessions.
-pub const ALPN: &[u8] = b"planet-mvp/1";
 
 /// Maximum accepted CRDT frame payload size (`MAX_DIFF_BYTES` + envelope overhead)
 /// to guard against corrupt or oversized length prefixes.
 const MAX_CRDT_FRAME_BYTES: usize = MAX_CRDT_ENVELOPE_FRAME_BYTES;
-
-pub use crate::avatar::AvatarPacket;
 
 /// Lifecycle and recovery status events emitted to callers/UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -843,7 +840,7 @@ pub async fn run_datagram_loop(
                 _ = recv_cancel.cancelled() => return Ok(()),
                 res = recv_conn.read_datagram() => match res {
                     Ok(bytes) => {
-                        if let Some(pkt) = AvatarPacket::from_bytes(&bytes) {
+                        if let Some(pkt) = AvatarPacket::decode(&bytes) {
                             if pkt.tick > last_tick {
                                 last_tick = pkt.tick;
                                 if pkt.tick % 20 == 0 {
@@ -872,13 +869,13 @@ pub async fn run_datagram_loop(
             }
             _ = interval.tick() => {
                 let angle = tick as f32 * 0.05;
-                let pkt = AvatarPacket {
-                    pos: [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
-                    rot: [0.0, 0.0, 0.0, 1.0],
+                let pkt = AvatarPacket::from_pose(
+                    [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
                     tick,
-                };
+                );
 
-                if let Err(e) = conn.send_datagram(Bytes::copy_from_slice(&pkt.to_bytes())) {
+                if let Err(e) = conn.send_datagram(Bytes::copy_from_slice(&pkt.encode())) {
                     cancel.cancel();
                     break Err(anyhow!("datagram send failed: {e}"));
                 }
@@ -897,22 +894,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn avatar_packet_roundtrip_32_bytes() {
-        let pkt = AvatarPacket {
-            pos: [1.5, -2.25, 50.0],
-            rot: [
+    fn avatar_packet_roundtrip_48_bytes() {
+        let pkt = AvatarPacket::from_pose(
+            [1.5, -2.25, 50.0],
+            [
                 0.0,
                 std::f32::consts::FRAC_1_SQRT_2,
                 0.0,
                 std::f32::consts::FRAC_1_SQRT_2,
             ],
-            tick: 42,
-        };
-        let bytes = pkt.to_bytes();
-        assert_eq!(bytes.len(), 32);
-        let decoded = AvatarPacket::from_bytes(&bytes).expect("valid 32-byte packet");
+            42,
+        );
+        let bytes = pkt.encode();
+        assert_eq!(bytes.len(), AVATAR_PACKET_LEN);
+        let decoded = AvatarPacket::decode(&bytes).expect("valid 48-byte packet");
         assert_eq!(decoded, pkt);
-        assert!(AvatarPacket::from_bytes(&bytes[..31]).is_none());
+        assert!(AvatarPacket::decode(&bytes[..47]).is_none());
     }
 
     #[test]
