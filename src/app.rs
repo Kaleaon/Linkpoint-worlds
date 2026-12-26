@@ -32,6 +32,146 @@ pub const DEFAULT_MAX_LOD0_TRIANGLES: u32 = 20_000;
 /// Duration (in seconds) that a triggered procedural emote animation plays.
 const EMOTE_DURATION_SECS: f32 = 2.5;
 
+/// Minimum vertical clearance (meters) above `surface_radius_at` when teleporting.
+pub const TELEPORT_SURFACE_CLEARANCE: f32 = 2.0;
+
+/// Active local avatar locomotion mode shown in the HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MovementMode {
+    #[default]
+    Walk,
+    Sprint,
+    Fly,
+}
+
+impl MovementMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Walk => "Walk",
+            Self::Sprint => "Sprint",
+            Self::Fly => "Fly",
+        }
+    }
+}
+
+/// Parsed in-world slash command from the chat input bar.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatCommand {
+    LandmarkSave { name: String },
+    LandmarkList,
+    LandmarkDelete { name: String },
+    TeleportLandmark { name: String },
+    TeleportCoords { x: f32, y: f32, z: f32 },
+    Invalid(String),
+}
+
+/// Parses `/lm` and `/tp` slash commands from chat input.
+/// Returns `None` for regular chat messages.
+pub fn parse_chat_command(input: &str) -> Option<ChatCommand> {
+    let trimmed = input.trim();
+    if trimmed == "/lm" || trimmed.starts_with("/lm ") {
+        let rest = trimmed.strip_prefix("/lm").unwrap_or("").trim();
+        if rest == "list" {
+            return Some(ChatCommand::LandmarkList);
+        }
+        if let Some(name_raw) = rest.strip_prefix("save") {
+            let name = name_raw.trim();
+            if name.is_empty() || (!rest.starts_with("save ") && rest != "save") {
+                return Some(ChatCommand::Invalid("Usage: /lm save <name>".to_string()));
+            }
+            return Some(ChatCommand::LandmarkSave {
+                name: name.to_string(),
+            });
+        }
+        if let Some(name_raw) = rest
+            .strip_prefix("del")
+            .or_else(|| rest.strip_prefix("delete"))
+        {
+            let valid_prefix = rest.starts_with("del ") || rest.starts_with("delete ");
+            let name = name_raw.trim();
+            if !valid_prefix || name.is_empty() {
+                return Some(ChatCommand::Invalid("Usage: /lm del <name>".to_string()));
+            }
+            return Some(ChatCommand::LandmarkDelete {
+                name: name.to_string(),
+            });
+        }
+        return Some(ChatCommand::Invalid(
+            "Usage: /lm save <name> | /lm list | /lm del <name>".to_string(),
+        ));
+    }
+
+    if trimmed == "/tp" || trimmed.starts_with("/tp ") {
+        let rest = trimmed.strip_prefix("/tp").unwrap_or("").trim();
+        if rest.is_empty() {
+            return Some(ChatCommand::Invalid(
+                "Usage: /tp <name> | /tp <x> <y> <z>".to_string(),
+            ));
+        }
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.len() == 3 {
+            if let (Ok(x), Ok(y), Ok(z)) = (
+                tokens[0].parse::<f32>(),
+                tokens[1].parse::<f32>(),
+                tokens[2].parse::<f32>(),
+            ) {
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Some(ChatCommand::Invalid(
+                        "Teleport coordinates must be finite numbers".to_string(),
+                    ));
+                }
+                return Some(ChatCommand::TeleportCoords { x, y, z });
+            }
+        }
+        return Some(ChatCommand::TeleportLandmark {
+            name: rest.to_string(),
+        });
+    }
+
+    None
+}
+
+/// Validates a teleport destination and clamps its radius safely above `surface_radius_at`
+/// plus [`TELEPORT_SURFACE_CLEARANCE`] and within the planet flight ceiling.
+pub fn compute_safe_teleport_position(
+    target: Vec3,
+    params: PlanetParams,
+    max_flight_altitude: f32,
+) -> Result<Vec3, String> {
+    if !target.is_finite() {
+        return Err("Teleport destination must have finite coordinates".to_string());
+    }
+    let dir = target.try_normalize().unwrap_or(Vec3::Y);
+    let min_r = surface_radius_at(dir, params.seed, params.radius) + TELEPORT_SURFACE_CLEARANCE;
+    let ceiling = if max_flight_altitude.is_finite() {
+        (params.radius + max_flight_altitude.max(TELEPORT_SURFACE_CLEARANCE)).max(min_r)
+    } else {
+        min_r
+    };
+    let clamped_r = target.length().clamp(min_r, ceiling);
+    Ok(dir * clamped_r)
+}
+
+/// Formats a remote peer's floating nameplate label including flying, speaking, and emote badges.
+pub fn format_remote_nameplate_label(
+    display_name: &str,
+    flying: bool,
+    speaking: bool,
+    emote: EmoteKind,
+) -> String {
+    let mut label = display_name.to_string();
+    if flying {
+        label.push_str(" [FLYING]");
+    }
+    if speaking {
+        label.push_str(" [SPEAKING]");
+    }
+    if emote != EmoteKind::None {
+        label.push_str(&format!(" [{}]", emote.label()));
+    }
+    label
+}
+
 /// Rig profile matching `AvatarRigProfile` in the Linkpoint Compatibility Contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AvatarRigKind {
@@ -211,6 +351,8 @@ pub fn run_app(mode: NetMode) {
             max_lod0_triangles: DEFAULT_MAX_LOD0_TRIANGLES,
             safe_mode: false,
             local_voice_active: false,
+            local_is_flying: false,
+            movement_mode: MovementMode::Walk,
             local_emote: EmoteKind::None,
             local_emote_timer: 0.0,
         })
@@ -282,6 +424,8 @@ struct WorldState {
     max_lod0_triangles: u32,
     safe_mode: bool,
     local_voice_active: bool,
+    local_is_flying: bool,
+    movement_mode: MovementMode,
     local_emote: EmoteKind,
     local_emote_timer: f32,
 }
@@ -305,6 +449,7 @@ struct RemotePeerSocialState {
     emote: EmoteKind,
     emote_timer: f32,
     voice_active: bool,
+    flying: bool,
 }
 
 #[derive(Resource, Default)]
@@ -642,6 +787,8 @@ fn poll_network_events(
                 } else {
                     chat_ui.typing_peers.remove(&peer_slot);
                 }
+                remote_avatars.social.entry(peer_slot).or_default().flying =
+                    (avatar_flags & flags::FLYING) != 0;
             }
             NetEvent::ChatReceived(msg) => {
                 chat_ui.push_message(msg);
@@ -662,12 +809,25 @@ fn poll_network_events(
     }
 }
 
+fn push_system_chat(chat_ui: &mut ChatUiState, world_state: &mut WorldState, text: String) {
+    world_state.status_line = text.clone();
+    chat_ui.push_message(ChatMessage {
+        channel: ChatChannel::Say,
+        sender_slot: 0,
+        sender_id: "System".to_string(),
+        recipient_slot: None,
+        timestamp_ms: 0,
+        body: text,
+    });
+}
+
 fn chat_input_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut key_events: EventReader<KeyboardInput>,
     net: Res<NetResource>,
     remote_avatars: Res<RemoteAvatars>,
-    mut chat_ui: ResMut<ChatUiState>,
+    (mut world_state, mut chat_ui): (ResMut<WorldState>, ResMut<ChatUiState>),
+    mut player_q: Query<(&mut LocalPlayer, &mut Transform, &mut Velocity)>,
 ) {
     if !chat_ui.input_active {
         // Drain stale key events while chat is unfocused.
@@ -695,12 +855,16 @@ fn chat_input_system(
     if keys.just_pressed(KeyCode::Enter) {
         let body = std::mem::take(&mut chat_ui.input_buffer);
         if !body.trim().is_empty() {
-            let recipient = if chat_ui.channel == ChatChannel::DirectMessage {
-                chat_ui.dm_target_slot.or(Some(0))
+            if let Some(cmd) = parse_chat_command(&body) {
+                execute_chat_command(cmd, &net.0, &mut world_state, &mut chat_ui, &mut player_q);
             } else {
-                None
-            };
-            net.0.send_chat(chat_ui.channel, recipient, body);
+                let recipient = if chat_ui.channel == ChatChannel::DirectMessage {
+                    chat_ui.dm_target_slot.or(Some(0))
+                } else {
+                    None
+                };
+                net.0.send_chat(chat_ui.channel, recipient, body);
+            }
         }
         chat_ui.input_active = false;
         key_events.clear();
@@ -732,6 +896,166 @@ fn chat_input_system(
             _ => {}
         }
     }
+}
+
+fn execute_chat_command(
+    cmd: ChatCommand,
+    net: &NetHandle,
+    world_state: &mut WorldState,
+    chat_ui: &mut ChatUiState,
+    player_q: &mut Query<(&mut LocalPlayer, &mut Transform, &mut Velocity)>,
+) {
+    match cmd {
+        ChatCommand::Invalid(msg) => {
+            push_system_chat(chat_ui, world_state, msg);
+        }
+        ChatCommand::LandmarkSave { name } => {
+            let Ok((_, player_tf, _)) = player_q.get_single() else {
+                push_system_chat(chat_ui, world_state, "Player not ready".to_string());
+                return;
+            };
+            let creator = world_state
+                .local_peer_id
+                .as_deref()
+                .unwrap_or("local-offline");
+            match net.crdt.save_landmark(
+                &name,
+                player_tf.translation.to_array(),
+                player_tf.rotation.to_array(),
+                creator,
+            ) {
+                Ok(lm) => {
+                    if net.is_host_or_offline() {
+                        world_state.mark_autosave_dirty();
+                    }
+                    push_system_chat(
+                        chat_ui,
+                        world_state,
+                        format!(
+                            "Saved landmark '{}' at ({:.1}, {:.1}, {:.1})",
+                            lm.name, lm.pos[0], lm.pos[1], lm.pos[2]
+                        ),
+                    );
+                }
+                Err(err) => {
+                    push_system_chat(chat_ui, world_state, format!("Landmark save failed: {err}"));
+                }
+            }
+        }
+        ChatCommand::LandmarkList => {
+            let landmarks = net.crdt.list_landmarks();
+            if landmarks.is_empty() {
+                push_system_chat(
+                    chat_ui,
+                    world_state,
+                    "No landmarks saved. Use /lm save <name>.".to_string(),
+                );
+            } else {
+                let names: Vec<String> = landmarks
+                    .iter()
+                    .map(|lm| {
+                        format!(
+                            "{} ({:.0},{:.0},{:.0})",
+                            lm.name, lm.pos[0], lm.pos[1], lm.pos[2]
+                        )
+                    })
+                    .collect();
+                push_system_chat(
+                    chat_ui,
+                    world_state,
+                    format!("Landmarks ({}): {}", landmarks.len(), names.join(", ")),
+                );
+            }
+        }
+        ChatCommand::LandmarkDelete { name } => match net.crdt.delete_landmark(&name) {
+            Ok(true) => {
+                if net.is_host_or_offline() {
+                    world_state.mark_autosave_dirty();
+                }
+                push_system_chat(chat_ui, world_state, format!("Deleted landmark '{name}'"));
+            }
+            Ok(false) => {
+                push_system_chat(chat_ui, world_state, format!("Landmark '{name}' not found"));
+            }
+            Err(err) => {
+                push_system_chat(
+                    chat_ui,
+                    world_state,
+                    format!("Landmark delete failed: {err}"),
+                );
+            }
+        },
+        ChatCommand::TeleportLandmark { name } => {
+            let Some(lm) = net.crdt.get_landmark(&name) else {
+                push_system_chat(chat_ui, world_state, format!("Landmark '{name}' not found"));
+                return;
+            };
+            let target = Vec3::from_array(lm.pos);
+            let rot = Quat::from_array(lm.rot);
+            teleport_local_player(
+                target,
+                Some(rot),
+                Some(&lm.name),
+                world_state,
+                chat_ui,
+                player_q,
+            );
+        }
+        ChatCommand::TeleportCoords { x, y, z } => {
+            teleport_local_player(
+                Vec3::new(x, y, z),
+                None,
+                None,
+                world_state,
+                chat_ui,
+                player_q,
+            );
+        }
+    }
+}
+
+fn teleport_local_player(
+    target: Vec3,
+    target_rot: Option<Quat>,
+    label: Option<&str>,
+    world_state: &mut WorldState,
+    chat_ui: &mut ChatUiState,
+    player_q: &mut Query<(&mut LocalPlayer, &mut Transform, &mut Velocity)>,
+) {
+    let Ok((mut player, mut player_tf, mut velocity)) = player_q.get_single_mut() else {
+        push_system_chat(chat_ui, world_state, "Player not ready".to_string());
+        return;
+    };
+    let safe_pos = match compute_safe_teleport_position(
+        target,
+        world_state.params,
+        player.controller.max_flight_altitude,
+    ) {
+        Ok(pos) => pos,
+        Err(err) => {
+            push_system_chat(chat_ui, world_state, err);
+            return;
+        }
+    };
+    player
+        .controller
+        .teleport_to(Vec3::ZERO, safe_pos, target_rot);
+    player_tf.translation = safe_pos;
+    player_tf.rotation = player.controller.orientation;
+    velocity.linvel = Vec3::ZERO;
+    velocity.angvel = Vec3::ZERO;
+
+    let msg = match label {
+        Some(name) => format!(
+            "Teleported to '{}' ({:.1}, {:.1}, {:.1})",
+            name, safe_pos.x, safe_pos.y, safe_pos.z
+        ),
+        None => format!(
+            "Teleported to ({:.1}, {:.1}, {:.1})",
+            safe_pos.x, safe_pos.y, safe_pos.z
+        ),
+    };
+    push_system_chat(chat_ui, world_state, msg);
 }
 
 fn rebuild_planet_if_needed(
@@ -791,7 +1115,7 @@ fn player_controller_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut mouse_motion: EventReader<MouseMotion>,
-    (world_state, chat_ui): (Res<WorldState>, Res<ChatUiState>),
+    (mut world_state, chat_ui): (ResMut<WorldState>, Res<ChatUiState>),
     mut player_q: Query<(&mut LocalPlayer, &mut Transform, &mut Velocity)>,
     mut camera_q: Query<&mut Transform, (With<OrbitCamera>, Without<LocalPlayer>)>,
 ) {
@@ -801,7 +1125,18 @@ fn player_controller_system(
 
     let dt = time.delta_secs().min(0.05);
     let mut move_input = Vec2::ZERO;
+    let mut is_flying = player.controller.is_flying;
+    let mut sprint_pressed = false;
+    let mut vertical_input = 0.0_f32;
     if !chat_ui.input_active {
+        if keys.just_pressed(KeyCode::KeyF) {
+            is_flying = !is_flying;
+            world_state.status_line = if is_flying {
+                "Flight mode: ON".to_string()
+            } else {
+                "Flight mode: OFF".to_string()
+            };
+        }
         if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
             move_input.y += 1.0;
         }
@@ -814,6 +1149,18 @@ fn player_controller_system(
         if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
             move_input.x -= 1.0;
         }
+        sprint_pressed = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        if is_flying {
+            if keys.pressed(KeyCode::Space) {
+                vertical_input += 1.0;
+            }
+            if keys.pressed(KeyCode::KeyC)
+                || keys.pressed(KeyCode::ControlLeft)
+                || keys.pressed(KeyCode::ControlRight)
+            {
+                vertical_input -= 1.0;
+            }
+        }
     }
 
     let mut look_delta = Vec2::ZERO;
@@ -824,7 +1171,7 @@ fn player_controller_system(
     if mouse_buttons.pressed(MouseButton::Right) {
         look_delta = raw_mouse * 0.005;
     }
-    // Keyboard camera orbit fallback for trackpads/testing.
+    // Keyboard camera orbit fallback for trackpads/testing (`Z` replaces `F` so `F` toggles flight).
     if !chat_ui.input_active {
         if keys.pressed(KeyCode::KeyQ) {
             look_delta.x -= 1.8 * dt;
@@ -835,15 +1182,17 @@ fn player_controller_system(
         if keys.pressed(KeyCode::KeyR) {
             look_delta.y -= 1.2 * dt;
         }
-        if keys.pressed(KeyCode::KeyF) {
+        if keys.pressed(KeyCode::KeyZ) {
             look_delta.y += 1.2 * dt;
         }
     }
 
     let dir = player_tf.translation.normalize_or(Vec3::Y);
     let ground_r = surface_radius_at(dir, world_state.params.seed, world_state.params.radius);
-    let is_grounded = player_tf.translation.length() <= ground_r + 1.35;
-    let jump_pressed = !chat_ui.input_active && keys.just_pressed(KeyCode::Space);
+    let is_grounded = !is_flying && player_tf.translation.length() <= ground_r + 1.35;
+    let jump_pressed = !chat_ui.input_active && !is_flying && keys.just_pressed(KeyCode::Space);
+    let max_altitude_radius =
+        Some(world_state.params.radius + player.controller.max_flight_altitude);
 
     let (new_vel, cam_pos, cam_rot) = player.controller.compute_step_velocity(StepInput {
         planet_center: Vec3::ZERO,
@@ -853,8 +1202,21 @@ fn player_controller_system(
         look_delta,
         jump_pressed,
         is_grounded,
+        fly: is_flying,
+        sprint: sprint_pressed,
+        vertical_input,
+        max_altitude_radius,
         dt,
     });
+
+    world_state.local_is_flying = player.controller.is_flying;
+    world_state.movement_mode = if player.controller.is_flying {
+        MovementMode::Fly
+    } else if is_grounded && sprint_pressed {
+        MovementMode::Sprint
+    } else {
+        MovementMode::Walk
+    };
 
     velocity.linvel = new_vel;
     player_tf.rotation = player.controller.orientation;
@@ -932,7 +1294,7 @@ fn emote_and_avatar_input_system(
     }
 
     let mut avatar_changed = false;
-    if keys.just_pressed(KeyCode::KeyC) {
+    if !world_state.local_is_flying && keys.just_pressed(KeyCode::KeyC) {
         world_state.avatar_preset_idx = (world_state.avatar_preset_idx + 1) % AVATAR_PRESETS.len();
         avatar_changed = true;
     }
@@ -1529,20 +1891,13 @@ fn update_remote_nameplates_system(
             .map(|p| p.display_name)
             .unwrap_or_else(|| format!("Peer #{}", plate_text.peer_slot));
 
-        let (speaking, emote) = remote_avatars
+        let (flying, speaking, emote) = remote_avatars
             .social
             .get(&plate_text.peer_slot)
-            .map(|s| (s.voice_active, s.emote))
-            .unwrap_or((false, EmoteKind::None));
+            .map(|s| (s.flying, s.voice_active, s.emote))
+            .unwrap_or((false, false, EmoteKind::None));
 
-        let mut label = display_name;
-        if speaking {
-            label.push_str(" [SPEAKING]");
-        }
-        if emote != EmoteKind::None {
-            label.push_str(&format!(" [{}]", emote.label()));
-        }
-        text.0 = label;
+        text.0 = format_remote_nameplate_label(&display_name, flying, speaking, emote);
 
         let alpha = positions
             .get(&plate_text.peer_slot)
@@ -1563,13 +1918,13 @@ fn stream_local_avatar_system(
     net: Res<NetResource>,
     chat_ui: Res<ChatUiState>,
     mut world_state: ResMut<WorldState>,
-    player_q: Query<&Transform, With<LocalPlayer>>,
+    player_q: Query<(&Transform, &LocalPlayer)>,
 ) {
     world_state.avatar_send_timer.tick(time.delta());
     if !world_state.avatar_send_timer.just_finished() {
         return;
     }
-    let Ok(player_tf) = player_q.get_single() else {
+    let Ok((player_tf, player)) = player_q.get_single() else {
         return;
     };
     let pkt = AvatarPacket {
@@ -1579,6 +1934,12 @@ fn stream_local_avatar_system(
     };
     world_state.avatar_tick = world_state.avatar_tick.wrapping_add(1);
     let mut avatar_flags = 0u32;
+    if player.controller.is_grounded && !player.controller.is_flying {
+        avatar_flags |= flags::GROUNDED;
+    }
+    if player.controller.is_flying {
+        avatar_flags |= flags::FLYING;
+    }
     if chat_ui.input_active {
         avatar_flags |= flags::TYPING;
     }
@@ -1665,10 +2026,11 @@ fn update_hud_system(
 
     text.0 = format!(
         "Linkpoint Worlds [{}]  |  Seed: {}  Radius: {:.1}m  |  Peers: {}/{}  Props: {}\n\
-         Shape: [1] Cube  [2] Sphere  [3] Pillar  (Active: {})\n\
+         Mode: {}  |  Shape: [1] Cube  [2] Sphere  [3] Pillar  (Active: {})\n\
          Emotes: [4] Wave [5] Nod [6] Cheer [7] Clap [8] Sit [9] Shrug  |  [P] Voice\n\
          Avatar: [C] {}  |  [V] Safe Mode: {}\n\
-         Move: WASD + Space  |  Orbit: Right-Drag or Q/E/R/F\n\
+         Move: WASD + Shift Sprint + Space Jump/Climb + F Fly (C/Ctrl Descend)  |  Orbit: Right-Drag or Q/E/R/Z\n\
+         Landmarks: /lm save <name>  |  /lm list  |  /lm del <name>  |  /tp <name|x y z>\n\
          Build: Left-Click/B Place  |  Tab Select  |  M Move  |  X Delete{}\n\
          Ticket: {}\n\
          Status: {}",
@@ -1678,6 +2040,7 @@ fn update_hud_system(
         world_state.peer_count,
         MAX_PEERS,
         synced.entities.len(),
+        world_state.movement_mode.label(),
         world_state.selected_kind.label(),
         preset.label,
         safe_label,
@@ -1752,5 +2115,92 @@ mod tests {
         assert_eq!(compute_nameplate_alpha(5.0), 1.0);
         assert!(compute_nameplate_alpha(30.0) > 0.0 && compute_nameplate_alpha(30.0) < 1.0);
         assert_eq!(compute_nameplate_alpha(65.0), 0.0);
+    }
+
+    #[test]
+    fn chat_command_parser_handles_landmarks_and_teleports() {
+        assert_eq!(parse_chat_command("hello world"), None);
+        assert_eq!(
+            parse_chat_command("/lm save North Plaza"),
+            Some(ChatCommand::LandmarkSave {
+                name: "North Plaza".to_string()
+            })
+        );
+        assert_eq!(
+            parse_chat_command("/lm list"),
+            Some(ChatCommand::LandmarkList)
+        );
+        assert_eq!(
+            parse_chat_command("/lm del North Plaza"),
+            Some(ChatCommand::LandmarkDelete {
+                name: "North Plaza".to_string()
+            })
+        );
+        assert_eq!(
+            parse_chat_command("/tp North Plaza"),
+            Some(ChatCommand::TeleportLandmark {
+                name: "North Plaza".to_string()
+            })
+        );
+        assert_eq!(
+            parse_chat_command("/tp 10.5 -20 35.25"),
+            Some(ChatCommand::TeleportCoords {
+                x: 10.5,
+                y: -20.0,
+                z: 35.25
+            })
+        );
+        assert!(matches!(
+            parse_chat_command("/tp NaN 0 0"),
+            Some(ChatCommand::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_chat_command("/lm save"),
+            Some(ChatCommand::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn safe_teleport_clamps_above_terrain_and_rejects_non_finite() {
+        let params = PlanetParams {
+            seed: 42,
+            radius: 64.0,
+        };
+        assert!(
+            compute_safe_teleport_position(Vec3::new(f32::NAN, 0.0, 0.0), params, 256.0).is_err()
+        );
+        assert!(
+            compute_safe_teleport_position(Vec3::new(0.0, f32::INFINITY, 0.0), params, 256.0)
+                .is_err()
+        );
+
+        // Underground coordinate is clamped safely above surface_radius_at + TELEPORT_SURFACE_CLEARANCE.
+        let underground = Vec3::new(0.0, 10.0, 0.0);
+        let safe = compute_safe_teleport_position(underground, params, 256.0).expect("clamped");
+        let dir = safe.normalize();
+        let min_r = surface_radius_at(dir, params.seed, params.radius) + TELEPORT_SURFACE_CLEARANCE;
+        assert!(safe.length() >= min_r - 1e-4);
+
+        // Extreme altitude is clamped to planet_radius + max_flight_altitude.
+        let space = Vec3::new(0.0, 5000.0, 0.0);
+        let clamped =
+            compute_safe_teleport_position(space, params, 256.0).expect("clamped ceiling");
+        assert!((clamped.length() - (params.radius + 256.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn remote_nameplate_label_includes_flying_badge() {
+        assert_eq!(
+            format_remote_nameplate_label("Nova", true, false, EmoteKind::None),
+            "Nova [FLYING]"
+        );
+        assert_eq!(
+            format_remote_nameplate_label("Nova", true, true, EmoteKind::Wave),
+            "Nova [FLYING] [SPEAKING] [Wave]"
+        );
+        assert_eq!(
+            format_remote_nameplate_label("Nova", false, false, EmoteKind::None),
+            "Nova"
+        );
     }
 }

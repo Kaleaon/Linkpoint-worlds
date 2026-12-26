@@ -10,6 +10,18 @@ pub const ANTIPODAL_DOT_THRESHOLD: f32 = -0.999;
 /// Default avatar movement speed in meters per second (design doc Section 4.2).
 pub const DEFAULT_MOVE_SPEED: f32 = 8.0;
 
+/// Default avatar flight speed in meters per second (matching `worlds_core::terrain::FLY_SPEED`).
+pub const DEFAULT_FLY_SPEED: f32 = 14.0;
+
+/// Default ground sprint speed multiplier applied above walk speed while grounded.
+pub const DEFAULT_SPRINT_MULTIPLIER: f32 = 1.6;
+
+/// Default radial climb/descent speed while flying in meters per second (`FLY_SPEED * 0.6`).
+pub const DEFAULT_FLY_VERTICAL_SPEED: f32 = 8.4;
+
+/// Default maximum flight altitude above planet radius (meters) to preserve float precision.
+pub const DEFAULT_MAX_FLIGHT_ALTITUDE: f32 = 256.0;
+
 /// Default gravitational acceleration in meters per second squared (design doc Section 4.2).
 pub const DEFAULT_GRAVITY: f32 = 9.81;
 
@@ -383,6 +395,12 @@ pub struct StepInput {
     pub look_delta: Vec2,
     pub jump_pressed: bool,
     pub is_grounded: bool,
+    pub fly: bool,
+    pub sprint: bool,
+    /// Radial climb (`+1.0`) or descent (`-1.0`) thrust input while flying.
+    pub vertical_input: f32,
+    /// Optional radial altitude ceiling from `planet_center` (e.g. `planet_radius + max_flight_altitude`).
+    pub max_altitude_radius: Option<f32>,
     pub dt: f32,
 }
 
@@ -402,6 +420,14 @@ pub struct SphericalController {
     pub is_flying: bool,
     /// Tangent-plane movement speed in meters per second.
     pub move_speed: f32,
+    /// Tangent-plane movement speed while flying in meters per second.
+    pub fly_speed: f32,
+    /// Speed multiplier applied to `move_speed` while sprinting on the ground.
+    pub sprint_multiplier: f32,
+    /// Radial climb/descent speed while flying in meters per second.
+    pub fly_vertical_speed: f32,
+    /// Configurable flight altitude ceiling above planet radius in meters.
+    pub max_flight_altitude: f32,
     /// Upward jump velocity applied along local `up` in meters per second.
     pub jump_speed: f32,
     /// Maximum upward terrain step height (meters) allowed while grounded.
@@ -452,6 +478,10 @@ impl SphericalController {
             is_grounded: false,
             is_flying: false,
             move_speed: DEFAULT_MOVE_SPEED,
+            fly_speed: DEFAULT_FLY_SPEED,
+            sprint_multiplier: DEFAULT_SPRINT_MULTIPLIER,
+            fly_vertical_speed: DEFAULT_FLY_VERTICAL_SPEED,
+            max_flight_altitude: DEFAULT_MAX_FLIGHT_ALTITUDE,
             jump_speed: DEFAULT_JUMP_SPEED,
             max_step_height: DEFAULT_MAX_STEP_HEIGHT,
             gravity: DEFAULT_GRAVITY,
@@ -819,14 +849,17 @@ impl SphericalController {
     }
 
     /// Computes the next velocity vector in tangent space while preserving
-    /// radial velocity and applying local gravity (and optional jump impulse).
+    /// radial velocity and applying local gravity (and optional jump impulse),
+    /// or suppressing gravity and applying flight speed + bounded radial thrust
+    /// when `input.fly` is enabled.
     ///
     /// Used directly by the Bevy + Rapier physics integration system so Rapier
     /// resolves trimesh collisions while global gravity remains `Vec3::ZERO`.
     pub fn compute_step_velocity(&mut self, input: StepInput) -> (Vec3, Vec3, Quat) {
         self.position = input.current_pos;
         self.velocity = input.current_vel;
-        self.is_grounded = input.is_grounded;
+        self.is_grounded = input.is_grounded && !input.fly;
+        self.is_flying = input.fly;
 
         let target_up = self.align_and_yaw(input.planet_center, input.look_delta.x);
 
@@ -835,20 +868,66 @@ impl SphericalController {
         let wish_dir =
             (right * input.move_input.x + forward * input.move_input.y).normalize_or_zero();
 
-        let mut radial_speed = self.velocity.dot(target_up);
-        if input.is_grounded && input.jump_pressed {
-            radial_speed = self.jump_speed;
+        let horizontal_speed = if self.is_flying {
+            sanitize_finite(self.fly_speed).max(0.0)
+        } else if input.is_grounded && input.sprint {
+            sanitize_finite(self.move_speed).max(0.0)
+                * sanitize_finite(self.sprint_multiplier).max(1.0)
         } else {
-            radial_speed -= self.gravity * input.dt;
-            // Clamp terminal radial fall speed to avoid tunneling on low frame rates.
-            radial_speed = radial_speed.max(-25.0);
-        }
+            sanitize_finite(self.move_speed).max(0.0)
+        };
 
-        let new_velocity = (wish_dir * self.move_speed) + (target_up * radial_speed);
+        let radial_speed = if self.is_flying {
+            let vertical = sanitize_finite(input.vertical_input).clamp(-1.0, 1.0);
+            let mut climb = vertical * sanitize_finite(self.fly_vertical_speed).max(0.0);
+            if let Some(max_r) = input.max_altitude_radius {
+                if max_r.is_finite() && max_r > 0.0 && climb > 0.0 {
+                    let dist = (input.current_pos - input.planet_center).length();
+                    if dist >= max_r {
+                        climb = 0.0;
+                    } else if input.dt > 0.0 && input.dt.is_finite() {
+                        climb = climb.min(((max_r - dist) / input.dt).max(0.0));
+                    }
+                }
+            }
+            climb
+        } else {
+            let mut speed = self.velocity.dot(target_up);
+            if input.is_grounded && input.jump_pressed {
+                speed = self.jump_speed;
+            } else {
+                speed -= self.gravity * input.dt;
+                // Clamp terminal radial fall speed to avoid tunneling on low frame rates.
+                speed = speed.max(-25.0);
+            }
+            speed
+        };
+
+        let new_velocity = (wish_dir * horizontal_speed) + (target_up * radial_speed);
         self.velocity = new_velocity;
 
         let (cam_pos, cam_rot) = self.compute_camera(target_up, input.look_delta.y);
         (new_velocity, cam_pos, cam_rot)
+    }
+
+    /// Teleports the controller to `destination`, clears linear velocity, and
+    /// aligns character orientation to the new local surface normal via
+    /// antipodal-safe parallel transport.
+    pub fn teleport_to(
+        &mut self,
+        planet_center: Vec3,
+        destination: Vec3,
+        orientation: Option<Quat>,
+    ) -> Vec3 {
+        self.position = destination;
+        self.velocity = Vec3::ZERO;
+        self.is_grounded = false;
+        if let Some(rot) = orientation {
+            if rot.is_finite() && rot.length_squared() > 1e-8 {
+                self.orientation = rot.normalize();
+            }
+        }
+        self.align_and_yaw(planet_center, 0.0)
     }
 
     /// Standalone kinematic step (integrates position directly), useful for
@@ -869,6 +948,10 @@ impl SphericalController {
             look_delta,
             jump_pressed: false,
             is_grounded: false,
+            fly: false,
+            sprint: false,
+            vertical_input: 0.0,
+            max_altitude_radius: None,
             dt,
         });
         self.position += vel * dt;
@@ -1815,5 +1898,167 @@ mod tests {
             "retracted camera should stay above flat floor, got y = {}",
             cam_pos.y
         );
+    }
+
+    #[test]
+    fn compute_step_velocity_supports_sprint_and_returns_to_walk_speed() {
+        let mut ctrl = SphericalController::new_for_sphere(Vec3::new(0.0, 34.0, 0.0), Vec3::ZERO);
+        let dt = 1.0 / 60.0;
+
+        let (walk_vel, _, _) = ctrl.compute_step_velocity(StepInput {
+            planet_center: Vec3::ZERO,
+            current_pos: ctrl.position,
+            current_vel: Vec3::ZERO,
+            move_input: Vec2::new(0.0, 1.0),
+            look_delta: Vec2::ZERO,
+            jump_pressed: false,
+            is_grounded: true,
+            fly: false,
+            sprint: false,
+            vertical_input: 0.0,
+            max_altitude_radius: None,
+            dt,
+        });
+        let walk_horiz = Vec2::new(walk_vel.x, walk_vel.z).length();
+        assert!((walk_horiz - 8.5).abs() < 1e-4, "walk_horiz={walk_horiz}");
+
+        let (sprint_vel, _, _) = ctrl.compute_step_velocity(StepInput {
+            planet_center: Vec3::ZERO,
+            current_pos: ctrl.position,
+            current_vel: Vec3::ZERO,
+            move_input: Vec2::new(0.0, 1.0),
+            look_delta: Vec2::ZERO,
+            jump_pressed: false,
+            is_grounded: true,
+            fly: false,
+            sprint: true,
+            vertical_input: 0.0,
+            max_altitude_radius: None,
+            dt,
+        });
+        let sprint_horiz = Vec2::new(sprint_vel.x, sprint_vel.z).length();
+        assert!(
+            sprint_horiz > 8.5 + 1.0,
+            "sprint must exceed 8.5 m/s walk speed, got {sprint_horiz}"
+        );
+        assert!((sprint_horiz - 8.5 * ctrl.sprint_multiplier).abs() < 1e-4);
+
+        // Releasing Shift returns to 8.5 m/s walk speed.
+        let (after_release_vel, _, _) = ctrl.compute_step_velocity(StepInput {
+            planet_center: Vec3::ZERO,
+            current_pos: ctrl.position,
+            current_vel: sprint_vel,
+            move_input: Vec2::new(0.0, 1.0),
+            look_delta: Vec2::ZERO,
+            jump_pressed: false,
+            is_grounded: true,
+            fly: false,
+            sprint: false,
+            vertical_input: 0.0,
+            max_altitude_radius: None,
+            dt,
+        });
+        let after_horiz = Vec2::new(after_release_vel.x, after_release_vel.z).length();
+        assert!((after_horiz - 8.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn compute_step_velocity_flight_suppresses_gravity_and_respects_ceiling() {
+        let planet_radius = 64.0;
+        let mut ctrl = SphericalController::new_for_sphere(
+            Vec3::new(0.0, planet_radius + 10.0, 0.0),
+            Vec3::ZERO,
+        );
+        let dt = 1.0 / 60.0;
+        let ceiling = planet_radius + ctrl.max_flight_altitude;
+
+        // Hover in flight: gravity is suppressed and horizontal speed matches FLY_SPEED (14.0).
+        let (fly_vel, _, _) = ctrl.compute_step_velocity(StepInput {
+            planet_center: Vec3::ZERO,
+            current_pos: ctrl.position,
+            current_vel: Vec3::new(0.0, -12.0, 0.0),
+            move_input: Vec2::new(0.0, 1.0),
+            look_delta: Vec2::ZERO,
+            jump_pressed: false,
+            is_grounded: false,
+            fly: true,
+            sprint: false,
+            vertical_input: 0.0,
+            max_altitude_radius: Some(ceiling),
+            dt,
+        });
+        assert!(ctrl.is_flying);
+        assert!(fly_vel.y.abs() < 1e-5, "flight must suppress gravity");
+        assert!((Vec2::new(fly_vel.x, fly_vel.z).length() - DEFAULT_FLY_SPEED).abs() < 1e-4);
+
+        // Ascend and descend while flying.
+        let (climb_vel, _, _) = ctrl.compute_step_velocity(StepInput {
+            planet_center: Vec3::ZERO,
+            current_pos: ctrl.position,
+            current_vel: Vec3::ZERO,
+            move_input: Vec2::ZERO,
+            look_delta: Vec2::ZERO,
+            jump_pressed: false,
+            is_grounded: false,
+            fly: true,
+            sprint: false,
+            vertical_input: 1.0,
+            max_altitude_radius: Some(ceiling),
+            dt,
+        });
+        assert!((climb_vel.y - DEFAULT_FLY_VERTICAL_SPEED).abs() < 1e-4);
+
+        let (descend_vel, _, _) = ctrl.compute_step_velocity(StepInput {
+            planet_center: Vec3::ZERO,
+            current_pos: ctrl.position,
+            current_vel: Vec3::ZERO,
+            move_input: Vec2::ZERO,
+            look_delta: Vec2::ZERO,
+            jump_pressed: false,
+            is_grounded: false,
+            fly: true,
+            sprint: false,
+            vertical_input: -1.0,
+            max_altitude_radius: Some(ceiling),
+            dt,
+        });
+        assert!((descend_vel.y + DEFAULT_FLY_VERTICAL_SPEED).abs() < 1e-4);
+
+        // At ceiling, upward thrust is clamped to zero.
+        let (ceiling_vel, _, _) = ctrl.compute_step_velocity(StepInput {
+            planet_center: Vec3::ZERO,
+            current_pos: Vec3::new(0.0, ceiling + 0.5, 0.0),
+            current_vel: Vec3::ZERO,
+            move_input: Vec2::ZERO,
+            look_delta: Vec2::ZERO,
+            jump_pressed: false,
+            is_grounded: false,
+            fly: true,
+            sprint: false,
+            vertical_input: 1.0,
+            max_altitude_radius: Some(ceiling),
+            dt,
+        });
+        assert!(
+            ceiling_vel.y <= 0.0,
+            "upward climb at flight ceiling must be clamped, got {}",
+            ceiling_vel.y
+        );
+    }
+
+    #[test]
+    fn teleport_to_clears_velocity_and_aligns_orientation_to_surface_normal() {
+        let mut ctrl = SphericalController::new_for_sphere(Vec3::new(0.0, 34.0, 0.0), Vec3::ZERO);
+        ctrl.velocity = Vec3::new(3.0, -20.0, 4.0);
+        ctrl.is_grounded = true;
+
+        // Teleport to the antipode (south pole) with no explicit orientation.
+        let south_dest = Vec3::new(0.0, -40.0, 0.0);
+        let new_up = ctrl.teleport_to(Vec3::ZERO, south_dest, None);
+        assert_eq!(ctrl.position, south_dest);
+        assert_eq!(ctrl.velocity, Vec3::ZERO);
+        assert!(!ctrl.is_grounded);
+        assert!((new_up - Vec3::NEG_Y).length() < 1e-5);
+        assert!(((ctrl.orientation * Vec3::Y) - Vec3::NEG_Y).length() < 1e-4);
     }
 }

@@ -605,3 +605,89 @@ fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
     peer1.shutdown();
     host.shutdown();
 }
+
+#[test]
+fn p2p_flying_flag_replicates_and_landmarks_persist_across_checkpoints() {
+    use linkpoint_worlds::protocol::flags;
+
+    let mut host = NetHandle::start_local(NetMode::Host {
+        seed: 8080,
+        radius: 64.0,
+        world_path: None,
+        no_save: true,
+    });
+    let ticket = wait_for_ticket(&host, Duration::from_secs(10));
+
+    let mut peer1 = NetHandle::start_local(NetMode::Join { ticket });
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = host.drain_events();
+            let _ = peer1.drain_events();
+            peer1.crdt.world_params() == Some((8080, 64.0))
+        }),
+        "peer1 did not receive initial WorldCrdt snapshot"
+    );
+
+    // Verify flags::FLYING replicates over datagrams without touching WorldCrdt.
+    let mut tick = 1u32;
+    let mut host_saw_flying = false;
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            tick += 1;
+            peer1.publish_local_avatar_with_flags(
+                AvatarPacket {
+                    pos: [0.0, 82.0, 0.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                    tick,
+                },
+                flags::FLYING,
+            );
+            for ev in host.drain_events() {
+                if let NetEvent::RemoteAvatar { flags: f, .. } = ev {
+                    if (f & flags::FLYING) != 0 {
+                        host_saw_flying = true;
+                    }
+                }
+            }
+            let _ = peer1.drain_events();
+            host_saw_flying
+        }),
+        "host did not observe FLYING flag on remote avatar"
+    );
+
+    // Host saves a landmark, takes a checkpoint (F5), adds a temporary landmark, then rolls back (F9).
+    host.crdt
+        .save_landmark("Plaza", [0.0, 68.0, 0.0], [0.0, 0.0, 0.0, 1.0], "host-1")
+        .expect("save Plaza landmark");
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = host.drain_events();
+            let _ = peer1.drain_events();
+            peer1.crdt.get_landmark("Plaza").is_some()
+        }),
+        "peer1 did not receive replicated Plaza landmark"
+    );
+
+    host.save_checkpoint(Some("with-plaza"), false)
+        .expect("save checkpoint");
+    host.crdt
+        .save_landmark("Temp", [10.0, 68.0, 0.0], [0.0, 0.0, 0.0, 1.0], "host-1")
+        .expect("save Temp landmark");
+    assert_eq!(host.crdt.list_landmarks().len(), 2);
+
+    host.rollback_checkpoint().expect("rollback checkpoint");
+    assert!(host.crdt.get_landmark("Plaza").is_some());
+    assert!(host.crdt.get_landmark("Temp").is_none());
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = host.drain_events();
+            let _ = peer1.drain_events();
+            peer1.crdt.get_landmark("Plaza").is_some() && peer1.crdt.get_landmark("Temp").is_none()
+        }),
+        "peer1 did not converge on restored checkpoint landmarks"
+    );
+
+    peer1.shutdown();
+    host.shutdown();
+}

@@ -220,4 +220,4 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
-pub use world_doc::{PeerProfile, SceneProp};
+pub use world_doc::{Landmark, PeerProfile, SceneProp, MAX_LANDMARKS};
