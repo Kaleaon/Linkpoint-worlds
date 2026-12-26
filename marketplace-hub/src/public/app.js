@@ -1,5 +1,6 @@
 import { blake3Hex } from '../crypto/blake3.mjs';
 import { createTabsController } from './components/tabs.js';
+import { renderListPreservingFocus } from './components/list-focus.js';
 import { announceStatus, announceAlert } from './announcer.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -913,16 +914,83 @@ function renderCart() {
   const totalsEl = document.getElementById('checkoutTotals');
   const paymentMethodField = document.getElementById('paymentMethodField');
   const checkoutBtn = document.getElementById('checkoutBtn');
-  clearChildren(listEl);
   clearChildren(totalsEl);
 
+  renderListPreservingFocus(listEl, () => {
+    clearChildren(listEl);
+
+    if (!state.cart.items.length) {
+      listEl.appendChild(
+        el('p', {
+          className: 'muted',
+          attrs: { tabindex: '-1', 'data-empty-state': 'cart' },
+          text: 'Your cart is empty. Browse the Catalog to try on items or add them to your cart.',
+        }),
+      );
+      return;
+    }
+
+    for (const i of state.cart.items) {
+      const recipientName = resolveDisplayName(i.recipientDid);
+      const isFree = i.priceCents === 0;
+      const card = el(
+        'div',
+        { className: 'status-card', style: { marginBottom: '10px' } },
+        el(
+          'div',
+          { className: 'row-between' },
+          el(
+            'div',
+            {},
+            el('strong', { text: i.title }),
+            el(
+              'div',
+              { className: 'muted' },
+              `${i.storefrontName} • `,
+              i.giftToDid ? 'Gift for: ' : 'For: ',
+              el('strong', { text: recipientName }),
+              i.giftToDid ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
+              isFree ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
+            ),
+          ),
+          el(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+            el('span', {
+              className: isFree ? 'price free' : 'price',
+              text: isFree ? 'FREE' : fmtUsd(i.priceCents),
+            }),
+            el('button', {
+              className: 'btn danger',
+              dataset: { removeCart: i.cartItemId },
+              text: 'Remove',
+              onClick: async () => {
+                try {
+                  const { cart } = await api(
+                    `/api/cart/items/${encodeURIComponent(i.cartItemId)}`,
+                    { method: 'DELETE' },
+                  );
+                  state.cart = cart;
+                  renderCart();
+                  const remaining = cart.itemCount || 0;
+                  const remainingText =
+                    remaining === 0
+                      ? 'Cart is now empty.'
+                      : `${remaining} ${remaining === 1 ? 'item' : 'items'} remaining in cart.`;
+                  announceStatus(`Removed ${i.title || 'item'} from cart. ${remainingText}`);
+                } catch (err) {
+                  showToast(err.message, true);
+                }
+              },
+            }),
+          ),
+        ),
+      );
+      listEl.appendChild(card);
+    }
+  });
+
   if (!state.cart.items.length) {
-    listEl.appendChild(
-      el('p', {
-        className: 'muted',
-        text: 'Your cart is empty. Browse the Catalog to try on items or add them to your cart.',
-      }),
-    );
     appendChildren(totalsEl, [
       el(
         'div',
@@ -945,65 +1013,6 @@ function renderCart() {
   const isFreeCart = state.cart.totalCents === 0;
   if (paymentMethodField) paymentMethodField.classList.toggle('hidden', isFreeCart);
   checkoutBtn.textContent = isFreeCart ? 'Claim Free Items' : 'Complete Purchase';
-
-  for (const i of state.cart.items) {
-    const recipientName = resolveDisplayName(i.recipientDid);
-    const isFree = i.priceCents === 0;
-    const card = el(
-      'div',
-      { className: 'status-card', style: { marginBottom: '10px' } },
-      el(
-        'div',
-        { className: 'row-between' },
-        el(
-          'div',
-          {},
-          el('strong', { text: i.title }),
-          el(
-            'div',
-            { className: 'muted' },
-            `${i.storefrontName} • `,
-            i.giftToDid ? 'Gift for: ' : 'For: ',
-            el('strong', { text: recipientName }),
-            i.giftToDid ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
-            isFree ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
-          ),
-        ),
-        el(
-          'div',
-          { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-          el('span', {
-            className: isFree ? 'price free' : 'price',
-            text: isFree ? 'FREE' : fmtUsd(i.priceCents),
-          }),
-          el('button', {
-            className: 'btn danger',
-            dataset: { removeCart: i.cartItemId },
-            text: 'Remove',
-            onClick: async () => {
-              try {
-                const { cart } = await api(
-                  `/api/cart/items/${encodeURIComponent(i.cartItemId)}`,
-                  { method: 'DELETE' },
-                );
-                state.cart = cart;
-                renderCart();
-                const remaining = cart.itemCount || 0;
-                const remainingText =
-                  remaining === 0
-                    ? 'Cart is now empty.'
-                    : `${remaining} ${remaining === 1 ? 'item' : 'items'} remaining in cart.`;
-                announceStatus(`Removed ${i.title || 'item'} from cart. ${remainingText}`);
-              } catch (err) {
-                showToast(err.message, true);
-              }
-            },
-          }),
-        ),
-      ),
-    );
-    listEl.appendChild(card);
-  }
 
   const itemLabel = state.cart.itemCount === 1 ? '1 item' : `${state.cart.itemCount} items`;
   appendChildren(totalsEl, [
@@ -1115,102 +1124,105 @@ async function loadOrders() {
   state.inventory = data.inventory;
 
   const listEl = document.getElementById('inventoryList');
-  clearChildren(listEl);
+  renderListPreservingFocus(listEl, () => {
+    clearChildren(listEl);
 
-  if (!state.inventory.length) {
-    listEl.appendChild(
-      el('div', {
-        className: 'card muted',
-        text: "You haven't purchased any items yet. Browse the Catalog to find something you like.",
-      }),
-    );
-    return;
-  }
-
-  for (const lic of state.inventory) {
-    const ownedVer = lic.ownedVersion || 1;
-    const latestVer = lic.latestVersion || ownedVer;
-    const versions = Array.isArray(lic.availableVersions) && lic.availableVersions.length
-      ? [...lic.availableVersions].sort((a, b) => b.version - a.version)
-      : [{ version: ownedVer, releaseNotes: 'Installed version' }];
-
-    const versionSelect = el('select', {
-      className: 'version-select',
-      attrs: { 'aria-label': `Select version to redeliver for ${lic.listingTitle}` },
-    });
-    for (const v of versions) {
-      const tags = [];
-      if (v.version === latestVer) tags.push('Latest');
-      if (v.version === ownedVer) tags.push('Installed');
-      const suffix = tags.length ? ` (${tags.join(', ')})` : '';
-      versionSelect.appendChild(createOption(String(v.version), `v${v.version}${suffix}`));
+    if (!state.inventory.length) {
+      listEl.appendChild(
+        el('div', {
+          className: 'card muted',
+          attrs: { tabindex: '-1', 'data-empty-state': 'inventory' },
+          text: "You haven't purchased any items yet. Browse the Catalog to find something you like.",
+        }),
+      );
+      return;
     }
-    versionSelect.value = String(latestVer);
 
-    const card = el(
-      'div',
-      { className: 'card' },
-      el(
+    for (const lic of state.inventory) {
+      const ownedVer = lic.ownedVersion || 1;
+      const latestVer = lic.latestVersion || ownedVer;
+      const versions = Array.isArray(lic.availableVersions) && lic.availableVersions.length
+        ? [...lic.availableVersions].sort((a, b) => b.version - a.version)
+        : [{ version: ownedVer, releaseNotes: 'Installed version' }];
+
+      const versionSelect = el('select', {
+        className: 'version-select',
+        attrs: { 'aria-label': `Select version to redeliver for ${lic.listingTitle}` },
+      });
+      for (const v of versions) {
+        const tags = [];
+        if (v.version === latestVer) tags.push('Latest');
+        if (v.version === ownedVer) tags.push('Installed');
+        const suffix = tags.length ? ` (${tags.join(', ')})` : '';
+        versionSelect.appendChild(createOption(String(v.version), `v${v.version}${suffix}`));
+      }
+      versionSelect.value = String(latestVer);
+
+      const card = el(
         'div',
-        { className: 'row-between' },
+        { className: 'card' },
         el(
           'div',
-          {},
+          { className: 'row-between' },
           el(
-            'h3',
-            { style: { margin: '0' } },
-            `${lic.listingTitle} `,
-            el('span', {
-              className: `badge ${lic.revoked ? 'red' : 'green'}`,
-              text: lic.revoked ? 'Refunded' : 'Active',
+            'div',
+            {},
+            el(
+              'h3',
+              { style: { margin: '0' } },
+              `${lic.listingTitle} `,
+              el('span', {
+                className: `badge ${lic.revoked ? 'red' : 'green'}`,
+                text: lic.revoked ? 'Refunded' : 'Active',
+              }),
+              ' ',
+              el('span', { className: 'badge', text: `v${ownedVer}` }),
+              lic.updateAvailable
+                ? [' ', el('span', { className: 'badge amber', text: `Update Available (v${latestVer})` })]
+                : null,
+              lic.listingStatus === 'unlisted'
+                ? [' ', el('span', { className: 'badge', text: 'Unlisted' })]
+                : null,
+              lic.priceCents === 0 ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
+              lic.isGift ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
+            ),
+            el(
+              'p',
+              { className: 'muted' },
+              `Order ${lic.orderId} • Owner: `,
+              el('strong', { text: resolveDisplayName(lic.buyerDid) }),
+            ),
+          ),
+          el(
+            'div',
+            { className: 'card-actions' },
+            versions.length > 1 ? versionSelect : null,
+            el('button', {
+              className: 'btn primary',
+              dataset: { redeliver: lic.licenseId },
+              text: lic.updateAvailable ? `Update to v${latestVer}` : 'Redeliver Item',
+              onClick: () => handleRedelivery(lic.licenseId, Number(versionSelect.value) || null),
             }),
-            ' ',
-            el('span', { className: 'badge', text: `v${ownedVer}` }),
-            lic.updateAvailable
-              ? [' ', el('span', { className: 'badge amber', text: `Update Available (v${latestVer})` })]
+            !lic.revoked && lic.priceCents > 0
+              ? el('button', {
+                  className: 'btn danger',
+                  dataset: { refund: lic.licenseId },
+                  text: 'Request Refund',
+                  onClick: () => handleRefund(lic.licenseId),
+                })
               : null,
-            lic.listingStatus === 'unlisted'
-              ? [' ', el('span', { className: 'badge', text: 'Unlisted' })]
-              : null,
-            lic.priceCents === 0 ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
-            lic.isGift ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
-          ),
-          el(
-            'p',
-            { className: 'muted' },
-            `Order ${lic.orderId} • Owner: `,
-            el('strong', { text: resolveDisplayName(lic.buyerDid) }),
           ),
         ),
         el(
-          'div',
-          { className: 'card-actions' },
-          versions.length > 1 ? versionSelect : null,
-          el('button', {
-            className: 'btn primary',
-            dataset: { redeliver: lic.licenseId },
-            text: lic.updateAvailable ? `Update to v${latestVer}` : 'Redeliver Item',
-            onClick: () => handleRedelivery(lic.licenseId, Number(versionSelect.value) || null),
-          }),
-          !lic.revoked && lic.priceCents > 0
-            ? el('button', {
-                className: 'btn danger',
-                dataset: { refund: lic.licenseId },
-                text: 'Request Refund',
-                onClick: () => handleRefund(lic.licenseId),
-              })
-            : null,
+          'details',
+          { style: { marginTop: '10px' } },
+          el('summary', { text: 'Receipt details' }),
+          renderCodeBlock(lic.receipt, `Receipt JSON for ${lic.listingTitle}`),
         ),
-      ),
-      el(
-        'details',
-        { style: { marginTop: '10px' } },
-        el('summary', { text: 'Receipt details' }),
-        renderCodeBlock(lic.receipt, `Receipt JSON for ${lic.listingTitle}`),
-      ),
-    );
-    listEl.appendChild(card);
-  }
+      );
+      listEl.appendChild(card);
+    }
+  });
 }
 
 async function handleRedelivery(licenseId, version = null) {
@@ -1380,70 +1392,73 @@ async function loadCreatorListings() {
   try {
     const data = await api('/api/listings?includeUnlisted=true');
     state.creatorListings = data.listings || [];
-    clearChildren(listEl);
+    renderListPreservingFocus(listEl, () => {
+      clearChildren(listEl);
 
-    if (!state.creatorListings.length) {
-      listEl.appendChild(
-        el('p', {
-          className: 'muted',
-          text: 'No listings published from your storefront yet. Use the form above to publish your first item.',
-        }),
-      );
-      return;
-    }
+      if (!state.creatorListings.length) {
+        listEl.appendChild(
+          el('p', {
+            className: 'muted',
+            attrs: { tabindex: '-1', 'data-empty-state': 'creator-listings' },
+            text: 'No listings published from your storefront yet. Use the form above to publish your first item.',
+          }),
+        );
+        return;
+      }
 
-    for (const l of state.creatorListings) {
-      const isUnlisted = l.status === 'unlisted';
-      const isFree = l.priceCents === 0;
-      const card = el(
-        'div',
-        { className: `status-card${isUnlisted ? ' unlisted' : ''}` },
-        el(
+      for (const l of state.creatorListings) {
+        const isUnlisted = l.status === 'unlisted';
+        const isFree = l.priceCents === 0;
+        const card = el(
           'div',
-          { className: 'row-between' },
+          { className: `status-card${isUnlisted ? ' unlisted' : ''}` },
           el(
             'div',
-            {},
-            el('strong', { text: l.title }),
-            ' ',
-            el('span', { className: 'badge', text: `v${l.currentVersion || 1}` }),
-            ' ',
-            el('span', {
-              className: `badge ${isUnlisted ? 'amber' : 'green'}`,
-              text: isUnlisted ? 'Unlisted' : 'Active',
-            }),
+            { className: 'row-between' },
             el(
               'div',
-              { className: 'muted' },
-              `${l.category} • ${l.maturityRating} • ${isFree ? 'FREE' : fmtUsd(l.priceCents)}`,
+              {},
+              el('strong', { text: l.title }),
+              ' ',
+              el('span', { className: 'badge', text: `v${l.currentVersion || 1}` }),
+              ' ',
+              el('span', {
+                className: `badge ${isUnlisted ? 'amber' : 'green'}`,
+                text: isUnlisted ? 'Unlisted' : 'Active',
+              }),
+              el(
+                'div',
+                { className: 'muted' },
+                `${l.category} • ${l.maturityRating} • ${isFree ? 'FREE' : fmtUsd(l.priceCents)}`,
+              ),
+            ),
+            el(
+              'div',
+              { className: 'card-actions' },
+              el('button', {
+                className: 'btn secondary',
+                dataset: { editListing: l.listingId },
+                text: 'Edit',
+                onClick: () => openEditListingModal(l.listingId),
+              }),
+              el('button', {
+                className: 'btn primary',
+                dataset: { publishVersion: l.listingId },
+                text: 'Publish Update',
+                onClick: () => openPublishVersionModal(l.listingId),
+              }),
+              el('button', {
+                className: isUnlisted ? 'btn secondary' : 'btn danger',
+                dataset: { toggleStatus: l.listingId },
+                text: isUnlisted ? 'Relist' : 'Unlist',
+                onClick: () => handleToggleListingStatus(l.listingId, isUnlisted ? 'active' : 'unlisted'),
+              }),
             ),
           ),
-          el(
-            'div',
-            { className: 'card-actions' },
-            el('button', {
-              className: 'btn secondary',
-              dataset: { editListing: l.listingId },
-              text: 'Edit',
-              onClick: () => openEditListingModal(l.listingId),
-            }),
-            el('button', {
-              className: 'btn primary',
-              dataset: { publishVersion: l.listingId },
-              text: 'Publish Update',
-              onClick: () => openPublishVersionModal(l.listingId),
-            }),
-            el('button', {
-              className: isUnlisted ? 'btn secondary' : 'btn danger',
-              dataset: { toggleStatus: l.listingId },
-              text: isUnlisted ? 'Relist' : 'Unlist',
-              onClick: () => handleToggleListingStatus(l.listingId, isUnlisted ? 'active' : 'unlisted'),
-            }),
-          ),
-        ),
-      );
-      listEl.appendChild(card);
-    }
+        );
+        listEl.appendChild(card);
+      }
+    });
   } catch (err) {
     showToast(err.message, true);
   }
@@ -1670,37 +1685,43 @@ async function loadCreatorPayouts() {
 async function loadCreatorNodeToggles() {
   const bootstrapFresh = await api('/api/bootstrap');
   const toggleEl = document.getElementById('creatorNodeToggles');
-  clearChildren(toggleEl);
+  renderListPreservingFocus(
+    toggleEl,
+    () => {
+      clearChildren(toggleEl);
 
-  for (const sf of bootstrapFresh.storefronts) {
-    const btn = el(
-      'button',
-      {
-        className: 'btn',
-        dataset: { toggleNode: sf.creatorDid, online: String(sf.creatorNodeOnline) },
-        onClick: async () => {
-          const noteEl = document.getElementById('devNodeResult');
-          try {
-            const nextOnline = btn.dataset.online !== 'true';
-            await api('/api/creators/node-status', {
-              method: 'POST',
-              body: JSON.stringify({ creatorDid: btn.dataset.toggleNode, online: nextOnline }),
-            });
-            noteEl.textContent = `Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}.`;
-            showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
-            await loadCreatorNodeToggles();
-          } catch (err) {
-            noteEl.textContent = `Server response: ${err.message}`;
-            showToast(err.message, true);
-          }
-        },
-      },
-      el('span', { className: `dot ${sf.creatorNodeOnline ? 'online' : 'offline'}` }),
-      ` ${sf.name} Node: `,
-      el('strong', { text: sf.creatorNodeOnline ? 'ONLINE' : 'OFFLINE' }),
-    );
-    toggleEl.appendChild(btn);
-  }
+      for (const sf of bootstrapFresh.storefronts) {
+        const btn = el(
+          'button',
+          {
+            className: 'btn',
+            dataset: { toggleNode: sf.creatorDid, online: String(sf.creatorNodeOnline) },
+            onClick: async () => {
+              const noteEl = document.getElementById('devNodeResult');
+              try {
+                const nextOnline = btn.dataset.online !== 'true';
+                await api('/api/creators/node-status', {
+                  method: 'POST',
+                  body: JSON.stringify({ creatorDid: btn.dataset.toggleNode, online: nextOnline }),
+                });
+                noteEl.textContent = `Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}.`;
+                showToast(`Creator node switched ${nextOnline ? 'ONLINE' : 'OFFLINE'}`);
+                await loadCreatorNodeToggles();
+              } catch (err) {
+                noteEl.textContent = `Server response: ${err.message}`;
+                showToast(err.message, true);
+              }
+            },
+          },
+          el('span', { className: `dot ${sf.creatorNodeOnline ? 'online' : 'offline'}` }),
+          ` ${sf.name} Node: `,
+          el('strong', { text: sf.creatorNodeOnline ? 'ONLINE' : 'OFFLINE' }),
+        );
+        toggleEl.appendChild(btn);
+      }
+    },
+    { fallbackTarget: toggleEl },
+  );
 }
 
 async function handleRunPayout() {
