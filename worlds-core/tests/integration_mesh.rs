@@ -4,16 +4,25 @@
 //! - AC3: Simulated lossy-link (2% loss, 80ms RTT; 1%–5% loss, >=66ms RTT) jitter & zero HOL stalls
 //! - AC4: Live `iroh` direct QUIC datagram mesh + concurrent `LoroDoc` CRDT convergence + grace teardown
 
-use std::sync::Arc;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iroh::RelayMode;
-use iroh_gossip::TopicId;
+use bytes::Bytes;
+use iroh::address_lookup::MemoryLookup;
+use iroh::endpoint::presets;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
+use iroh_gossip::{Gossip, TopicId};
 use loro::{ExportMode, LoroDoc};
 
+use worlds_core::acl::current_unix_secs;
 use worlds_core::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
-use worlds_core::mesh::{AvatarMeshNode, AvatarPacket, MeshConfig, TickFilter, QUIC_MIN_MTU};
+use worlds_core::mesh::{
+    AvatarMeshNode, AvatarPacket, GossipMessage, MeshConfig, TickFilter, QUIC_MIN_MTU,
+};
 use worlds_core::sim::{run_bandwidth_benchmark, simulate_lossy_link, LossyLinkParams};
+use worlds_core::{AuthorizedWorldCrdt, DiffKind, ModerationReason, SignedDiffEnvelope};
 
 const DEFAULT_GOSSIP_JOIN_TIMEOUT_SECS: u64 = 20;
 const GOSSIP_JOIN_TIMEOUT_ENV: &str = "WORLDS_CORE_GOSSIP_JOIN_TIMEOUT_SECS";
@@ -288,17 +297,24 @@ async fn ac4_live_iroh_datagram_mesh_and_concurrent_loro_crdt_convergence() {
     };
 
     // Node A (host) at origin of planetoid cap
-    let doc_a = Arc::new(LoroDoc::new());
-    {
-        let world = doc_a.get_map("world");
-        world.insert("seed", 42_i64).unwrap();
-        world.insert("radius", 64.0_f64).unwrap();
-        doc_a.commit();
-    }
+    let key_a = SecretKey::generate();
+    let host_id = key_a.public();
+    let key_b = SecretKey::generate();
+    let key_c = SecretKey::generate();
+
+    let mut crdt_a = AuthorizedWorldCrdt::new_host(key_a, 42, 64.0).unwrap();
+    let now = current_unix_secs();
+    let (token_b, _) = crdt_a
+        .promote_to_builder(key_b.public(), 3600, now)
+        .unwrap();
+    let (token_c, _) = crdt_a
+        .promote_to_builder(key_c.public(), 3600, now)
+        .unwrap();
+    let world_a = Arc::new(Mutex::new(crdt_a));
     let node_a = AvatarMeshNode::spawn(
         base_config.clone(),
         [0.0, 64.0, 0.0],
-        Arc::clone(&doc_a),
+        Arc::clone(&world_a),
         vec![],
     )
     .await
@@ -306,11 +322,13 @@ async fn ac4_live_iroh_datagram_mesh_and_concurrent_loro_crdt_convergence() {
     let addr_a = node_a.addr();
 
     // Node B (close friend, 5 m away -> Close tier, direct QUIC datagrams)
-    let doc_b = Arc::new(LoroDoc::new());
+    let mut crdt_b = AuthorizedWorldCrdt::new_joiner(key_b, host_id).unwrap();
+    crdt_b.install_capability_token(token_b, now).unwrap();
+    let world_b = Arc::new(Mutex::new(crdt_b));
     let node_b = AvatarMeshNode::spawn(
         base_config.clone(),
         [5.0, 64.0, 0.0],
-        Arc::clone(&doc_b),
+        Arc::clone(&world_b),
         vec![addr_a.clone()],
     )
     .await
@@ -318,11 +336,13 @@ async fn ac4_live_iroh_datagram_mesh_and_concurrent_loro_crdt_convergence() {
     let addr_b = node_b.addr();
 
     // Node C (far explorer, 80 m away -> Far tier, gossip-only presence + CRDT)
-    let doc_c = Arc::new(LoroDoc::new());
+    let mut crdt_c = AuthorizedWorldCrdt::new_joiner(key_c, host_id).unwrap();
+    crdt_c.install_capability_token(token_c, now).unwrap();
+    let world_c = Arc::new(Mutex::new(crdt_c));
     let node_c = AvatarMeshNode::spawn(
         base_config.clone(),
         [80.0, 64.0, 0.0],
-        Arc::clone(&doc_c),
+        Arc::clone(&world_c),
         vec![addr_a.clone()],
     )
     .await
@@ -379,30 +399,34 @@ async fn ac4_live_iroh_datagram_mesh_and_concurrent_loro_crdt_convergence() {
 
     // Perform concurrent LoroDoc edits on all 3 nodes while direct datagrams continue
     {
-        let props_a = doc_a.get_map("props");
+        let guard_a = world_a.lock().unwrap();
+        let props_a = guard_a.doc.get_map("props");
         props_a.insert("tower_a", 1_i64).unwrap();
-        doc_a.commit();
+        guard_a.doc.commit();
 
-        let props_b = doc_b.get_map("props");
+        let guard_b = world_b.lock().unwrap();
+        let props_b = guard_b.doc.get_map("props");
         props_b.insert("campfire_b", 2_i64).unwrap();
-        doc_b.commit();
+        guard_b.doc.commit();
 
-        let props_c = doc_c.get_map("props");
+        let guard_c = world_c.lock().unwrap();
+        let props_c = guard_c.doc.get_map("props");
         props_c.insert("beacon_c", 3_i64).unwrap();
-        doc_c.commit();
+        guard_c.doc.commit();
     }
 
     // Wait for all 3 LoroDoc instances to converge on all 3 concurrent edits
     let crdt_deadline = Instant::now() + Duration::from_secs(8);
     let mut converged = false;
     while Instant::now() < crdt_deadline {
-        let has_all = |doc: &LoroDoc| {
-            let m = doc.get_map("props");
+        let has_all = |w: &Arc<Mutex<AuthorizedWorldCrdt>>| {
+            let guard = w.lock().unwrap();
+            let m = guard.doc.get_map("props");
             m.get("tower_a").is_some()
                 && m.get("campfire_b").is_some()
                 && m.get("beacon_c").is_some()
         };
-        if has_all(&doc_a) && has_all(&doc_b) && has_all(&doc_c) {
+        if has_all(&world_a) && has_all(&world_b) && has_all(&world_c) {
             converged = true;
             break;
         }
@@ -411,14 +435,29 @@ async fn ac4_live_iroh_datagram_mesh_and_concurrent_loro_crdt_convergence() {
     assert!(
         converged,
         "expected concurrent LoroDoc edits to converge across all 3 peers; a={:?}, b={:?}, c={:?}",
-        doc_a.get_map("props").get_deep_value(),
-        doc_b.get_map("props").get_deep_value(),
-        doc_c.get_map("props").get_deep_value(),
+        world_a
+            .lock()
+            .unwrap()
+            .doc
+            .get_map("props")
+            .get_deep_value(),
+        world_b
+            .lock()
+            .unwrap()
+            .doc
+            .get_map("props")
+            .get_deep_value(),
+        world_c
+            .lock()
+            .unwrap()
+            .doc
+            .get_map("props")
+            .get_deep_value(),
     );
 
     // Dual-channel guardrail: avatar transforms must NEVER be written into LoroDoc
-    assert!(doc_a.get_map("avatars").is_empty());
-    assert!(doc_b.get_map("avatars").is_empty());
+    assert!(world_a.lock().unwrap().doc.get_map("avatars").is_empty());
+    assert!(world_b.lock().unwrap().doc.get_map("avatars").is_empty());
 
     // Grace-period teardown: move Node B to [0.0, 64.0, 75.0] (>52m from both Node A and Node C)
     // and verify the direct QUIC link closes automatically after the grace period.
@@ -450,7 +489,11 @@ async fn ac4_live_iroh_datagram_mesh_and_concurrent_loro_crdt_convergence() {
     node_c.shutdown().await.unwrap();
 }
 
-async fn spawn_settled_3_peer_mesh(topic: TopicId, initial_snapshot: &[u8]) -> Vec<AvatarMeshNode> {
+async fn spawn_settled_3_peer_mesh(
+    topic: TopicId,
+    initial_snapshot: &[u8],
+    host_idx: usize,
+) -> (Vec<AvatarMeshNode>, EndpointId) {
     let config = MeshConfig {
         topic,
         aoi: AoiConfig {
@@ -461,21 +504,40 @@ async fn spawn_settled_3_peer_mesh(topic: TopicId, initial_snapshot: &[u8]) -> V
         relay_mode: RelayMode::Disabled,
     };
 
-    let make_doc = || {
-        let doc = Arc::new(LoroDoc::new());
-        doc.import(initial_snapshot).expect("import seed snapshot");
-        doc
+    let mut keys = [
+        SecretKey::generate(),
+        SecretKey::generate(),
+        SecretKey::generate(),
+    ];
+    keys.sort_by_key(|k| k.public());
+    let host_id = keys[host_idx].public();
+
+    let make_world = |idx: usize, key: SecretKey| {
+        let crdt = if idx == host_idx {
+            AuthorizedWorldCrdt::new_host(key, 42, 64.0).expect("new host")
+        } else {
+            AuthorizedWorldCrdt::new_joiner(key, host_id).expect("new joiner")
+        };
+        crdt.doc
+            .import(initial_snapshot)
+            .expect("import seed snapshot");
+        Arc::new(Mutex::new(crdt))
     };
 
-    let n0 = AvatarMeshNode::spawn(config.clone(), [0.0, 64.0, 0.0], make_doc(), vec![])
-        .await
-        .expect("spawn peer 0");
+    let n0 = AvatarMeshNode::spawn(
+        config.clone(),
+        [0.0, 64.0, 0.0],
+        make_world(0, keys[0].clone()),
+        vec![],
+    )
+    .await
+    .expect("spawn peer 0");
     let a0 = n0.addr();
 
     let n1 = AvatarMeshNode::spawn(
         config.clone(),
         [100.0, 64.0, 0.0],
-        make_doc(),
+        make_world(1, keys[1].clone()),
         vec![a0.clone()],
     )
     .await
@@ -485,7 +547,7 @@ async fn spawn_settled_3_peer_mesh(topic: TopicId, initial_snapshot: &[u8]) -> V
     let n2 = AvatarMeshNode::spawn(
         config,
         [200.0, 64.0, 0.0],
-        make_doc(),
+        make_world(2, keys[2].clone()),
         vec![a0.clone(), a1.clone()],
     )
     .await
@@ -537,7 +599,7 @@ async fn spawn_settled_3_peer_mesh(topic: TopicId, initial_snapshot: &[u8]) -> V
 
     // Allow any initial bootstrap sync responses among the 3 peers to settle.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    nodes
+    (nodes, host_id)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -553,13 +615,16 @@ async fn single_responder_join_4_peers_and_zero_neighbor_up_snapshots() {
     }
     let full_snapshot = seed_doc.export(ExportMode::Snapshot).unwrap();
 
-    let existing = spawn_settled_3_peer_mesh(topic, &full_snapshot).await;
+    let (existing, host_id) = spawn_settled_3_peer_mesh(topic, &full_snapshot, 0).await;
     assert!(existing[0].id() < existing[1].id() && existing[1].id() < existing[2].id());
+    assert_eq!(existing[0].id(), host_id);
 
     let before_sent: Vec<u64> = existing.iter().map(|n| n.stats().crdt_diffs_sent).collect();
     let bootstrap_addrs: Vec<_> = existing.iter().map(|n| n.addr()).collect();
 
-    let joiner_doc = Arc::new(LoroDoc::new());
+    let joiner_world = Arc::new(Mutex::new(
+        AuthorizedWorldCrdt::new_joiner(SecretKey::generate(), host_id).unwrap(),
+    ));
     let joiner_cfg = MeshConfig {
         topic,
         aoi: AoiConfig {
@@ -572,7 +637,7 @@ async fn single_responder_join_4_peers_and_zero_neighbor_up_snapshots() {
     let joiner = AvatarMeshNode::spawn(
         joiner_cfg,
         [300.0, 64.0, 0.0],
-        Arc::clone(&joiner_doc),
+        Arc::clone(&joiner_world),
         bootstrap_addrs,
     )
     .await
@@ -581,7 +646,14 @@ async fn single_responder_join_4_peers_and_zero_neighbor_up_snapshots() {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut converged = false;
     while Instant::now() < deadline {
-        if joiner_doc.get_map("props").get("obj_19").is_some() {
+        if joiner_world
+            .lock()
+            .unwrap()
+            .doc
+            .get_map("props")
+            .get("obj_19")
+            .is_some()
+        {
             converged = true;
             break;
         }
@@ -605,7 +677,7 @@ async fn single_responder_join_4_peers_and_zero_neighbor_up_snapshots() {
     assert_eq!(
         sent_deltas,
         vec![1, 0, 0],
-        "only the lowest EndpointId peer should reply once; non-elected peers and NeighborUp must send 0"
+        "only the lowest EndpointId host peer should reply once; non-elected peers and NeighborUp must send 0"
     );
     assert_eq!(
         total_sent, 1,
@@ -643,13 +715,14 @@ async fn warm_rejoin_receives_delta_strictly_smaller_than_snapshot() {
     base_doc.commit();
     let full_snapshot = base_doc.export(ExportMode::Snapshot).unwrap();
 
-    let existing = spawn_settled_3_peer_mesh(topic, &full_snapshot).await;
+    let (existing, host_id) = spawn_settled_3_peer_mesh(topic, &full_snapshot, 0).await;
     let before_sent: Vec<u64> = existing.iter().map(|n| n.stats().crdt_diffs_sent).collect();
     let bootstrap_addrs: Vec<_> = existing.iter().map(|n| n.addr()).collect();
 
     // Warm rejoiner already has base_snapshot and only needs the missing delta.
-    let warm_doc = Arc::new(LoroDoc::new());
-    warm_doc.import(&base_snapshot).unwrap();
+    let warm_crdt = AuthorizedWorldCrdt::new_joiner(SecretKey::generate(), host_id).unwrap();
+    warm_crdt.doc.import(&base_snapshot).unwrap();
+    let warm_world = Arc::new(Mutex::new(warm_crdt));
     let warm_cfg = MeshConfig {
         topic,
         aoi: AoiConfig {
@@ -662,7 +735,7 @@ async fn warm_rejoin_receives_delta_strictly_smaller_than_snapshot() {
     let warm_joiner = AvatarMeshNode::spawn(
         warm_cfg,
         [300.0, 64.0, 0.0],
-        Arc::clone(&warm_doc),
+        Arc::clone(&warm_world),
         bootstrap_addrs,
     )
     .await
@@ -671,7 +744,14 @@ async fn warm_rejoin_receives_delta_strictly_smaller_than_snapshot() {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut converged = false;
     while Instant::now() < deadline {
-        if warm_doc.get_map("props").get("warm_delta_prop").is_some() {
+        if warm_world
+            .lock()
+            .unwrap()
+            .doc
+            .get_map("props")
+            .get("warm_delta_prop")
+            .is_some()
+        {
             converged = true;
             break;
         }
@@ -718,8 +798,11 @@ async fn responder_failover_increments_attempt_and_converges_from_next_peer() {
     seed_doc.commit();
     let full_snapshot = seed_doc.export(ExportMode::Snapshot).unwrap();
 
-    let existing = spawn_settled_3_peer_mesh(topic, &full_snapshot).await;
+    // Place host at index 1; index 0 is a non-host peer (and suppressed) so attempt 0 times out
+    // and attempt 1 elects existing[1] (the host) to reply with a host-signed delta.
+    let (existing, host_id) = spawn_settled_3_peer_mesh(topic, &full_snapshot, 1).await;
     assert!(existing[0].id() < existing[1].id() && existing[1].id() < existing[2].id());
+    assert_eq!(existing[1].id(), host_id);
 
     // Simulate the elected lowest EndpointId peer failing to reply on attempt 0.
     existing[0].set_suppress_sync_replies(true);
@@ -727,7 +810,9 @@ async fn responder_failover_increments_attempt_and_converges_from_next_peer() {
     let before_sent: Vec<u64> = existing.iter().map(|n| n.stats().crdt_diffs_sent).collect();
     let bootstrap_addrs: Vec<_> = existing.iter().map(|n| n.addr()).collect();
 
-    let joiner_doc = Arc::new(LoroDoc::new());
+    let joiner_world = Arc::new(Mutex::new(
+        AuthorizedWorldCrdt::new_joiner(SecretKey::generate(), host_id).unwrap(),
+    ));
     let joiner_cfg = MeshConfig {
         topic,
         aoi: AoiConfig {
@@ -740,7 +825,7 @@ async fn responder_failover_increments_attempt_and_converges_from_next_peer() {
     let joiner = AvatarMeshNode::spawn(
         joiner_cfg,
         [300.0, 64.0, 0.0],
-        Arc::clone(&joiner_doc),
+        Arc::clone(&joiner_world),
         bootstrap_addrs,
     )
     .await
@@ -749,7 +834,14 @@ async fn responder_failover_increments_attempt_and_converges_from_next_peer() {
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut converged = false;
     while Instant::now() < deadline {
-        if joiner_doc.get_map("props").get("failover_prop").is_some() {
+        if joiner_world
+            .lock()
+            .unwrap()
+            .doc
+            .get_map("props")
+            .get("failover_prop")
+            .is_some()
+        {
             converged = true;
             break;
         }
@@ -757,7 +849,7 @@ async fn responder_failover_increments_attempt_and_converges_from_next_peer() {
     }
     assert!(
         converged,
-        "joiner should converge from next active peer when lowest responder does not reply"
+        "joiner should converge from next active host peer when lowest responder does not reply"
     );
 
     tokio::time::sleep(Duration::from_millis(350)).await;
@@ -776,11 +868,142 @@ async fn responder_failover_increments_attempt_and_converges_from_next_peer() {
     assert_eq!(
         sent_deltas,
         vec![0, 1, 0],
-        "lowest peer was silent (0), next active peer replied on attempt 1 (1), highest stayed silent (0)"
+        "lowest peer was silent (0), next active host peer replied on attempt 1 (1), highest stayed silent (0)"
     );
 
     joiner.shutdown().await.unwrap();
     for node in existing {
         node.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_rejects_unsigned_raw_loro_and_non_host_sync_resp() {
+    let topic = TopicId::from_bytes([0x54; 32]);
+    let host_key = SecretKey::generate();
+    let host_world = Arc::new(Mutex::new(
+        AuthorizedWorldCrdt::new_host(host_key, 42, 64.0).unwrap(),
+    ));
+    let host_cfg = MeshConfig {
+        topic,
+        aoi: AoiConfig {
+            presence_rate_hz: 2.0,
+            ..Default::default()
+        },
+        reconcile_interval: Duration::from_millis(200),
+        relay_mode: RelayMode::Disabled,
+    };
+    let host = AvatarMeshNode::spawn(host_cfg, [0.0, 64.0, 0.0], Arc::clone(&host_world), vec![])
+        .await
+        .expect("spawn host mesh node");
+    let host_addr = host.addr();
+
+    // Unauthorized attacker joins the same gossip topic directly and broadcasts:
+    // 1) raw unsigned Loro bytes on MSG_CRDT_DIFF (0x02)
+    // 2) forged non-host SignedDiffEnvelope on MSG_SYNC_RESP (0x04)
+    let attacker_key = SecretKey::generate();
+    let lookup = MemoryLookup::new();
+    lookup.add_endpoint_info(host_addr.clone());
+    let attacker_ep = Endpoint::builder(presets::Minimal)
+        .secret_key(attacker_key.clone())
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(lookup)
+        .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .expect("bind addr")
+        .bind()
+        .await
+        .expect("bind attacker endpoint");
+    let attacker_gossip = Gossip::builder().spawn(attacker_ep.clone());
+    let attacker_router = Router::builder(attacker_ep.clone())
+        .accept(iroh_gossip::ALPN, attacker_gossip.clone())
+        .spawn();
+    host.add_peer_addr(attacker_ep.addr()).await;
+
+    let (attacker_sender, mut attacker_receiver) = attacker_gossip
+        .subscribe(topic, vec![host.id()])
+        .await
+        .expect("attacker subscribe")
+        .split();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let ((), joined_res) = tokio::join!(host.wait_gossip_joined(), attacker_receiver.joined());
+        joined_res.expect("attacker joined gossip topic");
+    })
+    .await
+    .expect("attacker and host should join gossip topic");
+
+    let rogue_doc = LoroDoc::new();
+    rogue_doc
+        .get_map("props")
+        .insert("marker", "unauth-mesh-test")
+        .unwrap();
+    rogue_doc.commit();
+    let raw_loro = rogue_doc.export(ExportMode::all_updates()).unwrap();
+
+    // Frame 1: GossipMessage::CrdtDiff carrying raw unsigned Loro bytes.
+    let raw_diff_msg = GossipMessage::CrdtDiff(raw_loro.clone()).encode();
+    attacker_sender
+        .broadcast(raw_diff_msg)
+        .await
+        .expect("broadcast raw diff");
+
+    // Frame 2: MSG_SYNC_RESP (0x04) + requester (32B host id) + request_id (8B) + delta_len (4B) + non-host envelope.
+    let forged_env = SignedDiffEnvelope::sign(
+        &attacker_key,
+        DiffKind::AuthoritativeSnapshot,
+        1,
+        None,
+        raw_loro,
+    );
+    let forged_bytes = forged_env.encode().expect("encode forged envelope");
+    let mut forged_sync_resp = Vec::with_capacity(1 + 32 + 8 + 4 + forged_bytes.len());
+    forged_sync_resp.push(0x04);
+    forged_sync_resp.extend_from_slice(host.id().as_bytes());
+    forged_sync_resp.extend_from_slice(&1u64.to_be_bytes());
+    forged_sync_resp.extend_from_slice(&(forged_bytes.len() as u32).to_be_bytes());
+    forged_sync_resp.extend_from_slice(&forged_bytes);
+    attacker_sender
+        .broadcast(Bytes::from(forged_sync_resp))
+        .await
+        .expect("broadcast forged sync resp");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host.stats().crdt_diffs_rejected >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        host.stats().crdt_diffs_rejected >= 2,
+        "expected >= 2 rejected CRDT frames on mesh host, got {:?}",
+        host.stats()
+    );
+    let events = host.moderation_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.reason == ModerationReason::InvalidEnvelopeSignature),
+        "expected InvalidEnvelopeSignature moderation event, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.reason, ModerationReason::HostOnlyOperation { .. })),
+        "expected HostOnlyOperation moderation event for non-host SyncResp, got {events:?}"
+    );
+    assert!(
+        host_world
+            .lock()
+            .unwrap()
+            .doc
+            .get_map("props")
+            .get("marker")
+            .is_none(),
+        "mesh host LoroDoc must not import unsigned raw Loro or forged non-host SyncResp"
+    );
+
+    attacker_router.shutdown().await.unwrap();
+    attacker_ep.close().await;
+    host.shutdown().await.unwrap();
 }

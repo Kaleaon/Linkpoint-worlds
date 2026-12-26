@@ -1,0 +1,246 @@
+{
+  "schemaVersion": 1,
+  "feedId": "bundled://linkpoint-worlds/starter-catalog/v1/index.json",
+  "feedName": "Linkpoint Starter Catalog",
+  "curatorKey": "ed25519:knMI9T1nZVA9K2TBA6tapHIGqzlQLP6PmEQv21QxALc",
+  "updatedAt": "2026-12-26T00:00:00Z",
+  "entries": [
+    {
+      "entryId": "manifold:planet-meadow-01",
+      "entryKind": "manifold_ticket",
+      "title": "Meadow Asteroid",
+      "description": "64 m temperate meadow planetoid with rolling hills, starter paths, and open public building.",
+      "owner": "Linkpoint Curators",
+      "license": "CC-BY-4.0",
+      "maturity": "G",
+      "contentWarnings": [],
+      "tags": [
+        "sphere",
+        "meadow",
+        "public",
+        "starter"
+      ],
+      "mapTileUrl": "",
+      "inviteRequired": false,
+      "version": 1,
+      "manifold": {
+        "ticket": "endpointadievmrsoqv3jkz2cnul2rqv4ttnaiskw4nac25pquqkgmwjo6dtoaa",
+        "shape": "sphere",
+        "seed": "42",
+        "radius": 64.0,
+        "ownerKey": "ed25519:0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc"
+      },
+      "verification": {
+        "signed": true,
+        "authorKey": "ed25519:0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc",
+        "validationStatus": "ok",
+        "signature": "ed25519:uhLb0u-jf6OCtptJ715_NVdsOb_DHKM0s8-sdkD5P-JDAbGl8N-DU1_0Hg7Z_tSkH6QyODsuyRzEGv6LDonVAA"
+      },
+      "platformSupport": {
+        "classicViewer": false,
+        "manifoldViewer": true,
+        "textClient": true,
+        "tierBadge": "desktop"
+      }
+    },
+    {
+      "entryId": "manifold:orbital-halo-02",
+      "entryKind": "manifold_ticket",
+      "title": "Orbital Halo Sanctuary",
+      "description": "128 m ring world with sweeping inner-horizon vistas, quiet botanical terraces, and stargazing decks.",
+      "owner": "Aurora Collective",
+      "license": "CC-BY-4.0",
+      "maturity": "G",
+      "contentWarnings": [],
+      "tags": [
+        "ring",
+        "sanctuary",
+        "scenic",
+        "public"
+      ],
+      "mapTileUrl": "",
+      "inviteRequired": false,
+      "version": 1,
+      "manifold": {
+        "ticket": "endpointacqjvjpupjtvtabp7fk7rxbnfikklsm5eo7jp6decj77sobukwspaaa",
+        "shape": "ring",
+        "seed": "777",
+        "radius": 128.0,
+        "ownerKey": "ed25519:oJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPA"
+      },
+      "verification": {
+        "signed": true,
+        "authorKey": "ed25519:oJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPA",
+        "validationStatus": "ok",
+        "signature": "ed25519:dMTqisNuOLPbSTskvJ04PG045xCvubhGZ9hhUYIgN3zCoRukL7SMokxzTtzaZptwatJITTWbhCtGenWLsCn1AA"
+      },
+      "platformSupport": {
+        "classicViewer": false,
+        "manifoldViewer": true,
+        "textClient": true,
+        "tierBadge": "desktop"
+      }
+    },
+    {
+      "entryId": "manifold:crystal-archipelago-03",
+      "entryKind": "manifold_ticket",
+      "title": "Crystal Archipelago",
+      "description": "96 m ocean planetoid dotted with glowing quartz islands and polar ice arches.",
+      "owner": "Meridian Explorers",
+      "license": "CC-BY-SA-4.0",
+      "maturity": "G",
+      "contentWarnings": [],
+      "tags": [
+        "sphere",
+        "ocean",
+        "explore",
+        "public"
+      ],
+      "mapTileUrl": "",
+      "inviteRequired": false,
+      "version": 1,
+      "manifold": {
+        "ticket": "endpointaal4w6p3fnasb4vr5rs6igmnnyelfdubh7vqdzfeacbzxbpbqcam4aa",
+        "shape": "sphere",
+        "seed": "2026",
+        "radius": 96.0,
+        "ownerKey": "ed25519:F8t5-ytBIPKx7GXkGY1uCLKOgT_rAeSkAIObheGAgM4"
+      },
+      "verification": {
+        "signed": true,
+        "authorKey": "ed25519:F8t5-ytBIPKx7GXkGY1uCLKOgT_rAeSkAIObheGAgM4",
+        "validationStatus": "ok",
+        "signature": "ed25519:R62j4AWW5gqF4daDBF_uIkYwqJshTD0LGXZPaK7mtZ-aYnUBXhuROEMJRVq_leTj4umI8HzOkWEaW7MkUNgYBg"
+      },
+      "platformSupport": {
+        "classicViewer": false,
+        "manifoldViewer": true,
+        "textClient": true,
+        "tierBadge": "phone"
+      }
+    },
+    {
+      "entryId": "manifold:builders-commons-04",
+      "entryKind": "manifold_ticket",
+      "title": "Builders' Commons",
+      "description": "Open collaborative sandbox for testing props, CRDT co-building, and architecture prototypes.",
+      "owner": "Linkpoint Guild",
+      "license": "CC0-1.0",
+      "maturity": "G",
+      "contentWarnings": [],
+      "tags": [
+        "flat",
+        "sandbox",
+        "building",
+        "public"
+      ],
+      "mapTileUrl": "",
+      "inviteRequired": false,
+      "version": 1,
+      "manifold": {
+        "ticket": "endpointadlvs6j3xqj2fam2qj6hnlnw7oukjgxoab7ut4wqtewztobfvuweqaa",
+        "shape": "flat",
+        "seed": "1001",
+        "radius": 128.0,
+        "ownerKey": "ed25519:11l5O7wTooGagnx2rbb7qKSa7gB_SfLQmS2ZuCWtLEg"
+      },
+      "verification": {
+        "signed": true,
+        "authorKey": "ed25519:11l5O7wTooGagnx2rbb7qKSa7gB_SfLQmS2ZuCWtLEg",
+        "validationStatus": "ok",
+        "signature": "ed25519:gi2bO3PkcW09-xPSfusXypTr92CQAZC3ClvsIX3yD-o3-IL-d4f_W_2oTs4TNCHGoQxOZHuKJJlEyT7xjVsyCw"
+      },
+      "platformSupport": {
+        "classicViewer": false,
+        "manifoldViewer": true,
+        "textClient": true,
+        "tierBadge": "desktop"
+      }
+    },
+    {
+      "entryId": "manifold:twilight-lounge-05",
+      "entryKind": "manifold_ticket",
+      "title": "Twilight Observatory Lounge",
+      "description": "Evening social hangout orbiting a ringed gas giant with live music stages and conversation decks.",
+      "owner": "Nightfall Social",
+      "license": "CC-BY-4.0",
+      "maturity": "M",
+      "contentWarnings": [
+        "social-lounge"
+      ],
+      "tags": [
+        "sphere",
+        "social",
+        "lounge",
+        "music"
+      ],
+      "mapTileUrl": "",
+      "inviteRequired": false,
+      "version": 1,
+      "manifold": {
+        "ticket": "endpointaddiejrxy7jrb3cxmj56ac5clhjfg5e7jkxwirdqz756korv64zeeaa",
+        "shape": "sphere",
+        "seed": "4096",
+        "radius": 80.0,
+        "ownerKey": "ed25519:xoImN8fTEOxXYnvgC6JZ0lN0n0qvZERwz_vlOjX3MkI"
+      },
+      "verification": {
+        "signed": true,
+        "authorKey": "ed25519:xoImN8fTEOxXYnvgC6JZ0lN0n0qvZERwz_vlOjX3MkI",
+        "validationStatus": "ok",
+        "signature": "ed25519:80keGs24XwBaNlAU1uxNH6DpkBTIhWlCPtiK-pavfWE7_fPpgDJ4WrOMA0NuSYtmGj_fNlStHqw0NKOOk47JDQ"
+      },
+      "platformSupport": {
+        "classicViewer": false,
+        "manifoldViewer": true,
+        "textClient": true,
+        "tierBadge": "desktop"
+      }
+    },
+    {
+      "entryId": "grid:osgrid-welcome-06",
+      "entryKind": "live_grid",
+      "title": "OSGrid Welcome Plaza",
+      "description": "Classic OpenSimulator community gateway region accessible via Linkpoint Viewer.",
+      "owner": "OSGrid Community",
+      "license": "Open",
+      "maturity": "G",
+      "contentWarnings": [],
+      "tags": [
+        "live-grid",
+        "opensim",
+        "classic",
+        "social"
+      ],
+      "mapTileUrl": "",
+      "inviteRequired": false,
+      "version": 1,
+      "grid": {
+        "gridKey": "osgrid",
+        "gridName": "OSGrid",
+        "loginUri": "http://login.osgrid.org/",
+        "gridInfoUri": "http://login.osgrid.org/get_grid_info",
+        "regionName": "Wright Plaza",
+        "spawn": [
+          128.0,
+          128.0,
+          25.0
+        ],
+        "slurl": "hop://login.osgrid.org:80/Wright Plaza/128/128/25"
+      },
+      "verification": {
+        "signed": true,
+        "authorKey": "ed25519:NLTZBDFWy23PC-sKKUm3VZyUDSvLbb6MU6mzAnjjp0Y",
+        "validationStatus": "ok",
+        "signature": "ed25519:yp7lW241PagQk5lS24WniOBDpf3tJVqw-Hetuo8YtWSmm3Os8JfNrj7Ii2BNb3VGHK1NprKD6iaLmKFqI4BCDA"
+      },
+      "platformSupport": {
+        "classicViewer": true,
+        "manifoldViewer": false,
+        "textClient": true,
+        "tierBadge": "desktop"
+      }
+    }
+  ],
+  "feedSignature": "ed25519:WV-9OiDTwrWwW0SYU7iZKkYZD0tcQWJkHhvfxxScNlc9dILvK4I3UTIpUTLM3XaXZ0zxK0WC62DRoZOrMSrADA"
+}
