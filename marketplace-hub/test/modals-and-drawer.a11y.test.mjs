@@ -393,6 +393,10 @@ test('Native <dialog> modals and Developer Inspector drawer keyboard focus lifec
       document.getElementById('pubTitle').value = 'Keyboard Test Wings';
       document.getElementById('pubDesc').value = 'Created for native dialog focus tests';
       document.getElementById('pubPrice').value = '12.50';
+      const dt = new DataTransfer();
+      const glbBytes = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x7d]);
+      dt.items.add(new File([glbBytes], 'keyboard-test-wings.glb', { type: 'model/gltf-binary' }));
+      document.getElementById('pubAssetFile').files = dt.files;
       document.querySelector('#publishForm button[type="submit"]').click();
     })()`);
     await cdp.waitFor(`Array.from(document.querySelectorAll('#creatorListingsList strong')).some((el) => el.textContent === 'Keyboard Test Wings')`);
@@ -510,6 +514,10 @@ test('Native <dialog> modals and Developer Inspector drawer keyboard focus lifec
     await cdp.waitFor(`document.getElementById('publishVersionModal').open === true`);
     await cdp.evaluate(`(() => {
       document.getElementById('verReleaseNotes').value = 'Improved LODs and focus order';
+      const dt = new DataTransfer();
+      const glbBytes = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x7b, 0x7d]);
+      dt.items.add(new File([glbBytes], 'keyboard-test-wings-v2.glb', { type: 'model/gltf-binary' }));
+      document.getElementById('verAssetFile').files = dt.files;
       document.querySelector('#publishVersionForm button[type="submit"]').click();
     })()`);
     await waitForDialogClose(cdp, 'publishVersionModal');

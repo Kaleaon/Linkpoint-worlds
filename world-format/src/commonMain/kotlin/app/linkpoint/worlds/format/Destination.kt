@@ -40,22 +40,24 @@ data class ValidationSummary(
     val headline: String = "",
     val issues: List<String> = emptyList(),
 ) {
-    fun toJson(): Json.Obj = jsonObj(
-        "ok" to ok.json(),
-        "errorCount" to errorCount.json(),
-        "warningCount" to warningCount.json(),
-        "headline" to headline.takeIf { it.isNotEmpty() }.json(),
-        "issues" to issues.takeIf { it.isNotEmpty() }?.jsonArr(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "ok" to ok.json(),
+            "errorCount" to errorCount.json(),
+            "warningCount" to warningCount.json(),
+            "headline" to headline.takeIf { it.isNotEmpty() }.json(),
+            "issues" to issues.takeIf { it.isNotEmpty() }?.jsonArr(),
+        )
 
     companion object {
-        fun fromJson(o: Json.Obj): ValidationSummary = ValidationSummary(
-            ok = o.bool("ok") ?: true,
-            errorCount = o.num("errorCount")?.toInt() ?: 0,
-            warningCount = o.num("warningCount")?.toInt() ?: 0,
-            headline = o.str("headline") ?: "",
-            issues = o.arr("issues").mapNotNull { (it as? Json.Str)?.value },
-        )
+        fun fromJson(o: Json.Obj): ValidationSummary =
+            ValidationSummary(
+                ok = o.bool("ok") ?: true,
+                errorCount = o.num("errorCount")?.toInt() ?: 0,
+                warningCount = o.num("warningCount")?.toInt() ?: 0,
+                headline = o.str("headline") ?: "",
+                issues = o.arr("issues").mapNotNull { (it as? Json.Str)?.value },
+            )
     }
 }
 
@@ -91,21 +93,22 @@ sealed class Destination {
         override val mapTileUri: String = "",
         override val description: String = "",
     ) : Destination() {
-        override fun toJson(): Json.Obj = jsonObj(
-            "kind" to KIND.json(),
-            "key" to key.json(),
-            "label" to label.json(),
-            "loginUrl" to loginUrl.json(),
-            "splashUrl" to splashUrl.takeIf { it.isNotEmpty() }.json(),
-            "destinationsUrl" to destinationsUrl.takeIf { it.isNotEmpty() }.json(),
-            "gridInfoUrl" to gridInfoUrl.takeIf { it.isNotEmpty() }.json(),
-            "statusApiUrl" to statusApiUrl.takeIf { it.isNotEmpty() }.json(),
-            "termsUrl" to termsUrl.takeIf { it.isNotEmpty() }.json(),
-            "regionName" to regionName.takeIf { it.isNotEmpty() }.json(),
-            "slurl" to slurl.takeIf { it.isNotEmpty() }.json(),
-            "mapTileUri" to mapTileUri.takeIf { it.isNotEmpty() }.json(),
-            "description" to description.takeIf { it.isNotEmpty() }.json(),
-        )
+        override fun toJson(): Json.Obj =
+            jsonObj(
+                "kind" to KIND.json(),
+                "key" to key.json(),
+                "label" to label.json(),
+                "loginUrl" to loginUrl.json(),
+                "splashUrl" to splashUrl.takeIf { it.isNotEmpty() }.json(),
+                "destinationsUrl" to destinationsUrl.takeIf { it.isNotEmpty() }.json(),
+                "gridInfoUrl" to gridInfoUrl.takeIf { it.isNotEmpty() }.json(),
+                "statusApiUrl" to statusApiUrl.takeIf { it.isNotEmpty() }.json(),
+                "termsUrl" to termsUrl.takeIf { it.isNotEmpty() }.json(),
+                "regionName" to regionName.takeIf { it.isNotEmpty() }.json(),
+                "slurl" to slurl.takeIf { it.isNotEmpty() }.json(),
+                "mapTileUri" to mapTileUri.takeIf { it.isNotEmpty() }.json(),
+                "description" to description.takeIf { it.isNotEmpty() }.json(),
+            )
 
         companion object {
             const val KIND = "linden_grid"
@@ -132,19 +135,20 @@ sealed class Destination {
         val validationSummary: ValidationSummary? = null,
         val importLossSummaries: List<String> = emptyList(),
     ) : Destination() {
-        override fun toJson(): Json.Obj = jsonObj(
-            "kind" to KIND.json(),
-            "key" to key.json(),
-            "label" to label.json(),
-            "packageUri" to packageUri.json(),
-            "sourceFormat" to sourceFormat.name.lowercase().json(),
-            "remoteGrid" to remoteGrid.takeIf { it.isNotEmpty() }.json(),
-            "mapTileUri" to mapTileUri.takeIf { it.isNotEmpty() }.json(),
-            "description" to description.takeIf { it.isNotEmpty() }.json(),
-            "tierBadge" to tierBadge.name.lowercase().json(),
-            "validationSummary" to validationSummary?.toJson(),
-            "importLossSummaries" to importLossSummaries.takeIf { it.isNotEmpty() }?.jsonArr(),
-        )
+        override fun toJson(): Json.Obj =
+            jsonObj(
+                "kind" to KIND.json(),
+                "key" to key.json(),
+                "label" to label.json(),
+                "packageUri" to packageUri.json(),
+                "sourceFormat" to sourceFormat.name.lowercase().json(),
+                "remoteGrid" to remoteGrid.takeIf { it.isNotEmpty() }.json(),
+                "mapTileUri" to mapTileUri.takeIf { it.isNotEmpty() }.json(),
+                "description" to description.takeIf { it.isNotEmpty() }.json(),
+                "tierBadge" to tierBadge.name.lowercase().json(),
+                "validationSummary" to validationSummary?.toJson(),
+                "importLossSummaries" to importLossSummaries.takeIf { it.isNotEmpty() }?.jsonArr(),
+            )
 
         companion object {
             const val KIND = "classic_package"
@@ -162,18 +166,19 @@ sealed class Destination {
                 sourceFormat: ClassicSourceFormat = ClassicSourceFormat.LPWORLD,
                 mapTileUri: String = "",
                 importLossSummaries: List<String> = emptyList(),
-            ): ClassicPackage = ClassicPackage(
-                key = key,
-                label = manifest.title.ifBlank { packageUri },
-                packageUri = packageUri,
-                sourceFormat = sourceFormat,
-                remoteGrid = manifest.classic?.remoteGrid ?: "",
-                mapTileUri = mapTileUri,
-                description = manifest.description,
-                tierBadge = report.tierSummary.badge,
-                validationSummary = report.toSummary(),
-                importLossSummaries = importLossSummaries,
-            )
+            ): ClassicPackage =
+                ClassicPackage(
+                    key = key,
+                    label = manifest.title.ifBlank { packageUri },
+                    packageUri = packageUri,
+                    sourceFormat = sourceFormat,
+                    remoteGrid = manifest.classic?.remoteGrid ?: "",
+                    mapTileUri = mapTileUri,
+                    description = manifest.description,
+                    tierBadge = report.tierSummary.badge,
+                    validationSummary = report.toSummary(),
+                    importLossSummaries = importLossSummaries,
+                )
         }
     }
 
@@ -200,19 +205,20 @@ sealed class Destination {
             WorldSeeds.requireValid(seed)
         }
 
-        override fun toJson(): Json.Obj = jsonObj(
-            "kind" to KIND.json(),
-            "key" to key.json(),
-            "label" to label.json(),
-            "seed" to seed.json(),
-            "ticket" to ticket.takeIf { it.isNotEmpty() }.json(),
-            "shape" to shape.name.lowercase().json(),
-            "genVersion" to genVersion.json(),
-            "radius" to radius.json(),
-            "ownerKey" to ownerKey.takeIf { it.isNotEmpty() }.json(),
-            "mapTileUri" to mapTileUri.takeIf { it.isNotEmpty() }.json(),
-            "description" to description.takeIf { it.isNotEmpty() }.json(),
-        )
+        override fun toJson(): Json.Obj =
+            jsonObj(
+                "kind" to KIND.json(),
+                "key" to key.json(),
+                "label" to label.json(),
+                "seed" to seed.json(),
+                "ticket" to ticket.takeIf { it.isNotEmpty() }.json(),
+                "shape" to shape.name.lowercase().json(),
+                "genVersion" to genVersion.json(),
+                "radius" to radius.json(),
+                "ownerKey" to ownerKey.takeIf { it.isNotEmpty() }.json(),
+                "mapTileUri" to mapTileUri.takeIf { it.isNotEmpty() }.json(),
+                "description" to description.takeIf { it.isNotEmpty() }.json(),
+            )
 
         companion object {
             const val KIND = "manifold_world"
@@ -230,54 +236,65 @@ sealed class Destination {
             val mapTileUri = o.str("mapTileUri") ?: ""
             val description = o.str("description") ?: ""
             return when (kind) {
-                LindenGrid.KIND -> LindenGrid(
-                    key = key,
-                    label = label,
-                    loginUrl = o.str("loginUrl") ?: "",
-                    splashUrl = o.str("splashUrl") ?: "",
-                    destinationsUrl = o.str("destinationsUrl") ?: "",
-                    gridInfoUrl = o.str("gridInfoUrl") ?: "",
-                    statusApiUrl = o.str("statusApiUrl") ?: "",
-                    termsUrl = o.str("termsUrl") ?: "",
-                    regionName = o.str("regionName") ?: "",
-                    slurl = o.str("slurl") ?: "",
-                    mapTileUri = mapTileUri,
-                    description = description,
-                )
-                ClassicPackage.KIND -> ClassicPackage(
-                    key = key,
-                    label = label,
-                    packageUri = o.str("packageUri") ?: "",
-                    sourceFormat = when (o.str("sourceFormat")?.lowercase()) {
-                        "oar" -> ClassicSourceFormat.OAR
-                        else -> ClassicSourceFormat.LPWORLD
-                    },
-                    remoteGrid = o.str("remoteGrid") ?: "",
-                    mapTileUri = mapTileUri,
-                    description = description,
-                    tierBadge = parseTierBadge(o.str("tierBadge")),
-                    validationSummary = o.obj("validationSummary")?.let(ValidationSummary::fromJson),
-                    importLossSummaries = o.arr("importLossSummaries").mapNotNull { (it as? Json.Str)?.value },
-                )
+                LindenGrid.KIND -> {
+                    LindenGrid(
+                        key = key,
+                        label = label,
+                        loginUrl = o.str("loginUrl") ?: "",
+                        splashUrl = o.str("splashUrl") ?: "",
+                        destinationsUrl = o.str("destinationsUrl") ?: "",
+                        gridInfoUrl = o.str("gridInfoUrl") ?: "",
+                        statusApiUrl = o.str("statusApiUrl") ?: "",
+                        termsUrl = o.str("termsUrl") ?: "",
+                        regionName = o.str("regionName") ?: "",
+                        slurl = o.str("slurl") ?: "",
+                        mapTileUri = mapTileUri,
+                        description = description,
+                    )
+                }
+
+                ClassicPackage.KIND -> {
+                    ClassicPackage(
+                        key = key,
+                        label = label,
+                        packageUri = o.str("packageUri") ?: "",
+                        sourceFormat =
+                            when (o.str("sourceFormat")?.lowercase()) {
+                                "oar" -> ClassicSourceFormat.OAR
+                                else -> ClassicSourceFormat.LPWORLD
+                            },
+                        remoteGrid = o.str("remoteGrid") ?: "",
+                        mapTileUri = mapTileUri,
+                        description = description,
+                        tierBadge = parseTierBadge(o.str("tierBadge")),
+                        validationSummary = o.obj("validationSummary")?.let(ValidationSummary::fromJson),
+                        importLossSummaries = o.arr("importLossSummaries").mapNotNull { (it as? Json.Str)?.value },
+                    )
+                }
+
                 ManifoldWorld.KIND -> {
                     val rawSeedField = o["seed"]
-                    val seed = when (rawSeedField) {
-                        null, Json.Null -> WorldSeeds.MIN_SEED
-                        is Json.Str -> WorldSeeds.requireValid(rawSeedField.value)
-                        else -> throw IllegalArgumentException(
-                            "manifold destination seed must be an unsigned 64-bit decimal string",
-                        )
-                    }
+                    val seed =
+                        when (rawSeedField) {
+                            null, Json.Null -> WorldSeeds.MIN_SEED
+
+                            is Json.Str -> WorldSeeds.requireValid(rawSeedField.value)
+
+                            else -> throw IllegalArgumentException(
+                                "manifold destination seed must be an unsigned 64-bit decimal string",
+                            )
+                        }
                     ManifoldWorld(
                         key = key,
                         label = label,
                         seed = seed,
                         ticket = o.str("ticket") ?: "",
-                        shape = when (o.str("shape")?.lowercase()) {
-                            "ring" -> ManifoldShape.RING
-                            "flat" -> ManifoldShape.FLAT
-                            else -> ManifoldShape.SPHERE
-                        },
+                        shape =
+                            when (o.str("shape")?.lowercase()) {
+                                "ring" -> ManifoldShape.RING
+                                "flat" -> ManifoldShape.FLAT
+                                else -> ManifoldShape.SPHERE
+                            },
                         genVersion = o.num("genVersion")?.toInt() ?: 1,
                         radius = o.num("radius") ?: 64.0,
                         ownerKey = o.str("ownerKey") ?: "",
@@ -285,7 +302,10 @@ sealed class Destination {
                         description = description,
                     )
                 }
-                else -> throw IllegalArgumentException("unknown destination kind '$kind'")
+
+                else -> {
+                    throw IllegalArgumentException("unknown destination kind '$kind'")
+                }
             }
         }
 
