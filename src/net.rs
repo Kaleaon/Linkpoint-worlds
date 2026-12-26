@@ -18,6 +18,7 @@ use iroh::{Endpoint, EndpointId, SecretKey, Signature};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
+use worlds_core::voice::VoiceConfig;
 
 use crate::crdt::WorldCrdt;
 use crate::persistence::{
@@ -27,8 +28,8 @@ use crate::persistence::{
 use crate::protocol::{
     decode_chat_delivery_frame, decode_chat_request_frame, encode_chat_delivery_frame,
     encode_chat_request_frame, is_chat_frame, sanitize_chat_body, within_chat_range,
-    AvatarDatagram, AvatarPacket, ChatChannel, ChatMessage, ChatRateLimiter, EmotePacket, ALPN,
-    MAX_PEERS,
+    within_voice_range, AvatarDatagram, AvatarPacket, ChatChannel, ChatMessage, ChatRateLimiter,
+    EmotePacket, VoiceDatagram, ALPN, MAX_PEERS,
 };
 
 /// Wire message tag for regular Loro snapshots / incremental CRDT diffs.
@@ -90,6 +91,11 @@ pub enum NetEvent {
         peer_slot: u8,
         packet: EmotePacket,
     },
+    RemoteVoice {
+        peer_slot: u8,
+        sequence: u32,
+        opus_frame: Vec<u8>,
+    },
     ChatReceived(ChatMessage),
     Error(String),
 }
@@ -105,6 +111,7 @@ pub struct NetHandle {
     offline_event_tx: Option<std::sync::mpsc::Sender<NetEvent>>,
     avatar_tx: watch::Sender<Option<(AvatarPacket, u32)>>,
     emote_tx: mpsc::UnboundedSender<EmotePacket>,
+    voice_tx: mpsc::UnboundedSender<(u32, Vec<u8>)>,
     chat_tx: mpsc::UnboundedSender<(ChatChannel, Option<u8>, String)>,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
@@ -183,6 +190,7 @@ impl NetHandle {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<NetEvent>();
         let (avatar_tx, avatar_rx) = watch::channel::<Option<(AvatarPacket, u32)>>(None);
         let (emote_tx, emote_rx) = mpsc::unbounded_channel::<EmotePacket>();
+        let (voice_tx, voice_rx) = mpsc::unbounded_channel::<(u32, Vec<u8>)>();
         let (chat_tx, chat_rx) = mpsc::unbounded_channel::<(ChatChannel, Option<u8>, String)>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (restore_tx, restore_rx) = if matches!(mode, NetMode::Host { .. }) {
@@ -214,6 +222,7 @@ impl NetHandle {
                             event_tx: event_tx.clone(),
                             avatar_rx,
                             emote_rx,
+                            voice_rx,
                             chat_rx,
                             shutdown_rx,
                             local_only,
@@ -243,6 +252,7 @@ impl NetHandle {
             offline_event_tx,
             avatar_tx,
             emote_tx,
+            voice_tx,
             chat_tx,
             shutdown_tx: Some(shutdown_tx),
         }
@@ -385,6 +395,20 @@ impl NetHandle {
     /// Never writes to `LoroDoc`.
     pub fn publish_local_emote(&self, packet: EmotePacket) {
         let _ = self.emote_tx.send(packet);
+    }
+
+    /// Queues an ephemeral Opus voice frame for unreliable QUIC datagram transmission.
+    /// Never writes to `LoroDoc`.
+    pub fn send_voice_frame(&self, sequence: u32, opus_frame: Vec<u8>) {
+        if !opus_frame.is_empty() {
+            let _ = self.voice_tx.send((sequence, opus_frame));
+        }
+    }
+
+    /// Returns a cloneable sender so the off-render-thread audio worker can submit
+    /// Opus voice frames directly to the networking runtime without touching Bevy.
+    pub fn voice_sender(&self) -> mpsc::UnboundedSender<(u32, Vec<u8>)> {
+        self.voice_tx.clone()
     }
 
     /// Drains all pending network events without blocking the render thread.
@@ -548,6 +572,7 @@ struct NetRuntimeArgs {
     event_tx: std::sync::mpsc::Sender<NetEvent>,
     avatar_rx: watch::Receiver<Option<(AvatarPacket, u32)>>,
     emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
+    voice_rx: mpsc::UnboundedReceiver<(u32, Vec<u8>)>,
     chat_rx: mpsc::UnboundedReceiver<(ChatChannel, Option<u8>, String)>,
     shutdown_rx: watch::Receiver<bool>,
     local_only: bool,
@@ -562,6 +587,7 @@ async fn run_host(
         event_tx,
         avatar_rx,
         mut emote_rx,
+        mut voice_rx,
         mut chat_rx,
         mut shutdown_rx,
         local_only,
@@ -702,6 +728,27 @@ async fn run_host(
         }
     });
 
+    // Forward host's ephemeral Opus voice frames over unreliable datagrams to in-range peers.
+    let voice_max_distance = VoiceConfig::default().max_distance;
+    let peers_for_voice = Arc::clone(&peers);
+    let host_pos_for_voice = Arc::clone(&host_pos);
+    let voice_task = tokio::spawn(async move {
+        while let Some((sequence, opus_frame)) = voice_rx.recv().await {
+            let Some(encoded) = VoiceDatagram::encode_direct(sequence, &opus_frame) else {
+                continue;
+            };
+            let bytes = Bytes::from(encoded);
+            let current_host_pos = host_pos_for_voice.lock().ok().and_then(|g| *g);
+            if let Ok(table) = peers_for_voice.lock() {
+                for peer in table.values() {
+                    if within_voice_range(current_host_pos, peer.last_pos, voice_max_distance) {
+                        let _ = peer.conn.send_datagram(bytes.clone());
+                    }
+                }
+            }
+        }
+    });
+
     // Accept up to MAX_PEERS - 1 simultaneous peers.
     loop {
         tokio::select! {
@@ -772,6 +819,7 @@ async fn run_host(
     host_chat_task.abort();
     avatar_task.abort();
     emote_task.abort();
+    voice_task.abort();
     endpoint.close().await;
     Ok(())
 }
@@ -816,16 +864,55 @@ async fn handle_host_peer(
         }
     });
 
-    // Datagram receiver: read AvatarPackets (with optional flags) and 8-byte EmotePackets
-    // from this peer, emit to Bevy, track position for chat distance filtering, and relay
-    // to other connected peers (3-8 peer sessions).
+    // Datagram receiver: read VoiceDatagrams, AvatarPackets (with optional flags), and 8-byte
+    // EmotePackets from this peer, emit to Bevy, track position for chat/voice distance filtering,
+    // and relay to other connected peers (3-8 peer sessions).
     let dgram_conn = conn.clone();
     let dgram_peers = Arc::clone(&peers);
+    let dgram_host_pos = Arc::clone(&host_pos);
     let dgram_event_tx = event_tx.clone();
+    let voice_max_distance = VoiceConfig::default().max_distance;
     let dgram_task = tokio::spawn(async move {
         let mut last_tick = 0_u32;
         let mut last_emote_tick = 0_u32;
         while let Ok(bytes) = dgram_conn.read_datagram().await {
+            if let Some(VoiceDatagram::Direct {
+                sequence,
+                opus_frame,
+            }) = VoiceDatagram::decode(&bytes)
+            {
+                let current_host_pos = dgram_host_pos.lock().ok().and_then(|g| *g);
+                let sender_pos = dgram_peers
+                    .lock()
+                    .ok()
+                    .and_then(|t| t.get(&peer_slot).and_then(|p| p.last_pos));
+                if within_voice_range(sender_pos, current_host_pos, voice_max_distance) {
+                    let _ = dgram_event_tx.send(NetEvent::RemoteVoice {
+                        peer_slot,
+                        sequence,
+                        opus_frame: opus_frame.clone(),
+                    });
+                }
+                if let Some(relayed_raw) =
+                    VoiceDatagram::encode_relayed(peer_slot, sequence, &opus_frame)
+                {
+                    let relayed = Bytes::from(relayed_raw);
+                    if let Ok(table) = dgram_peers.lock() {
+                        for (&other_slot, other_peer) in table.iter() {
+                            if other_slot != peer_slot
+                                && within_voice_range(
+                                    sender_pos,
+                                    other_peer.last_pos,
+                                    voice_max_distance,
+                                )
+                            {
+                                let _ = other_peer.conn.send_datagram(relayed.clone());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             match AvatarDatagram::decode(&bytes) {
                 Some(AvatarDatagram::Direct(pkt)) => {
                     if pkt.tick >= last_tick {
@@ -962,6 +1049,7 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
         event_tx,
         avatar_rx,
         mut emote_rx,
+        mut voice_rx,
         mut chat_rx,
         mut shutdown_rx,
         local_only,
@@ -1060,13 +1148,49 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
         }
     });
 
-    // Read unreliable avatar & emote datagrams from host (slot 0) and relayed peers (slots 1..7).
+    // Send local ephemeral Opus voice frames immediately over unreliable QUIC datagrams.
+    let voice_send_conn = conn.clone();
+    let voice_send_task = tokio::spawn(async move {
+        while let Some((sequence, opus_frame)) = voice_rx.recv().await {
+            if let Some(encoded) = VoiceDatagram::encode_direct(sequence, &opus_frame) {
+                let _ = voice_send_conn.send_datagram(Bytes::from(encoded));
+            }
+        }
+    });
+
+    // Read unreliable voice, avatar & emote datagrams from host (slot 0) and relayed peers (slots 1..7).
     let recv_conn = conn.clone();
     let dgram_event_tx = event_tx.clone();
     let avatar_recv_task = tokio::spawn(async move {
         let mut last_ticks: HashMap<u8, u32> = HashMap::new();
         let mut last_emote_ticks: HashMap<u8, u32> = HashMap::new();
         while let Ok(bytes) = recv_conn.read_datagram().await {
+            if let Some(voice) = VoiceDatagram::decode(&bytes) {
+                match voice {
+                    VoiceDatagram::Direct {
+                        sequence,
+                        opus_frame,
+                    } => {
+                        let _ = dgram_event_tx.send(NetEvent::RemoteVoice {
+                            peer_slot: 0,
+                            sequence,
+                            opus_frame,
+                        });
+                    }
+                    VoiceDatagram::Relayed {
+                        peer_slot,
+                        sequence,
+                        opus_frame,
+                    } => {
+                        let _ = dgram_event_tx.send(NetEvent::RemoteVoice {
+                            peer_slot,
+                            sequence,
+                            opus_frame,
+                        });
+                    }
+                }
+                continue;
+            }
             let Some(decoded) = AvatarDatagram::decode(&bytes) else {
                 continue;
             };
@@ -1195,6 +1319,7 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
     writer_task.abort();
     avatar_send_task.abort();
     emote_send_task.abort();
+    voice_send_task.abort();
     avatar_recv_task.abort();
     endpoint.close().await;
     Ok(())

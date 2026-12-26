@@ -24,6 +24,18 @@ pub const EMOTE_PACKET_BYTES: usize = 8;
 /// Magic tag byte identifying an [`EmotePacket`] datagram payload.
 pub const EMOTE_PACKET_TAG: u8 = 0xE1;
 
+/// 4-byte magic prefix identifying an ephemeral [`VoiceDatagram`] carrying an Opus audio frame.
+pub const VOICE_DATAGRAM_MAGIC: [u8; 4] = [b'L', b'P', b'V', 0x01];
+
+/// Fixed header byte size of a [`VoiceDatagram`] (`4B magic + 1B mode + 1B slot + 4B seq + 2B len`).
+pub const VOICE_DATAGRAM_HEADER_BYTES: usize = 12;
+
+/// Maximum Opus frame payload bytes carried in a single unreliable voice datagram.
+pub const MAX_VOICE_OPUS_BYTES: usize = 512;
+
+const VOICE_MODE_DIRECT: u8 = 0x00;
+const VOICE_MODE_RELAYED: u8 = 0x01;
+
 /// Flag bit inside [`EmotePacket::flags`] indicating active voice transmission (`VOICE_ACTIVE`).
 pub const EMOTE_FLAG_VOICE_ACTIVE: u8 = 1 << 0;
 
@@ -403,6 +415,116 @@ pub fn within_chat_range(
     dist_sq.is_finite() && dist_sq <= r * r
 }
 
+/// Returns `true` if `sender_pos` and `target_pos` are within the spatial voice culling radius.
+///
+/// If either peer has not yet published a 3D avatar position, returns `true` so initial audio
+/// frames are not silently dropped while avatar transforms converge.
+pub fn within_voice_range(
+    sender_pos: Option<[f32; 3]>,
+    target_pos: Option<[f32; 3]>,
+    max_distance: f32,
+) -> bool {
+    if !max_distance.is_finite() || max_distance <= 0.0 {
+        return false;
+    }
+    let (Some(a), Some(b)) = (sender_pos, target_pos) else {
+        return true;
+    };
+    let dx = (a[0] as f64) - (b[0] as f64);
+    let dy = (a[1] as f64) - (b[1] as f64);
+    let dz = (a[2] as f64) - (b[2] as f64);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let r = max_distance as f64;
+    dist_sq.is_finite() && dist_sq <= r * r
+}
+
+/// Tagged unreliable QUIC datagram carrying an ephemeral 20 ms Opus voice frame.
+///
+/// Layout (12-byte header + Opus payload):
+/// - bytes `0..4`:   [`VOICE_DATAGRAM_MAGIC`] (`[b'L', b'P', b'V', 0x01]`)
+/// - byte `4`:       mode (`0x00` = direct, `0x01` = host-relayed with origin `peer_slot`)
+/// - byte `5`:       `peer_slot` (`0` for direct / host origin, `1..MAX_PEERS` for relayed peers)
+/// - bytes `6..10`:  monotonic `sequence: u32` (little-endian)
+/// - bytes `10..12`: `payload_len: u16` (little-endian, `1..=MAX_VOICE_OPUS_BYTES`)
+/// - bytes `12..`:   Opus-encoded frame bytes
+///
+/// Voice datagrams are strictly ephemeral and NEVER written into `LoroDoc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceDatagram {
+    Direct {
+        sequence: u32,
+        opus_frame: Vec<u8>,
+    },
+    Relayed {
+        peer_slot: u8,
+        sequence: u32,
+        opus_frame: Vec<u8>,
+    },
+}
+
+impl VoiceDatagram {
+    /// Returns `true` if `buf` begins with [`VOICE_DATAGRAM_MAGIC`].
+    pub fn is_voice_datagram(buf: &[u8]) -> bool {
+        buf.len() >= VOICE_DATAGRAM_HEADER_BYTES
+            && buf[..VOICE_DATAGRAM_MAGIC.len()] == VOICE_DATAGRAM_MAGIC
+    }
+
+    /// Encodes a direct voice datagram carrying a single Opus frame.
+    pub fn encode_direct(sequence: u32, opus_frame: &[u8]) -> Option<Vec<u8>> {
+        Self::encode_inner(VOICE_MODE_DIRECT, 0, sequence, opus_frame)
+    }
+
+    /// Encodes a host-relayed, origin-stamped voice datagram for `peer_slot`.
+    pub fn encode_relayed(peer_slot: u8, sequence: u32, opus_frame: &[u8]) -> Option<Vec<u8>> {
+        Self::encode_inner(VOICE_MODE_RELAYED, peer_slot, sequence, opus_frame)
+    }
+
+    fn encode_inner(mode: u8, peer_slot: u8, sequence: u32, opus_frame: &[u8]) -> Option<Vec<u8>> {
+        if opus_frame.is_empty() || opus_frame.len() > MAX_VOICE_OPUS_BYTES {
+            return None;
+        }
+        let len = u16::try_from(opus_frame.len()).ok()?;
+        let mut out = Vec::with_capacity(VOICE_DATAGRAM_HEADER_BYTES + opus_frame.len());
+        out.extend_from_slice(&VOICE_DATAGRAM_MAGIC);
+        out.push(mode);
+        out.push(peer_slot);
+        out.extend_from_slice(&sequence.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(opus_frame);
+        Some(out)
+    }
+
+    /// Decodes a tagged voice datagram, rejecting malformed headers or invalid lengths.
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if !Self::is_voice_datagram(buf) {
+            return None;
+        }
+        let mode = buf[4];
+        let peer_slot = buf[5];
+        let sequence = u32::from_le_bytes(buf[6..10].try_into().ok()?);
+        let payload_len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+        if payload_len == 0
+            || payload_len > MAX_VOICE_OPUS_BYTES
+            || buf.len() != VOICE_DATAGRAM_HEADER_BYTES + payload_len
+        {
+            return None;
+        }
+        let opus_frame = buf[VOICE_DATAGRAM_HEADER_BYTES..].to_vec();
+        match mode {
+            VOICE_MODE_DIRECT => Some(Self::Direct {
+                sequence,
+                opus_frame,
+            }),
+            VOICE_MODE_RELAYED => Some(Self::Relayed {
+                peer_slot,
+                sequence,
+                opus_frame,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Per-peer token bucket rate limiter (`5 messages / 5 s`, burst `8`).
 #[derive(Debug, Clone)]
 pub struct ChatRateLimiter {
@@ -653,5 +775,73 @@ mod tests {
                 packet: emote,
             })
         );
+    }
+
+    #[test]
+    fn voice_datagram_direct_and_relayed_round_trip_and_reject_invalid() {
+        let opus = vec![0xF8, 0x01, 0x02, 0x03, 0x04, 0x05, 0xAA, 0xBB];
+        let direct = VoiceDatagram::encode_direct(77, &opus).expect("encode direct voice");
+        assert!(VoiceDatagram::is_voice_datagram(&direct));
+        assert_eq!(
+            VoiceDatagram::decode(&direct),
+            Some(VoiceDatagram::Direct {
+                sequence: 77,
+                opus_frame: opus.clone(),
+            })
+        );
+
+        let relayed = VoiceDatagram::encode_relayed(4, 78, &opus).expect("encode relayed voice");
+        assert_eq!(
+            VoiceDatagram::decode(&relayed),
+            Some(VoiceDatagram::Relayed {
+                peer_slot: 4,
+                sequence: 78,
+                opus_frame: opus,
+            })
+        );
+
+        // Reject empty and oversized Opus frames.
+        assert!(VoiceDatagram::encode_direct(1, &[]).is_none());
+        assert!(VoiceDatagram::encode_direct(1, &vec![0u8; MAX_VOICE_OPUS_BYTES + 1]).is_none());
+
+        // Reject truncated or length-mismatched payloads.
+        let mut bad = direct.clone();
+        bad.pop();
+        assert!(VoiceDatagram::decode(&bad).is_none());
+
+        // A 20-byte Opus payload makes a 32-byte voice datagram; magic check distinguishes it.
+        let opus_20 = vec![0x42; 20];
+        let voice_32 = VoiceDatagram::encode_direct(9, &opus_20).expect("32-byte voice datagram");
+        assert_eq!(voice_32.len(), AVATAR_PACKET_BYTES);
+        assert!(VoiceDatagram::is_voice_datagram(&voice_32));
+        assert_eq!(
+            VoiceDatagram::decode(&voice_32),
+            Some(VoiceDatagram::Direct {
+                sequence: 9,
+                opus_frame: opus_20,
+            })
+        );
+    }
+
+    #[test]
+    fn voice_range_culling_respects_max_distance() {
+        assert!(within_voice_range(
+            Some([0.0, 0.0, 0.0]),
+            Some([48.0, 0.0, 0.0]),
+            48.0
+        ));
+        assert!(!within_voice_range(
+            Some([0.0, 0.0, 0.0]),
+            Some([48.1, 0.0, 0.0]),
+            48.0
+        ));
+        // Unknown positions are not prematurely culled.
+        assert!(within_voice_range(None, Some([100.0, 0.0, 0.0]), 48.0));
+        assert!(within_voice_range(Some([0.0, 0.0, 0.0]), None, 48.0));
+        assert!(!within_voice_range(
+            Some([0.0, 0.0, 0.0]),
+            Some([1.0, 0.0, 0.0]),
+            0.0
+        ));
     }
 }

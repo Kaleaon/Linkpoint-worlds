@@ -11,6 +11,7 @@ use std::time::Duration;
 use glam::{Vec2, Vec3};
 use godot::prelude::*;
 use iroh::endpoint::presets;
+use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId, SecretKey};
 use linkpoint_core::{
     AvatarManifest, AvatarPacket, AvatarSafetyPolicy, ChatChannel, ChatSessionState, EmotePacket,
@@ -21,7 +22,7 @@ use worlds_core::terrain::PlanetParams;
 use worlds_core::world_doc::WorldDoc;
 use worlds_core::{
     parse_ed25519_key, AbuseReportRequest, AdmittedPeers, AvatarOverride, PeerSafetyStore,
-    ReportCategory, ReportTargetType, VoiceConfig, VoiceSession, WorldSession,
+    ReportCategory, ReportTargetType, VoiceConfig, VoiceSession, WorldSession, VOICE_SIGNAL_ALPN,
 };
 
 struct LinkpointWorldsExtension;
@@ -67,9 +68,18 @@ fn parse_report_category(raw: &str) -> Option<ReportCategory> {
 /// running voice/network tasks on a dedicated background Tokio runtime off the Godot render thread.
 pub struct GdSessionState {
     runtime: tokio::runtime::Runtime,
+    router: Option<Router>,
     session: Arc<WorldSession>,
     voice: Arc<VoiceSession>,
     reporter_secret: SecretKey,
+}
+
+impl Drop for GdSessionState {
+    fn drop(&mut self) {
+        if let Some(router) = self.router.take() {
+            let _ = self.runtime.block_on(router.shutdown());
+        }
+    }
 }
 
 impl GdSessionState {
@@ -100,12 +110,17 @@ impl GdSessionState {
 
         let safety = Arc::new(PeerSafetyStore::new());
         let admitted = AdmittedPeers::new();
-        let (voice, _handler) = VoiceSession::new_with_safety(
-            endpoint,
+        let (voice, handler) = VoiceSession::new_with_safety(
+            endpoint.clone(),
             admitted,
             VoiceConfig::default(),
             Arc::clone(&safety),
         );
+        let router = runtime.block_on(async {
+            Router::builder(endpoint)
+                .accept(VOICE_SIGNAL_ALPN, handler)
+                .spawn()
+        });
         let voice = Arc::new(voice);
 
         let world = Arc::new(WorldDoc::new(
@@ -119,10 +134,15 @@ impl GdSessionState {
 
         Self {
             runtime,
+            router: Some(router),
             session,
             voice,
             reporter_secret,
         }
+    }
+
+    pub fn endpoint_addr(&self) -> Option<iroh::EndpointAddr> {
+        self.router.as_ref().map(|r| r.endpoint().addr())
     }
 
     pub fn mute_peer(&self, peer_key: &str) -> bool {
@@ -815,5 +835,55 @@ mod tests {
 
         chat.set_peer_typing("peer-godot", true);
         assert_eq!(chat.typing_peers(), vec!["peer-godot".to_string()]);
+    }
+
+    #[test]
+    fn gdext_registers_voice_signaling_handler_on_router_and_enforces_safety() {
+        use iroh::address_lookup::memory::MemoryLookup;
+        use worlds_core::{send_voice_signal, VoiceSignalPayload};
+
+        let state = GdSessionState::new("GDExt Voice Router World");
+        let server_addr = state
+            .endpoint_addr()
+            .expect("voice signaling router active");
+        let server_id = server_addr.id;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let lookup = MemoryLookup::new();
+            lookup.add_endpoint_info(server_addr);
+            let client = Endpoint::builder(presets::Minimal)
+                .address_lookup(lookup)
+                .bind()
+                .await
+                .expect("bind client endpoint");
+            let client_id = client.id();
+            let offer = VoiceSignalPayload::SdpOffer {
+                sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n".to_string(),
+            };
+            let cfg = VoiceConfig::default();
+
+            // 1. Unadmitted peer is rejected by VoiceSignalingHandler.
+            assert!(send_voice_signal(&client, server_id, &offer, &cfg)
+                .await
+                .is_err());
+            assert!(state.voice.metrics().rejected_unauthorized() >= 1);
+
+            // 2. Admitted peer succeeds over VOICE_SIGNAL_ALPN.
+            state.voice.admit_peer(client_id);
+            send_voice_signal(&client, server_id, &offer, &cfg)
+                .await
+                .expect("admitted peer voice signal accepted");
+            assert_eq!(state.voice.metrics().signals_received(), 1);
+
+            // 3. Blocking the peer via PeerSafetyStore immediately rejects further signals.
+            assert!(state.block_peer(&format_ed25519_key(client_id)));
+            assert!(send_voice_signal(&client, server_id, &offer, &cfg)
+                .await
+                .is_err());
+            assert!(state.voice.metrics().rejected_unauthorized() >= 2);
+
+            client.close().await;
+        });
     }
 }

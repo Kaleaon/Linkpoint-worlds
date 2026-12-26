@@ -14,6 +14,7 @@ use bevy::prelude::*;
 use bevy::window::WindowCloseRequested;
 use bevy_rapier3d::prelude::*;
 use loro::TreeID;
+use worlds_core::voice::{ListenerPose, VoiceConnectionStatus};
 
 use crate::controller::{SphericalController, StepInput};
 use crate::crdt::{PeerProfile, PropKind, SceneProp};
@@ -25,6 +26,7 @@ use crate::protocol::{
     flags, AvatarPacket, ChatChannel, ChatMessage, EmoteKind, EmotePacket, CHAT_INBOX_CAPACITY,
     EMOTE_FLAG_VOICE_ACTIVE, MAX_CHAT_BODY_BYTES, MAX_PEERS,
 };
+use crate::voice::VoiceEngine;
 
 /// Default client LOD0 triangle budget before falling back to `capsule_fallback`.
 pub const DEFAULT_MAX_LOD0_TRIANGLES: u32 = 20_000;
@@ -176,6 +178,7 @@ pub fn run_app(mode: NetMode) {
     };
 
     let net_handle = NetHandle::start(mode);
+    let voice_engine = VoiceEngine::start(net_handle.voice_sender());
     let initial_params = net_handle
         .crdt
         .world_params()
@@ -215,6 +218,7 @@ pub fn run_app(mode: NetMode) {
             local_emote_timer: 0.0,
         })
         .insert_resource(NetResource(net_handle))
+        .insert_resource(VoiceResource(voice_engine))
         .insert_resource(SyncedProps::default())
         .insert_resource(RemoteAvatars::default())
         .insert_resource(ChatUiState::default())
@@ -239,6 +243,8 @@ pub fn run_app(mode: NetMode) {
                 rebuild_planet_if_needed,
                 player_controller_system,
                 emote_and_avatar_input_system,
+                voice_input_system,
+                voice_sync_system,
                 placement_reticle_system,
                 prop_editing_system,
                 sync_crdt_props_system,
@@ -249,6 +255,7 @@ pub fn run_app(mode: NetMode) {
                 update_remote_nameplates_system,
                 stream_local_avatar_system,
                 update_hud_system,
+                update_voice_hud_system,
                 update_chat_hud_system,
             )
                 .chain(),
@@ -258,6 +265,9 @@ pub fn run_app(mode: NetMode) {
 
 #[derive(Resource)]
 struct NetResource(NetHandle);
+
+#[derive(Resource)]
+struct VoiceResource(VoiceEngine);
 
 #[derive(Resource)]
 struct WorldState {
@@ -367,6 +377,9 @@ struct PlacementReticle;
 
 #[derive(Component)]
 struct HudText;
+
+#[derive(Component)]
+struct VoiceHudText;
 
 #[derive(Component)]
 struct ChatHudText;
@@ -528,6 +541,32 @@ fn setup_hud(mut commands: Commands) {
             ));
         });
 
+    // Compact top-right spatial voice status & controls HUD.
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(12.0),
+                right: Val::Px(12.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                max_width: Val::Px(360.0),
+                min_width: Val::Px(260.0),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.04, 0.06, 0.12, 0.80)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                VoiceHudText,
+                Text::new("Voice: Initializing (Muted)"),
+                TextFont {
+                    font_size: 13.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.90, 0.96, 1.0)),
+            ));
+        });
+
     // Compact bottom-left chat HUD and input bar.
     commands
         .spawn((
@@ -557,6 +596,7 @@ fn setup_hud(mut commands: Commands) {
 
 fn poll_network_events(
     net: Res<NetResource>,
+    mut voice: ResMut<VoiceResource>,
     mut world_state: ResMut<WorldState>,
     mut remote_avatars: ResMut<RemoteAvatars>,
     mut chat_ui: ResMut<ChatUiState>,
@@ -607,6 +647,7 @@ fn poll_network_events(
                 remote_avatars.targets.remove(&peer_slot);
                 remote_avatars.peer_ids.remove(&peer_slot);
                 remote_avatars.social.remove(&peer_slot);
+                voice.0.remove_peer(peer_slot);
                 chat_ui.typing_peers.remove(&peer_slot);
                 if chat_ui.dm_target_slot == Some(peer_slot) {
                     chat_ui.dm_target_slot = remote_avatars.targets.keys().next().copied();
@@ -642,17 +683,39 @@ fn poll_network_events(
                 } else {
                     chat_ui.typing_peers.remove(&peer_slot);
                 }
+                let peer_id = remote_avatars.peer_ids.get(&peer_slot).map(String::as_str);
+                let silenced =
+                    voice.0.local_mic().deafened || voice.0.is_peer_muted(peer_slot, peer_id);
+                let entry = remote_avatars.social.entry(peer_slot).or_default();
+                entry.voice_active = !silenced && (avatar_flags & flags::VOICE_ACTIVE) != 0;
             }
             NetEvent::ChatReceived(msg) => {
                 chat_ui.push_message(msg);
             }
             NetEvent::RemoteEmote { peer_slot, packet } => {
+                let peer_id = remote_avatars.peer_ids.get(&peer_slot).map(String::as_str);
+                let silenced =
+                    voice.0.local_mic().deafened || voice.0.is_peer_muted(peer_slot, peer_id);
                 let entry = remote_avatars.social.entry(peer_slot).or_default();
-                entry.voice_active = packet.is_voice_active();
+                entry.voice_active = !silenced && packet.is_voice_active();
                 let emote = packet.emote();
                 if emote != EmoteKind::None {
                     entry.emote = emote;
                     entry.emote_timer = EMOTE_DURATION_SECS;
+                }
+            }
+            NetEvent::RemoteVoice {
+                peer_slot,
+                sequence,
+                opus_frame,
+            } => {
+                let peer_id = remote_avatars.peer_ids.get(&peer_slot).map(String::as_str);
+                if voice
+                    .0
+                    .ingest_remote_voice(peer_slot, peer_id, sequence, opus_frame)
+                {
+                    let entry = remote_avatars.social.entry(peer_slot).or_default();
+                    entry.voice_active = true;
                 }
             }
             NetEvent::Error(msg) => {
@@ -866,7 +929,7 @@ fn player_controller_system(
 }
 
 /// Handles quick-action emote hotkeys (`4..9`), avatar preset switching (`C`),
-/// Safe Mode toggle (`V`), and `VOICE_ACTIVE` speaking indicator toggle (`P`).
+/// and Safe Mode toggle (`V`).
 fn emote_and_avatar_input_system(
     keys: Res<ButtonInput<KeyCode>>,
     net: Res<NetResource>,
@@ -907,28 +970,6 @@ fn emote_and_avatar_input_system(
         net.0
             .publish_local_emote(EmotePacket::new(emote, 1, flags, tick));
         world_state.status_line = format!("Emote: {}", emote.label());
-    }
-
-    if keys.just_pressed(KeyCode::KeyP) {
-        world_state.local_voice_active = !world_state.local_voice_active;
-        let flags = if world_state.local_voice_active {
-            EMOTE_FLAG_VOICE_ACTIVE
-        } else {
-            0
-        };
-        let tick = world_state.emote_tick;
-        world_state.emote_tick = world_state.emote_tick.wrapping_add(1);
-        net.0.publish_local_emote(EmotePacket::new(
-            EmoteKind::None,
-            u8::from(world_state.local_voice_active) * 4,
-            flags,
-            tick,
-        ));
-        world_state.status_line = if world_state.local_voice_active {
-            "Voice active indicator: ON".to_string()
-        } else {
-            "Voice active indicator: OFF".to_string()
-        };
     }
 
     let mut avatar_changed = false;
@@ -981,6 +1022,162 @@ fn emote_and_avatar_input_system(
         } else {
             format!("Avatar: {} (capsule_fallback)", preset.label)
         };
+    }
+}
+
+/// Handles desktop spatial voice HUD controls:
+/// - `[P]` Toggle local microphone mute
+/// - `[K]` Toggle deafen (silences incoming audio & halts outgoing capture)
+/// - `[O]` Toggle Push-to-Talk mode vs Open Mic
+/// - `[H]` Hold to transmit while in Push-to-Talk mode
+/// - `[I]` Cycle available audio input devices
+/// - `[U]` Toggle local mute for the nearest connected remote peer
+/// - `[Y]` Retry voice audio initialization after permission denial / device failure
+fn voice_input_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    chat_ui: Res<ChatUiState>,
+    remote_avatars: Res<RemoteAvatars>,
+    mut voice: ResMut<VoiceResource>,
+    mut world_state: ResMut<WorldState>,
+) {
+    if chat_ui.input_active {
+        voice.0.set_ptt_active(false);
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::KeyP) {
+        let muted = voice.0.toggle_mute();
+        world_state.status_line = if muted {
+            "Voice mic: MUTED".to_string()
+        } else {
+            "Voice mic: LIVE (unmuted)".to_string()
+        };
+    }
+
+    if keys.just_pressed(KeyCode::KeyK) {
+        let deafened = voice.0.toggle_deafen();
+        world_state.status_line = if deafened {
+            "Voice: DEAFENED (incoming & outgoing silenced)".to_string()
+        } else {
+            "Voice: Undeafened".to_string()
+        };
+    }
+
+    if keys.just_pressed(KeyCode::KeyO) {
+        let ptt = voice.0.toggle_push_to_talk();
+        world_state.status_line = if ptt {
+            "Voice mode: Push-to-Talk (hold [H] to speak)".to_string()
+        } else {
+            "Voice mode: Open Mic (VAD)".to_string()
+        };
+    }
+
+    if voice.0.local_mic().push_to_talk {
+        voice.0.set_ptt_active(keys.pressed(KeyCode::KeyH));
+    }
+
+    if keys.just_pressed(KeyCode::KeyI) {
+        if let Some(dev) = voice.0.cycle_input_device() {
+            world_state.status_line = format!("Voice input device: {dev}");
+        } else {
+            world_state.status_line = "Voice input device: none available".to_string();
+        }
+    }
+
+    if keys.just_pressed(KeyCode::KeyU) {
+        let mut slots: Vec<u8> = remote_avatars
+            .peer_ids
+            .keys()
+            .chain(remote_avatars.targets.keys())
+            .copied()
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        if let Some(target_slot) = slots.first().copied() {
+            let peer_id = remote_avatars
+                .peer_ids
+                .get(&target_slot)
+                .map(String::as_str);
+            let now_muted = voice.0.toggle_peer_mute(target_slot, peer_id);
+            world_state.status_line = if now_muted {
+                format!("Muted Peer #{target_slot}")
+            } else {
+                format!("Unmuted Peer #{target_slot}")
+            };
+        } else {
+            world_state.status_line = "No remote peers to mute".to_string();
+        }
+    }
+
+    if keys.just_pressed(KeyCode::KeyY) {
+        voice.0.retry_audio();
+        world_state.status_line = "Retrying voice audio devices...".to_string();
+    }
+}
+
+/// Polls off-render-thread audio worker events, updates tangent-plane 3D spatial audio
+/// parameters every frame, and drives `EMOTE_FLAG_VOICE_ACTIVE` / `VoiceHaloMarker`
+/// strictly from real local transmission and remote voice activity.
+fn voice_sync_system(
+    net: Res<NetResource>,
+    mut voice: ResMut<VoiceResource>,
+    mut world_state: ResMut<WorldState>,
+    mut remote_avatars: ResMut<RemoteAvatars>,
+    player_q: Query<&Transform, With<LocalPlayer>>,
+    camera_q: Query<&Transform, (With<OrbitCamera>, Without<LocalPlayer>)>,
+) {
+    voice.0.poll_worker_events();
+
+    if let Ok(player_tf) = player_q.get_single() {
+        let orientation = camera_q
+            .get_single()
+            .map(|c| c.rotation)
+            .unwrap_or(player_tf.rotation);
+        let listener = ListenerPose {
+            position: player_tf.translation.to_array(),
+            orientation: orientation.to_array(),
+            up: player_tf.translation.normalize_or(Vec3::Y).to_array(),
+        };
+        let peers: Vec<(u8, Option<&str>, [f32; 3])> = remote_avatars
+            .targets
+            .iter()
+            .map(|(&slot, &(pos, _))| {
+                let peer_id = remote_avatars.peer_ids.get(&slot).map(String::as_str);
+                (slot, peer_id, pos.to_array())
+            })
+            .collect();
+        voice.0.update_spatial(listener, &peers);
+    }
+
+    // Drive EMOTE_FLAG_VOICE_ACTIVE from actual LocalMicState::transmitting.
+    let now_transmitting = voice.0.local_mic().transmitting;
+    if now_transmitting != world_state.local_voice_active {
+        world_state.local_voice_active = now_transmitting;
+        let emote_flags = if now_transmitting {
+            EMOTE_FLAG_VOICE_ACTIVE
+        } else {
+            0
+        };
+        let tick = world_state.emote_tick;
+        world_state.emote_tick = world_state.emote_tick.wrapping_add(1);
+        net.0.publish_local_emote(EmotePacket::new(
+            EmoteKind::None,
+            u8::from(now_transmitting) * 4,
+            emote_flags,
+            tick,
+        ));
+    }
+
+    // Keep remote VoiceHaloMarker aligned with actual unmuted/undeafened audio activity.
+    let deafened = voice.0.local_mic().deafened;
+    let peer_ids_snapshot = remote_avatars.peer_ids.clone();
+    for (&slot, state) in &mut remote_avatars.social {
+        let peer_id = peer_ids_snapshot.get(&slot).map(String::as_str);
+        if deafened || voice.0.is_peer_muted(slot, peer_id) {
+            state.voice_active = false;
+        } else if voice.0.is_peer_speaking(slot) {
+            state.voice_active = true;
+        }
     }
 }
 
@@ -1666,7 +1863,8 @@ fn update_hud_system(
     text.0 = format!(
         "Linkpoint Worlds [{}]  |  Seed: {}  Radius: {:.1}m  |  Peers: {}/{}  Props: {}\n\
          Shape: [1] Cube  [2] Sphere  [3] Pillar  (Active: {})\n\
-         Emotes: [4] Wave [5] Nod [6] Cheer [7] Clap [8] Sit [9] Shrug  |  [P] Voice\n\
+         Emotes: [4] Wave [5] Nod [6] Cheer [7] Clap [8] Sit [9] Shrug\n\
+         Voice: [P] Mute  [K] Deafen  [O] PTT  [H] Talk  [I] Mic  [U] Mute Peer  [Y] Retry\n\
          Avatar: [C] {}  |  [V] Safe Mode: {}\n\
          Move: WASD + Space  |  Orbit: Right-Drag or Q/E/R/F\n\
          Build: Left-Click/B Place  |  Tab Select  |  M Move  |  X Delete{}\n\
@@ -1685,6 +1883,97 @@ fn update_hud_system(
         ticket_preview,
         world_state.status_line,
     );
+}
+
+fn update_voice_hud_system(
+    voice: Res<VoiceResource>,
+    remote_avatars: Res<RemoteAvatars>,
+    mut voice_hud_q: Query<(&mut Text, &mut TextColor), With<VoiceHudText>>,
+) {
+    let Ok((mut text, mut color)) = voice_hud_q.get_single_mut() else {
+        return;
+    };
+    let mic = voice.0.local_mic();
+    let (badge, badge_color) = match voice.0.status() {
+        VoiceConnectionStatus::PermissionDenied => (
+            "MIC PERMISSION DENIED — Text chat active ([Y] Retry)".to_string(),
+            Color::srgb(1.0, 0.45, 0.35),
+        ),
+        VoiceConnectionStatus::Degraded { reason } => (
+            format!("DEGRADED ({reason}) — Text chat active ([Y] Retry)"),
+            Color::srgb(1.0, 0.72, 0.30),
+        ),
+        VoiceConnectionStatus::Disabled => ("DISABLED".to_string(), Color::srgb(0.65, 0.70, 0.78)),
+        VoiceConnectionStatus::Connecting => {
+            ("CONNECTING...".to_string(), Color::srgb(0.75, 0.85, 1.0))
+        }
+        VoiceConnectionStatus::Connected => {
+            if mic.deafened {
+                ("DEAFENED".to_string(), Color::srgb(1.0, 0.55, 0.45))
+            } else if mic.muted {
+                ("MUTED (default)".to_string(), Color::srgb(0.95, 0.82, 0.45))
+            } else if mic.transmitting {
+                ("TX LIVE".to_string(), Color::srgb(0.35, 1.0, 0.55))
+            } else {
+                (
+                    "READY (listening)".to_string(),
+                    Color::srgb(0.70, 0.95, 0.80),
+                )
+            }
+        }
+    };
+
+    let mode_label = if mic.push_to_talk {
+        if mic.ptt_active {
+            "PTT [H HELD]"
+        } else {
+            "PTT [Hold H]"
+        }
+    } else {
+        "Open Mic (VAD)"
+    };
+    let dev_label = mic.input_device_id.as_deref().unwrap_or("None");
+
+    let mut lines = vec![
+        format!("Spatial Voice: {badge}"),
+        format!("Mode: {mode_label}  |  Mic: {dev_label}"),
+    ];
+
+    let mut slots: Vec<u8> = remote_avatars
+        .peer_ids
+        .keys()
+        .chain(remote_avatars.targets.keys())
+        .copied()
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+
+    for slot in slots.into_iter().take(4) {
+        let peer_id = remote_avatars.peer_ids.get(&slot).map(String::as_str);
+        let muted = voice.0.is_peer_muted(slot, peer_id);
+        let speaking = !muted
+            && !mic.deafened
+            && remote_avatars
+                .social
+                .get(&slot)
+                .is_some_and(|s| s.voice_active);
+        let dist = voice
+            .0
+            .peer_spatial(slot)
+            .map(|sp| format!("{:.1}m", sp.distance))
+            .unwrap_or_else(|| "?".to_string());
+        let state_tag = if muted {
+            "[MUTED]"
+        } else if speaking {
+            "[SPEAKING]"
+        } else {
+            ""
+        };
+        lines.push(format!("  Peer #{slot} ({dist}) {state_tag}"));
+    }
+
+    text.0 = lines.join("\n");
+    color.0 = badge_color;
 }
 
 #[cfg(test)]

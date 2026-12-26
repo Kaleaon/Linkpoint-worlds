@@ -605,3 +605,160 @@ fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
     peer1.shutdown();
     host.shutdown();
 }
+
+#[test]
+fn quic_opus_voice_relay_and_distance_culling() {
+    use linkpoint_worlds::voice::{OpusVoiceDecoder, OpusVoiceEncoder, VOICE_FRAME_SAMPLES};
+
+    let mut host = NetHandle::start_local(NetMode::Host {
+        seed: 7777,
+        radius: 64.0,
+        world_path: None,
+        no_save: true,
+    });
+    let ticket = wait_for_ticket(&host, Duration::from_secs(10));
+
+    let mut near_peer = NetHandle::start_local(NetMode::Join {
+        ticket: ticket.clone(),
+    });
+    let mut far_peer = NetHandle::start_local(NetMode::Join {
+        ticket: ticket.clone(),
+    });
+    let mut listener_peer = NetHandle::start_local(NetMode::Join { ticket });
+
+    // Wait for all three peers to sync world params.
+    assert!(wait_until(Duration::from_secs(10), || {
+        let _ = host.drain_events();
+        let _ = near_peer.drain_events();
+        let _ = far_peer.drain_events();
+        let _ = listener_peer.drain_events();
+        near_peer.crdt.world_params() == Some((7777, 64.0))
+            && far_peer.crdt.world_params() == Some((7777, 64.0))
+            && listener_peer.crdt.world_params() == Some((7777, 64.0))
+    }));
+
+    // Publish positions: host at (0, 64, 0), near_peer at (4, 64, 0), listener_peer at (8, 64, 0),
+    // and far_peer at (200, 64, 0) — well beyond VoiceConfig::default().max_distance (48 m).
+    let mut tick = 10u32;
+    let mut host_saw_all = [false; 3];
+    assert!(wait_until(Duration::from_secs(10), || {
+        tick += 1;
+        host.publish_local_avatar(AvatarPacket {
+            pos: [0.0, 64.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick,
+        });
+        near_peer.publish_local_avatar(AvatarPacket {
+            pos: [4.0, 64.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick,
+        });
+        listener_peer.publish_local_avatar(AvatarPacket {
+            pos: [8.0, 64.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick,
+        });
+        far_peer.publish_local_avatar(AvatarPacket {
+            pos: [200.0, 64.0, 0.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            tick,
+        });
+        for ev in host.drain_events() {
+            if let NetEvent::RemoteAvatar { packet, .. } = ev {
+                if (packet.pos[0] - 4.0).abs() < 0.1 {
+                    host_saw_all[0] = true;
+                } else if (packet.pos[0] - 8.0).abs() < 0.1 {
+                    host_saw_all[1] = true;
+                } else if (packet.pos[0] - 200.0).abs() < 0.1 {
+                    host_saw_all[2] = true;
+                }
+            }
+        }
+        let _ = near_peer.drain_events();
+        let _ = listener_peer.drain_events();
+        let _ = far_peer.drain_events();
+        host_saw_all.iter().all(|&ok| ok)
+    }));
+
+    // Encode a real 20 ms Opus voice frame from near_peer.
+    let mut encoder = OpusVoiceEncoder::new().expect("opus encoder");
+    let tone: Vec<f32> = (0..VOICE_FRAME_SAMPLES)
+        .map(|i| (i as f32 * 0.06).sin() * 0.35)
+        .collect();
+    let opus_frame = encoder.encode_frame(&tone).expect("encode opus frame");
+
+    let mut host_received: Option<(u8, Vec<u8>)> = None;
+    let mut listener_received: Option<(u8, Vec<u8>)> = None;
+    let mut far_received_any = false;
+    let mut seq = 1u32;
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            seq += 1;
+            near_peer.send_voice_frame(seq, opus_frame.clone());
+            for ev in host.drain_events() {
+                if let NetEvent::RemoteVoice {
+                    peer_slot,
+                    opus_frame: rx,
+                    ..
+                } = ev
+                {
+                    host_received = Some((peer_slot, rx));
+                }
+            }
+            for ev in listener_peer.drain_events() {
+                if let NetEvent::RemoteVoice {
+                    peer_slot,
+                    opus_frame: rx,
+                    ..
+                } = ev
+                {
+                    listener_received = Some((peer_slot, rx));
+                }
+            }
+            for ev in far_peer.drain_events() {
+                if matches!(ev, NetEvent::RemoteVoice { .. }) {
+                    far_received_any = true;
+                }
+            }
+            host_received.is_some() && listener_received.is_some()
+        }),
+        "voice datagrams did not reach in-range host and relayed listener"
+    );
+
+    let (host_slot, host_opus) = host_received.unwrap();
+    let (relayed_slot, relayed_opus) = listener_received.unwrap();
+    assert_eq!(
+        host_slot, relayed_slot,
+        "origin-stamped peer_slot must match across host relay"
+    );
+    assert_eq!(host_opus, opus_frame);
+    assert_eq!(relayed_opus, opus_frame);
+
+    // Verify decoded Opus frame is valid PCM.
+    let mut decoder = OpusVoiceDecoder::new().expect("opus decoder");
+    let decoded = decoder.decode_frame(&relayed_opus).expect("decode relayed");
+    assert_eq!(decoded.len(), VOICE_FRAME_SAMPLES);
+
+    // Out-of-range far_peer must not receive distance-culled voice frames.
+    std::thread::sleep(Duration::from_millis(120));
+    for ev in far_peer.drain_events() {
+        if matches!(ev, NetEvent::RemoteVoice { .. }) {
+            far_received_any = true;
+        }
+    }
+    assert!(
+        !far_received_any,
+        "out-of-range peer (>48m) should have voice frames culled by host"
+    );
+
+    // Ephemeral voice frames must never be written into LoroDoc.
+    assert!(host.crdt.list_props().is_empty());
+    assert!(near_peer.crdt.list_props().is_empty());
+    assert!(listener_peer.crdt.list_props().is_empty());
+
+    listener_peer.shutdown();
+    far_peer.shutdown();
+    near_peer.shutdown();
+    host.shutdown();
+}

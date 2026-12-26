@@ -583,9 +583,18 @@ fn parse_peer_id(peer_key: &str) -> Result<EndpointId, LinkpointFfiError> {
 #[derive(uniffi::Object)]
 pub struct FfiWorldSession {
     runtime: tokio::runtime::Runtime,
+    router: Option<iroh::protocol::Router>,
     session: Arc<WorldSession>,
     voice: Arc<VoiceSession>,
     reporter_secret: SecretKey,
+}
+
+impl Drop for FfiWorldSession {
+    fn drop(&mut self) {
+        if let Some(router) = self.router.take() {
+            let _ = self.runtime.block_on(router.shutdown());
+        }
+    }
 }
 
 #[uniffi::export]
@@ -624,12 +633,17 @@ impl FfiWorldSession {
 
         let safety = Arc::new(PeerSafetyStore::new());
         let admitted = AdmittedPeers::new();
-        let (voice, _handler) = VoiceSession::new_with_safety(
-            endpoint,
+        let (voice, handler) = VoiceSession::new_with_safety(
+            endpoint.clone(),
             admitted,
             VoiceConfig::default(),
             Arc::clone(&safety),
         );
+        let router = runtime.block_on(async {
+            iroh::protocol::Router::builder(endpoint)
+                .accept(worlds_core::VOICE_SIGNAL_ALPN, handler)
+                .spawn()
+        });
         let voice = Arc::new(voice);
 
         let world = Arc::new(WorldDoc::new(
@@ -645,6 +659,7 @@ impl FfiWorldSession {
 
         Ok(Self {
             runtime,
+            router: Some(router),
             session: Arc::new(session),
             voice,
             reporter_secret,
@@ -1053,5 +1068,61 @@ mod tests {
         assert_eq!(result.status_code, 202);
         let server_report = rt.block_on(server_handle).unwrap();
         assert_eq!(server_report.notes, "UniFFI abuse report test");
+    }
+
+    #[test]
+    fn ffi_world_session_registers_voice_signaling_handler_on_router_and_enforces_safety() {
+        use iroh::address_lookup::memory::MemoryLookup;
+        use worlds_core::{send_voice_signal, VoiceSignalPayload};
+
+        let session =
+            FfiWorldSession::new("UniFFI Voice Router World".to_string(), None).expect("init");
+        let server_addr = session
+            .router
+            .as_ref()
+            .expect("voice signaling router active")
+            .endpoint()
+            .addr();
+        let server_id = server_addr.id;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let lookup = MemoryLookup::new();
+            lookup.add_endpoint_info(server_addr);
+            let client = Endpoint::builder(presets::Minimal)
+                .address_lookup(lookup)
+                .bind()
+                .await
+                .expect("bind client endpoint");
+            let client_id = client.id();
+            let offer = VoiceSignalPayload::SdpOffer {
+                sdp: "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n".to_string(),
+            };
+            let cfg = VoiceConfig::default();
+
+            // 1. Unadmitted peer is rejected by VoiceSignalingHandler.
+            assert!(send_voice_signal(&client, server_id, &offer, &cfg)
+                .await
+                .is_err());
+            assert!(session.voice.metrics().rejected_unauthorized() >= 1);
+
+            // 2. Admitted peer succeeds over VOICE_SIGNAL_ALPN.
+            session.voice.admit_peer(client_id);
+            send_voice_signal(&client, server_id, &offer, &cfg)
+                .await
+                .expect("admitted peer voice signal accepted");
+            assert_eq!(session.voice.metrics().signals_received(), 1);
+
+            // 3. Blocking the peer via PeerSafetyStore immediately rejects further signals.
+            session
+                .block_peer(format_ed25519_key(client_id))
+                .expect("block peer");
+            assert!(send_voice_signal(&client, server_id, &offer, &cfg)
+                .await
+                .is_err());
+            assert!(session.voice.metrics().rejected_unauthorized() >= 2);
+
+            client.close().await;
+        });
     }
 }
