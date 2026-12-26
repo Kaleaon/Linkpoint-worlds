@@ -16,6 +16,79 @@ import {
 } from '../schemas/openSchemas.mjs';
 
 export const LISTING_STATUSES = Object.freeze(['active', 'unlisted']);
+export const SUPPORTED_ASSET_FORMATS = Object.freeze(['glb', 'gltf', 'vrm', 'fbx']);
+const MEDIA_URL_RE = /^\/api\/media\/[0-9a-f]{64}$/;
+const MAX_TAGS = 15;
+const MAX_TAG_LENGTH = 32;
+const MAX_GALLERY_IMAGES = 8;
+
+export function normalizeAssetFormat(assetFormat, fallback = 'glb') {
+  const fmt = String(assetFormat || fallback).trim().toLowerCase();
+  if (!SUPPORTED_ASSET_FORMATS.includes(fmt)) {
+    throw codedError(
+      'INVALID_ASSET_FORMAT',
+      `Unsupported 3D asset format: ${assetFormat}. Expected one of: ${SUPPORTED_ASSET_FORMATS.join(', ')}`,
+      400,
+    );
+  }
+  return fmt;
+}
+
+export function normalizeTags(rawTags) {
+  if (rawTags === undefined || rawTags === null || rawTags === '') return [];
+  const items = Array.isArray(rawTags)
+    ? rawTags
+    : typeof rawTags === 'string'
+      ? rawTags.split(',')
+      : [];
+  const seen = new Set();
+  const normalized = [];
+  for (const item of items) {
+    const cleaned = String(item ?? '')
+      .trim()
+      .replace(/^#+/, '')
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+    if (!cleaned) continue;
+    const bounded = cleaned.slice(0, MAX_TAG_LENGTH);
+    if (seen.has(bounded)) continue;
+    seen.add(bounded);
+    normalized.push(bounded);
+    if (normalized.length >= MAX_TAGS) break;
+  }
+  return normalized;
+}
+
+export function normalizeMediaUrl(url) {
+  if (url === undefined || url === null || url === '') return null;
+  const trimmed = String(url).trim();
+  if (!trimmed) return null;
+  if (!MEDIA_URL_RE.test(trimmed)) {
+    throw codedError(
+      'INVALID_MEDIA_URL',
+      'Media URL must be a valid hub media reference (/api/media/<64-hex-hash>)',
+      400,
+    );
+  }
+  return trimmed;
+}
+
+export function normalizeGalleryUrls(urls) {
+  if (urls === undefined || urls === null) return [];
+  if (!Array.isArray(urls)) {
+    throw codedError('INVALID_MEDIA_URL', 'galleryImages must be an array of media URLs', 400);
+  }
+  const seen = new Set();
+  const result = [];
+  for (const raw of urls) {
+    const valid = normalizeMediaUrl(raw);
+    if (!valid || seen.has(valid)) continue;
+    seen.add(valid);
+    result.push(valid);
+    if (result.length >= MAX_GALLERY_IMAGES) break;
+  }
+  return result;
+}
 
 export class CatalogService {
   constructor({ blobStore, payoutService }) {
@@ -105,10 +178,14 @@ export class CatalogService {
     demoEnabled = true,
     wasmScriptId = null,
     previewMeshSpec = null,
-    encryptedBlobBytes,
+    encryptedBlobBytes = null,
+    assetHash = null,
     contentKeyBase64Url,
     assetFormat = 'glb',
     provenanceManifest,
+    tags = [],
+    thumbnailUrl = null,
+    galleryImages = [],
     releaseNotes = 'Initial release',
     createdAt = null,
   }) {
@@ -122,6 +199,11 @@ export class CatalogService {
       );
     }
 
+    const resolvedFormat = normalizeAssetFormat(assetFormat || provenanceManifest?.assetFormat, 'glb');
+    const normalizedTags = normalizeTags(tags);
+    const normalizedThumbnail = normalizeMediaUrl(thumbnailUrl);
+    const normalizedGallery = normalizeGalleryUrls(galleryImages);
+
     // Step 1: Verify creator DID provenance signature BEFORE pinning
     const provCheck = verifyProvenanceManifest(provenanceManifest);
     if (!provCheck.valid) {
@@ -131,13 +213,37 @@ export class CatalogService {
       );
     }
 
-    // Step 2: Pin encrypted blob (also enforces raw unencrypted mesh rejection)
-    const pinResult = this.blobStore.pinEncryptedBlob({
-      blobBytes: encryptedBlobBytes,
-      creatorDid: provenanceManifest.creatorDid,
-      assetFormat,
-      keyBase64Url: contentKeyBase64Url,
-    });
+    // Step 2: Use pre-pinned encrypted blob (binary upload) or pin inline encrypted bytes
+    let pinResult;
+    const hasInlineBytes =
+      encryptedBlobBytes &&
+      (Buffer.isBuffer(encryptedBlobBytes) ? encryptedBlobBytes.length > 0 : encryptedBlobBytes.byteLength > 0);
+    if (assetHash && !hasInlineBytes) {
+      const existingBlob = this.blobStore.getBlobRecord(assetHash);
+      if (!existingBlob) {
+        throw codedError('BLOB_NOT_FOUND', `Pinned blob not found for BLAKE3 hash ${assetHash}`);
+      }
+      if (existingBlob.creatorDid !== provenanceManifest.creatorDid) {
+        throw codedError(
+          'FORBIDDEN_CREATOR_MISMATCH',
+          'Pre-pinned blob creatorDid does not match provenance manifest creatorDid',
+        );
+      }
+      pinResult = {
+        blake3Hash: existingBlob.blake3Hash,
+        sizeBytes: existingBlob.sizeBytes,
+        pinned: true,
+        pinnedAt: existingBlob.pinnedAt,
+        storageBackend: existingBlob.storageBackend,
+      };
+    } else {
+      pinResult = this.blobStore.pinEncryptedBlob({
+        blobBytes: encryptedBlobBytes || Buffer.alloc(0),
+        creatorDid: provenanceManifest.creatorDid,
+        assetFormat: resolvedFormat,
+        keyBase64Url: contentKeyBase64Url,
+      });
+    }
 
     // Step 3: Verify BLAKE3 hash matches signed provenance manifest
     if (pinResult.blake3Hash !== provenanceManifest.assetHash) {
@@ -163,7 +269,7 @@ export class CatalogService {
     const initialVersion = {
       version: 1,
       assetHash: pinResult.blake3Hash,
-      assetFormat,
+      assetFormat: resolvedFormat,
       encryptedSizeBytes: pinResult.sizeBytes,
       wasmScriptId: resolvedWasmScriptId,
       previewMeshSpec: resolvedPreviewMeshSpec,
@@ -185,10 +291,13 @@ export class CatalogService {
       status: 'active',
       currentVersion: 1,
       versions: [initialVersion],
+      tags: normalizedTags,
+      thumbnailUrl: normalizedThumbnail,
+      galleryImages: normalizedGallery,
       wasmScriptId: resolvedWasmScriptId,
       previewMeshSpec: resolvedPreviewMeshSpec,
       assetHash: pinResult.blake3Hash,
-      assetFormat,
+      assetFormat: resolvedFormat,
       encryptedSizeBytes: pinResult.sizeBytes,
       pinnedMirror: true,
       creatorDid: provenanceManifest.creatorDid,
@@ -223,6 +332,9 @@ export class CatalogService {
     status,
     wasmScriptId,
     previewMeshSpec,
+    tags,
+    thumbnailUrl,
+    galleryImages,
   }) {
     const listing = this.listings.get(listingId);
     if (!listing) {
@@ -295,6 +407,15 @@ export class CatalogService {
     if (previewMeshSpec !== undefined && previewMeshSpec !== null) {
       listing.previewMeshSpec = previewMeshSpec;
     }
+    if (tags !== undefined) {
+      listing.tags = normalizeTags(tags);
+    }
+    if (thumbnailUrl !== undefined) {
+      listing.thumbnailUrl = normalizeMediaUrl(thumbnailUrl);
+    }
+    if (galleryImages !== undefined) {
+      listing.galleryImages = normalizeGalleryUrls(galleryImages);
+    }
 
     listing.updatedAt = new Date().toISOString();
     return this.enrichListing(listing);
@@ -311,7 +432,8 @@ export class CatalogService {
   publishListingVersion({
     listingId,
     requesterDid,
-    encryptedBlobBytes,
+    encryptedBlobBytes = null,
+    assetHash = null,
     contentKeyBase64Url,
     assetFormat,
     provenanceManifest,
@@ -344,15 +466,42 @@ export class CatalogService {
       throw err;
     }
 
-    const resolvedFormat = assetFormat || provenanceManifest.assetFormat || listing.assetFormat || 'glb';
+    const resolvedFormat = normalizeAssetFormat(
+      assetFormat || provenanceManifest.assetFormat || listing.assetFormat,
+      'glb',
+    );
 
-    // Step 2: Pin new encrypted blob (also enforces raw unencrypted mesh rejection; prior blobs remain pinned)
-    const pinResult = this.blobStore.pinEncryptedBlob({
-      blobBytes: encryptedBlobBytes,
-      creatorDid: listing.creatorDid,
-      assetFormat: resolvedFormat,
-      keyBase64Url: contentKeyBase64Url,
-    });
+    // Step 2: Use pre-pinned binary blob or pin inline encrypted bytes (prior blobs remain pinned)
+    let pinResult;
+    const hasInlineBytes =
+      encryptedBlobBytes &&
+      (Buffer.isBuffer(encryptedBlobBytes) ? encryptedBlobBytes.length > 0 : encryptedBlobBytes.byteLength > 0);
+    if (assetHash && !hasInlineBytes) {
+      const existingBlob = this.blobStore.getBlobRecord(assetHash);
+      if (!existingBlob) {
+        throw codedError('BLOB_NOT_FOUND', `Pinned blob not found for BLAKE3 hash ${assetHash}`);
+      }
+      if (existingBlob.creatorDid !== listing.creatorDid) {
+        throw codedError(
+          'FORBIDDEN_CREATOR_MISMATCH',
+          'Pre-pinned blob creatorDid does not match listing creatorDid',
+        );
+      }
+      pinResult = {
+        blake3Hash: existingBlob.blake3Hash,
+        sizeBytes: existingBlob.sizeBytes,
+        pinned: true,
+        pinnedAt: existingBlob.pinnedAt,
+        storageBackend: existingBlob.storageBackend,
+      };
+    } else {
+      pinResult = this.blobStore.pinEncryptedBlob({
+        blobBytes: encryptedBlobBytes || Buffer.alloc(0),
+        creatorDid: listing.creatorDid,
+        assetFormat: resolvedFormat,
+        keyBase64Url: contentKeyBase64Url,
+      });
+    }
 
     // Step 3: Verify BLAKE3 hash matches signed provenance manifest
     if (pinResult.blake3Hash !== provenanceManifest.assetHash) {
@@ -425,6 +574,8 @@ export class CatalogService {
         : null;
     return {
       ...listing,
+      tags: [...(listing.tags || [])],
+      galleryImages: [...(listing.galleryImages || [])],
       versions: listing.versions.map((v) => ({ ...v })),
       creatorNodeOnline: this.blobStore.isCreatorNodeOnline(listing.creatorDid),
       reviewCount: listingReviews.length,
@@ -455,8 +606,15 @@ export class CatalogService {
           l.title.toLowerCase().includes(normalizedQuery) ||
           l.description.toLowerCase().includes(normalizedQuery) ||
           l.category.toLowerCase().includes(normalizedQuery) ||
-          l.storefrontName.toLowerCase().includes(normalizedQuery),
+          l.storefrontName.toLowerCase().includes(normalizedQuery) ||
+          (l.tags || []).some((t) => t.includes(normalizedQuery)),
       );
+    }
+    if (filters.tag) {
+      const normalizedTag = String(filters.tag).trim().replace(/^#+/, '').toLowerCase();
+      if (normalizedTag) {
+        items = items.filter((l) => (l.tags || []).includes(normalizedTag));
+      }
     }
     if (filters.category && filters.category !== 'All') {
       items = items.filter((l) => l.category.toLowerCase() === filters.category.toLowerCase());
@@ -520,6 +678,9 @@ export class CatalogService {
       else if (title.includes(normalizedQuery)) score += 40;
       if (storefront.includes(normalizedQuery)) score += 25;
       if (category.includes(normalizedQuery)) score += 20;
+      const tags = listing.tags || [];
+      if (tags.includes(normalizedQuery)) score += 35;
+      else if (tags.some((t) => t.includes(normalizedQuery))) score += 18;
       if (desc.includes(normalizedQuery)) score += 10;
       return score;
     };

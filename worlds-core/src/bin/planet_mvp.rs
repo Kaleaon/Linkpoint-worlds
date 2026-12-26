@@ -1,6 +1,6 @@
 use anyhow::Result;
 use tokio_util::sync::CancellationToken;
-use worlds_core::direct::{run_host, run_join, DirectConfig};
+use worlds_core::net::direct::{run_host, run_join, DirectConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {

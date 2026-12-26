@@ -12,7 +12,9 @@ import java.net.URI
  * Local directory file (the explorer's catalog). Writes are atomic
  * (temp file + rename) so a crash mid-save cannot truncate the catalog.
  */
-class DirectoryStore(val file: File) {
+class DirectoryStore(
+    val file: File,
+) {
     fun load(): DirectoryDocument {
         if (!file.isFile) return DirectoryDocument()
         return DirectoryDocument.parse(file.readText())
@@ -31,8 +33,15 @@ class DirectoryStore(val file: File) {
 
 /** Result of a join attempt against a world-host directory endpoint. */
 sealed class JoinResult {
-    data class Accepted(val entry: DirectoryEntry, val loginUri: String, val gridName: String) : JoinResult()
-    data class Refused(val reason: String) : JoinResult()
+    data class Accepted(
+        val entry: DirectoryEntry,
+        val loginUri: String,
+        val gridName: String,
+    ) : JoinResult()
+
+    data class Refused(
+        val reason: String,
+    ) : JoinResult()
 }
 
 /**
@@ -58,36 +67,49 @@ object DirectoryClient {
         return DirectoryDocument.parse(body)
     }
 
-    fun fetchFromInvite(link: InviteLink): DirectoryDocument =
-        fetchDirectory("http://${link.host}:${link.port}")
+    fun fetchFromInvite(link: InviteLink): DirectoryDocument = fetchDirectory("http://${link.host}:${link.port}")
 
     /**
      * Ask the host whether [code] joins. The host checks the same invite
      * code as its `/login`; an open-local host accepts any (or no) code
      * and says so in the entry (`inviteRequired=false`).
      */
-    fun join(baseUri: String, code: String): JoinResult {
+    fun join(
+        baseUri: String,
+        code: String,
+    ): JoinResult {
         val payload = jsonObj("code" to code.json()).render()
         val (status, body) = request("POST", baseUri.trimEnd('/') + "/directory/join", payload)
         val root = runCatching { Json.parse(body) as? Json.Obj }.getOrNull()
         return when (status) {
             200 -> {
-                val entryObj = root?.obj("entry")
-                    ?: return JoinResult.Refused("host accepted but sent no directory entry")
+                val entryObj =
+                    root?.obj("entry")
+                        ?: return JoinResult.Refused("host accepted but sent no directory entry")
                 JoinResult.Accepted(
                     entry = DirectoryEntry.fromJson(entryObj),
                     loginUri = root.str("loginUri") ?: "",
                     gridName = root.str("gridName") ?: "",
                 )
             }
-            403 -> JoinResult.Refused(root?.str("error") ?: "invite code refused")
-            else -> JoinResult.Refused("host answered HTTP $status")
+
+            403 -> {
+                JoinResult.Refused(root?.str("error") ?: "invite code refused")
+            }
+
+            else -> {
+                JoinResult.Refused("host answered HTTP $status")
+            }
         }
     }
 
     fun join(link: InviteLink): JoinResult = join("http://${link.host}:${link.port}", link.code)
 
-    private fun request(method: String, url: String, body: String?): Pair<Int, String> {
+    private fun request(
+        method: String,
+        url: String,
+        body: String?,
+    ): Pair<Int, String> {
         val conn = URI(url).toURL().openConnection(Proxy.NO_PROXY) as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = TIMEOUT_MS
