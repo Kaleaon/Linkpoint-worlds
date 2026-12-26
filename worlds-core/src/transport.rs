@@ -320,9 +320,9 @@ impl WorldHost {
             .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
         let bytes = guard
             .checkpoints
-            .get(name)
-            .ok_or_else(|| format!("checkpoint '{name}' not found"))?
-            .to_vec();
+            .load(name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
         let text = String::from_utf8(bytes)
             .map_err(|e| format!("invalid checkpoint UTF-8 payload: {e}"))?;
         let parsed: Value =

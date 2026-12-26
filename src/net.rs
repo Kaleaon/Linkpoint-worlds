@@ -315,7 +315,7 @@ impl NetHandle {
         let (name, snapshot) = {
             let store = self.checkpoints.lock().expect("checkpoints lock");
             store
-                .latest_checkpoint()
+                .latest_checkpoint()?
                 .ok_or_else(|| anyhow::anyhow!("No checkpoints saved yet"))?
         };
         self.apply_host_restore(name, snapshot)
@@ -331,9 +331,8 @@ impl NetHandle {
         let snapshot = {
             let store = self.checkpoints.lock().expect("checkpoints lock");
             store
-                .get(name)
+                .load(name)?
                 .ok_or_else(|| anyhow::anyhow!("Checkpoint '{name}' not found"))?
-                .to_vec()
         };
         self.apply_host_restore(name.to_string(), snapshot)
     }

@@ -4,6 +4,7 @@
 //! temp-file + `sync_all` + atomic rename (`write_atomic`) so crashes never corrupt
 //! existing world state or prior rollback points.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -94,7 +95,8 @@ pub struct LocalCheckpointMeta {
 #[derive(Debug, Clone)]
 struct StoredEntry {
     meta: LocalCheckpointMeta,
-    snapshot_bytes: Vec<u8>,
+    /// Snapshot bytes retained in RAM only for pure in-memory stores (`storage_dir` is `None`).
+    snapshot_bytes: Option<Vec<u8>>,
 }
 
 /// Disk-backed (or in-memory) checkpoint store for the Bevy client.
@@ -147,15 +149,18 @@ impl LocalCheckpointStore {
                 .unwrap_or_else(|| checkpoint_blob_filename(&meta.name));
             meta.file_name = safe_file;
             let blob_path = checkpoints_dir.join(&meta.file_name);
-            if let Ok(snapshot_bytes) = std::fs::read(&blob_path) {
-                meta.snapshot_bytes_len = snapshot_bytes.len();
-                store.entries.insert(
-                    meta.name.clone(),
-                    StoredEntry {
-                        meta,
-                        snapshot_bytes,
-                    },
-                );
+            if let Ok(file_meta) = std::fs::metadata(&blob_path) {
+                if file_meta.is_file() {
+                    meta.snapshot_bytes_len =
+                        usize::try_from(file_meta.len()).unwrap_or(usize::MAX);
+                    store.entries.insert(
+                        meta.name.clone(),
+                        StoredEntry {
+                            meta,
+                            snapshot_bytes: None,
+                        },
+                    );
+                }
             }
         }
 
@@ -200,16 +205,20 @@ impl LocalCheckpointStore {
             file_name: file_name.clone(),
         };
 
-        if let Some(dir) = &self.storage_dir {
+        let retained_bytes = if let Some(dir) = &self.storage_dir {
             write_atomic(&dir.join(&file_name), &snapshot_bytes)?;
-        }
+            drop(snapshot_bytes);
+            None
+        } else {
+            Some(snapshot_bytes)
+        };
 
         self.latest_name = Some(name.clone());
         self.entries.insert(
             name,
             StoredEntry {
                 meta: meta.clone(),
-                snapshot_bytes,
+                snapshot_bytes: retained_bytes,
             },
         );
 
@@ -259,19 +268,57 @@ impl LocalCheckpointStore {
         items
     }
 
-    /// Retrieves snapshot bytes for a named checkpoint.
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.entries.get(name).map(|e| e.snapshot_bytes.as_slice())
+    /// Loads snapshot bytes for a named checkpoint, reading from disk on demand for disk-backed stores.
+    pub fn load(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let Some(entry) = self.entries.get(name) else {
+            return Ok(None);
+        };
+        if let Some(bytes) = &entry.snapshot_bytes {
+            return Ok(Some(bytes.clone()));
+        }
+        let Some(dir) = &self.storage_dir else {
+            return Ok(None);
+        };
+        let blob_path = dir.join(&entry.meta.file_name);
+        let bytes = std::fs::read(&blob_path)
+            .with_context(|| format!("read checkpoint '{name}' blob {}", blob_path.display()))?;
+        Ok(Some(bytes))
     }
 
-    /// Returns `(name, snapshot_bytes)` for the latest saved checkpoint.
-    pub fn latest_checkpoint(&self) -> Option<(String, Vec<u8>)> {
-        let name = self
+    /// Retrieves snapshot bytes for a named checkpoint, borrowing from memory or reading from disk on demand.
+    pub fn get(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        let entry = self.entries.get(name)?;
+        if let Some(bytes) = &entry.snapshot_bytes {
+            return Some(Cow::Borrowed(bytes.as_slice()));
+        }
+        let dir = self.storage_dir.as_ref()?;
+        std::fs::read(dir.join(&entry.meta.file_name))
+            .ok()
+            .map(Cow::Owned)
+    }
+
+    /// Returns `(name, snapshot_bytes)` for the latest saved checkpoint, reading from disk on demand.
+    pub fn latest_checkpoint(&self) -> Result<Option<(String, Vec<u8>)>> {
+        let Some(name) = self
             .latest_name
             .clone()
-            .or_else(|| self.newest_entry_name())?;
-        let entry = self.entries.get(&name)?;
-        Some((name, entry.snapshot_bytes.clone()))
+            .or_else(|| self.newest_entry_name())
+        else {
+            return Ok(None);
+        };
+        match self.load(&name)? {
+            Some(bytes) => Ok(Some((name, bytes))),
+            None => Ok(None),
+        }
+    }
+
+    /// Total snapshot blob bytes currently retained in RAM across all entries.
+    pub fn resident_blob_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter_map(|e| e.snapshot_bytes.as_ref())
+            .map(Vec::len)
+            .sum()
     }
 
     /// Explicitly deletes a checkpoint by name.
@@ -565,11 +612,80 @@ mod tests {
         let reloaded = LocalCheckpointStore::open(&dir, 3).unwrap();
         let names: Vec<String> = reloaded.list().into_iter().map(|m| m.name).collect();
         assert_eq!(names, vec!["keep-manual", "auto-2", "auto-3", "auto-4"]);
-        assert_eq!(reloaded.get("keep-manual"), Some(b"manual-snap".as_slice()));
+        assert_eq!(
+            reloaded.get("keep-manual").as_deref(),
+            Some(b"manual-snap".as_slice())
+        );
         assert_eq!(reloaded.get("auto-0"), None);
         assert_eq!(reloaded.get("auto-1"), None);
-        assert_eq!(reloaded.get("auto-4"), Some(b"auto-snap-4".as_slice()));
+        assert_eq!(
+            reloaded.get("auto-4").as_deref(),
+            Some(b"auto-snap-4".as_slice())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_backed_local_checkpoint_store_is_lazy_and_handles_external_deletion() {
+        let dir = temp_dir("cp-lazy");
+        let payload_len = 1024 * 1024;
+        let payload_a = vec![0xA5u8; payload_len];
+        let payload_b = vec![0x5Au8; payload_len];
+
+        let mut store = LocalCheckpointStore::open(&dir, 10).unwrap();
+        store
+            .save_checkpoint_at("large-a", 100, payload_a.clone(), false)
+            .unwrap();
+        store
+            .save_checkpoint_at("large-b", 200, payload_b.clone(), false)
+            .unwrap();
+        assert_eq!(
+            store.resident_blob_bytes(),
+            0,
+            "disk-backed save_checkpoint_at must release snapshot buffers after persistence"
+        );
+
+        let reopened = LocalCheckpointStore::open(&dir, 10).unwrap();
+        assert_eq!(
+            reopened.resident_blob_bytes(),
+            0,
+            "disk-backed open must not eagerly load snapshot blobs into RAM"
+        );
+        let listed = reopened.list();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].snapshot_bytes_len, payload_len);
+        assert_eq!(listed[1].snapshot_bytes_len, payload_len);
+
+        // On-demand reads return exact bytes without retaining them in RAM.
+        assert_eq!(reopened.load("large-a").unwrap(), Some(payload_a));
+        assert_eq!(
+            reopened.latest_checkpoint().unwrap(),
+            Some(("large-b".to_string(), payload_b))
+        );
+        assert_eq!(reopened.resident_blob_bytes(), 0);
+
+        // External deletion after open returns an I/O error on load/latest without panicking.
+        let blob_b = dir.join(CHECKPOINTS_DIR).join(&listed[1].file_name);
+        std::fs::remove_file(&blob_b).unwrap();
+        assert!(reopened.load("large-b").is_err());
+        assert!(reopened.latest_checkpoint().is_err());
+        assert_eq!(reopened.get("large-b"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_memory_local_checkpoint_store_retains_and_restores_without_disk() {
+        let mut store = LocalCheckpointStore::in_memory(4);
+        store
+            .save_checkpoint_at("mem-1", 10, b"hello-mem".to_vec(), false)
+            .unwrap();
+        assert_eq!(store.resident_blob_bytes(), b"hello-mem".len());
+        assert_eq!(store.get("mem-1").as_deref(), Some(b"hello-mem".as_slice()));
+        assert_eq!(
+            store.latest_checkpoint().unwrap(),
+            Some(("mem-1".to_string(), b"hello-mem".to_vec()))
+        );
     }
 }
