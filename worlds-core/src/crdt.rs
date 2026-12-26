@@ -786,6 +786,7 @@ const CHECKPOINT_MANIFEST_VERSION: u32 = 1;
 pub struct CheckpointMeta {
     pub name: String,
     pub created_at_unix_secs: u64,
+    #[serde(default)]
     pub acl_epoch: u64,
     pub snapshot_bytes_len: usize,
     #[serde(default)]
@@ -1061,6 +1062,22 @@ impl CheckpointStore {
         Ok(meta)
     }
 
+    /// Saves a manual checkpoint with a deterministic timestamped `manual-<ts>` name.
+    pub fn save_manual_default(
+        &mut self,
+        acl_epoch: u64,
+        now_unix_secs: u64,
+        snapshot_bytes: Vec<u8>,
+    ) -> Result<CheckpointMeta, WorldError> {
+        let mut candidate = format!("manual-{now_unix_secs}");
+        let mut suffix = 1u32;
+        while self.entries.contains_key(&candidate) {
+            candidate = format!("manual-{now_unix_secs}-{suffix}");
+            suffix += 1;
+        }
+        self.save_persisted(candidate, acl_epoch, now_unix_secs, snapshot_bytes, false)
+    }
+
     /// Saves an automatic checkpoint with a deterministic timestamped name and enforces
     /// the automatic retention cap.
     pub fn save_automatic(
@@ -1145,6 +1162,17 @@ impl CheckpointStore {
 
     pub fn latest_name(&self) -> Option<&str> {
         self.latest_name.as_deref()
+    }
+
+    /// Returns `(name, snapshot_bytes)` for the latest saved checkpoint, reading from disk
+    /// on demand for disk-backed stores.
+    pub fn latest_checkpoint(&self) -> Option<(String, Vec<u8>)> {
+        let name = self
+            .latest_name
+            .clone()
+            .or_else(|| self.newest_entry_name())?;
+        let bytes = self.get(&name)?.into_owned();
+        Some((name, bytes))
     }
 
     pub fn list(&self) -> Vec<CheckpointMeta> {
@@ -1288,6 +1316,10 @@ impl AuthorizedWorldCrdt {
 
     pub fn local_id(&self) -> EndpointId {
         self.local_id
+    }
+
+    pub(crate) fn local_secret(&self) -> SecretKey {
+        self.local_secret.clone()
     }
 
     pub fn host_id(&self) -> EndpointId {
@@ -1521,6 +1553,47 @@ impl AuthorizedWorldCrdt {
             None,
             snap,
         ))
+    }
+
+    /// Host-only: export a host-signed authoritative delta (`ExportMode::updates(vv)`) in
+    /// response to a peer's `MSG_SYNC_REQ`.
+    pub fn export_authoritative_delta(
+        &self,
+        vv: &loro::VersionVector,
+    ) -> Result<SignedDiffEnvelope, WorldError> {
+        self.ensure_host()?;
+        let delta = self
+            .doc
+            .export(ExportMode::updates(vv))
+            .map_err(|e| WorldError::Loro(e.to_string()))?;
+        Ok(SignedDiffEnvelope::sign(
+            &self.local_secret,
+            DiffKind::AuthoritativeSnapshot,
+            self.acl.acl_epoch,
+            None,
+            delta,
+        ))
+    }
+
+    /// Export only operations authored by this peer's bound Loro `PeerID` in incremental update
+    /// format (never a snapshot and never containing foreign peer operations). Returns `Ok(None)`
+    /// when this peer has not authored any local operations yet.
+    pub fn export_local_updates(&self) -> Result<Option<Vec<u8>>, WorldError> {
+        let local_peer = peer_id_for_endpoint(&self.local_id);
+        let mut vv = self.doc.oplog_vv();
+        if vv.get(&local_peer).copied().unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        vv.remove(&local_peer);
+        let delta = self
+            .doc
+            .export(ExportMode::updates(&vv))
+            .map_err(|e| WorldError::Loro(e.to_string()))?;
+        if delta.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(delta))
+        }
     }
 
     /// Host-only: save a named `ExportMode::Snapshot` checkpoint for one-step rollback.

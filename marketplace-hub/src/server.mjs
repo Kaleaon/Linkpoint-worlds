@@ -10,6 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { createSeededHub } from './hub.mjs';
 import { codedError } from './errors.mjs';
 import { assertNoRawCardData } from './services/paymentGateway.mjs';
+import { normalizeAssetFormat } from './services/catalogService.mjs';
+
+const DEFAULT_MAX_JSON_BYTES = 2 * 1024 * 1024; // 2 MiB
+const DEFAULT_MAX_BLOB_BYTES = 50 * 1024 * 1024; // 50 MiB
+const DEFAULT_MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -55,12 +60,32 @@ function etagMatches(ifNoneMatchHeader, currentEtag) {
     .some((tag) => tag === normalizedTarget);
 }
 
-async function readRawBody(req) {
+async function readRawBody(req, { maxBytes = DEFAULT_MAX_JSON_BYTES } = {}) {
+  const contentLengthHeader = req.headers['content-length'];
+  if (contentLengthHeader !== undefined) {
+    const declaredLength = Number(contentLengthHeader);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      throw codedError(
+        'PAYLOAD_TOO_LARGE',
+        `Request payload exceeds maximum allowed size of ${maxBytes} bytes`,
+        413,
+      );
+    }
+  }
   const chunks = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > maxBytes) {
+      throw codedError(
+        'PAYLOAD_TOO_LARGE',
+        `Request payload exceeds maximum allowed size of ${maxBytes} bytes`,
+        413,
+      );
+    }
     chunks.push(chunk);
   }
-  return Buffer.concat(chunks);
+  return Buffer.concat(chunks, totalBytes);
 }
 
 function parseJsonBuffer(rawBuf) {
@@ -75,8 +100,8 @@ function parseJsonBuffer(rawBuf) {
   }
 }
 
-async function readJsonBody(req) {
-  const rawBuf = await readRawBody(req);
+async function readJsonBody(req, { maxBytes = DEFAULT_MAX_JSON_BYTES } = {}) {
+  const rawBuf = await readRawBody(req, { maxBytes });
   return parseJsonBuffer(rawBuf);
 }
 
@@ -119,6 +144,11 @@ function errorStatus(err) {
     PRESENTER_DID_REQUIRED: 400,
     RAW_UNENCRYPTED_ASSET_REJECTED: 400,
     INVALID_ENCRYPTED_ENVELOPE: 400,
+    INVALID_ASSET_FORMAT: 400,
+    INVALID_CONTENT_KEY: 400,
+    INVALID_IMAGE_FORMAT: 400,
+    INVALID_MEDIA_URL: 400,
+    PAYLOAD_TOO_LARGE: 413,
     INVALID_PROVENANCE_SIGNATURE: 400,
     PROVENANCE_HASH_MISMATCH: 400,
     INVALID_MATURITY_RATING: 400,
@@ -146,6 +176,7 @@ function errorStatus(err) {
     LISTING_NOT_FOUND: 404,
     VERSION_NOT_FOUND: 404,
     BLOB_NOT_FOUND: 404,
+    MEDIA_NOT_FOUND: 404,
     LICENSE_NOT_FOUND: 404,
     DEMO_SESSION_NOT_FOUND: 404,
   };
@@ -154,6 +185,10 @@ function errorStatus(err) {
 
 export function createHubServer(seeded = createSeededHub(), options = {}) {
   const { hub, actors } = seeded;
+  const maxJsonBytes = Number(options.maxJsonBytes) || DEFAULT_MAX_JSON_BYTES;
+  const maxBlobBytes = Number(options.maxBlobBytes) || DEFAULT_MAX_BLOB_BYTES;
+  const maxImageBytes = Number(options.maxImageBytes) || DEFAULT_MAX_IMAGE_BYTES;
+  const readJson = (req) => readJsonBody(req, { maxBytes: maxJsonBytes });
   const allowSandboxSigning =
     options.allowSandboxSigning === true ||
     process.env.LINKPOINT_ALLOW_SANDBOX_SIGNING === 'true';
@@ -189,13 +224,13 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       // --- Public Auth Routes ---
       if (pathname === '/api/auth/challenge' && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const challenge = hub.authService.issueChallenge(body.did);
         return sendJson(res, 200, challenge);
       }
 
       if (pathname === '/api/auth/verify' && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const signedChallenge = body.signedChallenge || body;
         const session = hub.authService.verifyChallengeAndIssueToken(signedChallenge);
         return sendJson(res, 200, session);
@@ -203,7 +238,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       // --- Payment Processor Webhook / Operator Chargeback Route ---
       if (pathname === '/api/webhooks/chargeback' && method === 'POST') {
-        const rawBuf = await readRawBody(req);
+        const rawBuf = await readRawBody(req, { maxBytes: maxJsonBytes });
         const sigHeader = req.headers['x-payment-webhook-signature'];
         let actorRole = null;
         let requesterDid = null;
@@ -301,6 +336,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         const maxPriceParam = url.searchParams.get('maxPriceCents');
         const filters = {
           q: url.searchParams.get('q') || undefined,
+          tag: url.searchParams.get('tag') || undefined,
           category: url.searchParams.get('category') || undefined,
           maturityRating: url.searchParams.get('maturityRating') || undefined,
           copy: url.searchParams.get('copy') || undefined,
@@ -390,6 +426,23 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         return res.end(bodyBuf);
       }
 
+      // Public read-only listing media (thumbnails & gallery images)
+      const mediaGetMatch = pathname.match(/^\/api\/media\/([0-9a-f]{64})$/);
+      if (mediaGetMatch && method === 'GET') {
+        const media = hub.mediaStore.getImage(mediaGetMatch[1]);
+        if (!media) {
+          return sendJson(res, 404, { error: 'Media not found', code: 'MEDIA_NOT_FOUND' });
+        }
+        res.writeHead(200, {
+          'Content-Type': media.mimeType,
+          'Content-Length': media.imageBytes.length,
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        });
+        return res.end(media.imageBytes);
+      }
+
       // --- Shared Authentication Middleware for all remaining /api/* routes ---
       if (pathname.startsWith('/api/')) {
         const authCheck = authenticateRequest(req);
@@ -404,8 +457,50 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
       }
 
       // --- Protected API Routes (req.auth is verified) ---
+
+      // Size-capped binary upload for AES-256-GCM encrypted 3D asset blobs
+      if (pathname === '/api/blobs' && method === 'POST') {
+        const rawBuf = await readRawBody(req, { maxBytes: maxBlobBytes });
+        const keyHeader = req.headers['x-content-key'];
+        if (typeof keyHeader !== 'string' || !keyHeader.trim()) {
+          throw codedError('INVALID_CONTENT_KEY', 'X-Content-Key header is required', 400);
+        }
+        const decodedKey = Buffer.from(keyHeader.trim(), 'base64url');
+        if (decodedKey.length !== 32) {
+          throw codedError(
+            'INVALID_CONTENT_KEY',
+            'X-Content-Key must be a base64url-encoded 32-byte AES-256 key',
+            400,
+          );
+        }
+        const assetFormat = normalizeAssetFormat(req.headers['x-asset-format'], 'glb');
+        const aad =
+          typeof req.headers['x-asset-aad'] === 'string' && req.headers['x-asset-aad'].trim()
+            ? req.headers['x-asset-aad'].trim()
+            : 'linkpoint-worlds-asset-v1';
+
+        const pinResult = hub.blobStore.pinEncryptedBlob({
+          blobBytes: rawBuf,
+          creatorDid: req.auth.did,
+          assetFormat,
+          keyBase64Url: keyHeader.trim(),
+          aad,
+        });
+        return sendJson(res, 201, { ...pinResult, assetFormat });
+      }
+
+      // Size-capped binary upload for listing thumbnails & gallery images (PNG, JPEG, WebP)
+      if (pathname === '/api/media' && method === 'POST') {
+        const rawBuf = await readRawBody(req, { maxBytes: maxImageBytes });
+        const media = hub.mediaStore.storeImage({
+          imageBytes: rawBuf,
+          uploaderDid: req.auth.did,
+        });
+        return sendJson(res, 201, { media });
+      }
+
       if (pathname === '/api/listings' && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         if (body.signWithSandboxCreatorDid) {
           if (!allowSandboxSigning) {
             return sendJson(res, 403, {
@@ -440,6 +535,9 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
             demoEnabled: body.demoEnabled !== false,
             wasmScriptId: body.wasmScriptId || null,
             previewMeshSpec: body.previewMeshSpec || { shape: 'visor', accentColor: '#38bdf8' },
+            tags: body.tags || [],
+            thumbnailUrl: body.thumbnailUrl || null,
+            galleryImages: body.galleryImages || [],
           });
           return sendJson(res, 201, { listing });
         }
@@ -465,9 +563,16 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           }
         }
 
+        const encryptedBlobBytes = body.encryptedBlobBase64
+          ? Buffer.from(body.encryptedBlobBase64, 'base64')
+          : null;
         const listing = hub.catalogService.publishListing({
           ...body,
-          encryptedBlobBytes: Buffer.from(body.encryptedBlobBase64 || '', 'base64'),
+          encryptedBlobBytes,
+          assetHash: body.assetHash || null,
+          tags: body.tags,
+          thumbnailUrl: body.thumbnailUrl,
+          galleryImages: body.galleryImages,
         });
         return sendJson(res, 201, { listing });
       }
@@ -476,7 +581,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
       const listingPatchMatch = pathname.match(/^\/api\/listings\/([^/]+)$/);
       if (listingPatchMatch && method === 'PATCH') {
         const listingId = listingPatchMatch[1];
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const listing = hub.catalogService.updateListing({
           listingId,
           requesterDid: req.auth.did,
@@ -490,6 +595,9 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           status: body.status,
           wasmScriptId: body.wasmScriptId,
           previewMeshSpec: body.previewMeshSpec,
+          tags: body.tags,
+          thumbnailUrl: body.thumbnailUrl,
+          galleryImages: body.galleryImages,
         });
         return sendJson(res, 200, { listing });
       }
@@ -498,7 +606,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
       const versionsPostMatch = pathname.match(/^\/api\/listings\/([^/]+)\/versions$/);
       if (versionsPostMatch && method === 'POST') {
         const listingId = versionsPostMatch[1];
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
 
         if (body.signWithSandboxCreatorDid) {
           if (!allowSandboxSigning) {
@@ -554,10 +662,14 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
           }
         }
 
+        const encryptedBlobBytes = body.encryptedBlobBase64
+          ? Buffer.from(body.encryptedBlobBase64, 'base64')
+          : null;
         const result = hub.catalogService.publishListingVersion({
           listingId,
           requesterDid: req.auth.did,
-          encryptedBlobBytes: Buffer.from(body.encryptedBlobBase64 || '', 'base64'),
+          encryptedBlobBytes,
+          assetHash: body.assetHash || null,
           contentKeyBase64Url: body.contentKeyBase64Url,
           assetFormat: body.assetFormat,
           provenanceManifest: body.provenanceManifest,
@@ -572,7 +684,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
       const reviewMatch = pathname.match(/^\/api\/listings\/([^/]+)\/reviews$/);
       if (reviewMatch && method === 'POST') {
         const listingId = reviewMatch[1];
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const buyerDid = assertDidMatchesAuth(body.buyerDid, req.auth);
         const verifiedPurchase = hub.checkoutService.hasActivePurchase(buyerDid, listingId);
         const review = hub.catalogService.addReview({
@@ -588,7 +700,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       // RAM-only Demo session & stream
       if (pathname === '/api/demos/session' && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const viewerDid = assertDidMatchesAuth(body.viewerDid, req.auth);
         const session = hub.demoService.createDemoSession({
           listingId: body.listingId,
@@ -605,7 +717,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         return sendJson(res, 200, { cart: hub.checkoutService.getCart(buyerDid) });
       }
       if (pathname === '/api/cart/items' && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const buyerDid = assertDidMatchesAuth(body.buyerDid, req.auth);
         const cart = hub.checkoutService.addToCart({
           buyerDid,
@@ -626,7 +738,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       // Checkout
       if (pathname === '/api/checkout' && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const buyerDid = assertDidMatchesAuth(body.buyerDid, req.auth);
         assertNoRawCardData(body);
         const result = hub.checkoutService.checkoutCart({
@@ -651,7 +763,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
       // Self-service redelivery from pinned iroh-blobs mirror (optional version for upgrades/rollbacks)
       const redeliveryMatch = pathname.match(/^\/api\/licenses\/([^/]+)\/redeliver$/);
       if (redeliveryMatch && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const requesterDid = assertDidMatchesAuth(body.requesterDid, req.auth);
         const requestedVersion =
           body.version !== undefined && body.version !== null ? Number(body.version) : null;
@@ -666,7 +778,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
       // Buyer-facing Refund endpoint (strictly reason='refund' for authenticated owner/purchaser)
       const refundMatch = pathname.match(/^\/api\/licenses\/([^/]+)\/refund$/);
       if (refundMatch && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         if (body.reason && body.reason !== 'refund') {
           return sendJson(res, 403, {
             error: 'Chargeback revocations are not permitted on buyer refund endpoints',
@@ -686,7 +798,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       // Creator Node Online/Offline Toggle (only creator themselves or operator)
       if (pathname === '/api/creators/node-status' && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const creatorDid = assertDidMatchesAuth(body.creatorDid, req.auth, {
           allowOperator: true,
         });
@@ -711,7 +823,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
             code: 'FORBIDDEN_OPERATOR_ONLY',
           });
         }
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         // Always use real server wall-clock time; ignore any caller-supplied fastForwardDays
         const executed = hub.payoutService.runAutomatedPayouts({
           creatorDid: body.creatorDid || null,
@@ -722,7 +834,7 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       // Federated World & Remote WASM Host Verifier
       if (pathname === '/api/world/verify' && method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJson(req);
         const licRecord = body.licenseId ? hub.checkoutService.getLicense(body.licenseId) : null;
         const receipt = body.licenseReceipt || licRecord?.receipt;
         const signedCrl = body.signedCrl || hub.revocationService.getSignedRevocationList();
@@ -810,10 +922,17 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       return sendJson(res, 404, { error: 'Not Found' });
     } catch (err) {
-      return sendJson(res, errorStatus(err), {
-        error: err.message || 'Internal Server Error',
-        code: err.code || 'INTERNAL_ERROR',
-      });
+      const status = errorStatus(err);
+      const extraHeaders = status === 413 ? { Connection: 'close' } : {};
+      return sendJson(
+        res,
+        status,
+        {
+          error: err.message || 'Internal Server Error',
+          code: err.code || 'INTERNAL_ERROR',
+        },
+        extraHeaders,
+      );
     }
   });
 
@@ -823,9 +942,13 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 // Start directly when executed as `node src/server.mjs`
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT || 4173);
-  const { server, hub } = createHubServer();
+  const dataDir = process.env.LINKPOINT_HUB_DATA_DIR || null;
+  const { server, hub } = createHubServer(createSeededHub({ dataDir }));
   server.listen(port, '127.0.0.1', () => {
     console.log(`Linkpoint Worlds Managed Hub listening on http://127.0.0.1:${port}`);
     console.log(`Hub DID: ${hub.hubIdentity.did}`);
+    if (dataDir) {
+      console.log(`Persistent storage: ${path.resolve(dataDir)}`);
+    }
   });
 }
