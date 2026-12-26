@@ -187,3 +187,113 @@ async fn end_to_end_friends_presence_join_request_invite_rotation_and_block() {
     node_a_reloaded.shutdown().await;
     node_restore.shutdown().await;
 }
+
+#[tokio::test]
+async fn respond_invite_request_retains_pending_on_no_hosted_world_and_rpc_failure() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let id_a = Identity::load_or_create(dir_a.path(), Some("Alice")).unwrap();
+    let id_b = Identity::load_or_create(dir_b.path(), Some("Bob")).unwrap();
+
+    let safety_a = Arc::new(PeerSafetyStore::new());
+    let safety_b = Arc::new(PeerSafetyStore::new());
+
+    let node_a = SocialNode::start_local(&id_a, dir_a.path(), Arc::clone(&safety_a))
+        .await
+        .unwrap();
+    let node_b = SocialNode::start_local(&id_b, dir_b.path(), Arc::clone(&safety_b))
+        .await
+        .unwrap();
+
+    let did_a = node_a.did().to_string();
+    let did_b = node_b.did().to_string();
+
+    // Establish mutual friendship.
+    let code_a = node_a.friend_code().encode();
+    node_b.send_friend_request(&code_a, None).await.unwrap();
+    node_a.accept_friend_request(&did_b, false).await.unwrap();
+
+    // Alice starts hosting a world, Bob requests an invite, then Alice stops hosting
+    // before approving (simulating a transient NoHostedWorld state).
+    let signing_key_a = id_a.to_signing_key();
+    let cfg = WorldConfig::new_random(
+        "Retry Harbor",
+        ManifoldKind::Sphere,
+        64.0,
+        signing_key_a.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let host = Arc::new(WorldHost::start(signing_key_a, cfg, "127.0.0.1:0").unwrap());
+    node_a.set_hosted_world(Some(Arc::clone(&host))).await;
+
+    let req_id = node_b
+        .request_invite(&did_a, Some("Ready when you are!".into()))
+        .await
+        .unwrap();
+    assert_eq!(node_a.snapshot().pending_invite_requests.len(), 1);
+
+    // Clear hosted world so approving fails with NoHostedWorld; request MUST remain.
+    node_a.set_hosted_world(None).await;
+    let err = node_a
+        .respond_invite_request(&req_id, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SocialError::NoHostedWorld));
+    assert_eq!(
+        node_a.snapshot().pending_invite_requests.len(),
+        1,
+        "pending invite request must remain after NoHostedWorld"
+    );
+    assert_eq!(
+        node_a.snapshot().pending_invite_requests[0].request_id,
+        req_id
+    );
+
+    // Once Alice hosts again, retrying approval succeeds and delivers the invite.
+    node_a.set_hosted_world(Some(Arc::clone(&host))).await;
+
+    node_a.respond_invite_request(&req_id, true).await.unwrap();
+    assert!(
+        node_a.snapshot().pending_invite_requests.is_empty(),
+        "pending invite request should be removed after RPC delivery succeeds"
+    );
+
+    // peek_received_invite inspects without removing; take_received_invite removes.
+    let peeked = node_b
+        .peek_received_invite(&req_id)
+        .expect("Bob should have received invite");
+    assert_eq!(peeked.world_name, "Retry Harbor");
+    assert_eq!(node_b.snapshot().received_invites.len(), 1);
+    let taken = node_b
+        .take_received_invite(&req_id)
+        .expect("take_received_invite should return the invite");
+    assert_eq!(taken.request_id, req_id);
+    assert!(node_b.snapshot().received_invites.is_empty());
+
+    // Now Bob sends a second invite request and then shuts down so RPC delivery fails.
+    let req_id_2 = node_b
+        .request_invite(&did_a, Some("Second request".into()))
+        .await
+        .unwrap();
+    assert_eq!(node_a.snapshot().pending_invite_requests.len(), 1);
+
+    node_b.shutdown().await;
+
+    let rpc_err = node_a
+        .respond_invite_request(&req_id_2, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(rpc_err, SocialError::Transport(_)));
+    assert_eq!(
+        node_a.snapshot().pending_invite_requests.len(),
+        1,
+        "pending invite request must remain when send_social_rpc fails"
+    );
+    assert_eq!(
+        node_a.snapshot().pending_invite_requests[0].request_id,
+        req_id_2
+    );
+
+    node_a.shutdown().await;
+}

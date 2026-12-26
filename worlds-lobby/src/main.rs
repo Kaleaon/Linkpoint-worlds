@@ -1514,10 +1514,14 @@ fn handle_api_social_accept_received_invite(state: &Arc<Mutex<LobbyState>>, body
     };
     let request_id = val.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
     let (social, _, display_name) = social_handles(state);
-    let Some(received) = social.take_received_invite(request_id) else {
+    let Some(received) = social.peek_received_invite(request_id) else {
         return json_err("Approved invite not found.");
     };
-    perform_join(state, &received.invite_uri, &display_name).to_string()
+    let result = perform_join(state, &received.invite_uri, &display_name);
+    if result.get("ok").and_then(Value::as_bool) == Some(true) {
+        let _ = social.take_received_invite(request_id);
+    }
+    result.to_string()
 }
 
 fn handle_api_social_dismiss_received_invite(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
@@ -2339,6 +2343,127 @@ mod tests {
 
         state.lock().unwrap().clear_session();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accept_received_invite_retains_invite_on_join_error_and_removes_on_success() {
+        let host_dir = unique_temp_dir("accept-invite-host");
+        let guest_dir = unique_temp_dir("accept-invite-guest");
+
+        let host_state = Arc::new(Mutex::new(
+            LobbyState::new(
+                host_dir.join("state"),
+                Some("HostAlice".to_string()),
+                host_dir.join("history.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create host lobby"),
+        ));
+        let guest_state = Arc::new(Mutex::new(
+            LobbyState::new(
+                guest_dir.join("state"),
+                Some("GuestBob".to_string()),
+                guest_dir.join("history.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create guest lobby"),
+        ));
+
+        let (host_social, host_rt, _) = social_handles(&host_state);
+        let (guest_social, guest_rt, _) = social_handles(&guest_state);
+
+        // Establish mutual friendship.
+        let host_code = host_social.friend_code().encode();
+        let host_did = host_social.did().to_string();
+        let guest_did = guest_social.did().to_string();
+        guest_rt
+            .block_on(guest_social.send_friend_request(&host_code, None))
+            .expect("send friend request");
+        host_rt
+            .block_on(host_social.accept_friend_request(&guest_did, false))
+            .expect("accept friend request");
+
+        // Host starts a TCP-backed WorldHost so perform_join exercises join_world_from_input.
+        let host_signing_key = host_state.lock().unwrap().signing_key.clone();
+        let cfg = WorldConfig::new_random(
+            "Atomic Cove",
+            ManifoldKind::Sphere,
+            64.0,
+            host_signing_key.verifying_key().to_bytes(),
+        )
+        .expect("create world config");
+        let tcp_host = Arc::new(
+            WorldHost::start(host_signing_key, cfg, "127.0.0.1:0").expect("start tcp world host"),
+        );
+        host_rt.block_on(host_social.set_hosted_world(Some(Arc::clone(&tcp_host))));
+
+        let req_id_fail = guest_rt
+            .block_on(guest_social.request_invite(&host_did, Some("First try".into())))
+            .expect("request invite 1");
+        host_rt
+            .block_on(host_social.respond_invite_request(&req_id_fail, true))
+            .expect("approve invite 1");
+
+        // Rotate the host's topic so perform_join fails for the first invite.
+        tcp_host.rotate_topic();
+
+        let fail_body = serde_json::json!({ "request_id": req_id_fail }).to_string();
+        let fail_resp_str = handle_api_social_accept_received_invite(&guest_state, &fail_body);
+        let fail_resp: Value = serde_json::from_str(&fail_resp_str).expect("parse fail resp");
+        assert_eq!(fail_resp.get("ok").and_then(Value::as_bool), Some(false));
+
+        // The failed invite MUST still be present in /api/state for retry or dismissal.
+        let state_after_fail: Value =
+            serde_json::from_str(&guest_state.lock().unwrap().state_json_string())
+                .expect("parse guest state");
+        let received_after_fail = state_after_fail
+            .get("received_invites")
+            .and_then(Value::as_array)
+            .expect("received_invites array");
+        assert!(
+            received_after_fail
+                .iter()
+                .any(|inv| inv.get("request_id").and_then(Value::as_str) == Some(&req_id_fail)),
+            "approved invite must remain in /api/state after perform_join failure"
+        );
+
+        // Now request and approve a fresh valid invite; accepting it must succeed and remove it.
+        let req_id_ok = guest_rt
+            .block_on(guest_social.request_invite(&host_did, Some("Second try".into())))
+            .expect("request invite 2");
+        host_rt
+            .block_on(host_social.respond_invite_request(&req_id_ok, true))
+            .expect("approve invite 2");
+
+        let ok_body = serde_json::json!({ "request_id": req_id_ok }).to_string();
+        let ok_resp_str = handle_api_social_accept_received_invite(&guest_state, &ok_body);
+        let ok_resp: Value = serde_json::from_str(&ok_resp_str).expect("parse ok resp");
+        assert_eq!(ok_resp.get("ok").and_then(Value::as_bool), Some(true));
+
+        let state_after_ok: Value =
+            serde_json::from_str(&guest_state.lock().unwrap().state_json_string())
+                .expect("parse guest state after ok");
+        let received_after_ok = state_after_ok
+            .get("received_invites")
+            .and_then(Value::as_array)
+            .expect("received_invites array");
+        assert!(
+            !received_after_ok
+                .iter()
+                .any(|inv| inv.get("request_id").and_then(Value::as_str) == Some(&req_id_ok)),
+            "approved invite must be removed once perform_join succeeds"
+        );
+
+        host_state.lock().unwrap().clear_session();
+        guest_state.lock().unwrap().clear_session();
+        let _ = std::fs::remove_dir_all(&host_dir);
+        let _ = std::fs::remove_dir_all(&guest_dir);
     }
 
     #[test]

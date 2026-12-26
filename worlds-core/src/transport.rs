@@ -345,18 +345,17 @@ impl WorldHost {
         &self,
         name: &str,
     ) -> Result<(CheckpointMeta, Vec<u8>, u64), String> {
-        let guard = self.shared.lock().unwrap();
-        let meta = guard
-            .checkpoints
-            .get_meta(name)
-            .cloned()
-            .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
-        let bytes = guard
-            .checkpoints
-            .get(name)
-            .ok_or_else(|| format!("checkpoint '{name}' not found"))?
-            .to_vec();
-        let next_revision = guard.doc.revision.max(meta.acl_epoch) + 1;
+        let (pending, next_revision) = {
+            let guard = self.shared.lock().unwrap();
+            let pending = guard
+                .checkpoints
+                .prepare_load(name)
+                .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
+            let next_revision = guard.doc.revision.max(pending.meta.acl_epoch) + 1;
+            (pending, next_revision)
+        };
+        let meta = pending.meta.clone();
+        let bytes = pending.read_bytes().map_err(|e| e.to_string())?;
         Ok((meta, bytes, next_revision))
     }
 
@@ -377,21 +376,15 @@ impl WorldHost {
     /// current access controls (`locked`, `topic_id`, `owner_pubkey`) and monotonically
     /// advancing `revision`.
     pub fn restore_checkpoint(&self, name: &str) -> Result<(CheckpointMeta, WorldDoc), String> {
-        let (meta, bytes) = {
+        let pending = {
             let guard = self.shared.lock().unwrap();
-            let meta = guard
+            guard
                 .checkpoints
-                .get_meta(name)
-                .cloned()
-                .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
-            let bytes = guard
-                .checkpoints
-                .get(name)
+                .prepare_load(name)
                 .ok_or_else(|| format!("checkpoint '{name}' not found"))?
-                .to_vec();
-            (meta, bytes)
         };
-
+        let meta = pending.meta.clone();
+        let bytes = pending.read_bytes().map_err(|e| e.to_string())?;
         let text = String::from_utf8(bytes)
             .map_err(|e| format!("invalid checkpoint UTF-8 payload: {e}"))?;
         let parsed: Value =

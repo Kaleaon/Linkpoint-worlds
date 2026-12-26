@@ -421,14 +421,14 @@
   </dialog>
 
   <!-- GIFT RECIPIENT PICKER MODAL -->
-  <div id="giftModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="giftModalTitle">
+  <dialog id="giftModal" class="modal" aria-labelledby="giftModalTitle">
     <div class="modal-card modal-sm">
       <div class="row-between">
         <div>
           <h2 id="giftModalTitle">Send as a Gift</h2>
           <p class="muted" id="giftModalItemSummary">Choose who should receive this item.</p>
         </div>
-        <button id="closeGiftBtn" class="btn ghost">Close</button>
+        <button id="closeGiftBtn" type="button" class="btn ghost">Close</button>
       </div>
       <form id="giftForm" class="form-stack mt-14">
         <label class="field">
@@ -441,10 +441,10 @@
         </div>
       </form>
     </div>
-  </div>
+  </dialog>
 
   <!-- EDIT LISTING MODAL -->
-  <div id="editListingModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="editListingModalTitle">
+  <dialog id="editListingModal" class="modal" aria-labelledby="editListingModalTitle">
     <div class="modal-card">
       <div class="row-between">
         <div>
@@ -500,10 +500,10 @@
         </div>
       </form>
     </div>
-  </div>
+  </dialog>
 
   <!-- PUBLISH NEW VERSION MODAL -->
-  <div id="publishVersionModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="publishVersionModalTitle">
+  <dialog id="publishVersionModal" class="modal" aria-labelledby="publishVersionModalTitle">
     <div class="modal-card modal-sm">
       <div class="row-between">
         <div>
@@ -532,7 +532,7 @@
         </div>
       </form>
     </div>
-  </div>
+  </dialog>
 
   <!-- LISTING GALLERY MODAL -->
   <dialog id="galleryModal" class="modal" aria-labelledby="galleryModalTitle">
