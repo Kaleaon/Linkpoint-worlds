@@ -18,11 +18,11 @@ use iroh::{Endpoint, EndpointId, SecretKey, Signature};
 use iroh_tickets::endpoint::EndpointTicket;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
+use worlds_core::crdt::{CheckpointMeta, CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 
 use crate::crdt::WorldCrdt;
 use crate::persistence::{
-    default_world_path, load_world_snapshot, save_world_snapshot, LocalCheckpointMeta,
-    LocalCheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS,
+    current_unix_secs, default_world_path, load_world_snapshot, save_world_snapshot,
 };
 use crate::protocol::{
     decode_chat_delivery_frame, decode_chat_request_frame, encode_chat_delivery_frame,
@@ -99,7 +99,7 @@ pub struct NetHandle {
     pub crdt: WorldCrdt,
     world_path: Option<PathBuf>,
     is_host_or_offline: bool,
-    checkpoints: Arc<Mutex<LocalCheckpointStore>>,
+    checkpoints: Arc<Mutex<CheckpointStore>>,
     restore_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     event_rx: Mutex<std::sync::mpsc::Receiver<NetEvent>>,
     offline_event_tx: Option<std::sync::mpsc::Sender<NetEvent>>,
@@ -168,15 +168,15 @@ impl NetHandle {
         let checkpoints = match &world_path {
             Some(path) => {
                 let state_dir = path.parent().unwrap_or_else(|| Path::new("."));
-                match LocalCheckpointStore::open(state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS) {
+                match CheckpointStore::open(state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS) {
                     Ok(store) => store,
                     Err(err) => {
                         eprintln!("[PERSIST] failed opening checkpoint store: {err:#}");
-                        LocalCheckpointStore::in_memory(DEFAULT_MAX_AUTO_CHECKPOINTS)
+                        CheckpointStore::default()
                     }
                 }
             }
-            None => LocalCheckpointStore::in_memory(DEFAULT_MAX_AUTO_CHECKPOINTS),
+            None => CheckpointStore::default(),
         };
         let checkpoints = Arc::new(Mutex::new(checkpoints));
 
@@ -282,26 +282,24 @@ impl NetHandle {
     }
 
     /// Host/Offline-only: saves a named (or auto-named) checkpoint snapshot.
-    pub fn save_checkpoint(
-        &self,
-        name: Option<&str>,
-        automatic: bool,
-    ) -> Result<LocalCheckpointMeta> {
+    pub fn save_checkpoint(&self, name: Option<&str>, automatic: bool) -> Result<CheckpointMeta> {
         anyhow::ensure!(
             self.is_host_or_offline,
             "Host-only: cannot save checkpoint while joined as a guest"
         );
         let snapshot = self.crdt.export_snapshot()?;
+        let now = current_unix_secs();
         let mut store = self.checkpoints.lock().expect("checkpoints lock");
-        match name.map(str::trim).filter(|n| !n.is_empty()) {
-            Some(explicit) => store.save_checkpoint(explicit, snapshot, automatic),
-            None if automatic => store.save_automatic(snapshot),
-            None => store.save_manual_default(snapshot),
-        }
+        let saved = match name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(explicit) => store.save_persisted(explicit, 0, now, snapshot, automatic),
+            None if automatic => store.save_automatic(0, now, snapshot),
+            None => store.save_manual_default(0, now, snapshot),
+        };
+        saved.map_err(anyhow::Error::from)
     }
 
     /// Host/Offline-only: lists persisted checkpoints.
-    pub fn list_checkpoints(&self) -> Vec<LocalCheckpointMeta> {
+    pub fn list_checkpoints(&self) -> Vec<CheckpointMeta> {
         self.checkpoints.lock().expect("checkpoints lock").list()
     }
 

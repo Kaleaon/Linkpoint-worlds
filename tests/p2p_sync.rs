@@ -605,3 +605,140 @@ fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
     peer1.shutdown();
     host.shutdown();
 }
+
+#[test]
+fn net_handle_and_worlds_core_checkpoint_store_round_trip_and_legacy_manifest() {
+    use linkpoint_worlds::crdt::WorldCrdt;
+    use worlds_core::crdt::{CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
+    use worlds_core::identity::{CHECKPOINTS_DIR, CHECKPOINT_INDEX_FILE};
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "lpw-cross-binary-cp-{}-{nanos}",
+        std::process::id()
+    ));
+    let world_path = dir.join("world.loro");
+
+    // 1. Save named and default-manual checkpoints via Bevy client NetHandle.
+    let mut handle = NetHandle::start_local(NetMode::Offline {
+        seed: 2026,
+        radius: 40.0,
+        world_path: Some(world_path.clone()),
+        no_save: false,
+    });
+    let prop1 = handle
+        .crdt
+        .spawn_prop(
+            PropKind::Cube,
+            [1.0, 40.5, 2.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            PropKind::Cube.default_color(),
+        )
+        .expect("spawn prop1");
+
+    let named_meta = handle
+        .save_checkpoint(Some("bevy_named"), false)
+        .expect("save named checkpoint");
+    assert_eq!(named_meta.name, "bevy_named");
+    assert_eq!(named_meta.acl_epoch, 0);
+
+    let default_meta = handle
+        .save_checkpoint(None, false)
+        .expect("save default manual checkpoint");
+    assert!(
+        default_meta.name.starts_with("manual-"),
+        "expected manual-* name, got {}",
+        default_meta.name
+    );
+    handle.shutdown();
+
+    // 2. Open the same state directory via worlds_core::crdt::CheckpointStore.
+    let mut core_store =
+        CheckpointStore::open(&dir, DEFAULT_MAX_AUTO_CHECKPOINTS).expect("open core store");
+    let listed: Vec<String> = core_store.list().into_iter().map(|m| m.name).collect();
+    assert!(listed.contains(&"bevy_named".to_string()));
+    assert!(listed.contains(&default_meta.name));
+
+    let (latest_name, latest_bytes) = core_store
+        .latest_checkpoint()
+        .expect("latest checkpoint present");
+    assert_eq!(latest_name, default_meta.name);
+    let restored_from_core =
+        WorldCrdt::from_snapshot(&latest_bytes).expect("decode snapshot saved by NetHandle");
+    assert_eq!(restored_from_core.world_params(), Some((2026, 40.0)));
+    assert_eq!(restored_from_core.list_props().len(), 1);
+    assert_eq!(restored_from_core.list_props()[0].id, prop1);
+
+    // 3. Save a checkpoint via worlds-core and restore it from NetHandle.
+    let prop2 = restored_from_core
+        .spawn_prop(
+            PropKind::Sphere,
+            [3.0, 40.5, -1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            PropKind::Sphere.default_color(),
+        )
+        .expect("spawn prop2");
+    let two_prop_snapshot = restored_from_core.export_snapshot().expect("export");
+    core_store
+        .save_persisted(
+            "from_worlds_core",
+            3,
+            1_750_000_999,
+            two_prop_snapshot,
+            false,
+        )
+        .expect("save from worlds-core");
+
+    let mut reopened = NetHandle::start_local(NetMode::Offline {
+        seed: 2026,
+        radius: 40.0,
+        world_path: Some(world_path),
+        no_save: false,
+    });
+    assert!(reopened
+        .list_checkpoints()
+        .iter()
+        .any(|m| m.name == "from_worlds_core" && m.acl_epoch == 3));
+    let restored_name = reopened
+        .restore_checkpoint_by_name("from_worlds_core")
+        .expect("restore worlds-core checkpoint in NetHandle");
+    assert_eq!(restored_name, "from_worlds_core");
+    let props = reopened.crdt.list_props();
+    assert_eq!(props.len(), 2);
+    assert!(props.iter().any(|p| p.id == prop1));
+    assert!(props.iter().any(|p| p.id == prop2));
+    reopened.shutdown();
+
+    // 4. Verify legacy manifest missing `acl_epoch` loads cleanly with acl_epoch == 0.
+    let legacy_dir =
+        std::env::temp_dir().join(format!("lpw-legacy-cp-{}-{nanos}", std::process::id()));
+    let legacy_cp_dir = legacy_dir.join(CHECKPOINTS_DIR);
+    std::fs::create_dir_all(&legacy_cp_dir).unwrap();
+    let legacy_crdt = WorldCrdt::new(99, 24.0);
+    let legacy_blob = legacy_crdt.export_snapshot().unwrap();
+    let legacy_file = "legacy-cp-deadbeef.loro";
+    std::fs::write(legacy_cp_dir.join(legacy_file), &legacy_blob).unwrap();
+    let legacy_manifest = format!(
+        "{{\n  \"version\": 1,\n  \"latest_name\": \"legacy-cp\",\n  \"max_auto_checkpoints\": 20,\n  \"entries\": [\n    {{\"name\": \"legacy-cp\", \"created_at_unix_secs\": 1700000000, \"snapshot_bytes_len\": {}, \"automatic\": false, \"file_name\": \"{}\"}}\n  ]\n}}\n",
+        legacy_blob.len(),
+        legacy_file,
+    );
+    std::fs::write(legacy_cp_dir.join(CHECKPOINT_INDEX_FILE), legacy_manifest).unwrap();
+
+    let legacy_store = CheckpointStore::open(&legacy_dir, DEFAULT_MAX_AUTO_CHECKPOINTS)
+        .expect("open legacy manifest without acl_epoch");
+    let legacy_meta = legacy_store
+        .get_meta("legacy-cp")
+        .expect("legacy-cp metadata loaded");
+    assert_eq!(legacy_meta.acl_epoch, 0);
+    assert_eq!(legacy_meta.file_name, legacy_file);
+    assert_eq!(legacy_store.get("legacy-cp"), Some(legacy_blob.as_slice()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&legacy_dir);
+}
