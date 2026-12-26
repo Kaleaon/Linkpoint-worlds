@@ -5983,6 +5983,7 @@ dependencies = [
  "iroh",
  "iroh-tickets",
  "rand 0.8.8",
+ "serde",
  "serde_json",
  "tokio",
  "worlds-core",

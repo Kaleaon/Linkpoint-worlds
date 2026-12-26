@@ -3,6 +3,12 @@
 //! launcher, OS `linkpoint://join` custom URI handler, and P2P DID-signed social graph
 //! (`friends.json`, `iroh` presence beacons, Join Friend, Request Invite).
 
+mod directory;
+
+use directory::{
+    default_directory_timeout, default_tile_max_bytes, feeds_list_json, fetch_and_merge_directory,
+    parse_directory_query, parse_query_string, proxy_map_tile, DirectoryManager,
+};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use std::env;
@@ -145,6 +151,8 @@ struct LobbyState {
     session: Option<ActiveSession>,
     pending_deep_link: Option<PendingDeepLink>,
     history: WorldHistoryStore,
+    safety: Arc<PeerSafetyStore>,
+    directory: DirectoryManager,
     social: Arc<SocialNode>,
 }
 
@@ -189,6 +197,8 @@ impl LobbyState {
             ))
             .map_err(|e| format!("failed to start iroh social node: {e}"))?;
 
+        let directory = DirectoryManager::load_or_default(&state_dir);
+
         Ok(Self {
             runtime,
             identity,
@@ -202,6 +212,8 @@ impl LobbyState {
             session: None,
             pending_deep_link: None,
             history: WorldHistoryStore::load_or_empty(history_path),
+            safety,
+            directory,
             social: Arc::new(social),
         })
     }
@@ -686,7 +698,11 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
         return;
     }
     let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or("/");
+    let (path, raw_query) = match parts[1].split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (parts[1], ""),
+    };
+    let query_params = parse_query_string(raw_query);
 
     let mut content_length: usize = 0;
     loop {
@@ -854,6 +870,33 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             let resp = handle_api_social_vault_import(&state, &body_str);
             send_http(&mut stream, 200, "application/json", &resp);
         }
+        ("GET", "/api/directory") => {
+            let resp = handle_api_directory(&state, &query_params);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("GET", "/api/directory/feeds") => {
+            let resp = handle_api_directory_feeds_list(&state);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("POST", "/api/directory/feeds") => {
+            let resp = handle_api_directory_feeds_post(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("GET", "/api/directory/tile") => match handle_api_directory_tile(&state, &query_params) {
+            Ok(tile) => {
+                send_http_bytes_with_headers(
+                    &mut stream,
+                    200,
+                    &tile.content_type,
+                    &[("Cache-Control", "public, max-age=300")],
+                    &tile.bytes,
+                );
+            }
+            Err((status, msg)) => {
+                let body = api_err(&msg).to_string();
+                send_http(&mut stream, status, "application/json", &body);
+            }
+        },
         _ => send_http(&mut stream, 404, "text/plain", "Not Found"),
     }
 }
@@ -1032,10 +1075,44 @@ fn handle_api_join(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&default_name);
 
-    perform_join(state, input, guest_name)
+    let meta = JoinDisplayMetadata {
+        world_name: val
+            .get("world_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        manifold: val
+            .get("manifold")
+            .and_then(Value::as_str)
+            .and_then(ManifoldKind::from_str_loose),
+        radius: val.get("radius").and_then(Value::as_f64),
+        world_seed: val.get("world_seed").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        }),
+    };
+
+    perform_join_with_metadata(state, input, guest_name, Some(&meta))
+}
+
+struct JoinDisplayMetadata {
+    world_name: Option<String>,
+    manifold: Option<ManifoldKind>,
+    radius: Option<f64>,
+    world_seed: Option<u64>,
 }
 
 fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -> Value {
+    perform_join_with_metadata(state, input, guest_name, None)
+}
+
+fn perform_join_with_metadata(
+    state: &Arc<Mutex<LobbyState>>,
+    input: &str,
+    guest_name: &str,
+    meta: Option<&JoinDisplayMetadata>,
+) -> Value {
     let parsed = match parse_join_input(input) {
         Ok(p) => p,
         Err(e) => return api_err(&e.to_string()),
@@ -1095,10 +1172,16 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
                 }
             } else {
                 let cfg = WorldConfig {
-                    world_name: "Friend's World".to_string(),
-                    manifold: ManifoldKind::Sphere,
-                    radius: DEFAULT_WORLD_RADIUS_METERS,
-                    world_seed: 0,
+                    world_name: meta
+                        .and_then(|m| m.world_name.clone())
+                        .unwrap_or_else(|| "Friend's World".to_string()),
+                    manifold: meta
+                        .and_then(|m| m.manifold)
+                        .unwrap_or(ManifoldKind::Sphere),
+                    radius: meta
+                        .and_then(|m| m.radius)
+                        .unwrap_or(DEFAULT_WORLD_RADIUS_METERS),
+                    world_seed: meta.and_then(|m| m.world_seed).unwrap_or(0),
                     gen_version: 1,
                     topic_id: [0u8; 32],
                     owner_pubkey: ticket.node_id,
@@ -1599,6 +1682,107 @@ fn handle_api_checkpoints_restore(state: &Arc<Mutex<LobbyState>>, body: &str) ->
     }
 }
 
+fn handle_api_directory(
+    state: &Arc<Mutex<LobbyState>>,
+    query_params: &[(String, String)],
+) -> Value {
+    let query = parse_directory_query(query_params);
+    // Snapshot state under a brief lock so network I/O never blocks /api/state.
+    let (starter_feed, subscriptions, cached_feeds, safety, runtime) = {
+        let guard = state.lock().unwrap();
+        let (starter, subs, cache) = guard.directory.snapshot_for_fetch();
+        (
+            starter,
+            subs,
+            cache,
+            Arc::clone(&guard.safety),
+            Arc::clone(&guard.runtime),
+        )
+    };
+
+    let (response, fresh_cache) = runtime.block_on(fetch_and_merge_directory(
+        starter_feed,
+        subscriptions,
+        cached_feeds,
+        &safety,
+        query,
+        default_directory_timeout(),
+    ));
+
+    if !fresh_cache.is_empty() {
+        state.lock().unwrap().directory.update_cache(fresh_cache);
+    }
+
+    serde_json::to_value(response).unwrap_or_else(|e| api_err(&format!("Serialization error: {e}")))
+}
+
+fn handle_api_directory_feeds_list(state: &Arc<Mutex<LobbyState>>) -> Value {
+    let guard = state.lock().unwrap();
+    feeds_list_json(guard.directory.subscriptions())
+}
+
+fn handle_api_directory_feeds_post(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid JSON: {e}")),
+    };
+    let action = val
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("add")
+        .trim()
+        .to_ascii_lowercase();
+    let url = val.get("url").and_then(Value::as_str).unwrap_or("").trim();
+    if url.is_empty() {
+        return api_err("Missing required 'url' field.");
+    }
+    let name = val.get("name").and_then(Value::as_str);
+
+    let mut guard = state.lock().unwrap();
+    match action.as_str() {
+        "remove" | "delete" | "unsubscribe" => match guard.directory.remove_feed(url) {
+            Ok(removed) => json!({
+                "ok": true,
+                "removed": removed,
+                "feeds": guard.directory.subscriptions(),
+            }),
+            Err(e) => api_err(&e),
+        },
+        "add" | "subscribe" => match guard.directory.add_feed(url, name) {
+            Ok(feed) => json!({
+                "ok": true,
+                "feed": feed,
+                "feeds": guard.directory.subscriptions(),
+            }),
+            Err(e) => api_err(&e),
+        },
+        other => api_err(&format!(
+            "Unsupported action '{other}' (expected 'add' or 'remove')."
+        )),
+    }
+}
+
+fn handle_api_directory_tile(
+    state: &Arc<Mutex<LobbyState>>,
+    query_params: &[(String, String)],
+) -> Result<directory::ProxiedTile, (u16, String)> {
+    let raw_url = query_params
+        .iter()
+        .find(|(k, _)| k == "url")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw_url.is_empty() {
+        return Err((400, "Missing required 'url' query parameter.".to_string()));
+    }
+    let runtime = Arc::clone(&state.lock().unwrap().runtime);
+    runtime.block_on(proxy_map_tile(
+        raw_url,
+        default_tile_max_bytes(),
+        default_directory_timeout(),
+    ))
+}
+
 fn api_err(message: &str) -> Value {
     json!({
         "ok": false,
@@ -1609,16 +1793,36 @@ fn api_err(message: &str) -> Value {
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
+    send_http_bytes_with_headers(stream, status, content_type, &[], body.as_bytes());
+}
+
+fn send_http_bytes_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "Error",
     };
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {CONTENT_SECURITY_POLICY}\r\nConnection: close\r\n\r\n{body}",
+    let mut header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {CONTENT_SECURITY_POLICY}\r\nConnection: close\r\n",
         body.len()
     );
-    let _ = stream.write_all(resp.as_bytes());
+    for (k, v) in extra_headers {
+        header.push_str(&format!("{k}: {v}\r\n"));
+    }
+    header.push_str("\r\n");
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
     let _ = stream.flush();
 }
 
@@ -1987,6 +2191,112 @@ mod tests {
         assert_eq!(pdl.get("preview"), Some(&Value::Null));
         assert_eq!(pdl.get("kind").and_then(Value::as_str), Some("raw_ticket"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_api_lists_starter_catalog_manages_feeds_and_joins_verified_world() {
+        let dir = unique_temp_dir("dir-api");
+        let state = Arc::new(Mutex::new(
+            LobbyState::new(
+                dir.join("state"),
+                None,
+                dir.join("history.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create lobby state"),
+        ));
+
+        // 1. Default query returns G-rated starter catalog entries offline
+        let resp = handle_api_directory(&state, &[]);
+        assert_eq!(resp.get("ok").and_then(Value::as_bool), Some(true));
+        let entries = resp
+            .get("entries")
+            .and_then(Value::as_array)
+            .expect("entries array");
+        assert!(!entries.is_empty());
+        // M-rated Twilight Observatory Lounge should be hidden by default
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.get("title").and_then(Value::as_str)
+                    == Some("Twilight Observatory Lounge"))
+        );
+
+        // 2. Opting into M maturity reveals the M-rated world
+        let resp_m = handle_api_directory(&state, &[("maturity".into(), "G,M".into())]);
+        let entries_m = resp_m
+            .get("entries")
+            .and_then(Value::as_array)
+            .expect("entries_m array");
+        assert!(
+            entries_m
+                .iter()
+                .any(|e| e.get("title").and_then(Value::as_str)
+                    == Some("Twilight Observatory Lounge"))
+        );
+
+        // 3. Manage community feeds (rejects file://, accepts http://, removes cleanly)
+        let bad_feed = handle_api_directory_feeds_post(&state, r#"{"url":"file:///etc/passwd"}"#);
+        assert_eq!(bad_feed.get("ok").and_then(Value::as_bool), Some(false));
+
+        let add_feed = handle_api_directory_feeds_post(
+            &state,
+            r#"{"url":"http://127.0.0.1:1/v1/worlds/index.json","name":"Offline Community"}"#,
+        );
+        assert_eq!(add_feed.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            handle_api_directory_feeds_list(&state)
+                .get("feeds")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
+            Some(1)
+        );
+
+        let rm_feed = handle_api_directory_feeds_post(
+            &state,
+            r#"{"action":"remove","url":"http://127.0.0.1:1/v1/worlds/index.json"}"#,
+        );
+        assert_eq!(rm_feed.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(rm_feed.get("removed").and_then(Value::as_bool), Some(true));
+
+        // 4. Joining a Verified manifold starter world transitions lobby to ActiveSession::Joined
+        let meadow = entries
+            .iter()
+            .find(|e| e.get("title").and_then(Value::as_str) == Some("Meadow Asteroid"))
+            .expect("Meadow Asteroid present");
+        assert_eq!(
+            meadow.get("verification_state").and_then(Value::as_str),
+            Some("verified")
+        );
+        let ticket = meadow
+            .get("manifold")
+            .and_then(|m| m.get("ticket"))
+            .and_then(Value::as_str)
+            .expect("manifold ticket");
+
+        let join_body = json!({
+            "input": ticket,
+            "world_name": "Meadow Asteroid",
+            "manifold": "sphere",
+            "radius": 64.0,
+            "world_seed": "42",
+        })
+        .to_string();
+        let join_resp = handle_api_join(&state, &join_body);
+        assert_eq!(join_resp.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            join_resp
+                .get("world")
+                .and_then(|w| w.get("world_name"))
+                .and_then(Value::as_str),
+            Some("Meadow Asteroid")
+        );
+
+        state.lock().unwrap().clear_session();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

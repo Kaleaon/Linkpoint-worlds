@@ -563,6 +563,269 @@
       color: #fecaca;
     }
     .toast.visible { opacity: 1; transform: translateY(0); }
+    .discover-section {
+      margin-bottom: 22px;
+    }
+    .discover-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .discover-controls input[type="text"] {
+      flex: 1 1 200px;
+      min-width: 0;
+    }
+    .discover-select {
+      background: #0c1224;
+      border: 1px solid var(--border-control);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13px;
+      font-family: inherit;
+      max-width: 100%;
+    }
+    .discover-filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .tag-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      min-width: 0;
+    }
+    .tag-pill {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tag-pill:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .tag-pill.active {
+      background: rgba(79, 140, 255, 0.22);
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .maturity-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .maturity-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .maturity-toggle input {
+      accent-color: var(--accent);
+      margin: 0;
+    }
+    .feed-warnings {
+      display: grid;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .feed-warning-item {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    .discover-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+      gap: 16px;
+    }
+    .world-card {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      overflow: hidden;
+      min-width: 0;
+      transition: border-color 0.15s, transform 0.12s;
+    }
+    .world-card:hover {
+      border-color: rgba(79, 140, 255, 0.65);
+    }
+    .world-card.invalid-sig {
+      border-color: rgba(248, 113, 113, 0.6);
+    }
+    .world-thumb {
+      position: relative;
+      height: 144px;
+      background: linear-gradient(135deg, #1b2a4e, #0f1b33);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .world-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .world-thumb-media {
+      width: 100%;
+      height: 100%;
+    }
+    .world-thumb-art {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .world-thumb-badges {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      right: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 6px;
+      pointer-events: none;
+    }
+    .badge-verified {
+      color: #99f6e4;
+      background: rgba(13, 42, 46, 0.88);
+      border: 1px solid rgba(45, 212, 191, 0.55);
+    }
+    .badge-unsigned {
+      color: #fde68a;
+      background: rgba(51, 34, 8, 0.9);
+      border: 1px solid rgba(245, 158, 11, 0.6);
+    }
+    .badge-invalid {
+      color: #fecaca;
+      background: rgba(63, 16, 22, 0.92);
+      border: 1px solid rgba(248, 113, 113, 0.7);
+    }
+    .badge-maturity-g {
+      color: #bae6fd;
+      background: rgba(12, 34, 58, 0.88);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+    }
+    .badge-maturity-m {
+      color: #fde68a;
+      background: rgba(51, 34, 8, 0.9);
+      border: 1px solid rgba(245, 158, 11, 0.55);
+    }
+    .badge-maturity-a {
+      color: #fecaca;
+      background: rgba(63, 16, 22, 0.92);
+      border: 1px solid rgba(248, 113, 113, 0.65);
+    }
+    .world-card-body {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex: 1;
+      min-width: 0;
+    }
+    .world-card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      overflow-wrap: anywhere;
+    }
+    .world-card-meta {
+      font-size: 12px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+    .world-card-desc {
+      margin: 0;
+      font-size: 13px;
+      color: #cbd5e1;
+      flex: 1;
+      overflow-wrap: anywhere;
+    }
+    .world-card-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .world-card-tag {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(11, 16, 32, 0.65);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .world-card-tag:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .world-card-warning {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--danger-bg);
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+      font-size: 12px;
+    }
+    .world-card-footer {
+      padding: 0 14px 14px;
+    }
+    .world-card-footer button:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+    .feeds-drawer {
+      display: none;
+      margin-top: 8px;
+    }
+    .feeds-drawer.visible {
+      display: block;
+    }
+    .discover-panel.hidden {
+      display: none;
+    }
+    .feed-add-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 8px 0 14px;
+    }
+    .feed-add-row input[type="text"] {
+      flex: 1 1 200px;
+      min-width: 0;
+    }
     a:focus-visible,
     button:focus-visible,
     input:focus-visible,
@@ -657,6 +920,65 @@
             </div>
           </div>
         </details>
+      </section>
+
+      <section class="card discover-section" id="discover-section" aria-label="Discover Public Worlds">
+        <div class="history-header">
+          <div>
+            <h2 style="margin-bottom:2px;">Discover Public Worlds</h2>
+            <p class="sub" style="margin:0;">Browse curated starter worlds and federated community directories. Join verified public worlds in one click.</p>
+          </div>
+          <div class="tabs" id="discover-tablist" role="tablist" aria-label="Discover views">
+            <button type="button" class="tab-btn active" id="tab-discover" role="tab" aria-selected="true" aria-controls="discover-browse-panel" tabindex="0" onclick="setDiscoverTab('browse')">Discover</button>
+            <button type="button" class="tab-btn" id="tab-discover-feeds" role="tab" aria-selected="false" aria-controls="discover-feeds-panel" tabindex="-1" onclick="setDiscoverTab('feeds')">Feeds &amp; Settings</button>
+          </div>
+        </div>
+
+        <div id="discover-browse-panel" class="discover-panel" role="tabpanel" aria-labelledby="tab-discover">
+          <div class="discover-controls">
+            <input type="text" id="discover-search" aria-label="Search public worlds" placeholder="Search worlds by title, description, owner, or tag…" oninput="scheduleDirectorySearch()" onkeydown="if(event.key==='Enter'){fetchDirectory();}" />
+            <select class="discover-select" id="discover-kind" aria-label="Filter by world kind" onchange="fetchDirectory()">
+              <option value="">All Kinds</option>
+              <option value="manifold">Manifold Worlds</option>
+              <option value="classic">Classic Packages</option>
+              <option value="live_grid">Live Grids</option>
+            </select>
+            <button type="button" class="btn-secondary" id="btn-discover-refresh" onclick="fetchDirectory()">Refresh</button>
+          </div>
+
+          <div class="discover-filter-row">
+            <div class="tag-pills" id="discover-tags-bar" aria-label="Filter by tag">
+              <button type="button" class="tag-pill active" onclick="selectDiscoverTag('')">All Tags</button>
+            </div>
+            <div class="maturity-group" role="group" aria-label="Maturity filter">
+              <span>Maturity:</span>
+              <label class="maturity-toggle"><input type="checkbox" id="mat-g" checked onchange="fetchDirectory()" /> G</label>
+              <label class="maturity-toggle"><input type="checkbox" id="mat-m" onchange="fetchDirectory()" /> M</label>
+              <label class="maturity-toggle"><input type="checkbox" id="mat-a" onchange="fetchDirectory()" /> A (Opt-in)</label>
+            </div>
+          </div>
+
+          <div class="feed-warnings" id="discover-feed-warnings" aria-live="polite"></div>
+
+          <div class="discover-grid" id="discover-grid">
+            <div class="empty-state">Loading public worlds…</div>
+          </div>
+        </div>
+
+        <div id="discover-feeds-panel" class="feeds-drawer" role="tabpanel" aria-labelledby="tab-discover-feeds">
+          <p class="sub" style="margin-bottom:10px;">Subscribe to community HTTP(S) directory feeds (<code>GET /v1/worlds/index.json</code>). Feed and entry Ed25519 signatures are verified automatically, and blocked authors/curators are hidden.</p>
+          <label class="field-label" for="feed-url-input">Add Community Directory Feed URL</label>
+          <div class="feed-add-row">
+            <input type="text" id="feed-url-input" placeholder="https://directory.example.org/v1/worlds/index.json" />
+            <input type="text" id="feed-name-input" placeholder="Optional feed label" style="flex:0 1 180px;" />
+            <button type="button" class="btn-primary" id="btn-add-feed" onclick="subscribeDirectoryFeed()">Subscribe Feed</button>
+          </div>
+          <div class="alert" id="feeds-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
+          <div class="field-label" style="margin-top:12px;">Active Directory Sources</div>
+          <div class="history-list" id="discover-feeds-list">
+            <div class="empty-state">Bundled Starter Catalog active. Add a community feed URL above to expand discovery.</div>
+          </div>
+        </div>
       </section>
 
       <div class="grid-2">
@@ -769,7 +1091,7 @@
             <h2 style="margin-bottom:2px;">Recent &amp; Bookmarked Worlds</h2>
             <p class="sub" style="margin:0;">Rejoin saved worlds in one click, even after restarting your computer.</p>
           </div>
-          <div class="tabs" role="tablist" aria-label="Filter saved worlds">
+          <div class="tabs" id="history-tablist" role="tablist" aria-label="Filter saved worlds">
             <button type="button" class="tab-btn active" id="tab-all" role="tab" aria-selected="true" aria-controls="history-list" tabindex="0" onclick="setHistoryFilter('all')">All</button>
             <button type="button" class="tab-btn" id="tab-bookmarked" role="tab" aria-selected="false" aria-controls="history-list" tabindex="-1" onclick="setHistoryFilter('bookmarked')">Bookmarked</button>
           </div>
@@ -789,6 +1111,18 @@
       <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
     </main>
   </div>
+
+  <dialog class="modal-dialog" id="unsigned-join-modal" aria-labelledby="unsigned-modal-title" aria-describedby="unsigned-modal-desc">
+    <div class="modal">
+      <h3 id="unsigned-modal-title" tabindex="-1">Join Unsigned World?</h3>
+      <p id="unsigned-modal-desc">This directory entry is unsigned and could not be cryptographically verified. Only continue if you trust the community feed.</p>
+      <div class="preview-box visible" id="unsigned-modal-preview" style="margin-bottom:14px;"></div>
+      <div class="actions-row" style="justify-content:flex-end;">
+        <button type="button" class="btn-secondary" id="btn-unsigned-cancel" onclick="closeUnsignedModal()">Cancel</button>
+        <button type="button" class="btn-warn" id="btn-unsigned-confirm" onclick="confirmUnsignedJoin()">Continue &amp; Join</button>
+      </div>
+    </div>
+  </dialog>
 
   <dialog class="modal-dialog" id="ipc-modal" aria-labelledby="ipc-modal-title" aria-describedby="ipc-modal-desc">
     <div class="modal">
@@ -816,6 +1150,11 @@
   <script>
     let selectedManifold = 'sphere';
     let historyFilter = 'all';
+    let discoverTab = 'browse';
+    let selectedDiscoverTag = '';
+    let discoverSearchTimer = null;
+    let lastDirectoryData = null;
+    let pendingUnsignedEntry = null;
     let currentState = null;
     let lastHistorySnapshotKey = null;
     let lastActiveMetaKey = null;
@@ -918,6 +1257,349 @@
         : { method: 'GET' };
       const res = await fetch(path, opts);
       return await res.json();
+    }
+
+    function setDiscoverTab(tab) {
+      discoverTab = tab;
+      const browseBtn = document.getElementById('tab-discover');
+      const feedsBtn = document.getElementById('tab-discover-feeds');
+      const browsePanel = document.getElementById('discover-browse-panel');
+      const feedsPanel = document.getElementById('discover-feeds-panel');
+      const isBrowse = tab === 'browse';
+      browseBtn.classList.toggle('active', isBrowse);
+      browseBtn.setAttribute('aria-selected', String(isBrowse));
+      browseBtn.setAttribute('tabindex', isBrowse ? '0' : '-1');
+      feedsBtn.classList.toggle('active', !isBrowse);
+      feedsBtn.setAttribute('aria-selected', String(!isBrowse));
+      feedsBtn.setAttribute('tabindex', !isBrowse ? '0' : '-1');
+      browsePanel.classList.toggle('hidden', !isBrowse);
+      feedsPanel.classList.toggle('visible', !isBrowse);
+    }
+
+    function scheduleDirectorySearch() {
+      if (discoverSearchTimer) clearTimeout(discoverSearchTimer);
+      discoverSearchTimer = setTimeout(() => {
+        fetchDirectory();
+      }, 250);
+    }
+
+    function selectDiscoverTag(tag) {
+      selectedDiscoverTag = selectedDiscoverTag === tag ? '' : tag;
+      fetchDirectory();
+    }
+
+    function getSelectedMaturities() {
+      const mats = [];
+      if (document.getElementById('mat-g')?.checked) mats.push('G');
+      if (document.getElementById('mat-m')?.checked) mats.push('M');
+      if (document.getElementById('mat-a')?.checked) mats.push('A');
+      if (mats.length === 0) {
+        const gEl = document.getElementById('mat-g');
+        if (gEl) gEl.checked = true;
+        mats.push('G');
+      }
+      return mats;
+    }
+
+    function buildDiscoverQueryString() {
+      const params = new URLSearchParams();
+      const q = (document.getElementById('discover-search')?.value || '').trim();
+      const kind = (document.getElementById('discover-kind')?.value || '').trim();
+      const mats = getSelectedMaturities();
+      if (q) params.set('q', q);
+      if (kind) params.set('kind', kind);
+      if (selectedDiscoverTag) params.set('tag', selectedDiscoverTag);
+      params.set('maturity', mats.join(','));
+      params.set('page', '1');
+      params.set('limit', '24');
+      return params.toString();
+    }
+
+    async function fetchDirectory() {
+      const grid = document.getElementById('discover-grid');
+      try {
+        const qs = buildDiscoverQueryString();
+        const res = await fetch(`/api/directory?${qs}`);
+        if (!res.ok) {
+          if (grid) {
+            grid.innerHTML = '<div class="empty-state">Directory service unavailable in this preview.</div>';
+          }
+          return;
+        }
+        const data = await res.json();
+        if (!data || !data.ok) {
+          if (grid) {
+            grid.innerHTML = `<div class="empty-state">${escapeHtml((data && data.error) || 'Could not load public worlds.')}</div>`;
+          }
+          return;
+        }
+        lastDirectoryData = data;
+        renderDirectory(data);
+      } catch (_) {
+        if (grid) {
+          grid.innerHTML = '<div class="empty-state">Directory service unavailable. Starter worlds will appear once connected.</div>';
+        }
+      }
+    }
+
+    function fallbackArtworkSvg(entry) {
+      const shape = (entry.manifold && entry.manifold.shape) || entry.entryKind || 'sphere';
+      let hash = 0;
+      const key = String(entry.entryId || entry.title || 'world');
+      for (let i = 0; i < key.length; i++) {
+        hash = ((hash << 5) - hash + key.charCodeAt(i)) | 0;
+      }
+      const palettes = [
+        ['#1e3a8a', '#0f766e', '#38bdf8'],
+        ['#312e81', '#0e7490', '#2dd4bf'],
+        ['#1e293b', '#3b0764', '#a78bfa'],
+        ['#14532d', '#1e3a8a', '#34d399'],
+        ['#431407', '#1e1b4b', '#fbbf24'],
+      ];
+      const [c1, c2, accent] = palettes[Math.abs(hash) % palettes.length];
+      let glyph = `<circle cx="160" cy="74" r="36" fill="none" stroke="${accent}" stroke-width="2.5" opacity="0.9"/><ellipse cx="160" cy="74" rx="36" ry="14" fill="none" stroke="${accent}" stroke-width="1.6" opacity="0.65"/><ellipse cx="160" cy="74" rx="14" ry="36" fill="none" stroke="${accent}" stroke-width="1.6" opacity="0.65"/>`;
+      if (shape === 'ring') {
+        glyph = `<ellipse cx="160" cy="76" rx="54" ry="22" fill="none" stroke="${accent}" stroke-width="3" opacity="0.9"/><ellipse cx="160" cy="76" rx="32" ry="11" fill="none" stroke="${accent}" stroke-width="1.8" opacity="0.65"/>`;
+      } else if (shape === 'flat' || shape === 'live_grid') {
+        glyph = `<polygon points="160,40 220,74 160,108 100,74" fill="none" stroke="${accent}" stroke-width="2.5" opacity="0.9"/><line x1="130" y1="57" x2="190" y2="91" stroke="${accent}" stroke-width="1.4" opacity="0.5"/><line x1="190" y1="57" x2="130" y2="91" stroke="${accent}" stroke-width="1.4" opacity="0.5"/>`;
+      }
+      return `<div class="world-thumb-art" style="background:linear-gradient(135deg, ${c1}, ${c2});"><svg aria-hidden="true" viewBox="0 0 320 144" width="100%" height="100%" preserveAspectRatio="xMidYMid slice">${glyph}</svg></div>`;
+    }
+
+    function formatEntryKindBadge(entry) {
+      if (entry.entryKind === 'manifold_ticket' && entry.manifold) {
+        return `${formatShape(entry.manifold.shape)} · ${Math.round(entry.manifold.radius || 64)} m`;
+      }
+      if (entry.entryKind === 'live_grid') return 'Live Grid';
+      if (entry.entryKind === 'lpworld_package') return 'Classic Package';
+      if (entry.entryKind === 'lan_invite') return 'LAN World';
+      return 'World';
+    }
+
+    function verificationBadgeHtml(entry) {
+      const state = entry.verification_state || 'unsigned';
+      if (state === 'verified') {
+        return '<span class="pill badge-verified" title="Ed25519 feed and entry signatures verified">✓ Verified</span>';
+      }
+      if (state === 'invalid_signature') {
+        return '<span class="pill badge-invalid" title="Ed25519 signature verification failed">✕ Invalid Signature</span>';
+      }
+      return '<span class="pill badge-unsigned" title="This listing is unsigned">⚠ Unsigned</span>';
+    }
+
+    function maturityBadgeHtml(maturity) {
+      const m = String(maturity || 'G').toUpperCase();
+      const cls = m === 'A' ? 'badge-maturity-a' : m === 'M' ? 'badge-maturity-m' : 'badge-maturity-g';
+      return `<span class="pill ${cls}">${escapeHtml(m)}</span>`;
+    }
+
+    function renderDirectory(data) {
+      // 1. Tag pills
+      const tagsBar = document.getElementById('discover-tags-bar');
+      if (tagsBar) {
+        const tags = Array.isArray(data.available_tags) ? data.available_tags : [];
+        const pills = [
+          `<button type="button" class="tag-pill ${selectedDiscoverTag === '' ? 'active' : ''}" onclick="selectDiscoverTag('')">All Tags</button>`,
+        ];
+        for (const tag of tags.slice(0, 14)) {
+          const isActive = selectedDiscoverTag.toLowerCase() === tag.toLowerCase();
+          pills.push(`<button type="button" class="tag-pill ${isActive ? 'active' : ''}" onclick="selectDiscoverTag('${escapeHtml(tag)}')">#${escapeHtml(tag)}</button>`);
+        }
+        tagsBar.innerHTML = pills.join('');
+      }
+
+      // 2. Non-blocking feed warnings
+      const warningsEl = document.getElementById('discover-feed-warnings');
+      const statuses = Array.isArray(data.feed_statuses) ? data.feed_statuses : [];
+      if (warningsEl) {
+        const failed = statuses.filter(s => !s.ok);
+        warningsEl.innerHTML = failed.map(s => `
+          <div class="feed-warning-item" role="status">
+            <strong>Feed unavailable (${escapeHtml(s.name || s.url)}):</strong> ${escapeHtml(s.error || 'Could not reach remote directory')}. Showing bundled starter catalog${s.using_cache ? ' and cached entries' : ''}.
+          </div>
+        `).join('');
+      }
+
+      // 3. Feeds drawer list
+      const feedsListEl = document.getElementById('discover-feeds-list');
+      if (feedsListEl) {
+        const rows = statuses.map(s => `
+          <div class="history-item">
+            <div class="history-info" style="min-width:0;">
+              <strong>
+                ${escapeHtml(s.name || s.url)}
+                <span class="pill ${s.ok ? 'live' : 'locked'}" style="margin-left:6px;">${s.ok ? 'Online' : (s.using_cache ? 'Cached' : 'Offline')}</span>
+                ${s.is_starter ? '<span class="pill" style="margin-left:6px;">Bundled</span>' : ''}
+              </strong>
+              <small style="overflow-wrap:anywhere;">${escapeHtml(s.url)} · ${s.entry_count} world(s)${s.error ? ` · ${escapeHtml(s.error)}` : ''}</small>
+            </div>
+            ${!s.is_starter ? `<div class="actions-row" style="margin-top:0;"><button type="button" class="btn-danger" onclick="unsubscribeDirectoryFeed('${escapeHtml(s.url)}')">Remove</button></div>` : ''}
+          </div>
+        `);
+        feedsListEl.innerHTML = rows.length > 0
+          ? rows.join('')
+          : '<div class="empty-state">No directory feeds configured.</div>';
+      }
+
+      // 4. World preview cards
+      const grid = document.getElementById('discover-grid');
+      if (!grid) return;
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      if (entries.length === 0) {
+        grid.innerHTML = '<div class="empty-state">No public worlds match your current search or filter settings.</div>';
+        return;
+      }
+
+      grid.innerHTML = entries.map((entry, idx) => {
+        const isInvalid = entry.verification_state === 'invalid_signature';
+        const isUnsigned = entry.verification_state === 'unsigned';
+        const hasTile = Boolean(entry.mapTileUrl && (entry.mapTileUrl.startsWith('http://') || entry.mapTileUrl.startsWith('https://')));
+        const thumbContent = hasTile
+          ? `<img src="/api/directory/tile?url=${encodeURIComponent(entry.mapTileUrl)}" loading="lazy" alt="${escapeHtml(entry.title)} preview" onerror="this.parentElement.innerHTML = fallbackArtworkSvg(lastDirectoryData.entries[${idx}])" />`
+          : fallbackArtworkSvg(entry);
+
+        const tagsHtml = (entry.tags || []).slice(0, 5).map(t =>
+          `<button type="button" class="world-card-tag" onclick="selectDiscoverTag('${escapeHtml(t)}')">#${escapeHtml(t)}</button>`
+        ).join('');
+
+        let actionHtml = '';
+        if (isInvalid) {
+          actionHtml = '<button type="button" class="btn-danger full-width" disabled>Join Blocked — Invalid Signature</button>';
+        } else if (entry.entryKind === 'manifold_ticket' && entry.manifold && entry.manifold.ticket) {
+          if (isUnsigned) {
+            actionHtml = `<button type="button" class="btn-warn full-width" onclick="handleDiscoverJoinClick(${idx})">Join World (Unsigned)</button>`;
+          } else {
+            actionHtml = `<button type="button" class="btn-primary full-width" onclick="handleDiscoverJoinClick(${idx})">Join World</button>`;
+          }
+        } else if (entry.entryKind === 'live_grid' && entry.grid && (entry.grid.slurl || entry.grid.loginUri)) {
+          const dest = entry.grid.slurl || entry.grid.loginUri;
+          actionHtml = `<button type="button" class="btn-secondary full-width" onclick="copyText('${escapeHtml(dest)}', 'Grid address copied!')">Copy Grid Address</button>`;
+        } else {
+          actionHtml = '<button type="button" class="btn-secondary full-width" disabled>Requires Classic Viewer</button>';
+        }
+
+        return `
+          <article class="world-card ${isInvalid ? 'invalid-sig' : ''}" data-entry-id="${escapeHtml(entry.entryId)}">
+            <div class="world-thumb">
+              <div class="world-thumb-media">${thumbContent}</div>
+              <div class="world-thumb-badges">
+                ${verificationBadgeHtml(entry)}
+                ${maturityBadgeHtml(entry.maturity)}
+              </div>
+            </div>
+            <div class="world-card-body">
+              <h3 class="world-card-title">${escapeHtml(entry.title)}</h3>
+              <div class="world-card-meta">
+                ${escapeHtml(formatEntryKindBadge(entry))}${entry.owner ? ` · by ${escapeHtml(entry.owner)}` : ''} · ${escapeHtml(entry.feed_name || 'Directory')}
+              </div>
+              <p class="world-card-desc">${escapeHtml(entry.description || 'Public Linkpoint world.')}</p>
+              ${tagsHtml ? `<div class="world-card-tags">${tagsHtml}</div>` : ''}
+              ${isInvalid ? '<div class="world-card-warning">Security warning: Cryptographic signature verification failed. Joining this world is blocked.</div>' : ''}
+            </div>
+            <div class="world-card-footer">
+              ${actionHtml}
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
+    function handleDiscoverJoinClick(index) {
+      if (!lastDirectoryData || !Array.isArray(lastDirectoryData.entries)) return;
+      const entry = lastDirectoryData.entries[index];
+      if (!entry || !entry.join_allowed) {
+        showToast('Joining blocked: invalid cryptographic signature.', true);
+        return;
+      }
+      if (entry.requires_unsigned_confirmation) {
+        pendingUnsignedEntry = entry;
+        const preview = document.getElementById('unsigned-modal-preview');
+        if (preview) {
+          preview.innerHTML = `
+            <strong>${escapeHtml(entry.title)}</strong>
+            <div class="meta-grid" style="margin-top:6px;">
+              <span class="pill badge-unsigned">⚠ Unsigned</span>
+              <span class="pill">${escapeHtml(formatEntryKindBadge(entry))}</span>
+              <span class="pill">${escapeHtml(entry.feed_name || 'Community Feed')}</span>
+            </div>`;
+        }
+        const modal = document.getElementById('unsigned-join-modal');
+        if (modal && !modal.open) {
+          modal.showModal();
+        }
+        return;
+      }
+      joinDiscoverWorld(entry);
+    }
+
+    function closeUnsignedModal() {
+      pendingUnsignedEntry = null;
+      const modal = document.getElementById('unsigned-join-modal');
+      if (modal && modal.open) {
+        modal.close();
+      }
+    }
+
+    async function confirmUnsignedJoin() {
+      const entry = pendingUnsignedEntry;
+      closeUnsignedModal();
+      if (entry) {
+        await joinDiscoverWorld(entry);
+      }
+    }
+
+    async function joinDiscoverWorld(entry) {
+      if (!entry || !entry.manifold || !entry.manifold.ticket) {
+        showToast('This world entry does not contain a joinable manifold ticket.', true);
+        return;
+      }
+      const res = await api('/api/join', {
+        input: entry.manifold.ticket,
+        guest_name: (currentState && currentState.display_name) || 'Explorer',
+        world_name: entry.title,
+        manifold: entry.manifold.shape || 'sphere',
+        radius: Number(entry.manifold.radius || 64),
+        world_seed: entry.manifold.seed || '0',
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Could not join world.', true);
+        return;
+      }
+      showToast(`Joined "${res.world.world_name}"!`);
+      await refreshState();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    async function subscribeDirectoryFeed() {
+      setAlert('feeds-alert', '', '');
+      const urlInput = document.getElementById('feed-url-input');
+      const nameInput = document.getElementById('feed-name-input');
+      const url = (urlInput?.value || '').trim();
+      const name = (nameInput?.value || '').trim();
+      if (!url) {
+        setAlert('feeds-alert', 'error', 'Enter an http:// or https:// directory feed URL.');
+        return;
+      }
+      const res = await api('/api/directory/feeds', { action: 'add', url, name });
+      if (!res.ok) {
+        setAlert('feeds-alert', 'error', res.error || 'Could not add directory feed.');
+        return;
+      }
+      if (urlInput) urlInput.value = '';
+      if (nameInput) nameInput.value = '';
+      setAlert('feeds-alert', 'ok', 'Subscribed to community directory feed.');
+      await fetchDirectory();
+    }
+
+    async function unsubscribeDirectoryFeed(url) {
+      setAlert('feeds-alert', '', '');
+      const res = await api('/api/directory/feeds', { action: 'remove', url });
+      if (!res.ok) {
+        setAlert('feeds-alert', 'error', res.error || 'Could not remove directory feed.');
+        return;
+      }
+      showToast('Directory feed removed.');
+      await fetchDirectory();
     }
 
     async function hostWorld() {
@@ -1955,7 +2637,27 @@
         });
       }
 
-      const tabList = document.querySelector('.tabs[role="tablist"]');
+      const discoverTabList = document.getElementById('discover-tablist');
+      if (discoverTabList) {
+        discoverTabList.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            e.preventDefault();
+            const next = discoverTab === 'browse' ? 'feeds' : 'browse';
+            setDiscoverTab(next);
+            document.getElementById(next === 'browse' ? 'tab-discover' : 'tab-discover-feeds')?.focus();
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            setDiscoverTab('browse');
+            document.getElementById('tab-discover')?.focus();
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            setDiscoverTab('feeds');
+            document.getElementById('tab-discover-feeds')?.focus();
+          }
+        });
+      }
+
+      const tabList = document.getElementById('history-tablist');
       if (tabList) {
         tabList.addEventListener('keydown', (e) => {
           if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -2041,6 +2743,7 @@
     initKeyboardAndDialogHandlers();
     updateRadiusLabel();
     refreshState();
+    fetchDirectory();
     setInterval(refreshState, 1500);
   </script>
 </body>

@@ -64,6 +64,7 @@ pub mod checkpoint;
 pub mod compat;
 pub mod crdt_worker;
 pub mod datagram;
+pub mod directory;
 pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
@@ -151,6 +152,15 @@ pub use crdt_worker::{
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
 pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
+pub use directory::{
+    canonical_entry_signing_message, canonical_feed_signing_message, classify_entry_verification,
+    fetch_http_bytes, format_ed25519_signature, format_verifying_key, is_entry_blocked,
+    parse_ed25519_signature, parse_verifying_key, sign_entry, sign_feed, validate_http_url,
+    verify_entry_signature, verify_feed_signature, DirectoryEntry, DirectoryFeed, DirectoryQuery,
+    EntryKind, GridRef, HttpFetchError, HttpFetchResponse, ManifoldRef, MaturityRating, PackageRef,
+    PlatformSupport, Verification, VerificationState, DEFAULT_DIRECTORY_HTTP_TIMEOUT,
+    DIRECTORY_SCHEMA_VERSION, MAX_DIRECTORY_HTTP_BYTES,
+};
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
     WatermarkIssuanceRecord, MAX_CRDT_ENVELOPE_FRAME_BYTES, MAX_DIFF_BYTES, MAX_ENVELOPE_BYTES,
