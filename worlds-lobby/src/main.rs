@@ -1529,6 +1529,8 @@ fn api_err(message: &str) -> Value {
     })
 }
 
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
 fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
     let reason = match status {
         200 => "OK",
@@ -1536,7 +1538,7 @@ fn send_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str
         _ => "Error",
     };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {CONTENT_SECURITY_POLICY}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -1776,5 +1778,26 @@ mod tests {
         assert_eq!(pdl.get("kind").and_then(Value::as_str), Some("raw_ticket"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_http_includes_security_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let handle = thread::spawn(move || {
+            let (mut server_stream, _) = listener.accept().expect("accept");
+            send_http(&mut server_stream, 200, "text/html; charset=utf-8", "ok");
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).expect("read response");
+        handle.join().expect("join");
+
+        assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(raw.contains("\r\nX-Content-Type-Options: nosniff\r\n"));
+        assert!(raw.contains("\r\nContent-Security-Policy: default-src 'self';"));
+        assert!(raw.ends_with("\r\n\r\nok"));
     }
 }
