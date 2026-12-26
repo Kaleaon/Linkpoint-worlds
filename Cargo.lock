@@ -1016,32 +1016,11 @@ dependencies = [
 
 [[package]]
 name = "derive_more"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a9b99b9cbbe49445b21764dc0625032a89b145a2642e67603e1c936f5458d05"
-dependencies = [
- "derive_more-impl 1.0.0",
-]
-
-[[package]]
-name = "derive_more"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134"
 dependencies = [
- "derive_more-impl 2.1.1",
-]
-
-[[package]]
-name = "derive_more-impl"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7330aeadfbe296029522e6c40f315320aba36fc43a5b3632f3795348f3bd22"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "unicode-xid",
+ "derive_more-impl",
 ]
 
 [[package]]
@@ -2080,7 +2059,7 @@ dependencies = [
  "cfg_aliases",
  "ctutils",
  "data-encoding",
- "derive_more 2.1.1",
+ "derive_more",
  "ed25519-dalek 3.0.0",
  "futures-util",
  "getrandom 0.4.4",
@@ -2091,7 +2070,7 @@ dependencies = [
  "iroh-metrics",
  "iroh-relay",
  "n0-error",
- "n0-future 0.3.2",
+ "n0-future",
  "n0-watcher",
  "netwatch",
  "noq",
@@ -2127,7 +2106,7 @@ dependencies = [
  "curve25519-dalek 5.1.0",
  "data-encoding",
  "data-encoding-macro",
- "derive_more 2.1.1",
+ "derive_more",
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.4",
  "n0-error",
@@ -2146,11 +2125,11 @@ checksum = "1659d8230cca099eab268c83c681249f7c7d982574c4c8dbc8745ef02c9f858a"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
- "derive_more 2.1.1",
+ "derive_more",
  "iroh-base",
  "n0-dns-resolver",
  "n0-error",
- "n0-future 0.3.2",
+ "n0-future",
  "portable-atomic",
  "rand 0.10.5",
  "rustls",
@@ -2170,14 +2149,14 @@ dependencies = [
  "blake3",
  "bytes",
  "data-encoding",
- "derive_more 2.1.1",
+ "derive_more",
  "hex",
  "indexmap",
  "iroh",
  "iroh-base",
  "iroh-metrics",
  "n0-error",
- "n0-future 0.3.2",
+ "n0-future",
  "postcard",
  "rand 0.10.5",
  "rustc-hash",
@@ -2234,7 +2213,7 @@ dependencies = [
  "clap",
  "dashmap",
  "data-encoding",
- "derive_more 2.1.1",
+ "derive_more",
  "getrandom 0.4.4",
  "http",
  "http-body-util",
@@ -2245,7 +2224,7 @@ dependencies = [
  "iroh-metrics",
  "lru 0.19.2",
  "n0-error",
- "n0-future 0.3.2",
+ "n0-future",
  "noq",
  "noq-proto",
  "num_enum",
@@ -2288,7 +2267,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da53233419ca36bf521ed45683b7748366f9b233032891eefc2d70567a84ac54"
 dependencies = [
  "data-encoding",
- "derive_more 2.1.1",
+ "derive_more",
  "iroh-base",
  "n0-error",
  "postcard",
@@ -2769,12 +2748,12 @@ version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bab01a5201f728edcdbd7cd33120f0e71367d34025074396b836f8a76080c33a"
 dependencies = [
- "derive_more 2.1.1",
+ "derive_more",
  "ipconfig",
  "jni 0.22.4",
  "lru 0.18.5",
  "n0-error",
- "n0-future 0.3.2",
+ "n0-future",
  "ndk-context",
  "rand 0.10.5",
  "reqwest",
@@ -2812,33 +2791,12 @@ dependencies = [
 
 [[package]]
 name = "n0-future"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bb0e5d99e681ab3c938842b96fcb41bf8a7bb4bfdb11ccbd653a7e83e06c794"
-dependencies = [
- "cfg_aliases",
- "derive_more 1.0.0",
- "futures-buffered",
- "futures-lite",
- "futures-util",
- "js-sys",
- "pin-project",
- "send_wrapper",
- "tokio",
- "tokio-util",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-time",
-]
-
-[[package]]
-name = "n0-future"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe"
 dependencies = [
  "cfg_aliases",
- "derive_more 2.1.1",
+ "derive_more",
  "futures-buffered",
  "futures-lite",
  "futures-util",
@@ -2858,9 +2816,9 @@ version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64bf1ecb076a87e0e3f5edcf726e7d29e788c273bb0161ba30666b53f085906c"
 dependencies = [
- "derive_more 2.1.1",
+ "derive_more",
  "n0-error",
- "n0-future 0.3.2",
+ "n0-future",
  "slotmap",
 ]
 
@@ -2951,12 +2909,12 @@ dependencies = [
  "bytes",
  "cfg_aliases",
  "chrono",
- "derive_more 2.1.1",
+ "derive_more",
  "ipnet",
  "js-sys",
  "libc",
  "n0-error",
- "n0-future 0.3.2",
+ "n0-future",
  "n0-watcher",
  "netdev",
  "netlink-packet-core",
@@ -3002,7 +2960,7 @@ checksum = "89e91d0e85b20fd0d66cada5764e57c072812060005b731d4aa9513a11027753"
 dependencies = [
  "bytes",
  "cfg_aliases",
- "derive_more 2.1.1",
+ "derive_more",
  "noq-proto",
  "noq-udp",
  "pin-project-lite",
@@ -3024,7 +2982,7 @@ checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
 dependencies = [
  "aes-gcm 0.11.1",
  "bytes",
- "derive_more 2.1.1",
+ "derive_more",
  "enum-assoc",
  "getrandom 0.4.4",
  "identity-hash",
@@ -3403,36 +3361,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "planet-gossip-mvp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "iroh",
- "iroh-gossip",
- "iroh-tickets",
- "loro",
- "n0-future 0.1.3",
- "tokio",
- "tokio-util",
- "worlds-core",
-]
-
-[[package]]
-name = "planet-mvp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "iroh",
- "iroh-tickets",
- "loro",
- "tokio",
- "tokio-util",
- "worlds-core",
-]
-
-[[package]]
 name = "plist"
 version = "1.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3495,13 +3423,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22ed50a148a024a1a11b0e3162ac9ddb5fd540fa43f6cc67ec21fb698dbb154a"
 dependencies = [
  "bytes",
- "derive_more 2.1.1",
+ "derive_more",
  "hyper-util",
  "igd-next",
  "iroh-metrics",
  "libc",
  "n0-error",
- "n0-future 0.3.2",
+ "n0-future",
  "netwatch",
  "num_enum",
  "rand 0.10.5",
@@ -4727,7 +4655,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "futures-core",
- "n0-future 0.3.2",
+ "n0-future",
  "num-bigint",
  "pem",
  "rcgen",
@@ -5902,7 +5830,7 @@ dependencies = [
  "iroh-relay",
  "iroh-tickets",
  "loro",
- "n0-future 0.3.2",
+ "n0-future",
  "parking_lot",
  "pbkdf2",
  "postcard",

@@ -8,9 +8,12 @@ use iroh::EndpointId;
 use iroh_gossip::{Event, GossipReceiver, GossipSender};
 use n0_future::StreamExt;
 use tokio::sync::mpsc;
-use worlds_core::acl::current_unix_secs;
-use worlds_core::{
-    verify_and_import_envelope, AuthorizedWorldCrdt, AvatarFrame, CapabilityToken, ImportOutcome,
+
+use crate::acl::current_unix_secs;
+use crate::avatar::AvatarFrame;
+use crate::packet::AvatarPacket;
+use crate::{
+    verify_and_import_envelope, AuthorizedWorldCrdt, CapabilityToken, ImportOutcome,
     ModerationEvent, SignedDiffEnvelope, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT, MSG_CRDT_DIFF,
     MSG_SYNC_REQ,
 };
@@ -48,7 +51,7 @@ pub enum SwarmCommand {
     Shutdown,
 }
 
-/// Observable events emitted by `run_planet_swarm`.
+/// Observable events emitted by `run_authorized_planet_swarm`.
 #[derive(Debug, Clone)]
 pub enum SwarmEvent {
     Joined,
@@ -111,12 +114,14 @@ pub async fn run_authorized_planet_swarm(
         loop {
             interval.tick().await;
             let angle = tick as f32 * 0.05;
-            let frame = AvatarFrame {
-                origin: my_id,
-                pos: [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
-                rot: [0.0, 0.0, 0.0, 1.0],
-                tick,
-            };
+            let frame = AvatarFrame::new(
+                my_id,
+                AvatarPacket::from_pose(
+                    [angle.cos() * 50.0, angle.sin() * 50.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    tick,
+                ),
+            );
             if avatar_sender.broadcast(frame.encode()).await.is_err() {
                 break;
             }
@@ -273,8 +278,8 @@ pub async fn run_authorized_planet_swarm(
                                 let mod_event = ModerationEvent {
                                     author_id: host_id,
                                     acl_epoch: 0,
-                                    kind: worlds_core::DiffKind::IncrementalDiff,
-                                    reason: worlds_core::ModerationReason::InvalidEnvelopeSignature,
+                                    kind: crate::DiffKind::IncrementalDiff,
+                                    reason: crate::ModerationReason::InvalidEnvelopeSignature,
                                 };
                                 eprintln!(
                                     "[MODERATION] dropped unsigned or malformed MSG_CRDT_DIFF ({} bytes) before LoroDoc::import",
@@ -313,13 +318,13 @@ pub async fn run_authorized_planet_swarm(
                         MSG_AVATAR_POS => {
                             if let Some(frame) = AvatarFrame::decode(payload) {
                                 let entry = last_ticks.entry(frame.origin).or_insert(0);
-                                if frame.tick > *entry {
-                                    *entry = frame.tick;
+                                if frame.packet.tick > *entry {
+                                    *entry = frame.packet.tick;
                                     if let Some(tx) = &event_tx {
                                         let _ = tx.send(SwarmEvent::AvatarTick {
                                             origin: frame.origin,
-                                            tick: frame.tick,
-                                            pos: frame.pos,
+                                            tick: frame.packet.tick,
+                                            pos: frame.packet.pos,
                                         });
                                     }
                                 }

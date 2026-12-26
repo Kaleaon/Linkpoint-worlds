@@ -263,14 +263,135 @@ const state = {
   demoAnimPaused: false,
   demoAnimAngle: 0,
   demoAccentColor: '#38bdf8',
-  demoOpener: null,
-  demoSkipFocusRestore: false,
   activeDemoListingId: null,
   activeGiftListingId: null,
   galleryTitle: '',
   galleryImages: [],
   galleryIndex: 0,
 };
+
+const dialogRegistry = new WeakMap();
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function getDialogFocusableElements(dialogEl) {
+  return Array.from(dialogEl.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (el) => el instanceof HTMLElement && !el.hidden && el.offsetParent !== null,
+  );
+}
+
+function findByDataset(containerId, dataKey, expectedValue) {
+  const container = document.getElementById(containerId);
+  if (!container) return null;
+  for (const btn of container.querySelectorAll('button')) {
+    if (btn.dataset?.[dataKey] === expectedValue) return btn;
+  }
+  return null;
+}
+
+function handleDialogClose(event) {
+  const dialogEl = event.currentTarget;
+  const meta = dialogRegistry.get(dialogEl);
+  if (!meta) return;
+  const { opener, skipFocusRestore, fallbackFocus, onClose } = meta;
+  meta.opener = null;
+  meta.skipFocusRestore = false;
+  meta.fallbackFocus = null;
+  meta.onClose = null;
+  if (typeof onClose === 'function') {
+    onClose();
+  }
+  if (!skipFocusRestore) {
+    if (opener?.isConnected && typeof opener.focus === 'function') {
+      opener.focus();
+    } else {
+      const fallback = typeof fallbackFocus === 'function' ? fallbackFocus() : null;
+      if (fallback?.isConnected && typeof fallback.focus === 'function') {
+        fallback.focus();
+      }
+    }
+  }
+}
+
+function setupDialog(dialogEl) {
+  if (!dialogEl || dialogRegistry.has(dialogEl)) return;
+  dialogRegistry.set(dialogEl, {
+    opener: null,
+    skipFocusRestore: false,
+    fallbackFocus: null,
+    onClose: null,
+  });
+  dialogEl.addEventListener('close', handleDialogClose);
+  dialogEl.addEventListener('click', (event) => {
+    if (event.target === dialogEl) {
+      closeDialog(dialogEl);
+    }
+  });
+  dialogEl.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab' || !dialogEl.open) return;
+    const focusables = getDialogFocusableElements(dialogEl);
+    if (!focusables.length) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !dialogEl.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dialogEl.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+}
+
+function openDialog(
+  dialogEl,
+  { openerEl = document.activeElement, initialFocusEl = null, fallbackFocus = null, onClose = null } = {},
+) {
+  if (!dialogEl) return;
+  setupDialog(dialogEl);
+  const meta = dialogRegistry.get(dialogEl);
+  const opener = openerEl instanceof HTMLElement ? openerEl : document.activeElement;
+  meta.opener = opener instanceof HTMLElement ? opener : null;
+  meta.skipFocusRestore = false;
+  meta.fallbackFocus = fallbackFocus;
+  meta.onClose = onClose;
+  if (!dialogEl.open) {
+    dialogEl.showModal();
+  }
+  const target =
+    initialFocusEl instanceof HTMLElement
+      ? initialFocusEl
+      : dialogEl.querySelector('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+  target?.focus();
+}
+
+function closeDialog(dialogEl, { skipFocusRestore = false } = {}) {
+  if (!dialogEl) return;
+  const meta = dialogRegistry.get(dialogEl);
+  if (meta) {
+    meta.skipFocusRestore = Boolean(skipFocusRestore);
+  }
+  if (dialogEl.open) {
+    dialogEl.close();
+  } else if (meta?.onClose) {
+    const onClose = meta.onClose;
+    meta.onClose = null;
+    onClose();
+  }
+}
 
 const fmtUsd = (cents) => `$${(cents / 100).toFixed(2)}`;
 
@@ -559,18 +680,31 @@ function switchRole(role, { tabId = null, focus = false } = {}) {
   switchTab(tabId || state.activeTabByRole[state.activeRole], { focus });
 }
 
-async function setDevInspectorOpen(open) {
-  state.devInspectorOpen = Boolean(open);
+async function setDevInspectorOpen(open, { focus = true } = {}) {
+  const nextOpen = Boolean(open);
   const drawer = document.getElementById('devInspectorDrawer');
   const toggleBtn = document.getElementById('devInspectorToggle');
+  const closeBtn = document.getElementById('closeDevInspectorBtn');
+  const focusWasInsideDrawer = Boolean(
+    drawer && document.activeElement && drawer.contains(document.activeElement),
+  );
+
+  state.devInspectorOpen = nextOpen;
   drawer.classList.toggle('hidden', !state.devInspectorOpen);
   drawer.setAttribute('aria-hidden', String(!state.devInspectorOpen));
   toggleBtn.setAttribute('aria-expanded', String(state.devInspectorOpen));
 
   if (state.devInspectorOpen) {
     renderDevInspectorStaticInfo();
+    if (focus) {
+      closeBtn?.focus();
+    }
     await Promise.all([loadCreatorNodeToggles(), loadVerifierView()]);
-    drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (state.devInspectorOpen) {
+      drawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  } else if (focus && focusWasInsideDrawer) {
+    toggleBtn?.focus();
   }
 }
 
@@ -659,16 +793,14 @@ async function init() {
   });
 
   // Buyer Checkout & Modals
-  const demoModal = document.getElementById('demoModal');
+  setupDialog(document.getElementById('demoModal'));
+  setupDialog(document.getElementById('giftModal'));
+  setupDialog(document.getElementById('editListingModal'));
+  setupDialog(document.getElementById('publishVersionModal'));
+
   document.getElementById('checkoutBtn').addEventListener('click', handleBuyerCheckout);
   document.getElementById('toggleDemoAnimBtn').addEventListener('click', toggleDemoAnimation);
   document.getElementById('closeDemoBtn').addEventListener('click', () => closeDemoModal());
-  demoModal.addEventListener('close', handleDemoModalClose);
-  demoModal.addEventListener('click', (event) => {
-    if (event.target === demoModal) {
-      closeDemoModal();
-    }
-  });
   document.getElementById('demoBuyNowBtn').addEventListener('click', async () => {
     if (state.activeDemoListingId) {
       await addToCart(state.activeDemoListingId, null);
@@ -677,22 +809,11 @@ async function init() {
     }
   });
   // Gift Modal
-  document.getElementById('closeGiftBtn').addEventListener('click', closeGiftModal);
-  document.getElementById('cancelGiftBtn').addEventListener('click', closeGiftModal);
-  document.getElementById('giftModal').addEventListener('click', (e) => {
-    if (e.target.id === 'giftModal') closeGiftModal();
-  });
+  document.getElementById('closeGiftBtn').addEventListener('click', () => closeGiftModal());
+  document.getElementById('cancelGiftBtn').addEventListener('click', () => closeGiftModal());
   document.getElementById('giftRecipientSelect')?.addEventListener('change', updateGiftRecipientVisibility);
   document.getElementById('giftMessageInput')?.addEventListener('input', updateGiftMessageCounter);
   document.getElementById('giftForm').addEventListener('submit', handleConfirmGift);
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeGiftModal();
-      closeEditListingModal();
-      closePublishVersionModal();
-    }
-  });
 
   // Creator Studio
   document.getElementById('pubPrice').addEventListener('input', () => updateLiveFeePreview({ announce: true }));
@@ -715,18 +836,12 @@ async function init() {
   });
 
   // Edit Listing & Publish Version Modals
-  document.getElementById('closeEditListingBtn')?.addEventListener('click', closeEditListingModal);
-  document.getElementById('cancelEditListingBtn')?.addEventListener('click', closeEditListingModal);
-  document.getElementById('editListingModal')?.addEventListener('click', (e) => {
-    if (e.target.id === 'editListingModal') closeEditListingModal();
-  });
+  document.getElementById('closeEditListingBtn')?.addEventListener('click', () => closeEditListingModal());
+  document.getElementById('cancelEditListingBtn')?.addEventListener('click', () => closeEditListingModal());
   document.getElementById('editListingForm')?.addEventListener('submit', handleSaveListingEdit);
 
-  document.getElementById('closePublishVersionBtn')?.addEventListener('click', closePublishVersionModal);
-  document.getElementById('cancelPublishVersionBtn')?.addEventListener('click', closePublishVersionModal);
-  document.getElementById('publishVersionModal')?.addEventListener('click', (e) => {
-    if (e.target.id === 'publishVersionModal') closePublishVersionModal();
-  });
+  document.getElementById('closePublishVersionBtn')?.addEventListener('click', () => closePublishVersionModal());
+  document.getElementById('cancelPublishVersionBtn')?.addEventListener('click', () => closePublishVersionModal());
   document.getElementById('publishVersionForm')?.addEventListener('submit', handlePublishListingVersion);
 
   // Developer Inspector
@@ -747,7 +862,7 @@ async function init() {
   // Open Developer Inspector automatically when ?dev=1 is present
   const urlParams = new URLSearchParams(window.location.search);
   if (urlParams.get('dev') === '1') {
-    await setDevInspectorOpen(true);
+    await setDevInspectorOpen(true, { focus: false });
   }
 }
 
@@ -956,7 +1071,7 @@ async function loadCatalog({ announce = false } = {}) {
           className: 'btn',
           dataset: { gift: l.listingId },
           text: 'Gift',
-          onClick: () => openGiftModal(l.listingId),
+          onClick: (event) => openGiftModal(l.listingId, event.currentTarget),
         }),
       ),
     );
@@ -1141,7 +1256,7 @@ function renderWishlist() {
           disabled: isUnlisted,
           dataset: { wishlistGift: item.listingId },
           text: 'Gift',
-          onClick: () => openGiftModal(item.listingId),
+          onClick: (event) => openGiftModal(item.listingId, event.currentTarget),
         }),
         el('button', {
           className: 'btn danger',
@@ -1256,8 +1371,6 @@ async function openDemoModal(listingId, openerEl = document.activeElement) {
     const listing = state.listings.find((l) => l.listingId === listingId);
     const listingTitle = listing?.title || listingId;
     state.activeDemoListingId = listingId;
-    state.demoOpener = opener instanceof HTMLElement ? opener : null;
-    state.demoSkipFocusRestore = false;
     const perms = listing
       ? [
           listing.permissions.copy ? 'Copy' : 'No-Copy',
@@ -1285,10 +1398,14 @@ async function openDemoModal(listingId, openerEl = document.activeElement) {
     canvas.textContent = `${canvasDesc}.`;
 
     const demoModal = document.getElementById('demoModal');
-    if (!demoModal.open) {
-      demoModal.showModal();
-    }
-    document.getElementById('closeDemoBtn').focus();
+    openDialog(demoModal, {
+      openerEl: opener,
+      initialFocusEl: document.getElementById('closeDemoBtn'),
+      fallbackFocus: () => document.getElementById('searchQuery'),
+      onClose: () => {
+        stopDemoAnimation();
+      },
+    });
     startDemoCanvas(listing?.previewMeshSpec?.accentColor || '#38bdf8');
   } catch (err) {
     showToast(err.message, true);
@@ -1384,29 +1501,8 @@ function toggleDemoAnimation() {
   }
 }
 
-function handleDemoModalClose() {
-  stopDemoAnimation();
-  const opener = state.demoOpener;
-  const skipRestore = state.demoSkipFocusRestore;
-  state.demoOpener = null;
-  state.demoSkipFocusRestore = false;
-  if (!skipRestore) {
-    if (opener?.isConnected) {
-      opener.focus();
-    } else {
-      document.getElementById('searchQuery')?.focus();
-    }
-  }
-}
-
 function closeDemoModal({ skipFocusRestore = false } = {}) {
-  state.demoSkipFocusRestore = skipFocusRestore;
-  const demoModal = document.getElementById('demoModal');
-  if (demoModal.open) {
-    demoModal.close();
-  } else {
-    stopDemoAnimation();
-  }
+  closeDialog(document.getElementById('demoModal'), { skipFocusRestore });
 }
 
 function setGiftModalError(message = '') {
@@ -1444,11 +1540,12 @@ function updateGiftMessageCounter() {
   counterEl.classList.toggle('over-limit', len > MAX_GIFT_MESSAGE_LENGTH);
 }
 
-function openGiftModal(listingId) {
+function openGiftModal(listingId, openerEl = document.activeElement) {
   const listing =
     state.listings.find((l) => l.listingId === listingId) ||
     (state.wishlist?.items || []).find((l) => l.listingId === listingId);
-  if (!listing) return;
+  const modal = document.getElementById('giftModal');
+  if (!listing || !modal) return;
   state.activeGiftListingId = listingId;
 
   const contacts = getGiftContacts();
@@ -1468,13 +1565,22 @@ function openGiftModal(listingId) {
   updateGiftMessageCounter();
 
   document.getElementById('giftModalItemSummary').textContent = `${listing.title} (${fmtUsd(listing.priceCents)}) — Select a recipient or enter a custom resident ID below.`;
-  document.getElementById('giftModal').classList.remove('hidden');
+  openDialog(modal, {
+    openerEl,
+    initialFocusEl: selectEl,
+    fallbackFocus: () =>
+      findByDataset('catalogGrid', 'gift', listingId) ||
+      findByDataset('wishlistGrid', 'wishlistGift', listingId) ||
+      document.getElementById('searchQuery'),
+    onClose: () => {
+      state.activeGiftListingId = null;
+      setGiftModalError('');
+    },
+  });
 }
 
-function closeGiftModal() {
-  state.activeGiftListingId = null;
-  setGiftModalError('');
-  document.getElementById('giftModal').classList.add('hidden');
+function closeGiftModal({ skipFocusRestore = false } = {}) {
+  closeDialog(document.getElementById('giftModal'), { skipFocusRestore });
 }
 
 async function handleConfirmGift(e) {
@@ -2121,13 +2227,13 @@ async function loadCreatorListings() {
                 className: 'btn secondary',
                 dataset: { editListing: l.listingId },
                 text: 'Edit',
-                onClick: () => openEditListingModal(l.listingId),
+                onClick: (event) => openEditListingModal(l.listingId, event.currentTarget),
               }),
               el('button', {
                 className: 'btn primary',
                 dataset: { publishVersion: l.listingId },
                 text: 'Publish Update',
-                onClick: () => openPublishVersionModal(l.listingId),
+                onClick: (event) => openPublishVersionModal(l.listingId, event.currentTarget),
               }),
               el('button', {
                 className: isUnlisted ? 'btn secondary' : 'btn danger',
@@ -2146,12 +2252,13 @@ async function loadCreatorListings() {
   }
 }
 
-function openEditListingModal(listingId) {
+function openEditListingModal(listingId, openerEl = document.activeElement) {
   const listing = state.creatorListings.find((l) => l.listingId === listingId);
   const modal = document.getElementById('editListingModal');
   if (!listing || !modal) return;
   state.editingListingId = listingId;
-  document.getElementById('editTitle').value = listing.title;
+  const titleInput = document.getElementById('editTitle');
+  titleInput.value = listing.title;
   document.getElementById('editDesc').value = listing.description || '';
   const editTagsEl = document.getElementById('editTags');
   if (editTagsEl) editTagsEl.value = (listing.tags || []).join(', ');
@@ -2162,12 +2269,19 @@ function openEditListingModal(listingId) {
   document.getElementById('editModify').checked = Boolean(listing.permissions?.modify);
   document.getElementById('editTransfer').checked = Boolean(listing.permissions?.transfer);
   document.getElementById('editDemo').checked = Boolean(listing.demoEnabled);
-  modal.classList.remove('hidden');
+  openDialog(modal, {
+    openerEl,
+    initialFocusEl: titleInput,
+    fallbackFocus: () =>
+      findByDataset('creatorListingsList', 'editListing', listingId) || document.getElementById('pubTitle'),
+    onClose: () => {
+      state.editingListingId = null;
+    },
+  });
 }
 
-function closeEditListingModal() {
-  state.editingListingId = null;
-  document.getElementById('editListingModal')?.classList.add('hidden');
+function closeEditListingModal({ skipFocusRestore = false } = {}) {
+  closeDialog(document.getElementById('editListingModal'), { skipFocusRestore });
 }
 
 async function handleSaveListingEdit(e) {
@@ -2192,9 +2306,9 @@ async function handleSaveListingEdit(e) {
         demoEnabled: document.getElementById('editDemo').checked,
       }),
     });
+    await Promise.all([loadCreatorListings(), loadCatalog(), loadWishlist(), loadOrders()]);
     closeEditListingModal();
     showToast('Listing updated!');
-    await Promise.all([loadCreatorListings(), loadCatalog(), loadWishlist(), loadOrders()]);
   } catch (err) {
     showToast(err.message, true);
   }
@@ -2213,23 +2327,31 @@ async function handleToggleListingStatus(listingId, nextStatus) {
   }
 }
 
-function openPublishVersionModal(listingId) {
+function openPublishVersionModal(listingId, openerEl = document.activeElement) {
   const listing = state.creatorListings.find((l) => l.listingId === listingId);
   const modal = document.getElementById('publishVersionModal');
   if (!listing || !modal) return;
   state.versioningListingId = listingId;
   const nextVer = (listing.currentVersion || 1) + 1;
   document.getElementById('publishVersionSummary').textContent = `${listing.title} — Publishing v${nextVer}`;
-  document.getElementById('verReleaseNotes').value = '';
+  const releaseNotesInput = document.getElementById('verReleaseNotes');
+  releaseNotesInput.value = '';
   document.getElementById('verWasmScriptId').value = listing.wasmScriptId || '';
   const verAssetFile = document.getElementById('verAssetFile');
   if (verAssetFile) verAssetFile.value = '';
-  modal.classList.remove('hidden');
+  openDialog(modal, {
+    openerEl,
+    initialFocusEl: releaseNotesInput,
+    fallbackFocus: () =>
+      findByDataset('creatorListingsList', 'publishVersion', listingId) || document.getElementById('pubTitle'),
+    onClose: () => {
+      state.versioningListingId = null;
+    },
+  });
 }
 
-function closePublishVersionModal() {
-  state.versioningListingId = null;
-  document.getElementById('publishVersionModal')?.classList.add('hidden');
+function closePublishVersionModal({ skipFocusRestore = false } = {}) {
+  closeDialog(document.getElementById('publishVersionModal'), { skipFocusRestore });
 }
 
 async function handlePublishListingVersion(e) {
@@ -2277,9 +2399,9 @@ async function handlePublishListingVersion(e) {
         releaseNotes,
       }),
     });
+    await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
     closePublishVersionModal();
     showToast(`Published v${version.version} (${assetFormat.toUpperCase()}) for "${listing.title}"!`);
-    await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
   } catch (err) {
     showToast(err.message, true);
   }

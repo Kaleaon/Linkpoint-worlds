@@ -447,15 +447,6 @@ summary:focus-visible,
 }
 
 /* Modals */
-.modal:not(dialog) {
-  position: fixed;
-  inset: 0;
-  z-index: 80;
-  background: rgba(2, 6, 23, 0.8);
-  display: grid;
-  place-items: center;
-  padding: 20px;
-}
 dialog.modal {
   position: fixed;
   inset: 0;
@@ -501,7 +492,10 @@ dialog.modal::backdrop {
   gap: 8px;
   flex-wrap: wrap;
 }
-dialog.modal .btn:focus-visible {
+dialog.modal .btn:focus-visible,
+dialog.modal input:focus-visible,
+dialog.modal select:focus-visible,
+dialog.modal textarea:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
