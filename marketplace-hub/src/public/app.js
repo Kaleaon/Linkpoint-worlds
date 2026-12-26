@@ -225,6 +225,7 @@ const state = {
   demoAccentColor: '#38bdf8',
   activeDemoListingId: null,
   activeGiftListingId: null,
+  activeReviewsListingId: null,
   galleryTitle: '',
   galleryImages: [],
   galleryIndex: 0,
@@ -749,6 +750,7 @@ async function init() {
 
   // Buyer Checkout & Modals
   setupDialog(document.getElementById('demoModal'));
+  setupDialog(document.getElementById('reviewsModal'));
   setupDialog(document.getElementById('giftModal'));
   setupDialog(document.getElementById('editListingModal'));
   setupDialog(document.getElementById('publishVersionModal'));
@@ -763,6 +765,18 @@ async function init() {
       switchRole('buyer', { tabId: 'cart', focus: true });
     }
   });
+
+  // Reviews Modal
+  document.getElementById('closeReviewsBtn')?.addEventListener('click', () => closeReviewsModal());
+  document.getElementById('reviewsAddToCartBtn')?.addEventListener('click', async () => {
+    if (state.activeReviewsListingId) {
+      await addToCart(state.activeReviewsListingId, null);
+      closeReviewsModal({ skipFocusRestore: true });
+      switchRole('buyer', { tabId: 'cart', focus: true });
+    }
+  });
+  document.getElementById('reviewForm')?.addEventListener('submit', handleSubmitReview);
+  document.getElementById('reviewRating')?.addEventListener('change', () => setReviewFormError(''));
   // Gift Modal
   document.getElementById('closeGiftBtn').addEventListener('click', () => closeGiftModal());
   document.getElementById('cancelGiftBtn').addEventListener('click', () => closeGiftModal());
@@ -885,6 +899,9 @@ async function loadCatalog({ announce = false } = {}) {
       l.permissions.transfer ? 'Transfer' : 'No-Trans',
     ];
     const ratingText = l.averageRating ? `★ ${l.averageRating} (${l.reviewCount})` : 'No reviews yet';
+    const ratingAriaLabel = l.averageRating
+      ? `Read ${l.reviewCount} ${l.reviewCount === 1 ? 'review' : 'reviews'} for ${l.title}, rated ${l.averageRating} out of 5`
+      : `Read or write reviews for ${l.title}`;
     const isFree = l.priceCents === 0;
     const allImages = [];
     if (l.thumbnailUrl) allImages.push(l.thumbnailUrl);
@@ -947,11 +964,24 @@ async function loadCatalog({ announce = false } = {}) {
           }),
         ),
         el(
-          'p',
-          { className: 'muted' },
-          'By ',
-          el('strong', { text: l.storefrontName }),
-          ` • ${l.category} • ${ratingText}`,
+          'div',
+          { className: 'muted listing-meta' },
+          el('span', {}, 'By ', el('strong', { text: l.storefrontName }), ` • ${l.category} •`),
+          el('button', {
+            className: 'rating-trigger',
+            dataset: { reviews: l.listingId },
+            attrs: {
+              type: 'button',
+              'aria-label': ratingAriaLabel,
+            },
+            text: ratingText,
+            onClick: (event) =>
+              openReviewsModal(l.listingId, {
+                openerEl: event.currentTarget,
+                focusForm: false,
+                source: 'catalog',
+              }),
+          }),
         ),
         el('p', { className: 'muted', text: l.description }),
         el(
@@ -1257,6 +1287,200 @@ function toggleDemoAnimation() {
 
 function closeDemoModal({ skipFocusRestore = false } = {}) {
   closeDialog(document.getElementById('demoModal'), { skipFocusRestore });
+}
+
+function formatStarIcons(rating) {
+  const clamped = Math.max(0, Math.min(5, Math.round(Number(rating) || 0)));
+  return '★'.repeat(clamped) + '☆'.repeat(5 - clamped);
+}
+
+function setReviewFormError(message) {
+  const errEl = document.getElementById('reviewFormError');
+  if (!errEl) return;
+  if (message) {
+    errEl.textContent = message;
+    errEl.classList.remove('hidden');
+  } else {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+}
+
+function renderReviewsModalContent(listing) {
+  const titleEl = document.getElementById('reviewsModalTitle');
+  const summaryEl = document.getElementById('reviewsModalSummary');
+  const summaryBar = document.getElementById('reviewsSummaryBar');
+  const listEl = document.getElementById('reviewsList');
+  const addToCartBtn = document.getElementById('reviewsAddToCartBtn');
+
+  const reviewCount = listing.reviewCount || 0;
+  const reviewWord = reviewCount === 1 ? 'review' : 'reviews';
+  const avgDisplay = listing.averageRating ? `${listing.averageRating} / 5` : 'No ratings yet';
+
+  titleEl.textContent = `Reviews — ${listing.title}`;
+  summaryEl.textContent = `By ${listing.storefrontName} • ${reviewCount} ${reviewWord}`;
+
+  if (addToCartBtn) {
+    addToCartBtn.classList.toggle('hidden', listing.status === 'unlisted');
+  }
+
+  clearChildren(summaryBar);
+  appendChildren(summaryBar, [
+    el(
+      'div',
+      {},
+      el('div', {
+        className: 'reviews-avg-score',
+        text: listing.averageRating
+          ? `${formatStarIcons(listing.averageRating)} ${avgDisplay}`
+          : '☆☆☆☆☆ No ratings yet',
+      }),
+      el('div', {
+        className: 'muted',
+        text: `${reviewCount} ${reviewWord} • Storefront: ${listing.storefrontName}`,
+      }),
+    ),
+    el('span', {
+      className: listing.priceCents === 0 ? 'price free' : 'price',
+      text: listing.priceCents === 0 ? 'FREE' : fmtUsd(listing.priceCents),
+    }),
+  ]);
+
+  clearChildren(listEl);
+  const reviews = Array.isArray(listing.reviews) ? listing.reviews : [];
+  if (!reviews.length) {
+    listEl.appendChild(
+      el('p', {
+        className: 'muted',
+        text: 'No reviews yet. Be the first to share your feedback on this item!',
+      }),
+    );
+    return;
+  }
+
+  for (const rev of reviews) {
+    const timestamp = rev.createdAt ? new Date(rev.createdAt).toLocaleString() : '';
+    const card = el(
+      'article',
+      { className: 'review-card', dataset: { reviewId: rev.reviewId || '' } },
+      el(
+        'div',
+        { className: 'review-card-header' },
+        el(
+          'div',
+          { className: 'review-author-group' },
+          el('strong', { text: rev.buyerName || 'Marketplace Member' }),
+          rev.verifiedPurchase
+            ? el('span', { className: 'badge green', text: 'Verified Purchase' })
+            : el('span', { className: 'badge', text: 'Unverified Purchase' }),
+        ),
+        el('span', {
+          className: 'review-stars',
+          attrs: { 'aria-label': `Rated ${rev.rating} out of 5 stars` },
+          text: `${formatStarIcons(rev.rating)} (${rev.rating}/5)`,
+        }),
+      ),
+      timestamp ? el('div', { className: 'review-timestamp', text: timestamp }) : null,
+      el('p', {
+        className: rev.comment ? 'review-comment' : 'muted',
+        text: rev.comment || 'No written comment provided.',
+      }),
+    );
+    listEl.appendChild(card);
+  }
+}
+
+async function openReviewsModal(
+  listingId,
+  { openerEl = document.activeElement, focusForm = false, source = 'catalog' } = {},
+) {
+  const opener = openerEl instanceof HTMLElement ? openerEl : document.activeElement;
+  const reviewsModal = document.getElementById('reviewsModal');
+  if (!reviewsModal) return;
+
+  try {
+    const { listing } = await api(`/api/listings/${encodeURIComponent(listingId)}`);
+    state.activeReviewsListingId = listing.listingId;
+
+    setReviewFormError('');
+    document.getElementById('reviewForm')?.reset();
+    renderReviewsModalContent(listing);
+
+    openDialog(reviewsModal, {
+      openerEl: opener,
+      initialFocusEl: focusForm
+        ? document.getElementById('reviewRating')
+        : document.getElementById('closeReviewsBtn'),
+      fallbackFocus: () => {
+        const selector =
+          source === 'inventory'
+            ? `[data-review-listing="${CSS.escape(listing.listingId)}"]`
+            : `[data-reviews="${CSS.escape(listing.listingId)}"]`;
+        return document.querySelector(selector) || document.getElementById('searchQuery');
+      },
+      onClose: () => {
+        state.activeReviewsListingId = null;
+      },
+    });
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function handleSubmitReview(e) {
+  e.preventDefault();
+  const listingId = state.activeReviewsListingId;
+  if (!listingId) return;
+
+  const ratingSelect = document.getElementById('reviewRating');
+  const commentEl = document.getElementById('reviewComment');
+  const submitBtn = document.getElementById('reviewSubmitBtn');
+
+  const rating = Number(ratingSelect.value);
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    const msg = 'Please select a star rating between 1 and 5 before submitting your review.';
+    setReviewFormError(msg);
+    announceAlert(msg);
+    ratingSelect.focus();
+    return;
+  }
+
+  setReviewFormError('');
+  if (submitBtn) submitBtn.disabled = true;
+
+  try {
+    const comment = commentEl.value.trim();
+    const buyerName = resolveDisplayName(state.identity?.did);
+    await api(`/api/listings/${encodeURIComponent(listingId)}/reviews`, {
+      method: 'POST',
+      body: JSON.stringify({
+        rating,
+        comment,
+        buyerName,
+      }),
+    });
+
+    document.getElementById('reviewForm')?.reset();
+    const [{ listing }] = await Promise.all([
+      api(`/api/listings/${encodeURIComponent(listingId)}`),
+      loadCatalog(),
+    ]);
+    renderReviewsModalContent(listing);
+
+    const statusMsg = `Review submitted for ${listing.title} (${rating} out of 5 stars).`;
+    showToast(statusMsg, false, { announce: false });
+    announceStatus(statusMsg);
+  } catch (err) {
+    const errMsg = err.message || 'Unable to submit review.';
+    setReviewFormError(errMsg);
+    announceAlert(errMsg);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+function closeReviewsModal({ skipFocusRestore = false } = {}) {
+  closeDialog(document.getElementById('reviewsModal'), { skipFocusRestore });
 }
 
 function openGiftModal(listingId, openerEl = document.activeElement) {
@@ -1630,6 +1854,20 @@ async function loadOrders() {
               text: lic.updateAvailable ? `Update to v${latestVer}` : 'Redeliver Item',
               onClick: () => handleRedelivery(lic.licenseId, Number(versionSelect.value) || null),
             }),
+            !lic.revoked
+              ? el('button', {
+                  className: 'btn secondary',
+                  dataset: { reviewListing: lic.listingId },
+                  attrs: { type: 'button' },
+                  text: 'Write a Review',
+                  onClick: (event) =>
+                    openReviewsModal(lic.listingId, {
+                      openerEl: event.currentTarget,
+                      focusForm: true,
+                      source: 'inventory',
+                    }),
+                })
+              : null,
             !lic.revoked && lic.priceCents > 0
               ? el('button', {
                   className: 'btn danger',
