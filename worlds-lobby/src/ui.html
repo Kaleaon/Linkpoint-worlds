@@ -802,6 +802,17 @@
     </div>
   </dialog>
 
+  <dialog class="modal-dialog" id="restore-checkpoint-modal" aria-labelledby="restore-modal-title" aria-describedby="restore-modal-desc">
+    <div class="modal">
+      <h3 id="restore-modal-title" tabindex="-1">Restore Checkpoint?</h3>
+      <p id="restore-modal-desc">Restoring <strong id="restore-modal-name"></strong> will replace the live world state for everyone currently in the session. Current editor permissions will be preserved.</p>
+      <div class="actions-row" style="justify-content:flex-end;">
+        <button type="button" class="btn-secondary" id="btn-restore-cancel" onclick="closeRestoreCheckpointModal()">Cancel</button>
+        <button type="button" class="btn-danger" id="btn-restore-confirm" onclick="confirmRestoreCheckpoint()">Restore Checkpoint</button>
+      </div>
+    </div>
+  </dialog>
+
   <script>
     let selectedManifold = 'sphere';
     let historyFilter = 'all';
@@ -809,7 +820,10 @@
     let lastHistorySnapshotKey = null;
     let lastActiveMetaKey = null;
     let lastIpcModalKey = null;
+    let lastCheckpointsKey = null;
     let ipcModalReturnFocusEl = null;
+    let pendingRestoreCheckpointName = null;
+    let restoreModalReturnFocusEl = null;
     let toastTimer = null;
 
     function formatShape(kind) {
@@ -976,20 +990,24 @@
 
     async function rotateTopic() {
       const res = await api('/api/rotate-topic', {});
-      if (res.ok) {
-        showToast('Invite link reset — older invite links will no longer work.');
-        await refreshState();
+      if (!res.ok) {
+        showToast(res.error || 'Could not reset invite link.', true);
+        return;
       }
+      showToast('Invite link reset — older invite links will no longer work.');
+      await refreshState();
     }
 
     async function toggleLock() {
       if (!currentState || !currentState.session) return;
       const next = !currentState.session.world.locked;
       const res = await api('/api/lock', { locked: next });
-      if (res.ok) {
-        showToast(next ? 'World locked — new visitors cannot join.' : 'World unlocked.');
-        await refreshState();
+      if (!res.ok) {
+        showToast(res.error || 'Could not update world lock.', true);
+        return;
       }
+      showToast(next ? 'World locked — new visitors cannot join.' : 'World unlocked.');
+      await refreshState();
     }
 
     async function leaveWorld() {
@@ -1003,7 +1021,7 @@
       const name = input ? input.value.trim() : '';
       const res = await api('/api/checkpoints/save', name ? { name } : {});
       if (!res.ok) {
-        showToast(res.error || 'Could not save checkpoint.');
+        showToast(res.error || 'Could not save checkpoint.', true);
         return;
       }
       if (input) input.value = '';
@@ -1011,10 +1029,51 @@
       await refreshState();
     }
 
-    async function restoreCheckpoint(name) {
+    function openRestoreCheckpointModal(name, triggerEl) {
+      const modal = document.getElementById('restore-checkpoint-modal');
+      const nameEl = document.getElementById('restore-modal-name');
+      if (!modal || !nameEl) return;
+      pendingRestoreCheckpointName = name;
+      restoreModalReturnFocusEl = triggerEl instanceof HTMLElement
+        ? triggerEl
+        : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      nameEl.textContent = `"${name}"`;
+      if (!modal.open) {
+        modal.showModal();
+      }
+      const cancelBtn = document.getElementById('btn-restore-cancel');
+      if (cancelBtn) cancelBtn.focus();
+    }
+
+    function closeRestoreCheckpointModal() {
+      const modal = document.getElementById('restore-checkpoint-modal');
+      pendingRestoreCheckpointName = null;
+      if (modal && modal.open) {
+        modal.close();
+      }
+      const target = restoreModalReturnFocusEl;
+      restoreModalReturnFocusEl = null;
+      if (target && target.isConnected) {
+        target.focus();
+      }
+    }
+
+    async function confirmRestoreCheckpoint() {
+      const name = pendingRestoreCheckpointName;
+      closeRestoreCheckpointModal();
+      if (!name) return;
+      await executeRestoreCheckpoint(name);
+    }
+
+    function restoreCheckpoint(name, triggerEl) {
+      if (!name) return;
+      openRestoreCheckpointModal(name, triggerEl);
+    }
+
+    async function executeRestoreCheckpoint(name) {
       const res = await api('/api/checkpoints/restore', { name });
       if (!res.ok) {
-        showToast(res.error || 'Could not restore checkpoint.');
+        showToast(res.error || 'Could not restore checkpoint.', true);
         return;
       }
       showToast(`Restored checkpoint "${name}".`);
@@ -1661,22 +1720,27 @@
         if (isHost) {
           cpPanel.style.display = 'block';
           const cps = s.checkpoints || [];
-          if (cps.length === 0) {
-            cpList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No checkpoints saved yet. Save a named snapshot before major edits.</div>';
-          } else {
-            cpList.innerHTML = cps.slice().reverse().map(cp => `
-              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
-                <div style="min-width:0; overflow-wrap:anywhere;">
-                  <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
-                  <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
-                  <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
+          const checkpointsKey = JSON.stringify(cps);
+          if (checkpointsKey !== lastCheckpointsKey) {
+            lastCheckpointsKey = checkpointsKey;
+            if (cps.length === 0) {
+              cpList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No checkpoints saved yet. Save a named snapshot before major edits.</div>';
+            } else {
+              cpList.innerHTML = cps.slice().reverse().map(cp => `
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
+                  <div style="min-width:0; overflow-wrap:anywhere;">
+                    <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
+                    <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
+                    <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
+                  </div>
+                  <button type="button" class="btn-secondary" data-checkpoint-name="${escapeHtml(cp.name)}">Restore</button>
                 </div>
-                <button class="btn-secondary" onclick="restoreCheckpoint('${escapeHtml(cp.name)}')">Restore</button>
-              </div>
-            `).join('');
+              `).join('');
+            }
           }
         } else {
           cpPanel.style.display = 'none';
+          lastCheckpointsKey = null;
         }
 
         const diagEl = document.getElementById('diag-summary');
@@ -1688,6 +1752,7 @@
       } else {
         banner.classList.remove('visible');
         lastActiveMetaKey = null;
+        lastCheckpointsKey = null;
       }
 
       if (currentState.pending_deep_link) {
@@ -1771,6 +1836,42 @@
           } else if (e.key === 'End') {
             e.preventDefault();
             setHistoryFilter('bookmarked', true);
+          }
+        });
+      }
+
+      const cpList = document.getElementById('checkpoints-list');
+      if (cpList) {
+        cpList.addEventListener('click', (e) => {
+          const btn = e.target instanceof Element ? e.target.closest('button[data-checkpoint-name]') : null;
+          if (!btn) return;
+          const name = btn.getAttribute('data-checkpoint-name');
+          if (name) {
+            restoreCheckpoint(name, btn);
+          }
+        });
+      }
+
+      const restoreModal = document.getElementById('restore-checkpoint-modal');
+      if (restoreModal) {
+        restoreModal.addEventListener('cancel', (e) => {
+          e.preventDefault();
+          closeRestoreCheckpointModal();
+        });
+        restoreModal.addEventListener('keydown', (e) => {
+          if (e.key !== 'Tab' || !restoreModal.open) return;
+          const focusables = Array.from(
+            restoreModal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+          ).filter(el => el.offsetParent !== null);
+          if (focusables.length === 0) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !restoreModal.contains(document.activeElement))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
           }
         });
       }
