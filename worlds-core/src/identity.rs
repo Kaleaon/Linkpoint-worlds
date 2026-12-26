@@ -696,6 +696,10 @@ pub fn ensure_first_launch_identity(
 
 pub const IDENTITY_FILE: &str = "identity.key";
 pub const PROFILE_FILE: &str = "profile.name";
+pub const PROFILE_JSON_FILE: &str = "profile.json";
+pub const PLAYER_PROFILE_VERSION: u32 = 1;
+pub const MAX_PROFILE_NAME_LEN: usize = 64;
+pub const MAX_PROFILE_BIO_LEN: usize = 280;
 pub const WORLD_FILE: &str = "world.loro";
 pub const EDITORS_FILE: &str = "world.editors";
 pub const GUEST_WORLD_FILE: &str = "guest-world.loro";
@@ -703,6 +707,137 @@ pub const CHECKPOINTS_DIR: &str = "checkpoints";
 pub const CHECKPOINT_INDEX_FILE: &str = "index.json";
 pub const FRIENDS_FILE: &str = "friends.json";
 pub const SAFETY_FILE: &str = "safety.json";
+
+fn default_profile_version() -> u32 {
+    PLAYER_PROFILE_VERSION
+}
+
+/// Sanitize a single-line or short profile text field by stripping control
+/// characters, trimming leading/trailing whitespace, and bounding to `max_chars`.
+pub fn sanitize_profile_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Versioned player profile persisted atomically to `profile.json` inside `state_dir`.
+///
+/// Shared across `worlds-lobby`, `SocialNode`, and `linkpoint-worlds` 3D sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerProfile {
+    #[serde(default = "default_profile_version")]
+    pub version: u32,
+    pub display_name: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub default_avatar_preset_idx: usize,
+}
+
+impl PlayerProfile {
+    /// Construct a sanitized v1 [`PlayerProfile`].
+    pub fn new(display_name: String, bio: String, default_avatar_preset_idx: usize) -> Self {
+        Self {
+            version: PLAYER_PROFILE_VERSION,
+            display_name: sanitize_profile_text(&display_name, MAX_PROFILE_NAME_LEN),
+            bio: sanitize_profile_text(&bio, MAX_PROFILE_BIO_LEN),
+            default_avatar_preset_idx,
+        }
+    }
+
+    /// Return a sanitized copy with bounded lengths and version >= 1.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            version: if self.version == 0 {
+                PLAYER_PROFILE_VERSION
+            } else {
+                self.version
+            },
+            display_name: sanitize_profile_text(&self.display_name, MAX_PROFILE_NAME_LEN),
+            bio: sanitize_profile_text(&self.bio, MAX_PROFILE_BIO_LEN),
+            default_avatar_preset_idx: self.default_avatar_preset_idx,
+        }
+    }
+
+    /// Load a [`PlayerProfile`] directly from a JSON file path if it exists and is valid.
+    pub fn load_from_path(path: &Path) -> Result<Option<Self>, BoxError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(path)?;
+        let parsed: Self = serde_json::from_str(&text)?;
+        let clean = parsed.sanitized();
+        if clean.display_name.is_empty() {
+            return Err("profile display_name must not be empty".into());
+        }
+        Ok(Some(clean))
+    }
+
+    /// Atomically persist this profile to `path` via temp file + `sync_all` + rename.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), BoxError> {
+        let clean = self.sanitized();
+        if clean.display_name.is_empty() {
+            return Err("display name must not be empty".into());
+        }
+        let mut json = serde_json::to_string_pretty(&clean)?;
+        json.push('\n');
+        write_atomic(path, json.as_bytes())
+    }
+
+    /// Atomically persist this profile to `state_dir/profile.json`.
+    pub fn save_to_dir(&self, state_dir: &Path) -> Result<(), BoxError> {
+        self.save_to_path(&state_dir.join(PROFILE_JSON_FILE))
+    }
+
+    /// Load `state_dir/profile.json`, migrating any legacy `state_dir/profile.name`
+    /// on first load without overwriting an existing valid `profile.json`.
+    ///
+    /// If `display_name_override` is `Some`, validates and updates `display_name`
+    /// while preserving existing `bio` and `default_avatar_preset_idx`, then saves.
+    pub fn load_or_migrate(
+        state_dir: &Path,
+        default_name: &str,
+        display_name_override: Option<&str>,
+    ) -> Result<Self, BoxError> {
+        std::fs::create_dir_all(state_dir)?;
+        let json_path = state_dir.join(PROFILE_JSON_FILE);
+        let legacy_path = state_dir.join(PROFILE_FILE);
+
+        let mut migrated = false;
+        let mut profile = match Self::load_from_path(&json_path) {
+            Ok(Some(existing)) => existing,
+            Ok(None) | Err(_) => {
+                let legacy_name = std::fs::read_to_string(&legacy_path)
+                    .ok()
+                    .map(|s| sanitize_profile_text(&s, MAX_PROFILE_NAME_LEN))
+                    .filter(|s| !s.is_empty());
+                if let Some(name) = legacy_name {
+                    migrated = true;
+                    Self::new(name, String::new(), 0)
+                } else {
+                    Self::new(default_name.to_string(), String::new(), 0)
+                }
+            }
+        };
+
+        if let Some(name) = display_name_override {
+            let clean = sanitize_profile_text(name, MAX_PROFILE_NAME_LEN);
+            if clean.is_empty() {
+                return Err("display name must not be empty".into());
+            }
+            profile.display_name = clean;
+            profile.save_to_path(&json_path)?;
+        } else if migrated {
+            profile.save_to_path(&json_path)?;
+        }
+
+        Ok(profile)
+    }
+}
 
 /// Default state dir: `~/.linkpoint-worlds`.
 pub fn default_state_dir() -> PathBuf {
@@ -717,6 +852,7 @@ pub fn default_state_dir() -> PathBuf {
 pub struct Identity {
     secret: SecretKey,
     pub display_name: String,
+    pub profile: PlayerProfile,
 }
 
 impl Identity {
@@ -771,25 +907,13 @@ impl Identity {
             write_owner_only(&key_path, &secret.to_bytes())?;
             secret
         };
-        let profile_path = state_dir.join(PROFILE_FILE);
-        let display_name = match display_name {
-            Some(name) => {
-                let name = name.trim();
-                if name.is_empty() {
-                    return Err("display name must not be empty".into());
-                }
-                write_atomic(&profile_path, format!("{name}\n").as_bytes())?;
-                name.to_string()
-            }
-            None => std::fs::read_to_string(&profile_path)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("traveler-{}", &secret.public().to_string()[..8])),
-        };
+        let default_name = format!("traveler-{}", &secret.public().to_string()[..8]);
+        let profile = PlayerProfile::load_or_migrate(state_dir, &default_name, display_name)?;
+        let display_name = profile.display_name.clone();
         Ok(Self {
             secret,
             display_name,
+            profile,
         })
     }
 }
@@ -1011,8 +1135,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), BoxError> {
             std::fs::create_dir_all(parent)?;
         }
     }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
+    tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     {
         use std::io::Write;
@@ -1619,5 +1745,50 @@ mod tests {
         assert_eq!(loaded.scene_entity_count(), BURST);
         assert!(loaded.can_write("burst-editor"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_profile_migrates_legacy_profile_name_without_overwriting_valid_json() {
+        let dir = temp_state("profile-migration");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(PROFILE_FILE), "Legacy Explorer\n").unwrap();
+
+        let id1 = Identity::load_or_create(&dir, None).unwrap();
+        assert_eq!(id1.display_name, "Legacy Explorer");
+        assert_eq!(id1.profile.version, PLAYER_PROFILE_VERSION);
+        assert_eq!(id1.profile.bio, "");
+        assert_eq!(id1.profile.default_avatar_preset_idx, 0);
+        assert!(dir.join(PROFILE_JSON_FILE).exists());
+
+        // Update profile.json with richer fields, then change legacy profile.name.
+        let updated = PlayerProfile::new("Updated Name".into(), "Builder & explorer".into(), 2);
+        updated.save_to_dir(&dir).unwrap();
+        std::fs::write(dir.join(PROFILE_FILE), "Stale Legacy Name\n").unwrap();
+
+        // Reloading must NOT overwrite valid profile.json with legacy profile.name.
+        let id2 = Identity::load_or_create(&dir, None).unwrap();
+        assert_eq!(id2.display_name, "Updated Name");
+        assert_eq!(id2.profile.bio, "Builder & explorer");
+        assert_eq!(id2.profile.default_avatar_preset_idx, 2);
+
+        // CLI display_name override updates display_name while preserving bio & avatar preset.
+        let id3 = Identity::load_or_create(&dir, Some("CLI Override")).unwrap();
+        assert_eq!(id3.display_name, "CLI Override");
+        assert_eq!(id3.profile.bio, "Builder & explorer");
+        assert_eq!(id3.profile.default_avatar_preset_idx, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_profile_sanitizes_control_chars_and_bounds_lengths() {
+        let long_name = format!("  {}\n\t{}  ", "A".repeat(40), "B".repeat(40));
+        let long_bio = format!("Hello\r\nWorld {}", "x".repeat(320));
+        let profile = PlayerProfile::new(long_name, long_bio, 1);
+        assert_eq!(profile.display_name.chars().count(), MAX_PROFILE_NAME_LEN);
+        assert!(!profile.display_name.chars().any(char::is_control));
+        assert_eq!(profile.bio.chars().count(), MAX_PROFILE_BIO_LEN);
+        assert!(!profile.bio.chars().any(char::is_control));
+        assert_eq!(profile.default_avatar_preset_idx, 1);
     }
 }

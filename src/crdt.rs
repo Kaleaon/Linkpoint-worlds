@@ -72,6 +72,7 @@ pub struct SceneProp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerProfile {
     pub display_name: String,
+    pub bio: Option<String>,
     pub avatar_manifest_hash: Option<String>,
     pub capsule_color: [f32; 4],
 }
@@ -80,6 +81,7 @@ impl Default for PeerProfile {
     fn default() -> Self {
         Self {
             display_name: "Explorer".to_string(),
+            bio: None,
             avatar_manifest_hash: None,
             capsule_color: [0.20, 0.75, 0.95, 1.0],
         }
@@ -327,6 +329,24 @@ impl WorldCrdt {
             .map_err(|e| anyhow::anyhow!("ensure profile entry failed: {e}"))?;
         entry.insert("display_name", profile.display_name.as_str())?;
         match profile
+            .bio
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(bio) => {
+                let bounded: String = bio.chars().filter(|c| !c.is_control()).take(280).collect();
+                if bounded.is_empty() {
+                    entry.delete("bio")?;
+                } else {
+                    entry.insert("bio", bounded.as_str())?;
+                }
+            }
+            None => {
+                entry.delete("bio")?;
+            }
+        }
+        match profile
             .avatar_manifest_hash
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -359,6 +379,10 @@ impl WorldCrdt {
             Some(LoroValue::String(s)) => s.to_string(),
             _ => String::new(),
         };
+        let bio = match map.get("bio") {
+            Some(LoroValue::String(s)) if !s.trim().is_empty() => Some(s.to_string()),
+            _ => None,
+        };
         let avatar_manifest_hash = match map.get("avatar_manifest_hash") {
             Some(LoroValue::String(s)) if !s.trim().is_empty() => Some(s.to_string()),
             _ => None,
@@ -370,6 +394,7 @@ impl WorldCrdt {
             .unwrap_or([0.20, 0.75, 0.95, 1.0]);
         Some(PeerProfile {
             display_name,
+            bio,
             avatar_manifest_hash,
             capsule_color,
         })
@@ -391,6 +416,10 @@ impl WorldCrdt {
                 Some(LoroValue::String(s)) => s.to_string(),
                 _ => String::new(),
             };
+            let bio = match map.get("bio") {
+                Some(LoroValue::String(s)) if !s.trim().is_empty() => Some(s.to_string()),
+                _ => None,
+            };
             let avatar_manifest_hash = match map.get("avatar_manifest_hash") {
                 Some(LoroValue::String(s)) if !s.trim().is_empty() => Some(s.to_string()),
                 _ => None,
@@ -404,6 +433,7 @@ impl WorldCrdt {
                 peer_key.clone(),
                 PeerProfile {
                     display_name,
+                    bio,
                     avatar_manifest_hash,
                     capsule_color,
                 },
@@ -520,6 +550,7 @@ mod tests {
         let hash = format!("blake3:{}", "c".repeat(64));
         let profile = PeerProfile {
             display_name: "Nova".to_string(),
+            bio: Some("Spherical architect".to_string()),
             avatar_manifest_hash: Some(hash.clone()),
             capsule_color: [0.95, 0.42, 0.18, 1.0],
         };
@@ -533,15 +564,27 @@ mod tests {
         let synced = peer.get_profile("peer-1").expect("synced profile");
         assert_eq!(synced, profile);
 
-        // Renaming updates the existing entry in place.
+        // Renaming and clearing bio updates the existing entry in place.
         let renamed = PeerProfile {
             display_name: "Nova Star".to_string(),
+            bio: None,
             ..profile
         };
         peer.set_profile("peer-1", &renamed).expect("rename");
-        assert_eq!(
-            peer.get_profile("peer-1").map(|p| p.display_name),
-            Some("Nova Star".to_string())
-        );
+        let updated = peer.get_profile("peer-1").expect("updated profile");
+        assert_eq!(updated.display_name, "Nova Star");
+        assert_eq!(updated.bio, None);
+
+        // Backward compatibility: a peer entry written without a bio key still decodes cleanly.
+        {
+            let doc = peer.doc.read().expect("crdt read lock");
+            let profiles = doc.get_map("profile");
+            let legacy = profiles.ensure_mergeable_map("legacy-peer").unwrap();
+            legacy.insert("display_name", "Legacy Peer").unwrap();
+            doc.commit();
+        }
+        let legacy_profile = peer.get_profile("legacy-peer").expect("legacy profile");
+        assert_eq!(legacy_profile.display_name, "Legacy Peer");
+        assert_eq!(legacy_profile.bio, None);
     }
 }

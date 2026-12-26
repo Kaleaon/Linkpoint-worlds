@@ -5,6 +5,7 @@
 //! - Serverless `iroh` P2P session (`NetHandle`) with 32-byte `AvatarPacket` datagrams
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 
 use bevy::app::AppExit;
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -18,6 +19,7 @@ use loro::TreeID;
 use crate::controller::{SphericalController, StepInput};
 use crate::crdt::{PeerProfile, PropKind, SceneProp};
 use crate::net::{NetEvent, NetHandle, NetMode};
+use crate::persistence::{resolve_startup_profile, save_player_profile, PlayerProfile};
 use crate::planet::{
     build_planet_mesh_and_collider, surface_radius_at, PlanetParams, DEFAULT_SUBDIVISIONS,
 };
@@ -157,8 +159,32 @@ pub fn compute_emote_transform(emote: EmoteKind, t: f32) -> (Vec3, Quat, Vec3) {
     }
 }
 
-/// Launches the playable Bevy 3D window for the given networking mode.
+/// Startup profile configuration passed from CLI or `worlds-lobby`.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchProfileOptions {
+    pub profile_path: Option<PathBuf>,
+    pub display_name: Option<String>,
+    pub avatar_preset: Option<usize>,
+    pub no_save: bool,
+}
+
+/// Launches the playable Bevy 3D window for the given networking mode using default profile resolution.
 pub fn run_app(mode: NetMode) {
+    let no_save = matches!(
+        &mode,
+        NetMode::Host { no_save: true, .. } | NetMode::Offline { no_save: true, .. }
+    );
+    run_app_with_profile(
+        mode,
+        LaunchProfileOptions {
+            no_save,
+            ..Default::default()
+        },
+    );
+}
+
+/// Launches the playable Bevy 3D window with explicit profile path and CLI overrides.
+pub fn run_app_with_profile(mode: NetMode, profile_opts: LaunchProfileOptions) {
     let fallback_params = match &mode {
         NetMode::Host { seed, radius, .. } | NetMode::Offline { seed, radius, .. } => {
             PlanetParams {
@@ -173,6 +199,20 @@ pub fn run_app(mode: NetMode) {
         NetMode::Host { .. } => "HOST",
         NetMode::Join { .. } => "JOIN",
         NetMode::Offline { .. } => "OFFLINE",
+    };
+
+    let fallback_name = format!("Player ({mode_label})");
+    let (startup_profile, resolved_profile_path) = resolve_startup_profile(
+        profile_opts.profile_path.as_deref(),
+        profile_opts.display_name.as_deref(),
+        profile_opts.avatar_preset,
+        &fallback_name,
+        AVATAR_PRESETS.len(),
+    );
+    let profile_save_path = if profile_opts.no_save {
+        None
+    } else {
+        Some(resolved_profile_path)
     };
 
     let net_handle = NetHandle::start(mode);
@@ -206,8 +246,10 @@ pub fn run_app(mode: NetMode) {
             autosave_pending: false,
             autosave_timer: Timer::from_seconds(2.0, TimerMode::Once),
             local_peer_id: None,
-            local_display_name: format!("Player ({mode_label})"),
-            avatar_preset_idx: 0,
+            local_display_name: startup_profile.display_name,
+            local_bio: startup_profile.bio,
+            profile_path: profile_save_path,
+            avatar_preset_idx: startup_profile.default_avatar_preset_idx,
             max_lod0_triangles: DEFAULT_MAX_LOD0_TRIANGLES,
             safe_mode: false,
             local_voice_active: false,
@@ -278,6 +320,8 @@ struct WorldState {
     autosave_timer: Timer,
     local_peer_id: Option<String>,
     local_display_name: String,
+    local_bio: String,
+    profile_path: Option<PathBuf>,
     avatar_preset_idx: usize,
     max_lod0_triangles: u32,
     safe_mode: bool,
@@ -460,12 +504,21 @@ fn setup_scene(
         ))
         .with_children(|parent| {
             // Avatar torso (animated by local emote hotkeys and updated by avatar switcher)
+            let initial_preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
+            let initial_custom_rig = preset_uses_custom_rig(
+                &initial_preset,
+                world_state.max_lod0_triangles,
+                world_state.safe_mode,
+                true,
+            );
+            let c = initial_preset.capsule_color;
             parent.spawn((
                 LocalAvatarVisual,
                 Mesh3d(meshes.add(Capsule3d::new(0.35, 1.1))),
                 MeshMaterial3d(materials.add(StandardMaterial {
-                    base_color: Color::srgb(0.20, 0.75, 0.95),
+                    base_color: Color::srgba(c[0], c[1], c[2], c[3]),
                     perceptual_roughness: 0.45,
+                    metallic: if initial_custom_rig { 0.35 } else { 0.0 },
                     ..default()
                 })),
             ));
@@ -566,10 +619,13 @@ fn poll_network_events(
             NetEvent::LocalIdentity { peer_id } => {
                 world_state.local_peer_id = Some(peer_id.clone());
                 let preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
+                let bio =
+                    (!world_state.local_bio.is_empty()).then(|| world_state.local_bio.clone());
                 let _ = net.0.crdt.set_profile(
                     &peer_id,
                     &PeerProfile {
                         display_name: world_state.local_display_name.clone(),
+                        bio,
                         avatar_manifest_hash: preset.manifest_hash.map(str::to_string),
                         capsule_color: preset.capsule_color,
                     },
@@ -932,9 +988,11 @@ fn emote_and_avatar_input_system(
     }
 
     let mut avatar_changed = false;
+    let mut preset_cycled = false;
     if keys.just_pressed(KeyCode::KeyC) {
         world_state.avatar_preset_idx = (world_state.avatar_preset_idx + 1) % AVATAR_PRESETS.len();
         avatar_changed = true;
+        preset_cycled = true;
     }
     if keys.just_pressed(KeyCode::KeyV) {
         world_state.safe_mode = !world_state.safe_mode;
@@ -949,11 +1007,28 @@ fn emote_and_avatar_input_system(
             world_state.safe_mode,
             true,
         );
+        if preset_cycled {
+            if let Some(ref profile_path) = world_state.profile_path {
+                let updated = PlayerProfile::new(
+                    world_state.local_display_name.clone(),
+                    world_state.local_bio.clone(),
+                    world_state.avatar_preset_idx,
+                );
+                if let Err(err) = save_player_profile(profile_path, &updated) {
+                    eprintln!(
+                        "[PROFILE] failed saving {}: {err:#}",
+                        profile_path.display()
+                    );
+                }
+            }
+        }
         if let Some(peer_id) = world_state.local_peer_id.as_deref() {
+            let bio = (!world_state.local_bio.is_empty()).then(|| world_state.local_bio.clone());
             let _ = net.0.crdt.set_profile(
                 peer_id,
                 &PeerProfile {
                     display_name: world_state.local_display_name.clone(),
+                    bio,
                     avatar_manifest_hash: preset.manifest_hash.map(str::to_string),
                     capsule_color: preset.capsule_color,
                 },

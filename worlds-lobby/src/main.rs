@@ -16,7 +16,10 @@ use std::time::Duration;
 
 use worlds_core::crdt::CheckpointMeta;
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
-use worlds_core::identity::{Identity, SAFETY_FILE};
+use worlds_core::identity::{
+    sanitize_profile_text, Identity, PlayerProfile, MAX_PROFILE_BIO_LEN, PROFILE_JSON_FILE,
+    SAFETY_FILE,
+};
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::manifold::Manifold;
 use worlds_core::net::{bind_host_with_key, bind_local_with_key, HostSession, MAX_PEERS};
@@ -24,11 +27,13 @@ use worlds_core::safety::PeerSafetyStore;
 use worlds_core::signed_invite::{
     parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE, RAW_TICKET_PREFIX,
 };
-use worlds_core::social::{PresenceStatus, SocialNode};
+use worlds_core::social::{PresenceStatus, SocialNode, MAX_SOCIAL_NAME_LEN};
 use worlds_core::terrain::PlanetParams;
 use worlds_core::transport::{join_world_from_input, WorldHost};
 use worlds_core::world::{ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS};
 use worlds_core::world_doc::WorldDoc as LoroWorldDoc;
+
+const MAX_AVATAR_PRESET_IDX: usize = 2;
 
 const LOBBY_UI_HTML: &str = include_str!("ui.html");
 const INVITE_FALLBACK_HTML: &str = include_str!("../../web/invite/index.html");
@@ -130,6 +135,7 @@ struct LobbyState {
     identity: Identity,
     signing_key: SigningKey,
     display_name: String,
+    profile: PlayerProfile,
     https_fallback_base: String,
     state_dir: PathBuf,
     client_bin: Option<PathBuf>,
@@ -155,6 +161,7 @@ impl LobbyState {
             .map_err(|e| format!("failed to load persistent identity: {e}"))?;
         let signing_key = identity.to_signing_key();
         let resolved_name = identity.display_name.clone();
+        let profile = identity.profile.clone();
 
         let safety_path = state_dir.join(SAFETY_FILE);
         let safety = if safety_path.exists() {
@@ -187,6 +194,7 @@ impl LobbyState {
             identity,
             signing_key,
             display_name: resolved_name,
+            profile,
             https_fallback_base,
             state_dir,
             client_bin,
@@ -337,6 +345,8 @@ impl LobbyState {
             "history": self.history.to_json(),
             "did": social_snap.did,
             "display_name": social_snap.display_name,
+            "bio": self.profile.bio,
+            "default_avatar_preset_idx": self.profile.default_avatar_preset_idx,
             "friend_code": social_snap.friend_code,
             "presence_status": serde_json::to_value(social_snap.presence_status)
                 .unwrap_or_else(|_| Value::String("online".into())),
@@ -711,6 +721,10 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             let payload = state.lock().unwrap().state_json_string();
             send_http(&mut stream, 200, "application/json", &payload);
         }
+        ("POST", "/api/profile") => {
+            let resp = handle_api_profile(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
         ("POST", "/api/host") => {
             let resp = handle_api_host(&state, &body_str);
             send_http(&mut stream, 200, "application/json", &resp.to_string());
@@ -834,6 +848,132 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
     }
 }
 
+fn build_host_client_args(
+    world_seed: u64,
+    radius: f64,
+    state_dir: &Path,
+    profile: &PlayerProfile,
+) -> Vec<String> {
+    let profile_path = state_dir.join(PROFILE_JSON_FILE);
+    vec![
+        "host".to_string(),
+        "--seed".to_string(),
+        world_seed.to_string(),
+        "--radius".to_string(),
+        format!("{radius:.1}"),
+        "--profile-path".to_string(),
+        profile_path.to_string_lossy().into_owned(),
+        "--display-name".to_string(),
+        profile.display_name.clone(),
+        "--avatar-preset".to_string(),
+        profile.default_avatar_preset_idx.to_string(),
+    ]
+}
+
+fn build_join_client_args(
+    ticket_str: String,
+    state_dir: &Path,
+    profile: &PlayerProfile,
+) -> Vec<String> {
+    let profile_path = state_dir.join(PROFILE_JSON_FILE);
+    vec![
+        "join".to_string(),
+        ticket_str,
+        "--profile-path".to_string(),
+        profile_path.to_string_lossy().into_owned(),
+        "--display-name".to_string(),
+        profile.display_name.clone(),
+        "--avatar-preset".to_string(),
+        profile.default_avatar_preset_idx.to_string(),
+    ]
+}
+
+fn handle_api_profile(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
+    };
+
+    let (updated_profile, social, runtime) = {
+        let mut guard = state.lock().unwrap();
+        let mut next = guard.profile.clone();
+
+        if let Some(raw_name) = val.get("display_name") {
+            let Some(name_str) = raw_name.as_str() else {
+                return api_err("Display name must be a string.");
+            };
+            let cleaned: String = name_str
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string();
+            if cleaned.is_empty() {
+                return api_err("Display name must not be empty.");
+            }
+            if cleaned.chars().count() > MAX_SOCIAL_NAME_LEN {
+                return api_err(&format!(
+                    "Display name must be at most {MAX_SOCIAL_NAME_LEN} characters."
+                ));
+            }
+            next.display_name = sanitize_profile_text(&cleaned, MAX_SOCIAL_NAME_LEN);
+        }
+
+        if let Some(raw_bio) = val.get("bio") {
+            let Some(bio_str) = raw_bio.as_str() else {
+                return api_err("Bio must be a string.");
+            };
+            let cleaned: String = bio_str
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string();
+            if cleaned.chars().count() > MAX_PROFILE_BIO_LEN {
+                return api_err(&format!(
+                    "Bio must be at most {MAX_PROFILE_BIO_LEN} characters."
+                ));
+            }
+            next.bio = sanitize_profile_text(&cleaned, MAX_PROFILE_BIO_LEN);
+        }
+
+        if let Some(raw_preset) = val.get("default_avatar_preset_idx") {
+            let Some(idx_u64) = raw_preset.as_u64() else {
+                return api_err("Default avatar preset must be a non-negative integer.");
+            };
+            let idx = idx_u64 as usize;
+            if idx > MAX_AVATAR_PRESET_IDX {
+                return api_err(&format!(
+                    "Default avatar preset must be between 0 and {MAX_AVATAR_PRESET_IDX}."
+                ));
+            }
+            next.default_avatar_preset_idx = idx;
+        }
+
+        if let Err(e) = next.save_to_dir(&guard.state_dir) {
+            return api_err(&format!("Could not save profile: {e}"));
+        }
+
+        guard.display_name = next.display_name.clone();
+        guard.identity.display_name = next.display_name.clone();
+        guard.identity.profile = next.clone();
+        guard.profile = next.clone();
+
+        (next, Arc::clone(&guard.social), Arc::clone(&guard.runtime))
+    };
+
+    runtime.block_on(social.update_profile(&updated_profile.display_name));
+
+    json!({
+        "ok": true,
+        "profile": {
+            "display_name": updated_profile.display_name,
+            "bio": updated_profile.bio,
+            "default_avatar_preset_idx": updated_profile.default_avatar_preset_idx,
+        }
+    })
+}
+
 fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
     let val: Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -912,13 +1052,8 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         let custom_uri = invite.to_custom_uri();
         let raw_ticket = invite.ticket.clone();
 
-        let client_args = vec![
-            "host".to_string(),
-            "--seed".to_string(),
-            cfg.world_seed.to_string(),
-            "--radius".to_string(),
-            format!("{:.1}", cfg.radius),
-        ];
+        let client_args =
+            build_host_client_args(cfg.world_seed, cfg.radius, &guard.state_dir, &guard.profile);
         let mut client = ManagedClient::spawn(
             guard.client_bin.as_deref(),
             guard.launch_client,
@@ -1087,7 +1222,7 @@ fn perform_join(state: &Arc<Mutex<LobbyState>>, input: &str, guest_name: &str) -
         let mut guard = state.lock().unwrap();
         guard.clear_session();
 
-        let client_args = vec!["join".to_string(), ticket_str];
+        let client_args = build_join_client_args(ticket_str, &guard.state_dir, &guard.profile);
         let mut client = ManagedClient::spawn(
             guard.client_bin.as_deref(),
             guard.launch_client,
@@ -1774,6 +1909,119 @@ mod tests {
         assert_eq!(pdl.get("valid").and_then(Value::as_bool), Some(true));
         assert_eq!(pdl.get("preview"), Some(&Value::Null));
         assert_eq!(pdl.get("kind").and_then(Value::as_str), Some("raw_ticket"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_profile_updates_state_persists_across_restart_and_validates_inputs() {
+        let dir = env::temp_dir().join(format!("lp_lobby_profile_test_{}", rand::random::<u64>()));
+        let history_path = dir.join("linkpoint-worlds-history.json");
+
+        let state = Arc::new(Mutex::new(
+            LobbyState::new(
+                dir.clone(),
+                None,
+                history_path.clone(),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create lobby state"),
+        ));
+
+        // Reject empty display name
+        let err_empty = handle_api_profile(&state, r#"{"display_name":"   "}"#);
+        assert_eq!(err_empty.get("ok").and_then(Value::as_bool), Some(false));
+
+        // Reject oversized display name
+        let too_long_name = json!({ "display_name": "a".repeat(MAX_SOCIAL_NAME_LEN + 1) });
+        let err_name = handle_api_profile(&state, &too_long_name.to_string());
+        assert_eq!(err_name.get("ok").and_then(Value::as_bool), Some(false));
+
+        // Reject oversized bio
+        let too_long_bio = json!({ "bio": "b".repeat(MAX_PROFILE_BIO_LEN + 1) });
+        let err_bio = handle_api_profile(&state, &too_long_bio.to_string());
+        assert_eq!(err_bio.get("ok").and_then(Value::as_bool), Some(false));
+
+        // Reject out-of-range avatar preset
+        let err_preset = handle_api_profile(&state, r#"{"default_avatar_preset_idx":9}"#);
+        assert_eq!(err_preset.get("ok").and_then(Value::as_bool), Some(false));
+
+        // Valid update persists and updates SocialNode + GET /api/state
+        let ok_resp = handle_api_profile(
+            &state,
+            r#"{"display_name":"Nova Builder","bio":"Exploring spherical worlds","default_avatar_preset_idx":2}"#,
+        );
+        assert_eq!(ok_resp.get("ok").and_then(Value::as_bool), Some(true));
+
+        let snap_str = state.lock().unwrap().state_json_string();
+        let snap: Value = serde_json::from_str(&snap_str).unwrap();
+        assert_eq!(
+            snap.get("display_name").and_then(Value::as_str),
+            Some("Nova Builder")
+        );
+        assert_eq!(
+            snap.get("bio").and_then(Value::as_str),
+            Some("Exploring spherical worlds")
+        );
+        assert_eq!(
+            snap.get("default_avatar_preset_idx")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
+
+        // Verify host and join client args forward profile path, display name, and avatar preset
+        let host_args = build_host_client_args(42, 32.0, &dir, &state.lock().unwrap().profile);
+        assert!(host_args.contains(&"--profile-path".to_string()));
+        assert!(host_args.contains(&dir.join(PROFILE_JSON_FILE).to_string_lossy().into_owned()));
+        assert!(host_args.contains(&"--display-name".to_string()));
+        assert!(host_args.contains(&"Nova Builder".to_string()));
+        assert!(host_args.contains(&"--avatar-preset".to_string()));
+        assert!(host_args.contains(&"2".to_string()));
+
+        let join_args = build_join_client_args(
+            "lpticket1_test".to_string(),
+            &dir,
+            &state.lock().unwrap().profile,
+        );
+        assert_eq!(join_args[0], "join");
+        assert_eq!(join_args[1], "lpticket1_test");
+        assert!(join_args.contains(&"--profile-path".to_string()));
+        assert!(join_args.contains(&"--display-name".to_string()));
+        assert!(join_args.contains(&"Nova Builder".to_string()));
+        assert!(join_args.contains(&"--avatar-preset".to_string()));
+        assert!(join_args.contains(&"2".to_string()));
+
+        drop(state);
+
+        // Restart lobby against the same state_dir and confirm profile persisted
+        let mut restarted = LobbyState::new(
+            dir.clone(),
+            None,
+            history_path,
+            DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+            None,
+            false,
+            true,
+        )
+        .expect("reload lobby state");
+        let restarted_snap: Value = serde_json::from_str(&restarted.state_json_string()).unwrap();
+        assert_eq!(
+            restarted_snap.get("display_name").and_then(Value::as_str),
+            Some("Nova Builder")
+        );
+        assert_eq!(
+            restarted_snap.get("bio").and_then(Value::as_str),
+            Some("Exploring spherical worlds")
+        );
+        assert_eq!(
+            restarted_snap
+                .get("default_avatar_preset_idx")
+                .and_then(Value::as_u64),
+            Some(2)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -146,8 +146,10 @@ pub use health::{
     ItemStatusBadge, ReconnectAction,
 };
 pub use identity::{
-    decode_did_key, did_to_verifying_key, encode_did_key, verify_did_signature, verify_domain,
-    verifying_key_to_did, BuyerReceipt, IdentityError, IdentityKeypair, ViewerSessionKeypair,
+    decode_did_key, did_to_verifying_key, encode_did_key, sanitize_profile_text,
+    verify_did_signature, verify_domain, verifying_key_to_did, BuyerReceipt, IdentityError,
+    IdentityKeypair, PlayerProfile, ViewerSessionKeypair, MAX_PROFILE_BIO_LEN,
+    MAX_PROFILE_NAME_LEN, PLAYER_PROFILE_VERSION, PROFILE_JSON_FILE,
 };
 pub use inverse_compiler::{
     compile_mesh, parse_obj, CompileReport, CompiledProgram, InputMesh, InverseCompileError,

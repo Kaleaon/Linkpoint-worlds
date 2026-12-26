@@ -187,3 +187,47 @@ async fn end_to_end_friends_presence_join_request_invite_rotation_and_block() {
     node_a_reloaded.shutdown().await;
     node_restore.shutdown().await;
 }
+
+#[tokio::test]
+async fn social_update_profile_propagates_display_name_in_beacons_without_restart() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let id_a = Identity::load_or_create(dir_a.path(), Some("Alice")).unwrap();
+    let id_b = Identity::load_or_create(dir_b.path(), Some("Bob")).unwrap();
+    let did_a = id_a.did_key();
+
+    let node_a = SocialNode::start_local(&id_a, dir_a.path(), Arc::new(PeerSafetyStore::new()))
+        .await
+        .unwrap();
+    let node_b = SocialNode::start_local(&id_b, dir_b.path(), Arc::new(PeerSafetyStore::new()))
+        .await
+        .unwrap();
+
+    let bob_code = node_b.friend_code().encode();
+    node_a.send_friend_request(&bob_code, None).await.unwrap();
+    node_b.accept_friend_request(&did_a, false).await.unwrap();
+
+    // Wait briefly for mutual friendship to settle.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Update Alice's display name at runtime without restarting SocialNode.
+    let delivered = node_a.update_profile("Captain Alice").await;
+    assert_eq!(delivered, 1);
+    assert_eq!(node_a.display_name(), "Captain Alice");
+    assert_eq!(node_a.snapshot().display_name, "Captain Alice");
+    assert_eq!(node_a.friend_code().display_name, "Captain Alice");
+
+    // Bob's friend view should reflect Alice's updated display name from the beacon.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let snap_b = node_b.snapshot();
+    let alice_view = snap_b
+        .friends
+        .iter()
+        .find(|f| f.peer_did == did_a)
+        .expect("Alice in Bob's friends");
+    assert_eq!(alice_view.display_name, "Captain Alice");
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}

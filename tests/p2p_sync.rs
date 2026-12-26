@@ -417,6 +417,7 @@ fn peers_sync_profiles_and_exchange_ephemeral_emotes_with_zero_crdt_writes() {
             "host-key",
             &PeerProfile {
                 display_name: "HostAlice".to_string(),
+                bio: Some("World host".to_string()),
                 avatar_manifest_hash: Some(hash.clone()),
                 capsule_color: [0.25, 0.85, 0.55, 1.0],
             },
@@ -441,6 +442,7 @@ fn peers_sync_profiles_and_exchange_ephemeral_emotes_with_zero_crdt_writes() {
             "host-key",
             &PeerProfile {
                 display_name: "HostAliceRenamed".to_string(),
+                bio: None,
                 avatar_manifest_hash: Some(hash),
                 capsule_color: [0.25, 0.85, 0.55, 1.0],
             },
