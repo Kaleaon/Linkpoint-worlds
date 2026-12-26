@@ -64,6 +64,7 @@ pub mod checkpoint;
 pub mod compat;
 pub mod crdt_worker;
 pub mod datagram;
+pub mod directory;
 pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
@@ -151,10 +152,20 @@ pub use crdt_worker::{
     DEFAULT_COMMAND_CAPACITY, DEFAULT_OUTGOING_DIFF_CAPACITY,
 };
 pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
+pub use directory::{
+    canonical_entry_signing_message, canonical_feed_signing_message, classify_entry_verification,
+    fetch_http_bytes, format_ed25519_signature, format_verifying_key, is_entry_blocked,
+    parse_ed25519_signature, parse_verifying_key, sign_entry, sign_feed, validate_http_url,
+    verify_entry_signature, verify_feed_signature, DirectoryEntry, DirectoryFeed, DirectoryQuery,
+    EntryKind, GridRef, HttpFetchError, HttpFetchResponse, ManifoldRef, MaturityRating, PackageRef,
+    PlatformSupport, Verification, VerificationState, DEFAULT_DIRECTORY_HTTP_TIMEOUT,
+    DIRECTORY_SCHEMA_VERSION, MAX_DIRECTORY_HTTP_BYTES,
+};
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
-    WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
-    MSG_CHECKPOINT_RESTORE, MSG_CRDT_DIFF, MSG_SYNC_REQ,
+    WatermarkIssuanceRecord, MAX_CRDT_ENVELOPE_FRAME_BYTES, MAX_DIFF_BYTES, MAX_ENVELOPE_BYTES,
+    MAX_ENVELOPE_OVERHEAD, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT, MSG_CHECKPOINT_RESTORE,
+    MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 pub use error::AssetError;
 pub use glb::{
@@ -216,9 +227,10 @@ pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
 pub use session::{
-    read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
-    DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionCreatorRpcTransport,
-    SessionStats, SwarmMessage, VoiceFrame, WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
+    parse_peer_id, read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest,
+    BlockingSessionError, BlockingWorldSession, ChatFrame, DatagramChannel, InMemorySwarmHub,
+    PeerRole, RenderedAvatar, SessionCreatorRpcTransport, SessionStats, SwarmMessage, VoiceFrame,
+    WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
 };
 pub use social::{
     did_to_endpoint_id, endpoint_id_to_did, FriendCode, FriendRecord, FriendView, FriendsStore,
@@ -228,16 +240,23 @@ pub use social::{
     SOCIAL_PROTOCOL_VERSION,
 };
 pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
-pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
+pub use verify::{
+    verify_and_import_envelope, verify_envelope_for_doc, ImportOutcome, ModerationEvent,
+    ModerationReason,
+};
 pub use voice::{
-    compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,
-    AdmittedPeers, IncomingVoiceSignal, ListenerPose, LocalMicState, PeerVoiceState,
-    SpatialAudioParams, VoiceConfig, VoiceConnectionStatus, VoiceSession, VoiceSignalPayload,
-    VoiceSignalingHandler, VoiceSignalingMetrics, VoiceState, DEFAULT_MAX_SIGNAL_BYTES,
-    DEFAULT_MAX_VOICE_PEERS, VOICE_SIGNAL_ALPN,
+    compute_rms, compute_spatial_audio, mix_spatial_stereo, read_voice_signal_frame,
+    send_voice_signal, send_voice_signals, within_voice_range, AdmittedPeers, IncomingVoiceSignal,
+    JitterPop, ListenerPose, LocalMicState, PeerJitterBuffer, PeerVoiceState, SpatialAudioParams,
+    VadDetector, VoiceConfig, VoiceConnectionStatus, VoiceDatagram, VoiceSession,
+    VoiceSignalPayload, VoiceSignalingHandler, VoiceSignalingMetrics, VoiceState,
+    DEFAULT_MAX_SIGNAL_BYTES, DEFAULT_MAX_VOICE_PEERS, JITTER_PREBUFFER_FRAMES, MAX_JITTER_FRAMES,
+    MAX_VOICE_OPUS_BYTES, REMOTE_SPEAKING_TIMEOUT, VAD_HANGOVER_FRAMES, VAD_RMS_THRESHOLD,
+    VOICE_DATAGRAM_DIRECT_HEADER_BYTES, VOICE_DATAGRAM_MAGIC, VOICE_DATAGRAM_RELAYED_HEADER_BYTES,
+    VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE, VOICE_SIGNAL_ALPN,
 };
 pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
-pub use world_doc::{AdmissionError, PeerProfile, SceneProp, WorldDoc};
+pub use world_doc::{AdmissionError, Landmark, PeerProfile, SceneProp, WorldDoc, MAX_LANDMARKS};

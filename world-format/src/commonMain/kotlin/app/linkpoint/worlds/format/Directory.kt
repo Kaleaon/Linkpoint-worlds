@@ -8,7 +8,10 @@ data class MaturityPreferences(
     val maxMaturity: MaturityRating = MaturityRating.G,
     val allowUnrated: Boolean = false,
 ) {
-    fun permits(maturity: MaturityRating?, rawMaturity: String? = null): Boolean {
+    fun permits(
+        maturity: MaturityRating?,
+        rawMaturity: String? = null,
+    ): Boolean {
         if (rawMaturity != null) return false
         if (maturity == null) return allowUnrated
         return maturity.ordinal <= maxMaturity.ordinal
@@ -36,11 +39,12 @@ data class DirectoryListing(
     val validationIssues: List<ValidationIssue> = emptyList(),
 ) {
     val maturityDisplayLabel: String
-        get() = when {
-            rawMaturity != null -> "Invalid ($rawMaturity)"
-            maturity != null -> "${maturity.name} (${maturity.label})"
-            else -> "Unrated"
-        }
+        get() =
+            when {
+                rawMaturity != null -> "Invalid ($rawMaturity)"
+                maturity != null -> "${maturity.name} (${maturity.label})"
+                else -> "Unrated"
+            }
 
     val licenseDisplayLabel: String
         get() = license.ifBlank { "license unknown" }
@@ -48,22 +52,24 @@ data class DirectoryListing(
     val authorDisplayLabel: String
         get() = author.name.ifBlank { "unknown author" }
 
-    fun toJson(): Json.Obj = jsonObj(
-        "id" to id.json(),
-        "kind" to kind.name.lowercase().json(),
-        "title" to title.json(),
-        "description" to description.takeIf { it.isNotEmpty() }.json(),
-        "author" to jsonObj(
-            "name" to author.name.takeIf { it.isNotEmpty() }.json(),
-            "key" to author.key.takeIf { it.isNotEmpty() }.json(),
-        ).takeIf { it.fields.isNotEmpty() },
-        "license" to license.takeIf { it.isNotEmpty() }.json(),
-        "maturity" to (maturity?.name ?: rawMaturity).json(),
-        "contentWarnings" to contentWarnings.takeIf { it.isNotEmpty() }?.jsonArr(),
-        "tags" to tags.takeIf { it.isNotEmpty() }?.jsonArr(),
-        "downloadUrl" to downloadUrl.takeIf { it.isNotEmpty() }.json(),
-        "curated" to curated.json(),
-    )
+    fun toJson(): Json.Obj =
+        jsonObj(
+            "id" to id.json(),
+            "kind" to kind.name.lowercase().json(),
+            "title" to title.json(),
+            "description" to description.takeIf { it.isNotEmpty() }.json(),
+            "author" to
+                jsonObj(
+                    "name" to author.name.takeIf { it.isNotEmpty() }.json(),
+                    "key" to author.key.takeIf { it.isNotEmpty() }.json(),
+                ).takeIf { it.fields.isNotEmpty() },
+            "license" to license.takeIf { it.isNotEmpty() }.json(),
+            "maturity" to (maturity?.name ?: rawMaturity).json(),
+            "contentWarnings" to contentWarnings.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "tags" to tags.takeIf { it.isNotEmpty() }?.jsonArr(),
+            "downloadUrl" to downloadUrl.takeIf { it.isNotEmpty() }.json(),
+            "curated" to curated.json(),
+        )
 
     companion object {
         fun fromManifest(
@@ -71,29 +77,31 @@ data class DirectoryListing(
             validation: ValidationReport = ValidationReport(emptyList()),
             downloadUrl: String = "",
             curated: Boolean = true,
-        ): DirectoryListing = DirectoryListing(
-            id = manifest.id,
-            kind = manifest.kind,
-            title = manifest.title,
-            description = manifest.description,
-            author = manifest.author,
-            license = manifest.license,
-            maturity = manifest.maturity,
-            rawMaturity = manifest.rawMaturity,
-            contentWarnings = manifest.contentWarnings,
-            tags = manifest.tags,
-            downloadUrl = downloadUrl,
-            curated = curated,
-            validationIssues = validation.issues,
-        )
+        ): DirectoryListing =
+            DirectoryListing(
+                id = manifest.id,
+                kind = manifest.kind,
+                title = manifest.title,
+                description = manifest.description,
+                author = manifest.author,
+                license = manifest.license,
+                maturity = manifest.maturity,
+                rawMaturity = manifest.rawMaturity,
+                contentWarnings = manifest.contentWarnings,
+                tags = manifest.tags,
+                downloadUrl = downloadUrl,
+                curated = curated,
+                validationIssues = validation.issues,
+            )
 
         fun fromJson(root: Json): DirectoryListing {
             val o = root as? Json.Obj ?: throw IllegalArgumentException("directory listing must be an object")
-            val kind = when (o.str("kind")?.lowercase()) {
-                "classic" -> WorldKind.CLASSIC
-                "manifold" -> WorldKind.MANIFOLD
-                else -> throw IllegalArgumentException("listing kind must be classic|manifold, was '${o.str("kind")}'")
-            }
+            val kind =
+                when (o.str("kind")?.lowercase()) {
+                    "classic" -> WorldKind.CLASSIC
+                    "manifold" -> WorldKind.MANIFOLD
+                    else -> throw IllegalArgumentException("listing kind must be classic|manifold, was '${o.str("kind")}'")
+                }
             val (maturity, rawMaturity) = parseMaturityField(o["maturity"])
             return DirectoryListing(
                 id = o.str("id") ?: "",
@@ -127,16 +135,17 @@ object DirectoryCatalog {
      * Text-first pre-download summary displaying maturity rating and content warnings
      * beside author and license without requiring 3D rendering or GPU features.
      */
-    fun formatSummary(listing: DirectoryListing): String = buildString {
-        append(listing.title.ifBlank { "(untitled world)" })
-        append(" [").append(listing.maturityDisplayLabel).append("]")
-        append(" | Author: ").append(listing.authorDisplayLabel)
-        append(" | License: ").append(listing.licenseDisplayLabel)
-        if (listing.contentWarnings.isNotEmpty()) {
-            append(" | Warnings: ").append(listing.contentWarnings.joinToString(", "))
+    fun formatSummary(listing: DirectoryListing): String =
+        buildString {
+            append(listing.title.ifBlank { "(untitled world)" })
+            append(" [").append(listing.maturityDisplayLabel).append("]")
+            append(" | Author: ").append(listing.authorDisplayLabel)
+            append(" | License: ").append(listing.licenseDisplayLabel)
+            if (listing.contentWarnings.isNotEmpty()) {
+                append(" | Warnings: ").append(listing.contentWarnings.joinToString(", "))
+            }
+            if (listing.maturity == null && listing.rawMaturity == null) {
+                append(" | Notice: Unrated world")
+            }
         }
-        if (listing.maturity == null && listing.rawMaturity == null) {
-            append(" | Notice: Unrated world")
-        }
-    }
 }

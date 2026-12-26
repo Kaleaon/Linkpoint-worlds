@@ -20,7 +20,7 @@ elif [ "$EVENT_NAME" = "push" ]; then
 elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
   RELEASE_TAG="${INPUT_RELEASE_TAG:-v0.0.0-dry-run}"
 elif [ -n "${RELEASE_TAG:-}" ]; then
-  RELEASE_TAG="${RELEASE_TAG}"
+  :
 else
   echo "Usage: $0 <release-tag>" >&2
   echo "Or set EVENT_NAME with REF_NAME / INPUT_RELEASE_TAG." >&2

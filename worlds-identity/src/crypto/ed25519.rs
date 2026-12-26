@@ -600,7 +600,7 @@ impl Ed25519Keypair {
     }
 
     /// Expose the raw 32-byte seed ONLY for sealing into an encrypted vault.
-    pub(crate) fn seed_bytes(&self) -> &[u8; 32] {
+    pub fn seed_bytes(&self) -> &[u8; 32] {
         &self.seed
     }
 
