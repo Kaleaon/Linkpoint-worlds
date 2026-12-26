@@ -104,7 +104,7 @@
       <div class="filter-bar card">
         <label class="field field-compact field-grow" for="searchQuery">
           <span>Search catalog</span>
-          <input type="text" id="searchQuery" placeholder="e.g., wearables, vehicles, architecture..." />
+          <input type="text" id="searchQuery" placeholder="e.g., visor, cyberpunk, hovercraft, architecture..." />
         </label>
         <label class="field field-compact" for="filterCategory">
           <span>Category</span>
@@ -221,6 +221,27 @@
             <span>Description</span>
             <textarea id="pubDesc" rows="3" placeholder="Describe your item, features, and avatar or world compatibility..."></textarea>
           </label>
+          <label class="field">
+            <span>Discovery Tags (comma-separated)</span>
+            <input type="text" id="pubTags" value="" placeholder="e.g. cyberpunk, visor, rigged, hud" />
+          </label>
+          <label class="field">
+            <span>3D Asset File (.glb, .gltf, .vrm, .fbx)</span>
+            <input type="file" id="pubAssetFile" accept=".glb,.gltf,.vrm,.fbx" required />
+            <span class="field-hint" id="pubAssetFileHint">Encrypted locally in your browser before upload. Max 50 MB.</span>
+          </label>
+          <div class="row-grid">
+            <label class="field">
+              <span>Cover Thumbnail (PNG, JPEG, WebP)</span>
+              <input type="file" id="pubThumbnailFile" accept="image/png,image/jpeg,image/webp" />
+              <div id="pubThumbnailPreview" class="upload-preview-row"></div>
+            </label>
+            <label class="field">
+              <span>Gallery Screenshots (optional, up to 8)</span>
+              <input type="file" id="pubGalleryFiles" accept="image/png,image/jpeg,image/webp" multiple />
+              <div id="pubGalleryPreview" class="upload-preview-row"></div>
+            </label>
+          </div>
           <div class="row-grid">
             <label class="field">
               <span>Category</span>
@@ -495,6 +516,10 @@
           <span>Description</span>
           <textarea id="editDesc" rows="3"></textarea>
         </label>
+        <label class="field">
+          <span>Discovery Tags (comma-separated)</span>
+          <input type="text" id="editTags" placeholder="e.g. cyberpunk, visor, rigged" />
+        </label>
         <div class="row-grid">
           <label class="field">
             <span>Category</span>
@@ -551,8 +576,9 @@
           <input type="text" id="verWasmScriptId" placeholder="Leave blank to keep current script" />
         </label>
         <label class="field">
-          <span>Updated Asset Revision</span>
-          <input type="text" id="verMeshPayload" placeholder="e.g. mesh-revision-v2" required />
+          <span>Updated 3D Asset File (.glb, .gltf, .vrm, .fbx)</span>
+          <input type="file" id="verAssetFile" accept=".glb,.gltf,.vrm,.fbx" required />
+          <span class="field-hint" id="verAssetFileHint">Validated and encrypted in your browser before upload.</span>
         </label>
         <div class="row-between mt-8">
           <button type="button" id="cancelPublishVersionBtn" class="btn ghost">Cancel</button>
@@ -561,6 +587,28 @@
       </form>
     </div>
   </div>
+
+  <!-- LISTING GALLERY MODAL -->
+  <dialog id="galleryModal" class="modal" aria-labelledby="galleryModalTitle">
+    <div class="modal-card gallery-modal-card">
+      <div class="row-between">
+        <div>
+          <h2 id="galleryModalTitle">Product Gallery</h2>
+          <p class="muted" id="galleryModalMeta">Inspect product screenshots</p>
+        </div>
+        <button id="closeGalleryBtn" type="button" class="btn ghost">Close</button>
+      </div>
+      <div class="gallery-stage">
+        <img id="galleryActiveImage" class="gallery-main-img" alt="" />
+      </div>
+      <div class="row-between mt-12">
+        <button id="galleryPrevBtn" type="button" class="btn ghost">Previous</button>
+        <span class="muted" id="galleryCounter">1 / 1</span>
+        <button id="galleryNextBtn" type="button" class="btn ghost">Next</button>
+      </div>
+      <div id="galleryThumbStrip" class="gallery-thumb-strip mt-12"></div>
+    </div>
+  </dialog>
 
   <script type="module" src="/app.js"></script>
 </body>

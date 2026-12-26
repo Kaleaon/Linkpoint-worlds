@@ -10,7 +10,10 @@ enum class Severity { ERROR, WARNING }
  * can surface honest readiness badges across flip-phone, phone, and desktop
  * shells (docs/WORLD-FORMAT.md).
  */
-enum class PlatformTier(val label: String, val maxPackageBytes: Long) {
+enum class PlatformTier(
+    val label: String,
+    val maxPackageBytes: Long,
+) {
     FLIP_PHONE("Flip-phone", WorldValidator.FLIP_PHONE_PACKAGE_BUDGET_BYTES),
     PHONE("Phone", WorldValidator.PHONE_PACKAGE_BUDGET_BYTES),
     DESKTOP("Desktop", WorldValidator.DESKTOP_PACKAGE_BUDGET_BYTES),
@@ -23,7 +26,9 @@ data class UnverifiedCheck(
     val actionHint: String = "",
 )
 
-enum class TierStatus(val label: String) {
+enum class TierStatus(
+    val label: String,
+) {
     COMPATIBLE("Compatible"),
     COMPATIBLE_WITH_WARNINGS("Compatible with warnings"),
     OVER_BUDGET("Over size budget"),
@@ -41,7 +46,9 @@ data class PlatformTierStatus(
         get() = status == TierStatus.COMPATIBLE || status == TierStatus.COMPATIBLE_WITH_WARNINGS
 }
 
-enum class PlatformTierBadge(val label: String) {
+enum class PlatformTierBadge(
+    val label: String,
+) {
     FLIP_PHONE_READY("Flip-phone ready"),
     PHONE_READY("Phone ready"),
     DESKTOP_ONLY("Desktop only"),
@@ -55,15 +62,15 @@ data class PlatformTierSummary(
     val tiers: List<PlatformTierStatus>,
     val badge: PlatformTierBadge,
 ) {
-    fun statusFor(tier: PlatformTier): PlatformTierStatus =
-        tiers.first { it.tier == tier }
+    fun statusFor(tier: PlatformTier): PlatformTierStatus = tiers.first { it.tier == tier }
 
-    fun renderUserFacing(): String = buildString {
-        append("Platform readiness: ${badge.label} (${formatBytes(totalPackageBytes)})")
-        for (t in tiers) {
-            append("\n  - ${t.tier.label}: ${t.status.label} - ${t.summary}")
+    fun renderUserFacing(): String =
+        buildString {
+            append("Platform readiness: ${badge.label} (${formatBytes(totalPackageBytes)})")
+            for (t in tiers) {
+                append("\n  - ${t.tier.label}: ${t.status.label} - ${t.summary}")
+            }
         }
-    }
 }
 
 data class ValidationIssue(
@@ -85,46 +92,55 @@ data class ValidationReport(
 
     /** Machine-friendly diagnostic output for CI logs and power users. */
     fun render(): String =
-        if (issues.isEmpty()) "valid: no issues"
-        else issues.joinToString("\n") { "${it.severity} ${it.code}: ${it.message}" }
+        if (issues.isEmpty()) {
+            "valid: no issues"
+        } else {
+            issues.joinToString("\n") { "${it.severity} ${it.code}: ${it.message}" }
+        }
 
     /** Plain-language summary with tier readiness and next steps for picker/import UI. */
-    fun renderUserFacing(): String = buildString {
-        append(tierSummary.renderUserFacing())
-        if (issues.isEmpty()) {
-            append("\nNo validation issues found.")
-        } else {
-            append("\nIssues (${errors.size} error(s), ${warnings.size} warning(s)):")
-            for (issue in issues) {
-                val label = if (issue.severity == Severity.ERROR) "Error" else "Warning"
-                append("\n  - [$label] ${issue.userMessage}")
-                if (issue.actionHint.isNotBlank()) {
-                    append("\n    Next step: ${issue.actionHint}")
+    fun renderUserFacing(): String =
+        buildString {
+            append(tierSummary.renderUserFacing())
+            if (issues.isEmpty()) {
+                append("\nNo validation issues found.")
+            } else {
+                append("\nIssues (${errors.size} error(s), ${warnings.size} warning(s)):")
+                for (issue in issues) {
+                    val label = if (issue.severity == Severity.ERROR) "Error" else "Warning"
+                    append("\n  - [$label] ${issue.userMessage}")
+                    if (issue.actionHint.isNotBlank()) {
+                        append("\n    Next step: ${issue.actionHint}")
+                    }
+                }
+            }
+            if (unverifiedChecks.isNotEmpty()) {
+                append("\nNot verified (${unverifiedChecks.size} check(s)):")
+                for (check in unverifiedChecks) {
+                    append("\n  - ${check.userMessage}")
+                    if (check.actionHint.isNotBlank()) {
+                        append("\n    Note: ${check.actionHint}")
+                    }
                 }
             }
         }
-        if (unverifiedChecks.isNotEmpty()) {
-            append("\nNot verified (${unverifiedChecks.size} check(s)):")
-            for (check in unverifiedChecks) {
-                append("\n  - ${check.userMessage}")
-                if (check.actionHint.isNotBlank()) {
-                    append("\n    Note: ${check.actionHint}")
-                }
-            }
-        }
-    }
 
     /** Compact summary suitable for listing packages in the unified picker. */
     fun toSummary(): ValidationSummary {
-        val headline = when {
-            errors.isNotEmpty() -> "${errors.size} error(s) and ${warnings.size} warning(s) - ${tierSummary.badge.label}"
-            warnings.isNotEmpty() -> "Ready with ${warnings.size} warning(s) - ${tierSummary.badge.label}"
-            else -> "Valid - ${tierSummary.badge.label}"
-        }
-        val issueSummaries = issues.map { issue ->
-            if (issue.actionHint.isNotBlank()) "${issue.userMessage} Next step: ${issue.actionHint}"
-            else issue.userMessage
-        }
+        val headline =
+            when {
+                errors.isNotEmpty() -> "${errors.size} error(s) and ${warnings.size} warning(s) - ${tierSummary.badge.label}"
+                warnings.isNotEmpty() -> "Ready with ${warnings.size} warning(s) - ${tierSummary.badge.label}"
+                else -> "Valid - ${tierSummary.badge.label}"
+            }
+        val issueSummaries =
+            issues.map { issue ->
+                if (issue.actionHint.isNotBlank()) {
+                    "${issue.userMessage} Next step: ${issue.actionHint}"
+                } else {
+                    issue.userMessage
+                }
+            }
         return ValidationSummary(
             ok = ok,
             errorCount = errors.size,
@@ -172,13 +188,13 @@ data class PackageContents(
  * Blinn-Phong, OpenGL Y+ normal maps, linear alpha.
  */
 object ViewerLimits {
-    const val MAX_MESH_EXTENT_SL = 64.0        // m, Second Life profile
-    const val MAX_MESH_EXTENT_OPENSIM = 256.0  // m, OpenSim profile
-    const val MIN_PART_SIZE = 0.01             // m
+    const val MAX_MESH_EXTENT_SL = 64.0 // m, Second Life profile
+    const val MAX_MESH_EXTENT_OPENSIM = 256.0 // m, OpenSim profile
+    const val MIN_PART_SIZE = 0.01 // m
     const val MAX_VERTICES_PER_FACE = 65_534
     const val MAX_MATERIALS_PER_PART = 8
-    const val MAX_LINKED_PARTS = 255           // < 256
-    const val MAX_ASSET_BYTES = 52_428_800L    // < 50 MiB
+    const val MAX_LINKED_PARTS = 255 // < 256
+    const val MAX_ASSET_BYTES = 52_428_800L // < 50 MiB
     const val MAX_JOINT_WEIGHTS_PER_VERTEX = 4
     const val MAX_TEXTURE_DIMENSION = 2048
 }
@@ -186,6 +202,7 @@ object ViewerLimits {
 object WorldValidator {
     const val MAX_FACES_PER_OBJECT = 45
     const val MAX_PRIM_SCALE = ViewerLimits.MAX_MESH_EXTENT_SL
+
     /** Safe upper bound for 1-sample/m float32 heightmaps (< 2 GiB). */
     const val MAX_TERRAIN_SAMPLES = (Int.MAX_VALUE / 4).toLong()
 
@@ -197,54 +214,92 @@ object WorldValidator {
     /** Backwards-compatible alias for the top-end desktop listing budget. */
     const val MAX_PACKAGE_BYTES_WARNING = DESKTOP_PACKAGE_BUDGET_BYTES
 
-    fun classifyTiers(totalPackageBytes: Long, issues: List<ValidationIssue>): PlatformTierSummary {
+    fun classifyTiers(
+        totalPackageBytes: Long,
+        issues: List<ValidationIssue>,
+    ): PlatformTierSummary {
         val errorCount = issues.count { it.severity == Severity.ERROR }
         val warningCount = issues.count { it.severity == Severity.WARNING }
-        val statuses = PlatformTier.entries.map { tier ->
-            val budget = tier.maxPackageBytes
-            val budgetLabel = formatBytes(budget)
-            val pkgLabel = formatBytes(totalPackageBytes)
-            val overBudget = totalPackageBytes > budget
-            val (status, summary) = when {
-                errorCount > 0 && overBudget -> TierStatus.BLOCKED to
-                    "Blocked by $errorCount validation error(s) and exceeds the $budgetLabel ${tier.label.lowercase()} budget ($pkgLabel)."
-                errorCount > 0 -> TierStatus.BLOCKED to
-                    "Blocked by $errorCount validation error(s); fix errors before launching."
-                overBudget -> TierStatus.OVER_BUDGET to
-                    "Package is $pkgLabel, over the $budgetLabel ${tier.label.lowercase()} budget."
-                warningCount > 0 -> TierStatus.COMPATIBLE_WITH_WARNINGS to
-                    "Fits the $budgetLabel ${tier.label.lowercase()} budget with $warningCount warning(s)."
-                else -> TierStatus.COMPATIBLE to
-                    "Ready for ${tier.label.lowercase()} (within the $budgetLabel budget)."
+        val statuses =
+            PlatformTier.entries.map { tier ->
+                val budget = tier.maxPackageBytes
+                val budgetLabel = formatBytes(budget)
+                val pkgLabel = formatBytes(totalPackageBytes)
+                val overBudget = totalPackageBytes > budget
+                val (status, summary) =
+                    when {
+                        errorCount > 0 && overBudget -> {
+                            TierStatus.BLOCKED to
+                                "Blocked by $errorCount validation error(s) and exceeds the $budgetLabel ${tier.label.lowercase()} budget ($pkgLabel)."
+                        }
+
+                        errorCount > 0 -> {
+                            TierStatus.BLOCKED to
+                                "Blocked by $errorCount validation error(s); fix errors before launching."
+                        }
+
+                        overBudget -> {
+                            TierStatus.OVER_BUDGET to
+                                "Package is $pkgLabel, over the $budgetLabel ${tier.label.lowercase()} budget."
+                        }
+
+                        warningCount > 0 -> {
+                            TierStatus.COMPATIBLE_WITH_WARNINGS to
+                                "Fits the $budgetLabel ${tier.label.lowercase()} budget with $warningCount warning(s)."
+                        }
+
+                        else -> {
+                            TierStatus.COMPATIBLE to
+                                "Ready for ${tier.label.lowercase()} (within the $budgetLabel budget)."
+                        }
+                    }
+                PlatformTierStatus(
+                    tier = tier,
+                    status = status,
+                    budgetBytes = budget,
+                    packageBytes = totalPackageBytes,
+                    summary = summary,
+                )
             }
-            PlatformTierStatus(
-                tier = tier,
-                status = status,
-                budgetBytes = budget,
-                packageBytes = totalPackageBytes,
-                summary = summary,
-            )
-        }
-        val badge = when {
-            errorCount > 0 -> PlatformTierBadge.NEEDS_FIXES
-            statuses.first { it.tier == PlatformTier.FLIP_PHONE }.supported -> PlatformTierBadge.FLIP_PHONE_READY
-            statuses.first { it.tier == PlatformTier.PHONE }.supported -> PlatformTierBadge.PHONE_READY
-            statuses.first { it.tier == PlatformTier.DESKTOP }.supported -> PlatformTierBadge.DESKTOP_ONLY
-            else -> PlatformTierBadge.EXCEEDS_DESKTOP
-        }
+        val badge =
+            when {
+                errorCount > 0 -> PlatformTierBadge.NEEDS_FIXES
+                statuses.first { it.tier == PlatformTier.FLIP_PHONE }.supported -> PlatformTierBadge.FLIP_PHONE_READY
+                statuses.first { it.tier == PlatformTier.PHONE }.supported -> PlatformTierBadge.PHONE_READY
+                statuses.first { it.tier == PlatformTier.DESKTOP }.supported -> PlatformTierBadge.DESKTOP_ONLY
+                else -> PlatformTierBadge.EXCEEDS_DESKTOP
+            }
         return PlatformTierSummary(totalPackageBytes, statuses, badge)
     }
 
     fun validate(pkg: PackageContents): ValidationReport {
         val issues = mutableListOf<ValidationIssue>()
         val unverified = mutableListOf<UnverifiedCheck>()
-        fun err(code: String, msg: String, userMsg: String, hint: String) {
+
+        fun err(
+            code: String,
+            msg: String,
+            userMsg: String,
+            hint: String,
+        ) {
             issues += ValidationIssue(Severity.ERROR, code, msg, userMsg, hint)
         }
-        fun warn(code: String, msg: String, userMsg: String, hint: String) {
+
+        fun warn(
+            code: String,
+            msg: String,
+            userMsg: String,
+            hint: String,
+        ) {
             issues += ValidationIssue(Severity.WARNING, code, msg, userMsg, hint)
         }
-        fun unverifiedCheck(code: String, reason: String, userMsg: String, hint: String) {
+
+        fun unverifiedCheck(
+            code: String,
+            reason: String,
+            userMsg: String,
+            hint: String,
+        ) {
             unverified += UnverifiedCheck(code, reason, userMsg, hint)
         }
         val m = pkg.manifest
@@ -282,18 +337,23 @@ object WorldValidator {
             )
         }
         when {
-            m.rawMaturity != null -> err(
-                "maturity",
-                "unrecognized maturity rating '${m.rawMaturity}' (expected G, M, or A)",
-                "This world has an unrecognized maturity rating ('${m.rawMaturity}').",
-                "Set maturity in world.json to G (General), M (Moderate), or A (Adult).",
-            )
-            m.maturity == null -> warn(
-                "maturity",
-                "no maturity rating declared; directory will show 'unrated'",
-                "No maturity rating is listed for this world, so directories will treat it as unrated.",
-                "Set maturity in world.json to G (General), M (Moderate), or A (Adult).",
-            )
+            m.rawMaturity != null -> {
+                err(
+                    "maturity",
+                    "unrecognized maturity rating '${m.rawMaturity}' (expected G, M, or A)",
+                    "This world has an unrecognized maturity rating ('${m.rawMaturity}').",
+                    "Set maturity in world.json to G (General), M (Moderate), or A (Adult).",
+                )
+            }
+
+            m.maturity == null -> {
+                warn(
+                    "maturity",
+                    "no maturity rating declared; directory will show 'unrated'",
+                    "No maturity rating is listed for this world, so directories will treat it as unrated.",
+                    "Set maturity in world.json to G (General), M (Moderate), or A (Adult).",
+                )
+            }
         }
         if (!pkg.hasMapTile) {
             warn(
@@ -371,17 +431,25 @@ object WorldValidator {
             }
             if (o.textureEntry.isNotBlank()) {
                 when (val decoded = TextureEntryDecoder.decode(o.textureEntry)) {
-                    is TextureEntryDecodeResult.Decoded -> refs += decoded.allAssetIds
-                    is TextureEntryDecodeResult.Malformed -> err(
-                        "texture-entry",
-                        "'${o.name}' (${o.id}) has malformed TextureEntry: ${decoded.reason}",
-                        "Object '$label' has a malformed or truncated texture entry.",
-                        "Re-export the object's textures or repair its base64 TextureEntry payload in scene.json.",
-                    )
+                    is TextureEntryDecodeResult.Decoded -> {
+                        refs += decoded.allAssetIds
+                    }
+
+                    is TextureEntryDecodeResult.Malformed -> {
+                        err(
+                            "texture-entry",
+                            "'${o.name}' (${o.id}) has malformed TextureEntry: ${decoded.reason}",
+                            "Object '$label' has a malformed or truncated texture entry.",
+                            "Re-export the object's textures or repair its base64 TextureEntry payload in scene.json.",
+                        )
+                    }
                 }
             }
         }
-        m.classic?.environment?.takeIf { UUID_RE.matches(it) && it != ZERO_UUID }?.let { refs += it }
+        m.classic
+            ?.environment
+            ?.takeIf { UUID_RE.matches(it) && it != ZERO_UUID }
+            ?.let { refs += it }
         m.classic?.terrainTextures?.textures?.forEach { tex ->
             if (tex.isNotEmpty() && tex != ZERO_UUID) refs += tex
         }
@@ -413,7 +481,9 @@ object WorldValidator {
             warn(
                 "size",
                 "package is ${total / (1024 * 1024)} MiB; over the ${DESKTOP_PACKAGE_BUDGET_BYTES / (1024 * 1024)} MiB listing budget",
-                "This world package is ${formatBytes(total)}, which exceeds the ${formatBytes(DESKTOP_PACKAGE_BUDGET_BYTES)} desktop budget.",
+                "This world package is ${formatBytes(
+                    total,
+                )}, which exceeds the ${formatBytes(DESKTOP_PACKAGE_BUDGET_BYTES)} desktop budget.",
                 "Compress large textures or meshes and remove unused assets to reduce the package size.",
             )
         }
@@ -465,15 +535,16 @@ object WorldValidator {
         unverifiedCheck: (String, String, String, String) -> Unit,
     ) {
         val m = pkg.manifest
-        val c = m.classic ?: run {
-            err(
-                "classic",
-                "kind=classic but no classic block",
-                "This Classic world is missing its region settings.",
-                "Add a classic section with regionSize and waterHeight to world.json.",
-            )
-            return
-        }
+        val c =
+            m.classic ?: run {
+                err(
+                    "classic",
+                    "kind=classic but no classic block",
+                    "This Classic world is missing its region settings.",
+                    "Add a classic section with regionSize and waterHeight to world.json.",
+                )
+                return
+            }
         if (c.regionSize.size != 2) {
             err(
                 "region-size",
@@ -497,7 +568,7 @@ object WorldValidator {
                 warn(
                     "region-size",
                     "regionSize ${c.regionSize} is not a multiple of 16 m (terrain patch size)",
-                    "The region size (${sx}x${sy} m) is not a multiple of 16 meters, which can cause terrain seam issues.",
+                    "The region size (${sx}x$sy m) is not a multiple of 16 meters, which can cause terrain seam issues.",
                     "Resize the region to multiples of 16 meters, such as 256x256 or 512x512.",
                 )
             }
@@ -506,7 +577,7 @@ object WorldValidator {
                 err(
                     "region-size",
                     "regionSize ${c.regionSize} exceeds max terrain sample cap of $MAX_TERRAIN_SAMPLES",
-                    "The region size (${sx}x${sy} m) exceeds the maximum supported terrain heightmap size.",
+                    "The region size (${sx}x$sy m) exceeds the maximum supported terrain heightmap size.",
                     "Reduce classic.regionSize so width * height stays within $MAX_TERRAIN_SAMPLES samples.",
                 )
             }
@@ -525,7 +596,7 @@ object WorldValidator {
                 err(
                     "spawn",
                     "spawn $p is outside the ${sx}x$sy region (classic worlds are Z-up meters)",
-                    "The arrival point is outside the ${sx}x${sy} m region boundaries.",
+                    "The arrival point is outside the ${sx}x$sy m region boundaries.",
                     "Move spawn.position inside 0..$sx on X and 0..$sy on Y.",
                 )
             } else if (c.waterHeight.isFinite() && p[2] < c.waterHeight) {
@@ -553,7 +624,7 @@ object WorldValidator {
                     err(
                         "terrain",
                         "heightmap has $samples samples, expected $expected for ${sx}x$sy (1 sample/m)",
-                        "The terrain heightmap does not match the ${sx}x${sy} m region size.",
+                        "The terrain heightmap does not match the ${sx}x$sy m region size.",
                         "Export terrain/heightmap.r32 with exactly $expected height samples (1 sample per meter).",
                     )
                 }
@@ -569,15 +640,16 @@ object WorldValidator {
         warn: (String, String, String, String) -> Unit,
     ) {
         val m = pkg.manifest
-        val mf = m.manifold ?: run {
-            err(
-                "manifold",
-                "kind=manifold but no manifold block",
-                "This Manifold world is missing its planet generation settings.",
-                "Add a manifold section with shape, seed, and radius to world.json.",
-            )
-            return
-        }
+        val mf =
+            m.manifold ?: run {
+                err(
+                    "manifold",
+                    "kind=manifold but no manifold block",
+                    "This Manifold world is missing its planet generation settings.",
+                    "Add a manifold section with shape, seed, and radius to world.json.",
+                )
+                return
+            }
         if (!mf.radius.isFinite() || mf.radius <= 0.0) {
             err(
                 "radius",
@@ -784,7 +856,10 @@ object WorldValidator {
         }
         // Linkset hierarchy validation: no self-parenting, no dangling parents,
         // no parent cycles, no multi-level nesting (depth > 1), and <= 255 parts per root.
-        val byId = pkg.scene.objects.filter { it.id.isNotBlank() }.associateBy { it.id }
+        val byId =
+            pkg.scene.objects
+                .filter { it.id.isNotBlank() }
+                .associateBy { it.id }
         val partsByRoot = LinkedHashMap<String, Int>()
         for (o in pkg.scene.objects) {
             if (o.parentId.isEmpty()) continue
@@ -889,7 +964,11 @@ object WorldValidator {
         }
 
         spec.budgets?.let { b ->
-            fun checkBudget(name: String, value: Int?, cap: Int) {
+            fun checkBudget(
+                name: String,
+                value: Int?,
+                cap: Int,
+            ) {
                 if (value == null) return
                 if (value <= 0 || value > cap) {
                     err(
@@ -981,14 +1060,17 @@ object WorldValidator {
                     )
                 }
                 when (paramVal) {
-                    is ProceduralParam.Num -> if (!paramVal.value.isFinite()) {
-                        err(
-                            "procedural-param",
-                            "procedural operator '$label' param '$paramKey' must be finite, was ${paramVal.value}",
-                            "Procedural operator '$label' parameter '$paramKey' is not a finite number.",
-                            "Replace NaN or Infinity with a finite numeric value.",
-                        )
+                    is ProceduralParam.Num -> {
+                        if (!paramVal.value.isFinite()) {
+                            err(
+                                "procedural-param",
+                                "procedural operator '$label' param '$paramKey' must be finite, was ${paramVal.value}",
+                                "Procedural operator '$label' parameter '$paramKey' is not a finite number.",
+                                "Replace NaN or Infinity with a finite numeric value.",
+                            )
+                        }
                     }
+
                     is ProceduralParam.Vec -> {
                         if (paramVal.values.isEmpty() || paramVal.values.size > ProceduralLimits.MAX_VEC_LENGTH) {
                             err(
@@ -1006,6 +1088,7 @@ object WorldValidator {
                             )
                         }
                     }
+
                     is ProceduralParam.Str -> {
                         if (paramVal.value.length > ProceduralLimits.MAX_STRING_PARAM_LENGTH) {
                             err(
@@ -1023,7 +1106,10 @@ object WorldValidator {
                             )
                         }
                     }
-                    is ProceduralParam.Bool -> Unit
+
+                    is ProceduralParam.Bool -> {
+                        Unit
+                    }
                 }
             }
         }
@@ -1033,24 +1119,32 @@ object WorldValidator {
             val label = op.id.ifBlank { "operators[$index]" }
             for (inputId in op.inputs) {
                 when {
-                    inputId.isBlank() -> err(
-                        "procedural-input",
-                        "procedural operator '$label' has a blank input reference",
-                        "Procedural operator '$label' has an empty input reference.",
-                        "Reference a declared operator id in procedural.operators.",
-                    )
-                    op.id.isNotBlank() && inputId == op.id -> err(
-                        "procedural-cycle",
-                        "procedural operator '${op.id}' references itself as an input",
-                        "Procedural operator '${op.id}' depends on itself.",
-                        "Remove the self-reference so procedural.operators forms an acyclic DAG.",
-                    )
-                    inputId !in operatorsById -> err(
-                        "procedural-input",
-                        "procedural operator '$label' references unknown input '$inputId'",
-                        "Procedural operator '$label' references missing input node '$inputId'.",
-                        "Declare operator '$inputId' in procedural.operators or fix the input reference.",
-                    )
+                    inputId.isBlank() -> {
+                        err(
+                            "procedural-input",
+                            "procedural operator '$label' has a blank input reference",
+                            "Procedural operator '$label' has an empty input reference.",
+                            "Reference a declared operator id in procedural.operators.",
+                        )
+                    }
+
+                    op.id.isNotBlank() && inputId == op.id -> {
+                        err(
+                            "procedural-cycle",
+                            "procedural operator '${op.id}' references itself as an input",
+                            "Procedural operator '${op.id}' depends on itself.",
+                            "Remove the self-reference so procedural.operators forms an acyclic DAG.",
+                        )
+                    }
+
+                    inputId !in operatorsById -> {
+                        err(
+                            "procedural-input",
+                            "procedural operator '$label' references unknown input '$inputId'",
+                            "Procedural operator '$label' references missing input node '$inputId'.",
+                            "Declare operator '$inputId' in procedural.operators or fix the input reference.",
+                        )
+                    }
                 }
             }
         }
@@ -1059,6 +1153,7 @@ object WorldValidator {
         val color = HashMap<String, Int>(operatorsById.size)
         val reportedCycleNodes = HashSet<String>()
         val stack = ArrayList<String>()
+
         fun dfs(nodeId: String) {
             color[nodeId] = 1
             stack.add(nodeId)
@@ -1067,16 +1162,21 @@ object WorldValidator {
                 for (dep in op.inputs) {
                     if (dep == nodeId || dep !in operatorsById) continue
                     when (color[dep] ?: 0) {
-                        0 -> dfs(dep)
-                        1 -> if (reportedCycleNodes.add(dep)) {
-                            val startIdx = stack.indexOf(dep)
-                            val cyclePath = (stack.subList(startIdx, stack.size) + dep).joinToString(" -> ")
-                            err(
-                                "procedural-cycle",
-                                "procedural operator graph contains a cycle: $cyclePath",
-                                "The procedural generator graph contains a circular dependency ($cyclePath).",
-                                "Break the cycle so procedural.operators forms a directed acyclic graph (DAG).",
-                            )
+                        0 -> {
+                            dfs(dep)
+                        }
+
+                        1 -> {
+                            if (reportedCycleNodes.add(dep)) {
+                                val startIdx = stack.indexOf(dep)
+                                val cyclePath = (stack.subList(startIdx, stack.size) + dep).joinToString(" -> ")
+                                err(
+                                    "procedural-cycle",
+                                    "procedural operator graph contains a cycle: $cyclePath",
+                                    "The procedural generator graph contains a circular dependency ($cyclePath).",
+                                    "Break the cycle so procedural.operators forms a directed acyclic graph (DAG).",
+                                )
+                            }
                         }
                     }
                 }
@@ -1093,18 +1193,23 @@ object WorldValidator {
         outputs.terrainHeightmap?.let { nodeId ->
             val target = operatorsById[nodeId]
             when {
-                target == null -> err(
-                    "procedural-output",
-                    "procedural.outputs.terrainHeightmap references unknown operator '$nodeId'",
-                    "Procedural terrain heightmap output references missing operator '$nodeId'.",
-                    "Point procedural.outputs.terrainHeightmap to a declared 'terrain' operator id.",
-                )
-                target.kind != ProceduralOperatorKind.TERRAIN -> err(
-                    "procedural-output",
-                    "procedural.outputs.terrainHeightmap references operator '$nodeId' of kind '${target.kind.jsonName()}' (expected 'terrain')",
-                    "Procedural terrain heightmap output must reference a 'terrain' operator, not '${target.kind.jsonName()}'.",
-                    "Bind procedural.outputs.terrainHeightmap to a node with kind 'terrain'.",
-                )
+                target == null -> {
+                    err(
+                        "procedural-output",
+                        "procedural.outputs.terrainHeightmap references unknown operator '$nodeId'",
+                        "Procedural terrain heightmap output references missing operator '$nodeId'.",
+                        "Point procedural.outputs.terrainHeightmap to a declared 'terrain' operator id.",
+                    )
+                }
+
+                target.kind != ProceduralOperatorKind.TERRAIN -> {
+                    err(
+                        "procedural-output",
+                        "procedural.outputs.terrainHeightmap references operator '$nodeId' of kind '${target.kind.jsonName()}' (expected 'terrain')",
+                        "Procedural terrain heightmap output must reference a 'terrain' operator, not '${target.kind.jsonName()}'.",
+                        "Bind procedural.outputs.terrainHeightmap to a node with kind 'terrain'.",
+                    )
+                }
             }
         }
 
@@ -1129,18 +1234,23 @@ object WorldValidator {
             }
             val target = operatorsById[nodeId]
             when {
-                target == null -> err(
-                    "procedural-output",
-                    "procedural.outputs.architectureMeshes references unknown operator '$nodeId'",
-                    "Procedural architecture output references missing operator '$nodeId'.",
-                    "Point each entry in procedural.outputs.architectureMeshes to a declared 'architecture' operator id.",
-                )
-                target.kind != ProceduralOperatorKind.ARCHITECTURE -> err(
-                    "procedural-output",
-                    "procedural.outputs.architectureMeshes references operator '$nodeId' of kind '${target.kind.jsonName()}' (expected 'architecture')",
-                    "Procedural architecture output '$nodeId' must have kind 'architecture', not '${target.kind.jsonName()}'.",
-                    "Bind procedural.outputs.architectureMeshes entries only to 'architecture' operators.",
-                )
+                target == null -> {
+                    err(
+                        "procedural-output",
+                        "procedural.outputs.architectureMeshes references unknown operator '$nodeId'",
+                        "Procedural architecture output references missing operator '$nodeId'.",
+                        "Point each entry in procedural.outputs.architectureMeshes to a declared 'architecture' operator id.",
+                    )
+                }
+
+                target.kind != ProceduralOperatorKind.ARCHITECTURE -> {
+                    err(
+                        "procedural-output",
+                        "procedural.outputs.architectureMeshes references operator '$nodeId' of kind '${target.kind.jsonName()}' (expected 'architecture')",
+                        "Procedural architecture output '$nodeId' must have kind 'architecture', not '${target.kind.jsonName()}'.",
+                        "Bind procedural.outputs.architectureMeshes entries only to 'architecture' operators.",
+                    )
+                }
             }
         }
 
@@ -1163,18 +1273,23 @@ object WorldValidator {
             }
             val target = operatorsById[nodeId]
             when {
-                target == null -> err(
-                    "procedural-output",
-                    "procedural.outputs.materials['$slot'] references unknown operator '$nodeId'",
-                    "Procedural material slot '$slot' references missing operator '$nodeId'.",
-                    "Point procedural.outputs.materials['$slot'] to a declared 'material' operator id.",
-                )
-                target.kind != ProceduralOperatorKind.MATERIAL -> err(
-                    "procedural-output",
-                    "procedural.outputs.materials['$slot'] references operator '$nodeId' of kind '${target.kind.jsonName()}' (expected 'material')",
-                    "Procedural material slot '$slot' must reference a 'material' operator, not '${target.kind.jsonName()}'.",
-                    "Bind procedural.outputs.materials['$slot'] to a node with kind 'material'.",
-                )
+                target == null -> {
+                    err(
+                        "procedural-output",
+                        "procedural.outputs.materials['$slot'] references unknown operator '$nodeId'",
+                        "Procedural material slot '$slot' references missing operator '$nodeId'.",
+                        "Point procedural.outputs.materials['$slot'] to a declared 'material' operator id.",
+                    )
+                }
+
+                target.kind != ProceduralOperatorKind.MATERIAL -> {
+                    err(
+                        "procedural-output",
+                        "procedural.outputs.materials['$slot'] references operator '$nodeId' of kind '${target.kind.jsonName()}' (expected 'material')",
+                        "Procedural material slot '$slot' must reference a 'material' operator, not '${target.kind.jsonName()}'.",
+                        "Bind procedural.outputs.materials['$slot'] to a node with kind 'material'.",
+                    )
+                }
             }
         }
 
@@ -1189,18 +1304,20 @@ object WorldValidator {
     }
 
     const val ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+
     /**
      * Built-in Second Life / OpenSim stock texture UUIDs that viewers resolve
      * natively without requiring an asset entry inside the package.
      */
-    val BUILTIN_TEXTURE_UUIDS: Set<String> = setOf(
-        "89556747-24cb-43ed-920b-47caed15465f", // default plywood
-        "5748decc-f629-461c-9a36-a35a221fe21f", // blank (white)
-        "8dcd4a48-2d37-4909-9f78-f7a9eb4ef903", // transparent
-        "8b5fec65-8d8d-9dc5-cda8-8fdf2716e361", // media
-        "c228d1cf-4b5d-4ba8-84f4-899a0796aa97", // default sculpt
-        "38b86f85-2575-52a9-a531-23108d8da837", // default invisible
-    )
+    val BUILTIN_TEXTURE_UUIDS: Set<String> =
+        setOf(
+            "89556747-24cb-43ed-920b-47caed15465f", // default plywood
+            "5748decc-f629-461c-9a36-a35a221fe21f", // blank (white)
+            "8dcd4a48-2d37-4909-9f78-f7a9eb4ef903", // transparent
+            "8b5fec65-8d8d-9dc5-cda8-8fdf2716e361", // media
+            "c228d1cf-4b5d-4ba8-84f4-899a0796aa97", // default sculpt
+            "38b86f85-2575-52a9-a531-23108d8da837", // default invisible
+        )
     private val UUID_RE = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
     private val PROCEDURAL_ID_RE = Regex("[a-zA-Z0-9][a-zA-Z0-9_-]{0,${ProceduralLimits.MAX_ID_LENGTH - 1}}")
     private val PROCEDURAL_OP_RE = Regex("[a-z][a-z0-9_.-]{0,${ProceduralLimits.MAX_ID_LENGTH - 1}}")
@@ -1216,12 +1333,13 @@ object WorldValidator {
 internal fun validateArchiveEntryPath(path: String): String {
     val normalized = path.replace('\\', '/')
     val segments = normalized.split('/')
-    val valid = normalized.isNotBlank() &&
-        !normalized.startsWith("/") &&
-        !normalized.endsWith("/") &&
-        ':' !in normalized &&
-        normalized.none { it.isISOControl() } &&
-        segments.none { it.isEmpty() || it == "." || it == ".." }
+    val valid =
+        normalized.isNotBlank() &&
+            !normalized.startsWith("/") &&
+            !normalized.endsWith("/") &&
+            ':' !in normalized &&
+            normalized.none { it.isISOControl() } &&
+            segments.none { it.isEmpty() || it == "." || it == ".." }
     require(valid) { "unsafe package entry path: $path" }
     return normalized
 }
@@ -1231,58 +1349,106 @@ internal fun validateArchiveEntryPath(path: String): String {
  * Returns null for non-image payloads (meshes, audio, unknown binary assets).
  */
 object TextureHeaderReader {
-
-    private val PNG_MAGIC = byteArrayOf(
-        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-    )
-    private val JP2_MAGIC = byteArrayOf(
-        0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87.toByte(), 0x0A,
-    )
-    private val J2C_MAGIC = byteArrayOf(
-        0xFF.toByte(), 0x4F, 0xFF.toByte(), 0x51,
-    )
-    private val KTX2_MAGIC = byteArrayOf(
-        0xAB.toByte(), 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB.toByte(), 0x0D, 0x0A, 0x1A, 0x0A,
-    )
+    private val PNG_MAGIC =
+        byteArrayOf(
+            0x89.toByte(),
+            0x50,
+            0x4E,
+            0x47,
+            0x0D,
+            0x0A,
+            0x1A,
+            0x0A,
+        )
+    private val JP2_MAGIC =
+        byteArrayOf(
+            0x00,
+            0x00,
+            0x00,
+            0x0C,
+            0x6A,
+            0x50,
+            0x20,
+            0x20,
+            0x0D,
+            0x0A,
+            0x87.toByte(),
+            0x0A,
+        )
+    private val J2C_MAGIC =
+        byteArrayOf(
+            0xFF.toByte(),
+            0x4F,
+            0xFF.toByte(),
+            0x51,
+        )
+    private val KTX2_MAGIC =
+        byteArrayOf(
+            0xAB.toByte(),
+            0x4B,
+            0x54,
+            0x58,
+            0x20,
+            0x32,
+            0x30,
+            0xBB.toByte(),
+            0x0D,
+            0x0A,
+            0x1A,
+            0x0A,
+        )
 
     internal const val MAGIC_PEEK_BYTES: Int = 12
 
-    fun readDimensions(bytes: ByteArray): Pair<Int, Int>? = when {
-        hasPrefix(bytes, bytes.size, PNG_MAGIC) -> readPng(bytes)
-        hasPrefix(bytes, bytes.size, JP2_MAGIC) -> readJp2(bytes)
-        hasPrefix(bytes, bytes.size, J2C_MAGIC) -> readJ2c(bytes, 0)
-        hasPrefix(bytes, bytes.size, KTX2_MAGIC) -> readKtx2(bytes)
-        else -> null
-    }
+    fun readDimensions(bytes: ByteArray): Pair<Int, Int>? =
+        when {
+            hasPrefix(bytes, bytes.size, PNG_MAGIC) -> readPng(bytes)
+            hasPrefix(bytes, bytes.size, JP2_MAGIC) -> readJp2(bytes)
+            hasPrefix(bytes, bytes.size, J2C_MAGIC) -> readJ2c(bytes, 0)
+            hasPrefix(bytes, bytes.size, KTX2_MAGIC) -> readKtx2(bytes)
+            else -> null
+        }
 
     /**
      * Returns the maximum number of header bytes needed to parse dimensions
      * given the first [length] bytes of an asset, or 0 if the prefix does not
      * match any supported texture format.
      */
-    internal fun headerBytesNeeded(prefix: ByteArray, length: Int, maxBytes: Int): Int = when {
-        hasPrefix(prefix, length, PNG_MAGIC) -> minOf(24, maxBytes)
-        hasPrefix(prefix, length, J2C_MAGIC) -> minOf(24, maxBytes)
-        hasPrefix(prefix, length, KTX2_MAGIC) -> minOf(28, maxBytes)
-        hasPrefix(prefix, length, JP2_MAGIC) -> maxBytes
-        else -> 0
-    }
+    internal fun headerBytesNeeded(
+        prefix: ByteArray,
+        length: Int,
+        maxBytes: Int,
+    ): Int =
+        when {
+            hasPrefix(prefix, length, PNG_MAGIC) -> minOf(24, maxBytes)
+            hasPrefix(prefix, length, J2C_MAGIC) -> minOf(24, maxBytes)
+            hasPrefix(prefix, length, KTX2_MAGIC) -> minOf(28, maxBytes)
+            hasPrefix(prefix, length, JP2_MAGIC) -> maxBytes
+            else -> 0
+        }
 
     private fun readPng(bytes: ByteArray): Pair<Int, Int>? {
         if (bytes.size < 24) return null
         if (bytes[12] != 'I'.code.toByte() || bytes[13] != 'H'.code.toByte() ||
             bytes[14] != 'D'.code.toByte() || bytes[15] != 'R'.code.toByte()
-        ) return null
+        ) {
+            return null
+        }
         val w = clampDimension(u32Be(bytes, 16))
         val h = clampDimension(u32Be(bytes, 20))
         return w to h
     }
 
-    private fun readJ2c(bytes: ByteArray, offset: Int): Pair<Int, Int>? {
+    private fun readJ2c(
+        bytes: ByteArray,
+        offset: Int,
+    ): Pair<Int, Int>? {
         if (offset + 24 > bytes.size) return null
         if (bytes[offset] != 0xFF.toByte() || bytes[offset + 1] != 0x4F.toByte() ||
             bytes[offset + 2] != 0xFF.toByte() || bytes[offset + 3] != 0x51.toByte()
-        ) return null
+        ) {
+            return null
+        }
         val xSiz = u32Be(bytes, offset + 8)
         val ySiz = u32Be(bytes, offset + 12)
         val xOsiz = u32Be(bytes, offset + 16)
@@ -1304,6 +1470,7 @@ object TextureHeaderReader {
                     headerSize = 8
                     boxEnd = end.toLong()
                 }
+
                 lBox == 1L -> {
                     if (pos + 16 > end) return null
                     headerSize = 16
@@ -1311,7 +1478,11 @@ object TextureHeaderReader {
                     if (xlBox < 16L) return null
                     boxEnd = pos.toLong() + xlBox
                 }
-                lBox < 8L -> return null
+
+                lBox < 8L -> {
+                    return null
+                }
+
                 else -> {
                     headerSize = 8
                     boxEnd = pos.toLong() + lBox
@@ -1330,7 +1501,11 @@ object TextureHeaderReader {
         return null
     }
 
-    private fun readJp2HeaderBox(bytes: ByteArray, start: Int, end: Int): Pair<Int, Int>? {
+    private fun readJp2HeaderBox(
+        bytes: ByteArray,
+        start: Int,
+        end: Int,
+    ): Pair<Int, Int>? {
         var pos = start
         while (pos + 8 <= end) {
             val lBox = u32Be(bytes, pos)
@@ -1341,6 +1516,7 @@ object TextureHeaderReader {
                     headerSize = 8
                     boxEnd = end.toLong()
                 }
+
                 lBox == 1L -> {
                     if (pos + 16 > end) return null
                     headerSize = 16
@@ -1348,7 +1524,11 @@ object TextureHeaderReader {
                     if (xlBox < 16L) return null
                     boxEnd = pos.toLong() + xlBox
                 }
-                lBox < 8L -> return null
+
+                lBox < 8L -> {
+                    return null
+                }
+
                 else -> {
                     headerSize = 8
                     boxEnd = pos.toLong() + lBox
@@ -1376,7 +1556,11 @@ object TextureHeaderReader {
         return w to h
     }
 
-    private fun hasPrefix(bytes: ByteArray, length: Int, prefix: ByteArray): Boolean {
+    private fun hasPrefix(
+        bytes: ByteArray,
+        length: Int,
+        prefix: ByteArray,
+    ): Boolean {
         if (length < prefix.size || bytes.size < prefix.size) return false
         for (i in prefix.indices) {
             if (bytes[i] != prefix[i]) return false
@@ -1384,30 +1568,46 @@ object TextureHeaderReader {
         return true
     }
 
-    private fun matchBoxType(bytes: ByteArray, offset: Int, c0: Char, c1: Char, c2: Char, c3: Char): Boolean =
+    private fun matchBoxType(
+        bytes: ByteArray,
+        offset: Int,
+        c0: Char,
+        c1: Char,
+        c2: Char,
+        c3: Char,
+    ): Boolean =
         bytes[offset] == c0.code.toByte() &&
             bytes[offset + 1] == c1.code.toByte() &&
             bytes[offset + 2] == c2.code.toByte() &&
             bytes[offset + 3] == c3.code.toByte()
 
-    private fun u32Be(bytes: ByteArray, offset: Int): Long =
+    private fun u32Be(
+        bytes: ByteArray,
+        offset: Int,
+    ): Long =
         ((bytes[offset].toLong() and 0xFF) shl 24) or
             ((bytes[offset + 1].toLong() and 0xFF) shl 16) or
             ((bytes[offset + 2].toLong() and 0xFF) shl 8) or
             (bytes[offset + 3].toLong() and 0xFF)
 
-    private fun u64Be(bytes: ByteArray, offset: Int): Long =
-        (u32Be(bytes, offset) shl 32) or u32Be(bytes, offset + 4)
+    private fun u64Be(
+        bytes: ByteArray,
+        offset: Int,
+    ): Long = (u32Be(bytes, offset) shl 32) or u32Be(bytes, offset + 4)
 
-    private fun u32Le(bytes: ByteArray, offset: Int): Long =
+    private fun u32Le(
+        bytes: ByteArray,
+        offset: Int,
+    ): Long =
         (bytes[offset].toLong() and 0xFF) or
             ((bytes[offset + 1].toLong() and 0xFF) shl 8) or
             ((bytes[offset + 2].toLong() and 0xFF) shl 16) or
             ((bytes[offset + 3].toLong() and 0xFF) shl 24)
 
-    private fun clampDimension(raw: Long): Int = when {
-        raw <= 0L -> 0
-        raw > Int.MAX_VALUE.toLong() -> Int.MAX_VALUE
-        else -> raw.toInt()
-    }
+    private fun clampDimension(raw: Long): Int =
+        when {
+            raw <= 0L -> 0
+            raw > Int.MAX_VALUE.toLong() -> Int.MAX_VALUE
+            else -> raw.toInt()
+        }
 }
