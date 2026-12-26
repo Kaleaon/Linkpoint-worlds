@@ -292,10 +292,11 @@ pub use primitive_program::{
 };
 #[cfg(feature = "extras")]
 pub use procedural::{
-    derive_node_seed, DeterministicRng, EffectiveBudgets, GeneratedWorld, Heightfield,
-    ProceduralBudgets, ProceduralEngine, ProceduralError, ProceduralLimits, ProceduralMaterial,
-    ProceduralMesh, ProceduralOperator, ProceduralOperatorKind, ProceduralOutputs, ProceduralParam,
-    ProceduralSpec,
+    derive_node_seed, lookup_operator, lookup_operator_by_name, DeterministicRng, EffectiveBudgets,
+    GeneratedWorld, Heightfield, ProceduralBudgets, ProceduralEngine, ProceduralError,
+    ProceduralLimits, ProceduralMaterial, ProceduralMesh, ProceduralOperator,
+    ProceduralOperatorKind, ProceduralOperatorSpec, ProceduralOutputs, ProceduralParam,
+    ProceduralSpec, ProceduralValidationIssue, ProceduralValidationReport, OPERATOR_REGISTRY,
 };
 #[cfg(feature = "extras")]
 pub use protocol::{
