@@ -144,6 +144,28 @@
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(79, 140, 255, 0.2);
     }
+    button.pill-btn {
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--panel-alt);
+      border: 1px solid var(--border-control);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button.pill-btn:hover { border-color: var(--accent); }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
     .pill.live {
       color: var(--teal);
       border-color: rgba(45, 212, 191, 0.4);
@@ -212,11 +234,25 @@
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      margin: 12px 0 16px;
+      margin: 8px 0 8px;
     }
     .friend-add-row input[type="text"] {
       flex: 1;
       min-width: 220px;
+    }
+    .field-hint {
+      margin: 0 0 14px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .password-row {
+      display: flex;
+      gap: 8px;
+      align-items: stretch;
+    }
+    .password-row input {
+      flex: 1;
+      min-width: 0;
     }
     .friend-row-title {
       display: flex;
@@ -401,7 +437,7 @@
       text-transform: uppercase;
       letter-spacing: 0.04em;
     }
-    input[type="text"], textarea {
+    input[type="text"], input[type="password"], textarea {
       width: 100%;
       background: #0c1224;
       border: 1px solid var(--border-control);
@@ -411,7 +447,7 @@
       font-size: 14px;
       font-family: inherit;
     }
-    input[type="text"]:focus, textarea:focus {
+    input[type="text"]:focus, input[type="password"]:focus, textarea:focus {
       border-color: var(--accent);
     }
     textarea {
@@ -452,6 +488,11 @@
       transition: background 0.15s, border-color 0.15s, transform 0.05s;
     }
     button:active { transform: translateY(1px); }
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+      transform: none;
+    }
     button:focus-visible,
     input:focus-visible,
     textarea:focus-visible {
@@ -912,7 +953,7 @@
         </div>
       </div>
       <div class="header-meta">
-        <button type="button" class="pill profile-pill-btn" id="profile-pill" onclick="openProfileModal()" title="Click to edit your player profile">Profile: loading…</button>
+        <button type="button" class="pill profile-pill-btn" id="profile-pill" onclick="openProfileModal()" title="Click to edit your player profile" aria-haspopup="dialog">Profile: loading…</button>
         <span class="pill" id="presence-pill">
           <span class="status-dot online" id="local-status-dot"></span>
           <select class="status-select" id="presence-select" aria-label="Presence Status" onchange="setPresenceStatus(this.value)" style="border:none;background:transparent;padding:0 4px;">
@@ -928,7 +969,8 @@
     </header>
 
     <main>
-      <div class="banner-stack" id="social-banners" aria-live="polite"></div>
+      <div id="social-live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div class="banner-stack" id="social-banners"></div>
 
       <section class="card active-banner" id="active-banner">
         <div class="active-top">
@@ -1096,7 +1138,7 @@
         <div class="history-header">
           <div>
             <h2 style="margin-bottom:2px;">Friends &amp; Live Presence</h2>
-            <p class="sub" style="margin:0;">Serverless DID-signed mutual friends over <code>iroh</code> (<code>linkpoint-worlds/social/1</code>). Join friends in one click or request an invite.</p>
+            <p class="sub" style="margin:0;">Connect directly with friends, see who is online, and join their worlds in one click or request an invite.</p>
           </div>
           <span class="pill" id="friends-count-pill">0 Friends</span>
         </div>
@@ -1104,15 +1146,15 @@
         <div class="field-label">Your Shareable Friend Code</div>
         <div class="invite-box" style="margin-top:4px;">
           <code id="my-friend-code">lpfriend1_...</code>
-          <button type="button" class="btn-primary" onclick="copyText(currentState ? currentState.friend_code : '', 'Friend code copied!')">Copy Friend Code</button>
-          <button type="button" class="btn-secondary" onclick="copyText(currentState ? currentState.did : '', 'DID copied!')">Copy DID</button>
+          <button type="button" class="btn-primary" id="btn-copy-friend-code" onclick="copyText(currentState ? currentState.friend_code : '', 'Friend code copied!')">Copy Friend Code</button>
         </div>
 
-        <label class="field-label" for="friend-code-input" style="margin-top:14px;">Add Friend by Code or DID</label>
+        <label class="field-label" for="friend-code-input" style="margin-top:14px;">Add Friend by Friend Code</label>
         <div class="friend-add-row">
-          <input type="text" id="friend-code-input" placeholder="Paste lpfriend1_... friend code or did:key:z..." />
+          <input type="text" id="friend-code-input" aria-describedby="friend-code-hint" placeholder="Paste a Friend Code (starts with lpfriend1_)" />
           <button type="button" class="btn-primary" id="btn-send-friend-req" onclick="sendFriendRequest()">Send Friend Request</button>
         </div>
+        <p class="field-hint" id="friend-code-hint">Ask your friend to copy and share their Friend Code. A bare Player ID only works for friends you have already connected with.</p>
         <div class="alert" id="social-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
         <div class="history-list" id="friends-list">
@@ -1120,19 +1162,22 @@
         </div>
 
         <details class="vault-details">
-          <summary>Encrypted Friends Backup &amp; Restore (lpvault/v1)</summary>
+          <summary>Encrypted Friends Backup &amp; Restore</summary>
           <div class="vault-grid">
             <div>
-              <label class="field-label" for="vault-passphrase">Vault Passphrase</label>
-              <input type="text" id="vault-passphrase" placeholder="Enter passphrase to seal or unlock lpvault/v1" />
+              <label class="field-label" for="vault-passphrase">Backup Passphrase</label>
+              <div class="password-row">
+                <input type="password" id="vault-passphrase" autocomplete="new-password" placeholder="Enter passphrase to lock or unlock your backup" />
+                <button type="button" class="btn-secondary" id="btn-toggle-vault-passphrase" aria-pressed="false" aria-controls="vault-passphrase" aria-label="Show backup passphrase" onclick="toggleVaultPassphraseVisibility()">Show</button>
+              </div>
               <div class="actions-row">
-                <button type="button" class="btn-secondary" onclick="exportFriendsVault()">Export Encrypted Vault</button>
-                <button type="button" class="btn-primary" onclick="importFriendsVault()">Restore Friends from Vault</button>
+                <button type="button" class="btn-secondary" onclick="exportFriendsVault()">Export Encrypted Backup</button>
+                <button type="button" class="btn-primary" onclick="importFriendsVault()">Restore Friends Backup</button>
               </div>
             </div>
             <div>
-              <label class="field-label" for="vault-b64">Encrypted Vault Blob (base64url)</label>
-              <textarea id="vault-b64" placeholder="Exported lpvault/v1 blob appears here, or paste a backup blob to restore…"></textarea>
+              <label class="field-label" for="vault-b64">Encrypted Backup Code</label>
+              <textarea id="vault-b64" placeholder="Your exported backup code appears here, or paste a saved backup to restore…"></textarea>
             </div>
           </div>
         </details>
@@ -1227,6 +1272,17 @@
     </div>
   </dialog>
 
+  <dialog class="modal-dialog" id="social-confirm-modal" aria-labelledby="social-confirm-title" aria-describedby="social-confirm-desc">
+    <div class="modal">
+      <h3 id="social-confirm-title" tabindex="-1">Confirm Action</h3>
+      <p id="social-confirm-desc"></p>
+      <div class="actions-row" style="justify-content:flex-end;">
+        <button type="button" class="btn-secondary" id="btn-social-confirm-cancel" onclick="closeSocialConfirmModal()">Cancel</button>
+        <button type="button" class="btn-danger" id="btn-social-confirm-ok" onclick="confirmSocialAction()">Confirm</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog class="modal-dialog" id="restore-checkpoint-modal" aria-labelledby="restore-modal-title" aria-describedby="restore-modal-desc">
     <div class="modal">
       <h3 id="restore-modal-title" tabindex="-1">Restore Checkpoint?</h3>
@@ -1248,11 +1304,17 @@
     let pendingUnsignedEntry = null;
     let currentState = null;
     let lastHistorySnapshotKey = null;
+    let lastSocialBannersSnapshotKey = null;
+    let lastFriendsSnapshotKey = null;
     let lastActiveMetaKey = null;
     let lastIpcModalKey = null;
     let lastCheckpointsKey = null;
     let ipcModalReturnFocusEl = null;
     let profileModalReturnFocusEl = null;
+    let socialConfirmReturnFocusEl = null;
+    let pendingSocialConfirm = null;
+    const seenSocialBannerKeys = new Set();
+    const inFlightSocialActions = new Set();
     let pendingRestoreCheckpointName = null;
     let restoreModalReturnFocusEl = null;
     let toastTimer = null;
@@ -2004,6 +2066,82 @@
       await refreshState();
     }
 
+    function copyProfileId() {
+      const id = currentState && currentState.did
+        ? currentState.did
+        : (currentState && currentState.identity_fingerprint ? currentState.identity_fingerprint : '');
+      copyText(id, 'Player ID copied!');
+    }
+
+    function toggleVaultPassphraseVisibility() {
+      const input = document.getElementById('vault-passphrase');
+      const btn = document.getElementById('btn-toggle-vault-passphrase');
+      if (!input || !btn) return;
+      const reveal = input.type === 'password';
+      input.type = reveal ? 'text' : 'password';
+      btn.setAttribute('aria-pressed', String(reveal));
+      btn.setAttribute('aria-label', reveal ? 'Hide backup passphrase' : 'Show backup passphrase');
+      btn.textContent = reveal ? 'Hide' : 'Show';
+    }
+
+    function openSocialConfirmModal(config) {
+      const modal = document.getElementById('social-confirm-modal');
+      if (!modal) return;
+      pendingSocialConfirm = config;
+      socialConfirmReturnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      document.getElementById('social-confirm-title').textContent = config.title;
+      document.getElementById('social-confirm-desc').textContent = config.description;
+      const okBtn = document.getElementById('btn-social-confirm-ok');
+      okBtn.textContent = config.confirmLabel || 'Confirm';
+      if (!modal.open) {
+        modal.showModal();
+      }
+      const cancelBtn = document.getElementById('btn-social-confirm-cancel');
+      if (cancelBtn) cancelBtn.focus();
+    }
+
+    function closeSocialConfirmModal(restoreFocus = true) {
+      const modal = document.getElementById('social-confirm-modal');
+      pendingSocialConfirm = null;
+      if (modal && modal.open) {
+        modal.close();
+      }
+      const target = socialConfirmReturnFocusEl;
+      socialConfirmReturnFocusEl = null;
+      if (restoreFocus && target && target.isConnected) {
+        target.focus();
+      }
+    }
+
+    async function confirmSocialAction() {
+      const action = pendingSocialConfirm;
+      closeSocialConfirmModal(false);
+      if (action && typeof action.onConfirm === 'function') {
+        await action.onConfirm();
+      }
+    }
+
+    async function runSocialAction(actionKey, fn) {
+      if (inFlightSocialActions.has(actionKey)) {
+        return;
+      }
+      inFlightSocialActions.add(actionKey);
+      renderSocial();
+      try {
+        await fn();
+      } finally {
+        inFlightSocialActions.delete(actionKey);
+        renderSocial();
+      }
+    }
+
+    function announceSocialEvents(messages) {
+      if (!messages || messages.length === 0) return;
+      const announcer = document.getElementById('social-live-announcer');
+      if (!announcer) return;
+      announcer.textContent = messages.join(' ');
+    }
+
     async function setPresenceStatus(status) {
       const res = await api('/api/social/status', { status });
       if (!res.ok) {
@@ -2017,109 +2155,168 @@
     async function sendFriendRequest() {
       setAlert('social-alert', '', '');
       const inputEl = document.getElementById('friend-code-input');
+      const sendBtn = document.getElementById('btn-send-friend-req');
       const input = inputEl.value.trim();
       if (!input) {
-        setAlert('social-alert', 'error', 'Paste a friend code (lpfriend1_...) or DID first.');
+        setAlert('social-alert', 'error', 'Paste a Friend Code first.');
         return;
       }
-      const res = await api('/api/social/friend-request', { input });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not send friend request.');
+      const knownFriend = Boolean(
+        currentState &&
+        Array.isArray(currentState.friends) &&
+        currentState.friends.some(f => f.peer_did === input)
+      );
+      if (!input.startsWith('lpfriend1_') && !knownFriend) {
+        setAlert(
+          'social-alert',
+          'error',
+          'New friends need a full Friend Code (starts with lpfriend1_). Ask your friend to copy and share their Friend Code.'
+        );
         return;
       }
-      inputEl.value = '';
-      setAlert('social-alert', 'ok', 'Signed friend request sent over iroh.');
-      await refreshState();
+      if (sendBtn && sendBtn.disabled) return;
+      if (sendBtn) sendBtn.disabled = true;
+      try {
+        const res = await api('/api/social/friend-request', { input });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not send friend request.');
+          return;
+        }
+        inputEl.value = '';
+        setAlert('social-alert', 'ok', 'Friend request sent!');
+        await refreshState();
+      } finally {
+        if (sendBtn) sendBtn.disabled = false;
+      }
     }
 
     async function acceptFriendRequest(peerDid, trustPeer) {
-      const res = await api('/api/social/friend-accept', { peer_did: peerDid, trust_peer: trustPeer });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not accept friend request.');
-        return;
-      }
-      showToast(trustPeer ? 'Friend added & marked trusted!' : 'Friend added!');
-      await refreshState();
+      await runSocialAction(`friend-req:${peerDid}`, async () => {
+        const res = await api('/api/social/friend-accept', { peer_did: peerDid, trust_peer: trustPeer });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not accept friend request.');
+          return;
+        }
+        showToast(trustPeer ? 'Friend added and marked trusted!' : 'Friend added!');
+        await refreshState();
+      });
     }
 
     async function rejectFriendRequest(peerDid) {
-      await api('/api/social/friend-reject', { peer_did: peerDid });
-      showToast('Friend request declined.');
-      await refreshState();
+      await runSocialAction(`friend-req:${peerDid}`, async () => {
+        await api('/api/social/friend-reject', { peer_did: peerDid });
+        showToast('Friend request declined.');
+        await refreshState();
+      });
+    }
+
+    function requestRemoveFriend(peerDid, displayName) {
+      openSocialConfirmModal({
+        title: `Remove ${displayName}?`,
+        description: `Removing ${displayName} removes them from your friends list. You can reconnect later using a Friend Code.`,
+        confirmLabel: 'Remove Friend',
+        onConfirm: () => removeFriend(peerDid),
+      });
     }
 
     async function removeFriend(peerDid) {
-      await api('/api/social/friend-remove', { peer_did: peerDid });
-      showToast('Friend removed.');
-      await refreshState();
+      await runSocialAction(`friend-manage:${peerDid}`, async () => {
+        await api('/api/social/friend-remove', { peer_did: peerDid });
+        showToast('Friend removed.');
+        await refreshState();
+      });
     }
 
     async function joinFriend(peerDid) {
-      setAlert('social-alert', '', '');
-      const res = await api('/api/social/join-friend', { peer_did: peerDid });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not join friend.');
-        return;
-      }
-      showToast(`Joined "${res.world.world_name}"!`);
-      await refreshState();
+      await runSocialAction(`friend-join:${peerDid}`, async () => {
+        setAlert('social-alert', '', '');
+        const res = await api('/api/social/join-friend', { peer_did: peerDid });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not join friend.');
+          return;
+        }
+        showToast(`Joined "${res.world.world_name}"!`);
+        await refreshState();
+      });
     }
 
     async function requestInvite(peerDid) {
-      setAlert('social-alert', '', '');
-      const res = await api('/api/social/request-invite', { peer_did: peerDid, message: 'Can I join your world?' });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not send invite request.');
-        return;
-      }
-      setAlert('social-alert', 'ok', 'Invite request sent! Waiting for host approval.');
-      await refreshState();
+      await runSocialAction(`friend-join:${peerDid}`, async () => {
+        setAlert('social-alert', '', '');
+        const res = await api('/api/social/request-invite', { peer_did: peerDid, message: 'Can I join your world?' });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not send invite request.');
+          return;
+        }
+        setAlert('social-alert', 'ok', 'Invite request sent! Waiting for host approval.');
+        await refreshState();
+      });
     }
 
     async function respondInviteRequest(requestId, approve) {
-      const res = await api('/api/social/invite-respond', { request_id: requestId, approve });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not respond to invite request.');
-        return;
-      }
-      showToast(approve ? 'Scoped invite sent to friend!' : 'Invite request declined.');
-      await refreshState();
+      await runSocialAction(`invite-req:${requestId}`, async () => {
+        setAlert('social-alert', '', '');
+        const res = await api('/api/social/invite-respond', { request_id: requestId, approve });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not respond to invite request.');
+          return;
+        }
+        showToast(approve ? 'Invite approved and sent!' : 'Invite request declined.');
+        await refreshState();
+      });
     }
 
     async function acceptReceivedInvite(requestId) {
-      setAlert('social-alert', '', '');
-      const res = await api('/api/social/accept-received-invite', { request_id: requestId });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not join approved world.');
-        return;
-      }
-      showToast(`Joined "${res.world.world_name}"!`);
-      await refreshState();
+      await runSocialAction(`received-inv:${requestId}`, async () => {
+        setAlert('social-alert', '', '');
+        const res = await api('/api/social/accept-received-invite', { request_id: requestId });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not join approved world.');
+          return;
+        }
+        showToast(`Joined "${res.world.world_name}"!`);
+        await refreshState();
+      });
     }
 
     async function dismissReceivedInvite(requestId) {
-      await api('/api/social/dismiss-received-invite', { request_id: requestId });
-      await refreshState();
+      await runSocialAction(`received-inv:${requestId}`, async () => {
+        await api('/api/social/dismiss-received-invite', { request_id: requestId });
+        await refreshState();
+      });
+    }
+
+    function requestBlockPeer(peerDid, displayName) {
+      openSocialConfirmModal({
+        title: `Block ${displayName}?`,
+        description: `Blocking ${displayName} hides your online status from them and ignores their requests until you unblock them.`,
+        confirmLabel: 'Block Friend',
+        onConfirm: () => toggleBlockPeer(peerDid, true),
+      });
     }
 
     async function toggleBlockPeer(peerDid, blocked) {
-      const res = await api('/api/social/block', { peer_did: peerDid, blocked });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not update block status.');
-        return;
-      }
-      showToast(blocked ? 'Peer blocked in PeerSafetyStore.' : 'Peer unblocked.');
-      await refreshState();
+      await runSocialAction(`friend-manage:${peerDid}`, async () => {
+        const res = await api('/api/social/block', { peer_did: peerDid, blocked });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not update block status.');
+          return;
+        }
+        showToast(blocked ? 'Friend blocked.' : 'Friend unblocked.');
+        await refreshState();
+      });
     }
 
     async function toggleTrustPeer(peerDid, trusted) {
-      const res = await api('/api/social/trust', { peer_did: peerDid, trusted });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not update trust status.');
-        return;
-      }
-      showToast(trusted ? 'Peer marked trusted in PeerSafetyStore.' : 'Peer trust removed.');
-      await refreshState();
+      await runSocialAction(`friend-manage:${peerDid}`, async () => {
+        const res = await api('/api/social/trust', { peer_did: peerDid, trusted });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not update trust status.');
+          return;
+        }
+        showToast(trusted ? 'Marked as a trusted friend.' : 'Removed from trusted friends.');
+        await refreshState();
+      });
     }
 
     async function exportFriendsVault() {
@@ -2127,11 +2324,11 @@
       const passphrase = document.getElementById('vault-passphrase').value;
       const res = await api('/api/social/vault/export', { passphrase });
       if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not export encrypted vault.');
+        setAlert('social-alert', 'error', res.error || 'Could not export encrypted backup.');
         return;
       }
       document.getElementById('vault-b64').value = res.vault_b64;
-      await copyText(res.vault_b64, 'Encrypted lpvault/v1 backup exported & copied!');
+      await copyText(res.vault_b64, 'Encrypted friends backup exported and copied!');
     }
 
     async function importFriendsVault() {
@@ -2140,10 +2337,10 @@
       const vault_b64 = document.getElementById('vault-b64').value.trim();
       const res = await api('/api/social/vault/import', { vault_b64, passphrase });
       if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not unlock encrypted vault.');
+        setAlert('social-alert', 'error', res.error || 'Could not unlock encrypted backup.');
         return;
       }
-      setAlert('social-alert', 'ok', `Restored ${res.restored_count} friend(s) from lpvault/v1 backup.`);
+      setAlert('social-alert', 'ok', `Restored ${res.restored_count} friend(s) from your backup.`);
       await refreshState();
     }
 
@@ -2157,9 +2354,577 @@
       }
     }
 
-    function shortDid(did) {
-      if (!did) return '';
-      return did.length > 22 ? `${did.slice(0, 14)}…${did.slice(-6)}` : did;
+    function shortPlayerId(id) {
+      if (!id) return '';
+      const clean = id.startsWith('did:key:') ? id.slice('did:key:'.length) : id;
+      return clean.length > 16 ? `${clean.slice(0, 8)}…${clean.slice(-6)}` : clean;
+    }
+
+    function createSocialBannerRow(item) {
+      const row = document.createElement('div');
+      row.dataset.bannerKey = item.key;
+
+      const textWrap = document.createElement('div');
+      const strong = document.createElement('strong');
+      const detail = document.createElement('div');
+      detail.style.fontSize = '12px';
+      detail.style.color = 'var(--muted)';
+      detail.style.marginTop = '2px';
+
+      const idCode = document.createElement('code');
+      const detailText = document.createTextNode('');
+      textWrap.appendChild(strong);
+      textWrap.appendChild(detail);
+
+      const actions = document.createElement('div');
+      actions.className = 'actions-row';
+      actions.style.marginTop = '0';
+
+      row.appendChild(textWrap);
+      row.appendChild(actions);
+
+      row._strongEl = strong;
+      row._detailEl = detail;
+      row._idCodeEl = idCode;
+      row._detailTextNode = detailText;
+      row._actionsEl = actions;
+      row._buttons = {};
+
+      if (item.kind === 'friend_request') {
+        row.className = 'request-banner';
+        detail.appendChild(idCode);
+        detail.appendChild(detailText);
+
+        const acceptTrustBtn = document.createElement('button');
+        acceptTrustBtn.type = 'button';
+        acceptTrustBtn.className = 'btn-primary';
+        acceptTrustBtn.dataset.action = 'accept-trust';
+        acceptTrustBtn.textContent = 'Accept & Trust';
+        acceptTrustBtn.addEventListener('click', () => {
+          if (row._item) acceptFriendRequest(row._item.data.peer_did, true);
+        });
+
+        const acceptBtn = document.createElement('button');
+        acceptBtn.type = 'button';
+        acceptBtn.className = 'btn-secondary';
+        acceptBtn.dataset.action = 'accept';
+        acceptBtn.textContent = 'Accept';
+        acceptBtn.addEventListener('click', () => {
+          if (row._item) acceptFriendRequest(row._item.data.peer_did, false);
+        });
+
+        const declineBtn = document.createElement('button');
+        declineBtn.type = 'button';
+        declineBtn.className = 'btn-danger';
+        declineBtn.dataset.action = 'decline';
+        declineBtn.textContent = 'Decline';
+        declineBtn.addEventListener('click', () => {
+          if (row._item) rejectFriendRequest(row._item.data.peer_did);
+        });
+
+        actions.appendChild(acceptTrustBtn);
+        actions.appendChild(acceptBtn);
+        actions.appendChild(declineBtn);
+        row._buttons = { acceptTrustBtn, acceptBtn, declineBtn };
+      } else if (item.kind === 'invite_request') {
+        row.className = 'request-banner invite-req';
+        detail.appendChild(idCode);
+        detail.appendChild(detailText);
+
+        const approveBtn = document.createElement('button');
+        approveBtn.type = 'button';
+        approveBtn.className = 'btn-primary';
+        approveBtn.dataset.action = 'approve';
+        approveBtn.textContent = 'Approve Invite';
+        approveBtn.addEventListener('click', () => {
+          if (row._item) respondInviteRequest(row._item.data.request_id, true);
+        });
+
+        const declineBtn = document.createElement('button');
+        declineBtn.type = 'button';
+        declineBtn.className = 'btn-danger';
+        declineBtn.dataset.action = 'decline';
+        declineBtn.textContent = 'Decline';
+        declineBtn.addEventListener('click', () => {
+          if (row._item) respondInviteRequest(row._item.data.request_id, false);
+        });
+
+        actions.appendChild(approveBtn);
+        actions.appendChild(declineBtn);
+        row._buttons = { approveBtn, declineBtn };
+      } else {
+        row.className = 'request-banner approved-inv';
+        detail.textContent = 'Your invite is ready to join.';
+
+        const joinBtn = document.createElement('button');
+        joinBtn.type = 'button';
+        joinBtn.className = 'btn-primary';
+        joinBtn.dataset.action = 'join';
+        joinBtn.textContent = 'Join World';
+        joinBtn.addEventListener('click', () => {
+          if (row._item) acceptReceivedInvite(row._item.data.request_id);
+        });
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'btn-secondary';
+        dismissBtn.dataset.action = 'dismiss';
+        dismissBtn.textContent = 'Dismiss';
+        dismissBtn.addEventListener('click', () => {
+          if (row._item) dismissReceivedInvite(row._item.data.request_id);
+        });
+
+        actions.appendChild(joinBtn);
+        actions.appendChild(dismissBtn);
+        row._buttons = { joinBtn, dismissBtn };
+      }
+
+      updateSocialBannerRow(row, item);
+      return row;
+    }
+
+    function updateSocialBannerRow(row, item) {
+      row._item = item;
+      const busy = inFlightSocialActions.has(item.actionKey);
+
+      if (item.kind === 'friend_request') {
+        const req = item.data;
+        const heading = `Friend Request from ${req.display_name}`;
+        if (row._strongEl.textContent !== heading) row._strongEl.textContent = heading;
+        const shortId = shortPlayerId(req.peer_did);
+        if (row._idCodeEl.textContent !== shortId) row._idCodeEl.textContent = shortId;
+        const noteText = req.note ? ` · "${req.note}"` : '';
+        if (row._detailTextNode.textContent !== noteText) row._detailTextNode.textContent = noteText;
+
+        const { acceptTrustBtn, acceptBtn, declineBtn } = row._buttons;
+        acceptTrustBtn.disabled = busy;
+        acceptBtn.disabled = busy;
+        declineBtn.disabled = busy;
+        acceptTrustBtn.setAttribute('aria-label', `Accept and trust ${req.display_name}`);
+        acceptBtn.setAttribute('aria-label', `Accept friend request from ${req.display_name}`);
+        declineBtn.setAttribute('aria-label', `Decline friend request from ${req.display_name}`);
+      } else if (item.kind === 'invite_request') {
+        const req = item.data;
+        const heading = `Invite Request from ${req.requester_name}`;
+        if (row._strongEl.textContent !== heading) row._strongEl.textContent = heading;
+        const shortId = shortPlayerId(req.peer_did);
+        if (row._idCodeEl.textContent !== shortId) row._idCodeEl.textContent = shortId;
+        const msgText = req.message ? ` · "${req.message}"` : '';
+        if (row._detailTextNode.textContent !== msgText) row._detailTextNode.textContent = msgText;
+
+        const { approveBtn, declineBtn } = row._buttons;
+        approveBtn.disabled = busy;
+        declineBtn.disabled = busy;
+        approveBtn.setAttribute('aria-label', `Approve invite request from ${req.requester_name}`);
+        declineBtn.setAttribute('aria-label', `Decline invite request from ${req.requester_name}`);
+      } else {
+        const inv = item.data;
+        const heading = `${inv.host_name} approved your invite to "${inv.world_name}"`;
+        if (row._strongEl.textContent !== heading) row._strongEl.textContent = heading;
+
+        const { joinBtn, dismissBtn } = row._buttons;
+        joinBtn.disabled = busy;
+        dismissBtn.disabled = busy;
+        joinBtn.setAttribute('aria-label', `Join ${inv.world_name}`);
+        dismissBtn.setAttribute('aria-label', `Dismiss invite to ${inv.world_name}`);
+      }
+    }
+
+    function renderSocialBanners(bannerItems, inFlightList) {
+      const container = document.getElementById('social-banners');
+      if (!container) return;
+
+      const snapshotKey = JSON.stringify({ bannerItems, inFlightList });
+      if (snapshotKey === lastSocialBannersSnapshotKey) {
+        return;
+      }
+      lastSocialBannersSnapshotKey = snapshotKey;
+
+      // Announce only newly arrived banners once per arrival.
+      const nextKeys = new Set(bannerItems.map(item => item.key));
+      const newAnnouncements = [];
+      for (const item of bannerItems) {
+        if (!seenSocialBannerKeys.has(item.key)) {
+          seenSocialBannerKeys.add(item.key);
+          newAnnouncements.push(item.announcement);
+        }
+      }
+      for (const key of Array.from(seenSocialBannerKeys)) {
+        if (!nextKeys.has(key)) {
+          seenSocialBannerKeys.delete(key);
+        }
+      }
+      announceSocialEvents(newAnnouncements);
+
+      const activeEl = document.activeElement;
+      const focusedRow = (activeEl && container.contains(activeEl)) ? activeEl.closest('.request-banner') : null;
+      const focusedKey = focusedRow ? focusedRow.dataset.bannerKey : null;
+      const focusedAction = (focusedRow && activeEl && activeEl.dataset) ? activeEl.dataset.action : null;
+      const existingRows = Array.from(container.querySelectorAll(':scope > .request-banner'));
+      const focusedIndex = focusedRow ? existingRows.indexOf(focusedRow) : -1;
+
+      const existingByKey = new Map();
+      for (const row of existingRows) {
+        existingByKey.set(row.dataset.bannerKey, row);
+      }
+
+      for (const [key, row] of existingByKey.entries()) {
+        if (!nextKeys.has(key)) {
+          row.remove();
+          existingByKey.delete(key);
+        }
+      }
+
+      bannerItems.forEach((item, index) => {
+        let row = existingByKey.get(item.key);
+        if (row) {
+          updateSocialBannerRow(row, item);
+        } else {
+          row = createSocialBannerRow(item);
+        }
+        const currentAtIdx = container.children[index] || null;
+        if (currentAtIdx !== row) {
+          container.insertBefore(row, currentAtIdx);
+        }
+      });
+
+      if (focusedKey !== null) {
+        if (nextKeys.has(focusedKey)) {
+          if (activeEl && activeEl.isConnected && !activeEl.disabled && document.activeElement !== activeEl) {
+            activeEl.focus({ preventScroll: true });
+          } else if (!activeEl || !activeEl.isConnected) {
+            const keptRow = container.querySelector(`:scope > .request-banner[data-banner-key="${CSS.escape(focusedKey)}"]`);
+            const fallbackBtn = keptRow && keptRow.querySelector('button:not([disabled])');
+            if (fallbackBtn) fallbackBtn.focus({ preventScroll: true });
+          }
+        } else {
+          const remainingRows = Array.from(container.querySelectorAll(':scope > .request-banner'));
+          if (remainingRows.length > 0) {
+            const targetRow = remainingRows[Math.min(Math.max(focusedIndex, 0), remainingRows.length - 1)];
+            const targetBtn = (focusedAction && targetRow.querySelector(`button[data-action="${focusedAction}"]:not([disabled])`))
+              || targetRow.querySelector('button:not([disabled])');
+            if (targetBtn) targetBtn.focus();
+          } else {
+            const fallback = document.querySelector('#friends-list button:not([disabled])')
+              || document.getElementById('friend-code-input');
+            if (fallback) fallback.focus();
+          }
+        }
+      }
+    }
+
+    function createFriendRow(item) {
+      const row = document.createElement('div');
+      row.className = 'history-item';
+      row.dataset.friendKey = item.key;
+
+      const info = document.createElement('div');
+      info.className = 'history-info';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'friend-row-title';
+
+      const statusDot = document.createElement('span');
+      const nameEl = document.createElement('strong');
+      const statusPill = document.createElement('span');
+      const worldPill = document.createElement('span');
+      worldPill.className = 'pill';
+      const trustedPill = document.createElement('span');
+      trustedPill.className = 'pill live';
+      trustedPill.textContent = 'Trusted';
+
+      titleRow.appendChild(statusDot);
+      titleRow.appendChild(nameEl);
+      titleRow.appendChild(statusPill);
+
+      const small = document.createElement('small');
+      const idCode = document.createElement('code');
+      small.appendChild(idCode);
+
+      info.appendChild(titleRow);
+      info.appendChild(small);
+      row.appendChild(info);
+
+      row._titleRow = titleRow;
+      row._statusDot = statusDot;
+      row._nameEl = nameEl;
+      row._statusPill = statusPill;
+      row._worldPill = worldPill;
+      row._trustedPill = trustedPill;
+      row._idCode = idCode;
+
+      if (item.kind === 'friend') {
+        const actions = document.createElement('div');
+        actions.className = 'actions-row';
+        actions.style.marginTop = '0';
+
+        const blockedPill = document.createElement('span');
+        blockedPill.className = 'pill locked';
+        blockedPill.textContent = 'Blocked';
+
+        const joinBtn = document.createElement('button');
+        joinBtn.type = 'button';
+        joinBtn.dataset.action = 'join';
+        joinBtn.addEventListener('click', () => {
+          if (!row._item) return;
+          const f = row._item.data;
+          if (f.joinability === 'open') {
+            joinFriend(f.peer_did);
+          } else if (f.joinability === 'request_invite') {
+            requestInvite(f.peer_did);
+          }
+        });
+
+        const trustBtn = document.createElement('button');
+        trustBtn.type = 'button';
+        trustBtn.className = 'btn-secondary';
+        trustBtn.dataset.action = 'trust';
+        trustBtn.addEventListener('click', () => {
+          if (row._item) {
+            const f = row._item.data;
+            toggleTrustPeer(f.peer_did, !f.trusted);
+          }
+        });
+
+        const blockBtn = document.createElement('button');
+        blockBtn.type = 'button';
+        blockBtn.dataset.action = 'block';
+        blockBtn.addEventListener('click', () => {
+          if (!row._item) return;
+          const f = row._item.data;
+          if (f.blocked) {
+            toggleBlockPeer(f.peer_did, false);
+          } else {
+            requestBlockPeer(f.peer_did, f.display_name);
+          }
+        });
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'btn-secondary';
+        removeBtn.dataset.action = 'remove';
+        removeBtn.textContent = 'Remove';
+        removeBtn.addEventListener('click', () => {
+          if (row._item) {
+            const f = row._item.data;
+            requestRemoveFriend(f.peer_did, f.display_name);
+          }
+        });
+
+        row.appendChild(actions);
+        row._actionsEl = actions;
+        row._blockedPill = blockedPill;
+        row._joinBtn = joinBtn;
+        row._trustBtn = trustBtn;
+        row._blockBtn = blockBtn;
+        row._removeBtn = removeBtn;
+      } else {
+        row.style.opacity = '0.8';
+        statusDot.className = 'status-dot offline';
+        statusPill.className = 'pill';
+        statusPill.textContent = 'Pending Acceptance';
+      }
+
+      updateFriendRow(row, item);
+      return row;
+    }
+
+    function syncChildOrder(parent, desiredChildren) {
+      const desiredSet = new Set(desiredChildren);
+      for (const child of Array.from(parent.children)) {
+        if (!desiredSet.has(child)) {
+          child.remove();
+        }
+      }
+      desiredChildren.forEach((child, idx) => {
+        const currentAtIdx = parent.children[idx] || null;
+        if (currentAtIdx !== child) {
+          parent.insertBefore(child, currentAtIdx);
+        }
+      });
+    }
+
+    function updateFriendRow(row, item) {
+      row._item = item;
+      const data = item.data;
+
+      if (row._nameEl.textContent !== data.display_name) {
+        row._nameEl.textContent = data.display_name;
+      }
+      const shortId = shortPlayerId(data.peer_did);
+      if (row._idCode.textContent !== shortId) {
+        row._idCode.textContent = shortId;
+      }
+
+      if (item.kind !== 'friend') {
+        return;
+      }
+
+      const st = data.blocked ? 'offline' : normalizePresenceStatus(data.status || 'offline');
+      const dotClass = `status-dot ${st}`;
+      if (row._statusDot.className !== dotClass) row._statusDot.className = dotClass;
+
+      const statusClass = `pill status-${st}`;
+      if (row._statusPill.className !== statusClass) row._statusPill.className = statusClass;
+      const statusLabel = formatStatusLabel(st);
+      if (row._statusPill.textContent !== statusLabel) row._statusPill.textContent = statusLabel;
+
+      const titleChildren = [row._statusDot, row._nameEl, row._statusPill];
+      if (data.world_title && !data.blocked) {
+        const worldText = `In: ${data.world_title}`;
+        if (row._worldPill.textContent !== worldText) row._worldPill.textContent = worldText;
+        titleChildren.push(row._worldPill);
+      }
+      if (data.trusted && !data.blocked) {
+        titleChildren.push(row._trustedPill);
+      }
+      syncChildOrder(row._titleRow, titleChildren);
+
+      const joinBusy = inFlightSocialActions.has(`friend-join:${data.peer_did}`);
+      const manageBusy = inFlightSocialActions.has(`friend-manage:${data.peer_did}`);
+      const actionChildren = [];
+
+      if (data.blocked) {
+        actionChildren.push(row._blockedPill);
+      } else if (data.joinability === 'open') {
+        if (row._joinBtn.className !== 'btn-primary') row._joinBtn.className = 'btn-primary';
+        if (row._joinBtn.textContent !== 'Join Friend') row._joinBtn.textContent = 'Join Friend';
+        row._joinBtn.setAttribute('aria-label', `Join ${data.display_name}`);
+        row._joinBtn.disabled = joinBusy;
+        actionChildren.push(row._joinBtn);
+      } else if (data.joinability === 'request_invite') {
+        if (row._joinBtn.className !== 'btn-warn') row._joinBtn.className = 'btn-warn';
+        if (row._joinBtn.textContent !== 'Request Invite') row._joinBtn.textContent = 'Request Invite';
+        row._joinBtn.setAttribute('aria-label', `Request invite from ${data.display_name}`);
+        row._joinBtn.disabled = joinBusy;
+        actionChildren.push(row._joinBtn);
+      }
+
+      if (!data.blocked) {
+        const trustText = data.trusted ? 'Untrust' : 'Trust';
+        if (row._trustBtn.textContent !== trustText) row._trustBtn.textContent = trustText;
+        row._trustBtn.setAttribute('aria-label', `${trustText} ${data.display_name}`);
+        row._trustBtn.disabled = manageBusy;
+        actionChildren.push(row._trustBtn);
+      }
+
+      const blockClass = data.blocked ? 'btn-secondary' : 'btn-danger';
+      if (row._blockBtn.className !== blockClass) row._blockBtn.className = blockClass;
+      const blockText = data.blocked ? 'Unblock' : 'Block';
+      if (row._blockBtn.textContent !== blockText) row._blockBtn.textContent = blockText;
+      row._blockBtn.setAttribute('aria-label', `${blockText} ${data.display_name}`);
+      row._blockBtn.disabled = manageBusy;
+      actionChildren.push(row._blockBtn);
+
+      row._removeBtn.setAttribute('aria-label', `Remove ${data.display_name}`);
+      row._removeBtn.disabled = manageBusy;
+      actionChildren.push(row._removeBtn);
+
+      syncChildOrder(row._actionsEl, actionChildren);
+    }
+
+    function renderFriendsEmptyState(list, hadFocusedRow) {
+      let emptyEl = list.querySelector(':scope > .empty-state');
+      for (const child of Array.from(list.children)) {
+        if (child !== emptyEl) {
+          child.remove();
+        }
+      }
+      if (!emptyEl) {
+        emptyEl = document.createElement('div');
+        emptyEl.className = 'empty-state';
+        list.appendChild(emptyEl);
+      }
+      const message = 'No friends yet. Copy your Friend Code above and share it with a friend to connect.';
+      if (emptyEl.textContent !== message) {
+        emptyEl.textContent = message;
+      }
+      if (hadFocusedRow) {
+        const inputEl = document.getElementById('friend-code-input');
+        if (inputEl) inputEl.focus();
+      }
+    }
+
+    function renderFriendsList(friends, outgoing, inFlightList) {
+      const list = document.getElementById('friends-list');
+      if (!list) return;
+
+      const snapshotKey = JSON.stringify({ friends, outgoing, inFlightList });
+      if (snapshotKey === lastFriendsSnapshotKey) {
+        return;
+      }
+      lastFriendsSnapshotKey = snapshotKey;
+
+      const activeEl = document.activeElement;
+      const focusedRow = (activeEl && list.contains(activeEl)) ? activeEl.closest('.history-item') : null;
+      const focusedKey = focusedRow ? focusedRow.dataset.friendKey : null;
+      const focusedAction = (focusedRow && activeEl && activeEl.dataset) ? activeEl.dataset.action : null;
+      const existingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
+      const focusedIndex = focusedRow ? existingRows.indexOf(focusedRow) : -1;
+
+      if (friends.length === 0 && outgoing.length === 0) {
+        renderFriendsEmptyState(list, focusedKey !== null);
+        return;
+      }
+
+      for (const emptyEl of Array.from(list.querySelectorAll(':scope > .empty-state'))) {
+        emptyEl.remove();
+      }
+
+      const items = [
+        ...friends.map(f => ({ key: `friend:${f.peer_did}`, kind: 'friend', data: f })),
+        ...outgoing.map(out => ({ key: `outgoing:${out.peer_did}`, kind: 'outgoing', data: out })),
+      ];
+
+      const existingByKey = new Map();
+      for (const row of existingRows) {
+        existingByKey.set(row.dataset.friendKey, row);
+      }
+
+      const nextKeys = new Set(items.map(item => item.key));
+      for (const [key, row] of existingByKey.entries()) {
+        if (!nextKeys.has(key)) {
+          row.remove();
+          existingByKey.delete(key);
+        }
+      }
+
+      items.forEach((item, index) => {
+        let row = existingByKey.get(item.key);
+        if (row) {
+          updateFriendRow(row, item);
+        } else {
+          row = createFriendRow(item);
+        }
+        const currentAtIdx = list.children[index] || null;
+        if (currentAtIdx !== row) {
+          list.insertBefore(row, currentAtIdx);
+        }
+      });
+
+      if (focusedKey !== null) {
+        if (nextKeys.has(focusedKey)) {
+          if (activeEl && activeEl.isConnected && !activeEl.disabled && document.activeElement !== activeEl) {
+            activeEl.focus({ preventScroll: true });
+          } else if (!activeEl || !activeEl.isConnected) {
+            const keptRow = list.querySelector(`:scope > .history-item[data-friend-key="${CSS.escape(focusedKey)}"]`);
+            const fallbackBtn = keptRow && keptRow.querySelector('button:not([disabled])');
+            if (fallbackBtn) fallbackBtn.focus({ preventScroll: true });
+          }
+        } else {
+          const remainingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
+          const focusableRows = remainingRows.filter(r => r.querySelector('button:not([disabled])'));
+          if (focusableRows.length > 0) {
+            const targetRow = focusableRows[Math.min(Math.max(focusedIndex, 0), focusableRows.length - 1)];
+            const targetBtn = (focusedAction && targetRow.querySelector(`button[data-action="${focusedAction}"]:not([disabled])`))
+              || targetRow.querySelector('button:not([disabled])');
+            if (targetBtn) targetBtn.focus();
+          } else {
+            const inputEl = document.getElementById('friend-code-input');
+            if (inputEl) inputEl.focus();
+          }
+        }
+      }
     }
 
     function normalizePresenceStatus(status) {
@@ -2188,241 +2953,59 @@
       if (!currentState) return;
       const status = normalizePresenceStatus(currentState.presence_status || 'online');
       const selectEl = document.getElementById('presence-select');
-      if (selectEl && document.activeElement !== selectEl) {
+      if (selectEl && document.activeElement !== selectEl && selectEl.value !== status) {
         selectEl.value = status;
       }
       const dotEl = document.getElementById('local-status-dot');
-      if (dotEl) {
-        dotEl.className = `status-dot ${status}`;
+      const dotClass = `status-dot ${status}`;
+      if (dotEl && dotEl.className !== dotClass) {
+        dotEl.className = dotClass;
       }
       const codeEl = document.getElementById('my-friend-code');
-      if (codeEl && currentState.friend_code) {
+      if (codeEl && currentState.friend_code && codeEl.textContent !== currentState.friend_code) {
         codeEl.textContent = currentState.friend_code;
       }
 
-      // Render pending friend requests, incoming invite requests, and approved invites.
-      const bannerNodes = [];
       const pendingFriends = (currentState.pending_friend_requests || []).filter(r => !r.outgoing);
-      for (const req of pendingFriends) {
-        const peerDid = req.peer_did;
-        const banner = document.createElement('div');
-        banner.className = 'request-banner';
-
-        const info = document.createElement('div');
-        const title = document.createElement('strong');
-        title.textContent = `Friend Request from ${req.display_name ?? ''}`;
-        const sub = document.createElement('div');
-        sub.style.fontSize = '12px';
-        sub.style.color = 'var(--muted)';
-        sub.style.marginTop = '2px';
-        const code = document.createElement('code');
-        code.textContent = shortDid(peerDid);
-        sub.appendChild(code);
-        if (req.note) {
-          sub.appendChild(document.createTextNode(` · "${req.note}"`));
-        }
-        info.appendChild(title);
-        info.appendChild(sub);
-
-        const actions = document.createElement('div');
-        actions.className = 'actions-row';
-        actions.style.marginTop = '0';
-        actions.appendChild(createActionButton('Accept & Trust', 'btn-primary', () => acceptFriendRequest(peerDid, true)));
-        actions.appendChild(createActionButton('Accept', 'btn-secondary', () => acceptFriendRequest(peerDid, false)));
-        actions.appendChild(createActionButton('Decline', 'btn-danger', () => rejectFriendRequest(peerDid)));
-
-        banner.appendChild(info);
-        banner.appendChild(actions);
-        bannerNodes.push(banner);
-      }
-
       const inviteReqs = currentState.pending_invite_requests || [];
-      for (const req of inviteReqs) {
-        const requestId = req.request_id;
-        const banner = document.createElement('div');
-        banner.className = 'request-banner invite-req';
-
-        const info = document.createElement('div');
-        const title = document.createElement('strong');
-        title.textContent = `Invite Request from ${req.requester_name ?? ''}`;
-        const sub = document.createElement('div');
-        sub.style.fontSize = '12px';
-        sub.style.color = 'var(--muted)';
-        sub.style.marginTop = '2px';
-        const code = document.createElement('code');
-        code.textContent = shortDid(req.peer_did);
-        sub.appendChild(code);
-        if (req.message) {
-          sub.appendChild(document.createTextNode(` · "${req.message}"`));
-        }
-        info.appendChild(title);
-        info.appendChild(sub);
-
-        const actions = document.createElement('div');
-        actions.className = 'actions-row';
-        actions.style.marginTop = '0';
-        actions.appendChild(createActionButton('Approve Invite', 'btn-primary', () => respondInviteRequest(requestId, true)));
-        actions.appendChild(createActionButton('Decline', 'btn-danger', () => respondInviteRequest(requestId, false)));
-
-        banner.appendChild(info);
-        banner.appendChild(actions);
-        bannerNodes.push(banner);
-      }
-
       const receivedInvs = currentState.received_invites || [];
-      for (const inv of receivedInvs) {
-        const requestId = inv.request_id;
-        const banner = document.createElement('div');
-        banner.className = 'request-banner approved-inv';
 
-        const info = document.createElement('div');
-        const title = document.createElement('strong');
-        title.textContent = `${inv.host_name ?? ''} approved your invite to "${inv.world_name ?? ''}"`;
-        const sub = document.createElement('div');
-        sub.style.fontSize = '12px';
-        sub.style.color = 'var(--muted)';
-        sub.style.marginTop = '2px';
-        sub.textContent = 'Scoped Ed25519-signed invite ready to join.';
-        info.appendChild(title);
-        info.appendChild(sub);
+      const bannerItems = [
+        ...pendingFriends.map(req => ({
+          key: `friend-req:${req.peer_did}`,
+          actionKey: `friend-req:${req.peer_did}`,
+          kind: 'friend_request',
+          data: req,
+          announcement: `Friend request from ${req.display_name}.`,
+        })),
+        ...inviteReqs.map(req => ({
+          key: `invite-req:${req.request_id}`,
+          actionKey: `invite-req:${req.request_id}`,
+          kind: 'invite_request',
+          data: req,
+          announcement: `Invite request from ${req.requester_name}.`,
+        })),
+        ...receivedInvs.map(inv => ({
+          key: `received-inv:${inv.request_id}`,
+          actionKey: `received-inv:${inv.request_id}`,
+          kind: 'received_invite',
+          data: inv,
+          announcement: `${inv.host_name} approved your invite to ${inv.world_name}.`,
+        })),
+      ];
 
-        const actions = document.createElement('div');
-        actions.className = 'actions-row';
-        actions.style.marginTop = '0';
-        actions.appendChild(createActionButton('Join World', 'btn-primary', () => acceptReceivedInvite(requestId)));
-        actions.appendChild(createActionButton('Dismiss', 'btn-secondary', () => dismissReceivedInvite(requestId)));
+      const inFlightList = Array.from(inFlightSocialActions).sort();
+      renderSocialBanners(bannerItems, inFlightList);
 
-        banner.appendChild(info);
-        banner.appendChild(actions);
-        bannerNodes.push(banner);
-      }
-      document.getElementById('social-banners').replaceChildren(...bannerNodes);
-
-      // Render Friends Roster
       const friends = currentState.friends || [];
       const outgoing = (currentState.pending_friend_requests || []).filter(r => r.outgoing);
-      document.getElementById('friends-count-pill').textContent = `${friends.length} Friend${friends.length === 1 ? '' : 's'}`;
-
-      const listEl = document.getElementById('friends-list');
-      if (friends.length === 0 && outgoing.length === 0) {
-        const emptyEl = document.createElement('div');
-        emptyEl.className = 'empty-state';
-        emptyEl.textContent = 'No friends yet. Copy your Friend Code above and share it with a friend to connect.';
-        listEl.replaceChildren(emptyEl);
-        return;
+      const countPill = document.getElementById('friends-count-pill');
+      const countText = `${friends.length} Friend${friends.length === 1 ? '' : 's'}`;
+      if (countPill && countPill.textContent !== countText) {
+        countPill.textContent = countText;
       }
 
-      const rowNodes = [];
-      for (const f of friends) {
-        const peerDid = f.peer_did;
-        const blocked = Boolean(f.blocked);
-        const trusted = Boolean(f.trusted);
-        const st = blocked ? 'offline' : normalizePresenceStatus(f.status || 'offline');
-
-        const row = document.createElement('div');
-        row.className = 'history-item';
-
-        const info = document.createElement('div');
-        info.className = 'history-info';
-
-        const titleRow = document.createElement('div');
-        titleRow.className = 'friend-row-title';
-
-        const statusDot = document.createElement('span');
-        statusDot.className = `status-dot ${st}`;
-        titleRow.appendChild(statusDot);
-
-        const nameEl = document.createElement('strong');
-        nameEl.textContent = String(f.display_name ?? '');
-        titleRow.appendChild(nameEl);
-
-        const statusPill = document.createElement('span');
-        statusPill.className = `pill status-${st}`;
-        statusPill.textContent = formatStatusLabel(st);
-        titleRow.appendChild(statusPill);
-
-        if (f.world_title && !blocked) {
-          const worldPill = document.createElement('span');
-          worldPill.className = 'pill';
-          worldPill.textContent = `In: ${f.world_title}`;
-          titleRow.appendChild(worldPill);
-        }
-        if (trusted && !blocked) {
-          const trustedPill = document.createElement('span');
-          trustedPill.className = 'pill live';
-          trustedPill.textContent = 'Trusted';
-          titleRow.appendChild(trustedPill);
-        }
-
-        const small = document.createElement('small');
-        const code = document.createElement('code');
-        code.textContent = shortDid(peerDid);
-        small.appendChild(code);
-
-        info.appendChild(titleRow);
-        info.appendChild(small);
-
-        const actions = document.createElement('div');
-        actions.className = 'actions-row';
-        actions.style.marginTop = '0';
-
-        if (blocked) {
-          const blockedPill = document.createElement('span');
-          blockedPill.className = 'pill locked';
-          blockedPill.textContent = 'Blocked';
-          actions.appendChild(blockedPill);
-        } else if (f.joinability === 'open') {
-          actions.appendChild(createActionButton('Join Friend', 'btn-primary', () => joinFriend(peerDid)));
-        } else if (f.joinability === 'request_invite') {
-          actions.appendChild(createActionButton('Request Invite', 'btn-warn', () => requestInvite(peerDid)));
-        }
-
-        if (!blocked) {
-          actions.appendChild(createActionButton(trusted ? 'Untrust' : 'Trust', 'btn-secondary', () => toggleTrustPeer(peerDid, !trusted)));
-        }
-        actions.appendChild(createActionButton(blocked ? 'Unblock' : 'Block', blocked ? 'btn-secondary' : 'btn-danger', () => toggleBlockPeer(peerDid, !blocked)));
-        actions.appendChild(createActionButton('Remove', 'btn-secondary', () => removeFriend(peerDid)));
-
-        row.appendChild(info);
-        row.appendChild(actions);
-        rowNodes.push(row);
-      }
-
-      for (const out of outgoing) {
-        const row = document.createElement('div');
-        row.className = 'history-item';
-        row.style.opacity = '0.8';
-
-        const info = document.createElement('div');
-        info.className = 'history-info';
-
-        const titleRow = document.createElement('div');
-        titleRow.className = 'friend-row-title';
-
-        const statusDot = document.createElement('span');
-        statusDot.className = 'status-dot offline';
-        titleRow.appendChild(statusDot);
-
-        const nameEl = document.createElement('strong');
-        nameEl.textContent = String(out.display_name ?? '');
-        titleRow.appendChild(nameEl);
-
-        const pendingPill = document.createElement('span');
-        pendingPill.className = 'pill';
-        pendingPill.textContent = 'Pending Acceptance';
-        titleRow.appendChild(pendingPill);
-
-        const small = document.createElement('small');
-        const code = document.createElement('code');
-        code.textContent = shortDid(out.peer_did);
-        small.appendChild(code);
-
-        info.appendChild(titleRow);
-        info.appendChild(small);
-        row.appendChild(info);
-        rowNodes.push(row);
-      }
-      listEl.replaceChildren(...rowNodes);
+      renderFriendsList(friends, outgoing, inFlightList);
     }
 
     function escapeHtml(str) {
@@ -2893,35 +3476,11 @@
         });
       }
 
-      const restoreModal = document.getElementById('restore-checkpoint-modal');
-      if (restoreModal) {
-        restoreModal.addEventListener('cancel', (e) => {
-          e.preventDefault();
-          closeRestoreCheckpointModal();
-        });
-        restoreModal.addEventListener('keydown', (e) => {
-          if (e.key !== 'Tab' || !restoreModal.open) return;
-          const focusables = Array.from(
-            restoreModal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
-          ).filter(el => el.offsetParent !== null);
-          if (focusables.length === 0) return;
-          const first = focusables[0];
-          const last = focusables[focusables.length - 1];
-          if (e.shiftKey && (document.activeElement === first || !restoreModal.contains(document.activeElement))) {
-            e.preventDefault();
-            last.focus();
-          } else if (!e.shiftKey && document.activeElement === last) {
-            e.preventDefault();
-            first.focus();
-          }
-        });
-      }
-
-      const modal = document.getElementById('ipc-modal');
-      if (modal) {
+      function attachDialogFocusTrap(modal, onCancel) {
+        if (!modal) return;
         modal.addEventListener('cancel', (e) => {
           e.preventDefault();
-          dismissIpcLink();
+          onCancel();
         });
         modal.addEventListener('keydown', (e) => {
           if (e.key !== 'Tab' || !modal.open) return;
@@ -2940,6 +3499,10 @@
           }
         });
       }
+
+      attachDialogFocusTrap(document.getElementById('ipc-modal'), dismissIpcLink);
+      attachDialogFocusTrap(document.getElementById('social-confirm-modal'), closeSocialConfirmModal);
+      attachDialogFocusTrap(document.getElementById('restore-checkpoint-modal'), closeRestoreCheckpointModal);
     }
 
     async function refreshState() {

@@ -23,6 +23,8 @@ import app.linkpoint.worlds.format.SignedAbuseReport
 import app.linkpoint.worlds.format.ValidationReport
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.host.HostConfig
+import app.linkpoint.worlds.host.MaterializedProceduralWorld
+import app.linkpoint.worlds.host.ProceduralMaterializer
 import app.linkpoint.worlds.host.WorldHost
 import java.io.File
 import java.io.PrintStream
@@ -333,6 +335,20 @@ class ExplorerHome(
             "package path escapes worlds directory: '$relativePath'"
         }
         return candidate
+    }
+
+    /**
+     * Loads a cataloged `.lpworld` package and materializes any `procedural.outputs`
+     * via `worlds-core` UniFFI (cached by BLAKE3 `content_hash_hex`).
+     */
+    fun loadMaterialized(entryIdOrTitle: String): Pair<LpWorldPackage, MaterializedProceduralWorld?> {
+        val entry = load().find(entryIdOrTitle)
+            ?: throw IllegalArgumentException("no catalog entry '$entryIdOrTitle'")
+        val pkg = LpWorldPackage.fromBytes(packageFile(entry).readBytes())
+        val materialized = pkg.manifest.procedural
+            ?.takeIf { it.outputs.hasAny() }
+            ?.let { ProceduralMaterializer.materialize(it) }
+        return pkg to materialized
     }
 
     /**
@@ -757,7 +773,10 @@ fun runCli(
                         advertisedHost = advertisedHost,
                         port = port,
                     )
-                out.println("hosting '${host.regionName}'")
+                out.println("hosting '${host.regionName}' (${host.sceneObjects.size} objects)")
+                host.proceduralContentHash?.let { hash ->
+                    out.println("  procedural: $hash")
+                }
                 out.println("  login URI : ${host.loginUrl}")
                 out.println("  access    : ${host.config.authModeLabel}")
                 out.println("  invite    : ${link.render()}")
