@@ -238,4 +238,4 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
-pub use world_doc::{AdmissionError, PeerProfile, SceneProp, WorldDoc};
+pub use world_doc::{AdmissionError, Landmark, PeerProfile, SceneProp, WorldDoc, MAX_LANDMARKS};
