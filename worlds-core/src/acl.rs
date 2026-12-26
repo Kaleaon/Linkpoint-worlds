@@ -6,6 +6,11 @@ use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Parcel and world permission bitflags re-exported under canonical `acl`.
+pub mod permissions {
+    pub use crate::permissions::*;
+}
+
 const CAPABILITY_DOMAIN: &[u8] = b"linkpoint-worlds:capability-token:v1";
 
 /// Role assigned to a peer in a personal world's host-owned ACL.

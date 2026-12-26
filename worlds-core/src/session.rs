@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -36,7 +37,7 @@ use crate::crdt_worker::{CrdtHandle, CrdtWorker};
 use crate::datagram::{ItemTransformDatagram, WorldHostReconciler};
 use crate::health::{BlockedActionNotice, ItemStatusBadge};
 use crate::identity::{ensure_first_launch_identity, DidIdentity, IdentityError, KeychainStore};
-use crate::manifold::{ManifoldSurface, Vec3d};
+use crate::manifold::{Manifold, ManifoldSurface, Vec3d};
 use crate::packet::AvatarPacket as CanonicalAvatarPacket;
 pub use crate::protocol::AvatarPacket;
 use crate::protocol::{
@@ -50,12 +51,13 @@ use crate::report::{
     SignedAbuseReport,
 };
 use crate::runtime::InteractiveItemRuntime;
-use crate::safety::{AvatarOverride, AvatarRenderMode, PeerSafetyStore};
+use crate::safety::{parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore};
 use crate::signed_invite::{
     now_unix_secs, parse_join_input_at, EndpointTicket as SignedEndpointTicket, InviteBundle,
     InviteError, InvitePayload, JoinInput, SessionMode, DEFAULT_HTTPS_FALLBACK_BASE,
 };
-use crate::voice::VoiceSession;
+use crate::terrain::PlanetParams;
+use crate::voice::{AdmittedPeers, VoiceConfig, VoiceSession};
 use crate::wasm_session::SafeDismount;
 use crate::world::{ManifoldKind, TopicId, WorldConfig, DEFAULT_WORLD_RADIUS_METERS};
 use crate::world_doc::{SceneProp, WorldDoc};
@@ -899,6 +901,191 @@ impl WorldSession {
     }
 }
 
+/// Typed error returned by [`BlockingWorldSession`] and [`parse_peer_id`].
+#[derive(Debug, thiserror::Error)]
+pub enum BlockingSessionError {
+    #[error("failed to build background runtime: {0}")]
+    RuntimeInit(String),
+    #[error("failed to bind iroh voice endpoint: {0}")]
+    EndpointBind(String),
+    #[error("invalid peer key '{peer_key}': {reason}")]
+    InvalidPeerKey { peer_key: String, reason: String },
+    #[error("{0}")]
+    AbuseReport(String),
+    #[error("{0}")]
+    SafetyVault(String),
+}
+
+type BlockingResult<T> = std::result::Result<T, BlockingSessionError>;
+
+/// Parses a peer key in either `ed25519:<hex>` format or raw `iroh::EndpointId` format.
+pub fn parse_peer_id(peer_key: &str) -> BlockingResult<EndpointId> {
+    parse_ed25519_key(peer_key).or_else(|_| {
+        peer_key
+            .parse::<EndpointId>()
+            .map_err(|e| BlockingSessionError::InvalidPeerKey {
+                peer_key: peer_key.to_string(),
+                reason: e.to_string(),
+            })
+    })
+}
+
+/// Blocking FFI facade wrapping a 2-worker Tokio runtime, [`WorldSession`], and [`VoiceSession`].
+pub struct BlockingWorldSession {
+    runtime: tokio::runtime::Runtime,
+    session: Arc<WorldSession>,
+    voice: Arc<VoiceSession>,
+    reporter_secret: SecretKey,
+}
+
+impl BlockingWorldSession {
+    pub fn new(world_name: &str, report_endpoint_url: Option<&str>) -> BlockingResult<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| BlockingSessionError::RuntimeInit(e.to_string()))?;
+
+        let mut key_bytes = [0u8; 32];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        key_bytes[..16].copy_from_slice(&now.to_le_bytes());
+        key_bytes[16..].copy_from_slice(&(std::process::id() as u128).to_le_bytes());
+        let reporter_secret = SecretKey::from_bytes(&key_bytes);
+
+        let endpoint = runtime
+            .block_on(async {
+                Endpoint::builder(presets::Minimal)
+                    .secret_key(reporter_secret.clone())
+                    .bind()
+                    .await
+            })
+            .map_err(|e| BlockingSessionError::EndpointBind(e.to_string()))?;
+
+        let safety = Arc::new(PeerSafetyStore::new());
+        let (voice, _handler) = VoiceSession::new_with_safety(
+            endpoint,
+            AdmittedPeers::new(),
+            VoiceConfig::default(),
+            Arc::clone(&safety),
+        );
+        let voice = Arc::new(voice);
+        let world = Arc::new(WorldDoc::new(
+            PlanetParams::default(),
+            Manifold::Sphere,
+            world_name,
+            &reporter_secret.public().to_string(),
+        ));
+        let mut session = WorldSession::new(world, safety).with_voice_session(Arc::clone(&voice));
+        if let Some(url) = report_endpoint_url {
+            session = session.with_report_endpoint_url(url);
+        }
+        Ok(Self {
+            runtime,
+            session: Arc::new(session),
+            voice,
+            reporter_secret,
+        })
+    }
+
+    pub fn mute_peer(&self, peer_key: &str) -> BlockingResult<()> {
+        parse_peer_id(peer_key).map(|p| self.session.mute_peer(p))
+    }
+    pub fn unmute_peer(&self, peer_key: &str) -> BlockingResult<()> {
+        parse_peer_id(peer_key).map(|p| self.session.unmute_peer(p))
+    }
+    pub fn block_peer(&self, peer_key: &str) -> BlockingResult<()> {
+        parse_peer_id(peer_key).map(|p| self.session.block_peer(p))
+    }
+    pub fn unblock_peer(&self, peer_key: &str) -> BlockingResult<()> {
+        parse_peer_id(peer_key).map(|p| self.session.unblock_peer(p))
+    }
+    pub fn is_peer_muted(&self, peer_key: &str) -> BlockingResult<bool> {
+        parse_peer_id(peer_key).map(|p| self.session.safety.is_muted(p))
+    }
+    pub fn is_peer_blocked(&self, peer_key: &str) -> BlockingResult<bool> {
+        parse_peer_id(peer_key).map(|p| self.session.safety.is_blocked(p))
+    }
+    pub fn set_avatar_override(
+        &self,
+        peer_key: &str,
+        override_: Option<AvatarOverride>,
+    ) -> BlockingResult<()> {
+        parse_peer_id(peer_key).map(|p| self.session.set_avatar_override(p, override_))
+    }
+    pub fn set_safe_mode(&self, enabled: bool) {
+        self.session.set_safe_mode(enabled);
+    }
+    pub fn is_safe_mode(&self) -> bool {
+        self.session.safety.is_safe_mode()
+    }
+    pub fn set_report_endpoint_url(&self, url: impl Into<String>) {
+        self.session.set_report_endpoint_url(url);
+    }
+    pub fn submit_abuse_report(
+        &self,
+        request: AbuseReportRequest,
+    ) -> BlockingResult<(SignedAbuseReport, u16)> {
+        self.runtime
+            .block_on(self.session.submit_abuse_report(
+                &self.reporter_secret,
+                request,
+                Duration::from_secs(10),
+            ))
+            .map_err(|e| BlockingSessionError::AbuseReport(e.to_string()))
+    }
+    pub fn save_safety_vault(&self, path: &Path) -> BlockingResult<()> {
+        self.session
+            .safety
+            .save_to_federated_vault(path)
+            .map_err(|e| BlockingSessionError::SafetyVault(e.to_string()))
+    }
+    pub fn load_safety_vault(&self, path: &Path) -> BlockingResult<()> {
+        let loaded = PeerSafetyStore::load_from_federated_vault(path)
+            .map_err(|e| BlockingSessionError::SafetyVault(e.to_string()))?;
+        for peer in loaded.muted_peers() {
+            self.session.mute_peer(peer);
+        }
+        for peer in loaded.blocked_peers() {
+            self.session.block_peer(peer);
+        }
+        self.session.set_safe_mode(loaded.is_safe_mode());
+        Ok(())
+    }
+    pub fn set_voice_enabled(&self, enabled: bool) {
+        self.voice.set_voice_enabled(enabled);
+    }
+    pub fn set_muted(&self, muted: bool) {
+        self.voice.set_muted(muted);
+    }
+    pub fn toggle_mute(&self) -> bool {
+        self.voice.toggle_mute()
+    }
+    pub fn set_deafened(&self, deafened: bool) {
+        self.voice.set_deafened(deafened);
+    }
+    pub fn toggle_deafen(&self) -> bool {
+        self.voice.toggle_deafen()
+    }
+    pub fn set_peer_volume(&self, peer_key: &str, volume: f32) -> BlockingResult<()> {
+        parse_peer_id(peer_key).map(|p| self.voice.set_peer_volume(p, volume))
+    }
+    pub fn set_peer_muted(&self, peer_key: &str, muted: bool) -> BlockingResult<()> {
+        parse_peer_id(peer_key).map(|p| self.voice.set_peer_muted(p, muted))
+    }
+    pub fn is_voice_enabled(&self) -> bool {
+        self.voice.state().local_mic.voice_enabled
+    }
+    pub fn is_local_muted(&self) -> bool {
+        self.voice.state().local_mic.muted
+    }
+    pub fn is_local_deafened(&self) -> bool {
+        self.voice.state().local_mic.deafened
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1-to-1 P2P session (`iroh` QUIC streams + unreliable datagrams) with all
 // `LoroDoc` operations offloaded to `CrdtWorker`.
@@ -1511,5 +1698,101 @@ mod tests {
         let decoded = AvatarPacket::decode(&bytes).expect("valid 48B packet");
         assert_eq!(decoded, pkt);
         assert!(AvatarPacket::decode(&bytes[..47]).is_none());
+    }
+
+    #[test]
+    fn parse_peer_id_accepts_ed25519_and_raw_endpoint_id() {
+        let peer_id = SecretKey::from_bytes(&[9u8; 32]).public();
+        assert_eq!(
+            parse_peer_id(&crate::safety::format_ed25519_key(peer_id)).unwrap(),
+            peer_id
+        );
+        assert_eq!(parse_peer_id(&peer_id.to_string()).unwrap(), peer_id);
+        assert!(matches!(
+            parse_peer_id("not-a-peer-key"),
+            Err(BlockingSessionError::InvalidPeerKey { ref peer_key, .. }) if peer_key == "not-a-peer-key"
+        ));
+    }
+
+    #[test]
+    fn blocking_session_safety_vault_voice_and_abuse_report() {
+        let peer_id = SecretKey::from_bytes(&[13u8; 32]).public();
+        let peer_key = crate::safety::format_ed25519_key(peer_id);
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, server_handle) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed = SignedAbuseReport::from_json_str(body).expect("valid report JSON");
+                parsed.verify().expect("valid Ed25519 signature");
+                socket
+                    .write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+                parsed
+            });
+            (port, handle)
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1/reports");
+        let session = BlockingWorldSession::new("Shared Safety World", Some(&url)).unwrap();
+        session.mute_peer(&peer_key).unwrap();
+        assert!(session.is_peer_muted(&peer_key).unwrap());
+        session.set_peer_muted(&peer_key, true).unwrap();
+        session.set_peer_volume(&peer_key, 0.75).unwrap();
+        session.set_safe_mode(true);
+        assert!(session.is_safe_mode());
+        session
+            .set_avatar_override(&peer_key, Some(AvatarOverride::ForceCapsule))
+            .unwrap();
+        session.set_voice_enabled(true);
+        assert!(session.is_voice_enabled());
+        session.set_muted(false);
+        assert!(!session.is_local_muted() && session.toggle_mute() && session.is_local_muted());
+        session.set_deafened(true);
+        assert!(session.is_local_deafened() && !session.toggle_deafen());
+        session.block_peer(&peer_key).unwrap();
+        assert!(session.is_peer_blocked(&peer_key).unwrap());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_path = tmp.path().join("safety_vault.json");
+        session.save_safety_vault(&vault_path).unwrap();
+        let restored = BlockingWorldSession::new("Restored", None).unwrap();
+        restored.load_safety_vault(&vault_path).unwrap();
+        assert!(
+            restored.is_peer_muted(&peer_key).unwrap()
+                && restored.is_peer_blocked(&peer_key).unwrap()
+                && restored.is_safe_mode()
+        );
+        restored.unmute_peer(&peer_key).unwrap();
+        restored.unblock_peer(&peer_key).unwrap();
+        assert!(
+            !restored.is_peer_muted(&peer_key).unwrap()
+                && !restored.is_peer_blocked(&peer_key).unwrap()
+        );
+
+        let (report, status) = session
+            .submit_abuse_report(AbuseReportRequest {
+                target_type: ReportTargetType::Peer,
+                target_id: peer_key,
+                category: ReportCategory::Harassment,
+                notes: "Shared facade abuse report test".to_string(),
+                timestamp_ms: 1_734_123_456_900,
+            })
+            .unwrap();
+        assert_eq!(status, 202);
+        assert_eq!(report.notes, "Shared facade abuse report test");
+        assert_eq!(
+            rt.block_on(server_handle).unwrap().notes,
+            "Shared facade abuse report test"
+        );
     }
 }

@@ -45,8 +45,12 @@
 //! - HTTPS invite URLs place encoded payloads strictly in the URL fragment (`#...`).
 //! - User-facing errors and prompts use plain language without protocol jargon.
 
+#[cfg(feature = "uniffi")]
+uniffi::setup_scaffolding!();
+
 // Core canonical modules (always enabled, even with `default-features = false`).
 pub mod chat;
+pub mod compat;
 pub mod controller;
 pub mod manifold;
 pub mod net;
@@ -60,7 +64,7 @@ pub use iroh;
 pub use iroh_tickets;
 pub use loro;
 
-// Canonical networking, packet, chat, and world-doc re-exports.
+// Canonical networking, packet, chat, compat, and world-doc re-exports.
 pub use chat::{
     decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
     sanitize_chat_body, within_chat_range, ChatChannel, ChatError, ChatMessage, ChatRateLimiter,
@@ -68,12 +72,16 @@ pub use chat::{
     SHOUT_RANGE_METERS, STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED,
     STATUS_CHAT_RECIPIENT_NOT_FOUND, TAG_CHAT, WHISPER_RANGE_METERS,
 };
+pub use compat::{
+    AvatarManifest, AvatarRigProfile, CompatError, IdentityMapping, InventoryReceipt,
+    LicensePermissions, LinkpointIdentityClaim, WorldInviteLink, DEEP_LINK_PREFIX, SCHEMA_VERSION,
+};
 pub use net::ALPN;
 pub use packet::{AvatarPacket, AVATAR_PACKET_LEN};
 pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
-pub use world_doc::{PeerProfile, SceneProp};
+pub use world_doc::{AdmissionError, Landmark, PeerProfile, SceneProp, WorldDoc, MAX_LANDMARKS};
 
 // Optional feature-gated subsystems.
 #[cfg(feature = "extras")]
@@ -96,6 +104,8 @@ pub mod avatar;
 pub mod backup;
 #[cfg(feature = "extras")]
 pub mod blob;
+#[cfg(feature = "c-abi")]
+pub mod c_abi;
 #[cfg(feature = "extras")]
 pub mod checkpoint;
 #[cfg(feature = "extras")]
@@ -107,11 +117,15 @@ pub mod datagram;
 #[cfg(feature = "extras")]
 pub mod direct;
 #[cfg(feature = "extras")]
+pub mod directory;
+#[cfg(feature = "extras")]
 pub mod encrypted_cache;
 #[cfg(feature = "extras")]
 pub mod envelope;
 #[cfg(feature = "extras")]
 pub mod error;
+#[cfg(feature = "uniffi")]
+pub mod ffi;
 #[cfg(feature = "extras")]
 pub mod glb;
 #[cfg(feature = "extras")]
@@ -154,6 +168,8 @@ pub mod runtime;
 pub mod sandbox;
 #[cfg(feature = "full")]
 pub mod session;
+#[cfg(feature = "full")]
+pub mod session_core;
 #[cfg(feature = "extras")]
 pub mod session_keys;
 #[cfg(feature = "extras")]
@@ -186,6 +202,7 @@ pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
 #[cfg(feature = "extras")]
 pub use asset_loader::{
     AssetFailureReason, AssetRenderState, EncryptedAssetLoader, LoadedAsset, PlaceholderKind,
+    UnsupportedGltfExtensionKind,
 };
 #[cfg(feature = "extras")]
 pub use authority::{
@@ -212,15 +229,29 @@ pub use crdt_worker::{
 #[cfg(feature = "extras")]
 pub use datagram::{AvatarDatagram, AvatarFlags, EmoteId, ExpressionState, AVATAR_DATAGRAM_BYTES};
 #[cfg(feature = "extras")]
+pub use directory::{
+    canonical_entry_signing_message, canonical_feed_signing_message, classify_entry_verification,
+    fetch_http_bytes, format_ed25519_signature, format_verifying_key, is_entry_blocked,
+    parse_ed25519_signature, parse_verifying_key, sign_entry, sign_feed, validate_http_url,
+    verify_entry_signature, verify_feed_signature, DirectoryEntry, DirectoryFeed, DirectoryQuery,
+    EntryKind, GridRef, HttpFetchError, HttpFetchResponse, ManifoldRef, MaturityRating, PackageRef,
+    PlatformSupport, Verification, VerificationState, DEFAULT_DIRECTORY_HTTP_TIMEOUT,
+    DIRECTORY_SCHEMA_VERSION, MAX_DIRECTORY_HTTP_BYTES,
+};
+#[cfg(feature = "extras")]
 pub use envelope::{
     DiffKind, LicenseAuthority, LicenseEnvelope, LicenseEnvelopePayload, SignedDiffEnvelope,
-    WatermarkIssuanceRecord, MAX_ENVELOPE_BYTES, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT,
-    MSG_CHECKPOINT_RESTORE, MSG_CRDT_DIFF, MSG_SYNC_REQ,
+    WatermarkIssuanceRecord, MAX_CRDT_ENVELOPE_FRAME_BYTES, MAX_DIFF_BYTES, MAX_ENVELOPE_BYTES,
+    MAX_ENVELOPE_OVERHEAD, MSG_AVATAR_POS, MSG_CAPABILITY_GRANT, MSG_CHECKPOINT_RESTORE,
+    MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 #[cfg(feature = "extras")]
 pub use error::AssetError;
 #[cfg(feature = "extras")]
-pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
+pub use glb::{
+    AlphaMode, EmbeddedTexture, GpuUploadBuffer, MeshSubmesh, PbrMaterial, PbrTextureRef,
+    PrimitiveTopology, TextureSampler, VolatileMesh, GLB_MAGIC,
+};
 #[cfg(feature = "extras")]
 pub use health::{
     BadgeSeverity, BlockedActionKind, BlockedActionNotice, HealthStatus, ItemHealthBadge,
@@ -284,9 +315,10 @@ pub use report::{
 pub use runtime::InteractiveItemRuntime;
 #[cfg(feature = "full")]
 pub use session::{
-    read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
-    DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionCreatorRpcTransport,
-    SessionStats, SwarmMessage, VoiceFrame, WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
+    parse_peer_id, read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest,
+    BlockingSessionError, BlockingWorldSession, ChatFrame, DatagramChannel, InMemorySwarmHub,
+    PeerRole, RenderedAvatar, SessionCreatorRpcTransport, SessionStats, SwarmMessage, VoiceFrame,
+    WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
 };
 #[cfg(feature = "extras")]
 pub use social::{
@@ -299,7 +331,10 @@ pub use social::{
 #[cfg(feature = "extras")]
 pub use undo::{BuildUndoController, ClientBuildSession, UndoError};
 #[cfg(feature = "extras")]
-pub use verify::{verify_and_import_envelope, ImportOutcome, ModerationEvent, ModerationReason};
+pub use verify::{
+    verify_and_import_envelope, verify_envelope_for_doc, ImportOutcome, ModerationEvent,
+    ModerationReason,
+};
 #[cfg(feature = "extras")]
 pub use voice::{
     compute_spatial_audio, read_voice_signal_frame, send_voice_signal, send_voice_signals,

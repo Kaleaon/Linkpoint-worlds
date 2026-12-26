@@ -13,17 +13,27 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use iroh::EndpointId;
 use iroh_gossip::{Event, Gossip, GossipReceiver, GossipSender, TopicId};
-use loro::{ExportMode, LoroDoc, VersionVector};
+use loro::VersionVector;
 use n0_future::{Stream, StreamExt};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
+
+use crate::acl::current_unix_secs;
+use crate::crdt::AuthorizedWorldCrdt;
+use crate::envelope::{DiffKind, SignedDiffEnvelope, MAX_CRDT_ENVELOPE_FRAME_BYTES};
+use crate::verify::{verify_and_import_envelope, ModerationEvent, ModerationReason};
+
+/// Fixed byte header size of a `SyncResponse` payload (`requester` + `attempt` + `nonce`).
+const SYNC_RESP_HEADER_BYTES: usize = 32 + 4 + 8;
+/// Maximum accepted `MSG_SYNC_RESP` payload bytes before decoding.
+const MAX_SYNC_RESP_FRAME_BYTES: usize = SYNC_RESP_HEADER_BYTES + MAX_CRDT_ENVELOPE_FRAME_BYTES;
 
 pub const PLANET_TOPIC: TopicId = TopicId::from_bytes([7u8; 32]);
 
@@ -181,6 +191,7 @@ pub enum SwarmStatus {
     SyncCompleted {
         bytes: usize,
     },
+    Moderation(ModerationEvent),
     StreamTerminated {
         reason: String,
     },
@@ -264,7 +275,7 @@ fn emit_status(tx: &Option<mpsc::UnboundedSender<SwarmStatus>>, status: SwarmSta
 pub async fn run_planet_swarm_with_rejoin(
     role: &'static str,
     my_id: EndpointId,
-    doc: Arc<LoroDoc>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
     gossip: Gossip,
     bootstrap_peers: Vec<EndpointId>,
     shutdown: CancellationToken,
@@ -365,7 +376,7 @@ pub async fn run_planet_swarm_with_rejoin(
         let res = run_planet_swarm_stream(
             role,
             my_id,
-            Arc::clone(&doc),
+            Arc::clone(&world),
             sender,
             receiver,
             Arc::clone(&active_neighbors),
@@ -473,7 +484,7 @@ async fn wait_for_rejoin(
 pub async fn run_planet_swarm(
     role: &'static str,
     my_id: EndpointId,
-    doc: Arc<LoroDoc>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
     sender: GossipSender,
     mut receiver: GossipReceiver,
     shutdown: CancellationToken,
@@ -499,7 +510,7 @@ pub async fn run_planet_swarm(
     run_planet_swarm_stream(
         role,
         my_id,
-        doc,
+        world,
         sender,
         receiver,
         active_neighbors,
@@ -519,7 +530,7 @@ pub async fn run_planet_swarm(
 pub async fn run_planet_swarm_stream<S, E>(
     role: &'static str,
     my_id: EndpointId,
-    doc: Arc<LoroDoc>,
+    world: Arc<Mutex<AuthorizedWorldCrdt>>,
     sender: GossipSender,
     event_stream: S,
     active_neighbors: Arc<tokio::sync::RwLock<BTreeSet<EndpointId>>>,
@@ -534,10 +545,15 @@ where
 {
     let session_token = shutdown.child_token();
     let (diff_tx, mut diff_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let sub = doc.subscribe_local_update(Box::new(move |diff_bytes| {
-        let _ = diff_tx.send(diff_bytes.to_vec());
-        true
-    }));
+    let sub = {
+        let guard = world.lock().unwrap();
+        guard
+            .doc
+            .subscribe_local_update(Box::new(move |diff_bytes| {
+                let _ = diff_tx.send(diff_bytes.to_vec());
+                true
+            }))
+    };
 
     println!("Joined swarm as {my_id}!");
     emit_status(&status_tx, SwarmStatus::Joined { self_id: my_id });
@@ -551,7 +567,7 @@ where
 
     // Task 1: Sync request retry loop with bounded backoff.
     let sync_sender = sender.clone();
-    let sync_doc = Arc::clone(&doc);
+    let sync_world = Arc::clone(&world);
     let sync_token = session_token.clone();
     let sync_status = status_tx.clone();
     let sync_cfg = config.clone();
@@ -575,10 +591,14 @@ where
                     return Ok(());
                 }
 
+                let version_vector = {
+                    let guard = sync_world.lock().unwrap();
+                    guard.doc.oplog_vv()
+                };
                 let req = SyncRequest {
                     requester: my_id,
                     attempt,
-                    version_vector: sync_doc.oplog_vv(),
+                    version_vector,
                 };
                 emit_status(&sync_status, SwarmStatus::SyncRequested { attempt });
 
@@ -610,8 +630,9 @@ where
         }
     });
 
-    // Task 2: Outbound CRDT diff broadcaster (surfaces errors instead of swallowing).
+    // Task 2: Outbound CRDT diff broadcaster (wraps local diffs in SignedDiffEnvelope).
     let diff_sender = sender.clone();
+    let diff_world = Arc::clone(&world);
     let diff_token = session_token.clone();
     let diff_status = status_tx.clone();
     let crdt_out_task = tokio::spawn(async move {
@@ -622,9 +643,22 @@ where
                     let Some(diff) = maybe_diff else {
                         return Ok(());
                     };
-                    let mut framed = Vec::with_capacity(1 + diff.len());
-                    framed.push(MSG_CRDT_DIFF);
-                    framed.extend_from_slice(&diff);
+                    let framed = {
+                        let guard = diff_world.lock().unwrap();
+                        match guard.sign_incremental_diff(diff, current_unix_secs()) {
+                            Ok(env) => match env.encode_framed() {
+                                Ok(bytes) => bytes,
+                                Err(e) => {
+                                    eprintln!("[CRDT ERR] failed to encode signed diff envelope: {e}");
+                                    continue;
+                                }
+                            },
+                            Err(e) => {
+                                eprintln!("[EDIT BLOCKED] {e}");
+                                continue;
+                            }
+                        }
+                    };
                     if let Err(e) = diff_sender.broadcast(Bytes::from(framed)).await {
                         let err_str = e.to_string();
                         emit_status(
@@ -687,7 +721,7 @@ where
     });
 
     // Task 4: Local edit simulator (cancels cleanly on session teardown).
-    let edit_doc = Arc::clone(&doc);
+    let edit_world = Arc::clone(&world);
     let edit_token = session_token.clone();
     let edit_interval = config.edit_interval;
     let enable_edit_sim = config.enable_edit_sim;
@@ -702,11 +736,14 @@ where
             tokio::select! {
                 _ = edit_token.cancelled() => return Ok(()),
                 _ = interval.tick() => {
-                    let count = edit_counter.fetch_add(1, Ordering::Relaxed);
-                    let props = edit_doc.get_map("props");
-                    let key = format!("{}_{}", &my_id.to_string()[..6], count);
-                    let _ = props.insert(&key, count as i64);
-                    edit_doc.commit();
+                    let guard = edit_world.lock().unwrap();
+                    if guard.local_role().can_write() {
+                        let count = edit_counter.fetch_add(1, Ordering::Relaxed);
+                        let props = guard.doc.get_map("props");
+                        let key = format!("{}_{}", &my_id.to_string()[..6], count);
+                        let _ = props.insert(&key, count as i64);
+                        guard.doc.commit();
+                    }
                 }
             }
         }
@@ -802,19 +839,66 @@ where
 
                 match tag {
                     MSG_CRDT_DIFF => {
-                        if doc.import(payload).is_ok() {
-                            sync_received.notify_waiters();
-                            emit_status(
-                                &status_tx,
-                                SwarmStatus::SyncCompleted {
-                                    bytes: payload.len(),
+                        if payload.len() > MAX_CRDT_ENVELOPE_FRAME_BYTES {
+                            let mod_event = ModerationEvent {
+                                author_id: msg.delivered_from,
+                                acl_epoch: 0,
+                                kind: DiffKind::IncrementalDiff,
+                                reason: ModerationReason::PayloadTooLarge {
+                                    size: payload.len(),
+                                    max: MAX_CRDT_ENVELOPE_FRAME_BYTES,
                                 },
-                            );
-                            println!(
-                                "[CRDT] merged {}B diff -> props: {:?}",
-                                payload.len(),
-                                doc.get_map("props").get_deep_value()
-                            );
+                            };
+                            eprintln!("{mod_event}");
+                            emit_status(&status_tx, SwarmStatus::Moderation(mod_event));
+                            continue;
+                        }
+
+                        match SignedDiffEnvelope::decode(payload) {
+                            Ok(envelope) => {
+                                let res = {
+                                    let mut guard = world.lock().unwrap();
+                                    verify_and_import_envelope(
+                                        &mut guard,
+                                        &envelope,
+                                        current_unix_secs(),
+                                    )
+                                };
+                                match res {
+                                    Ok(_outcome) => {
+                                        sync_received.notify_waiters();
+                                        let bytes = envelope.diff_bytes.len();
+                                        emit_status(
+                                            &status_tx,
+                                            SwarmStatus::SyncCompleted { bytes },
+                                        );
+                                        let props_val = {
+                                            let guard = world.lock().unwrap();
+                                            guard.doc.get_map("props").get_deep_value()
+                                        };
+                                        println!(
+                                            "[CRDT] verified & merged {bytes}B diff -> props: {props_val:?}"
+                                        );
+                                    }
+                                    Err(mod_event) => {
+                                        eprintln!("{mod_event}");
+                                        emit_status(&status_tx, SwarmStatus::Moderation(mod_event));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let mod_event = ModerationEvent {
+                                    author_id: msg.delivered_from,
+                                    acl_epoch: 0,
+                                    kind: DiffKind::IncrementalDiff,
+                                    reason: ModerationReason::InvalidEnvelopeSignature,
+                                };
+                                eprintln!(
+                                    "[MODERATION] dropped unsigned or malformed MSG_CRDT_DIFF ({} bytes) before LoroDoc::import",
+                                    payload.len()
+                                );
+                                emit_status(&status_tx, SwarmStatus::Moderation(mod_event));
+                            }
                         }
                     }
                     MSG_AVATAR_POS => {
@@ -850,9 +934,22 @@ where
                         };
 
                         if elected == Some(my_id) {
-                            if let Ok(delta) = doc.export(ExportMode::updates(&req.version_vector))
-                            {
-                                let byte_len = delta.len();
+                            // Only the authoritative host can sign delta resync responses.
+                            let signed_delta = {
+                                let guard = world.lock().unwrap();
+                                if guard.is_host() {
+                                    guard
+                                        .export_authoritative_delta(&req.version_vector)
+                                        .ok()
+                                        .and_then(|env| {
+                                            let diff_len = env.diff_bytes.len();
+                                            env.encode().ok().map(|encoded| (encoded, diff_len))
+                                        })
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((delta, byte_len)) = signed_delta {
                                 let resp = SyncResponse {
                                     requester: req.requester,
                                     attempt: req.attempt,
@@ -882,21 +979,81 @@ where
                         }
                     }
                     MSG_SYNC_RESP => {
-                        if let Some(resp) = SyncResponse::decode(payload) {
-                            let byte_len = resp.delta.len();
-                            if doc.import(&resp.delta).is_ok() {
-                                if resp.requester == my_id {
-                                    sync_received.notify_waiters();
+                        if payload.len() > MAX_SYNC_RESP_FRAME_BYTES {
+                            let mod_event = ModerationEvent {
+                                author_id: msg.delivered_from,
+                                acl_epoch: 0,
+                                kind: DiffKind::AuthoritativeSnapshot,
+                                reason: ModerationReason::PayloadTooLarge {
+                                    size: payload.len(),
+                                    max: MAX_SYNC_RESP_FRAME_BYTES,
+                                },
+                            };
+                            eprintln!("{mod_event}");
+                            emit_status(&status_tx, SwarmStatus::Moderation(mod_event));
+                            continue;
+                        }
+
+                        let Some(resp) = SyncResponse::decode(payload) else {
+                            continue;
+                        };
+                        match SignedDiffEnvelope::decode(&resp.delta) {
+                            Ok(envelope) => {
+                                let res = {
+                                    let mut guard = world.lock().unwrap();
+                                    if envelope.author_id != guard.host_id() {
+                                        Err(ModerationEvent {
+                                            author_id: envelope.author_id,
+                                            acl_epoch: envelope.acl_epoch,
+                                            kind: envelope.kind,
+                                            reason: ModerationReason::HostOnlyOperation {
+                                                kind: DiffKind::AuthoritativeSnapshot,
+                                            },
+                                        })
+                                    } else {
+                                        verify_and_import_envelope(
+                                            &mut guard,
+                                            &envelope,
+                                            current_unix_secs(),
+                                        )
+                                    }
+                                };
+                                match res {
+                                    Ok(_outcome) => {
+                                        let byte_len = envelope.diff_bytes.len();
+                                        if resp.requester == my_id {
+                                            sync_received.notify_waiters();
+                                        }
+                                        emit_status(
+                                            &status_tx,
+                                            SwarmStatus::SyncCompleted { bytes: byte_len },
+                                        );
+                                        let props_val = {
+                                            let guard = world.lock().unwrap();
+                                            guard.doc.get_map("props").get_deep_value()
+                                        };
+                                        println!(
+                                            "[CRDT] verified & merged {byte_len}B host sync delta -> props: {props_val:?}"
+                                        );
+                                    }
+                                    Err(mod_event) => {
+                                        eprintln!("{mod_event}");
+                                        emit_status(&status_tx, SwarmStatus::Moderation(mod_event));
+                                    }
                                 }
-                                emit_status(
-                                    &status_tx,
-                                    SwarmStatus::SyncCompleted { bytes: byte_len },
+                            }
+                            Err(_) => {
+                                let mod_event = ModerationEvent {
+                                    author_id: msg.delivered_from,
+                                    acl_epoch: 0,
+                                    kind: DiffKind::AuthoritativeSnapshot,
+                                    reason: ModerationReason::InvalidEnvelopeSignature,
+                                };
+                                eprintln!(
+                                    "[MODERATION] dropped unsigned or malformed MSG_SYNC_RESP ({} bytes) before LoroDoc::import",
+                                    resp.delta.len()
                                 );
-                                println!(
-                                    "[CRDT] merged {}B sync delta -> props: {:?}",
-                                    byte_len,
-                                    doc.get_map("props").get_deep_value()
-                                );
+                                emit_status(&status_tx, SwarmStatus::Moderation(mod_event));
                             }
                         }
                     }
@@ -944,6 +1101,7 @@ where
 mod tests {
     use super::*;
     use iroh::SecretKey;
+    use loro::LoroDoc;
 
     fn random_id(seed: u8) -> EndpointId {
         SecretKey::from_bytes(&[seed; 32]).public()

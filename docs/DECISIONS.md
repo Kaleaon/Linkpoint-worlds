@@ -13,25 +13,26 @@
 
 ## Design decisions
 
-- **D1. Godot 4 via GDExtension + thin `linkpoint-core` facade over canonical `worlds-core` (Approved — see [ADR-0001](adr/ADR-0001-shared-rust-core-godot4-jolt.md), reconciled with D11).**
-  Godot 4 is locked as the 3D engine for native desktop, Android, and XR clients,
-  connected via GDExtension (`crates/linkpoint-gdext`) through `crates/linkpoint-core`,
-  which delegates networking, CRDT admission, and avatar packets to canonical `worlds-core`
-  (`default-features = false`). PlayCanvas is out of scope; the root Bevy vertical slice
-  also consumes `worlds-core` directly.
-- **D2. Thin `linkpoint-core` facade with UniFFI Kotlin bindings for `Linkpoint-Android` (reconciled with D11).**
-  Canonical `loro` CRDT world state (`WorldDoc` with D5 host-side admission), `iroh` P2P
-  transport (`ALPN = b"linkpoint-worlds/1"`), and validated 48-byte `AvatarPacket`s live
-  in `worlds-core` (one implementation per D11). `crates/linkpoint-core` delegates to
-  `worlds-core` (`default-features = false`), adds versioned compatibility schemas
-  (`schema_version: 1`) and `SphericalController` FFI helpers, and is exported to Kotlin
-  via `crates/linkpoint-uniffi` so `Linkpoint-Android` reuses the exact same identity,
-  ticket, admission, and sync logic. KMP modules (`world-format`) remain for
-  `.lpworld`/`.oar` tooling.
-- **D3. Jolt Physics (double-precision) as the Godot 4 physics backend (Approved — see [ADR-0001](adr/ADR-0001-shared-rust-core-godot4-jolt.md)).**
-  Jolt Physics with double-precision support is locked for planetary and ring-world
-  manifolds (`physics/3d/physics_engine="Jolt Physics"`, global gravity zeroed).
-  Rapier is removed.
+- **D1. ~~Godot 4 via GDExtension + shared Rust `linkpoint-core`~~ *(Superseded by D11 — see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1.1)*.**
+  Previously locked Godot 4 via `crates/linkpoint-gdext` and `linkpoint-core` while
+  removing Bevy and PlayCanvas. **Superseded:** `worlds-core` is the sole canonical
+  client core (`uniffi` and `c-abi` features embedded directly inside `worlds-core`),
+  feeding Filament 1.81.0 shells across Android, iOS, desktop, and XR. `crates/linkpoint-core`,
+  `crates/linkpoint-gdext`, and the standalone root Bevy/Rapier binary have been retired.
+- **D2. ~~Shared Rust `linkpoint-core` with separate `linkpoint-uniffi`~~ *(Superseded by D11 — see [SUBSYSTEM-SPECS.md](SUBSYSTEM-SPECS.md) §1.1)*.**
+  Previously placed manifold math, `loro` CRDT state, `iroh` P2P transport, 32-byte
+  `AvatarPacket`s, and versioned compatibility schemas (`SCHEMA_VERSION = 1`) in
+  `crates/linkpoint-core` + `crates/linkpoint-uniffi`. **Superseded:** all of these
+  contracts — upgraded to `f64` manifold math, 48-byte `AvatarPacket`s, `WorldDoc`
+  admission, ACLs, voice, safety, backup, procedural generation, and `compat`
+  (`SCHEMA_VERSION = 1`) — now live directly inside `worlds-core` behind the `uniffi`
+  (`worlds-core/src/ffi.rs`) and `c-abi` (`worlds-core/src/c_abi.rs`, `worlds_core.h`)
+  features. KMP modules (`world-format`) remain for `.lpworld`/`.oar` tooling.
+- **D3. ~~Jolt Physics (double-precision) as the Godot 4 physics backend~~ *(Superseded by D11)*.**
+  Previously locked Jolt Physics inside Godot 4 and removed Rapier. **Superseded:**
+  with Godot 4 and the root Bevy/Rapier binary retired, `worlds-core` owns deterministic
+  `f64` planetary and ring-world manifold kinematics (`manifold`/`terrain`) with
+  camera-relative `f32` projection at the FFI/C ABI boundary for Filament 1.81.0 shells.
 - **D4. Coordinate split is explicit.** Classic worlds: Z-up meters,
   region-shaped, exactly as shells render today. Manifold core math:
   right-handed Y-up. Conversion only at import boundaries.
@@ -97,15 +98,13 @@
     rule. The canonical suite runs relay-only on fixed ports
     18806/18807 and is fully inside `worlds-core/verify.sh` — no
     exclusions.
-  - **Workspace-wide consolidation completed**: `planet-mvp` and
-    `planet-gossip-mvp` have been retired (with their unique ACL session
-    and swarm E2E tests migrated into `worlds-core`), internal
+  - **Workspace-wide consolidation completed**: `planet-mvp`,
+    `planet-gossip-mvp`, `crates/linkpoint-*`, and the root Bevy crate
+    have been retired (with unique ACL session and swarm E2E tests plus
+    UniFFI/C-ABI bindings consolidated into `worlds-core`), and internal
     `worlds-core` modules (`direct`, `session`, `mesh`, `mesh_packet`,
-    `avatar`, `protocol`, `swarm`) now share the single canonical `ALPN`
-    (`b"linkpoint-worlds/1"`) and validated 48-byte `AvatarPacket`, and
-    both `crates/linkpoint-core` and the root `linkpoint-worlds` crate
-    delegate networking, avatar codecs, and Loro CRDTs to `worlds-core`
-    (`default-features = false`).
+    `avatar`, `protocol`, `swarm`) share the single canonical `ALPN`
+    (`b"linkpoint-worlds/1"`) and validated 48-byte `AvatarPacket`.
 - **D12. Keep iroh + Loro; admission envelope is the security core
   (Dec 14, 2026 research, [RESEARCH-2026-12-14.md](RESEARCH-2026-12-14.md)).**
   Nothing surveyed beats Rust `worlds-core` + iroh + Loro for Track B,

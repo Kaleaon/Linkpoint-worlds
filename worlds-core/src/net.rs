@@ -7,7 +7,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId, SecretKey, Signature};
@@ -27,7 +27,17 @@ use crate::packet::{flags, is_newer_tick, AvatarPacket};
 use crate::safety::PeerSafetyStore;
 #[cfg(feature = "gossip")]
 use crate::session::WorldSession;
+#[cfg(feature = "extras")]
+use crate::world::TopicId;
+#[cfg(not(feature = "extras"))]
+pub type TopicId = [u8; 32];
 use crate::world_doc::WorldDoc;
+
+/// Hardened 1-to-1 P2P host/join lifecycle re-exported under canonical `net`.
+#[cfg(feature = "extras")]
+pub mod direct {
+    pub use crate::direct::*;
+}
 
 /// Bounded capacity of the remote avatar pose stream. Slow consumers drop older
 /// poses rather than blocking network receive or growing memory unboundedly.
@@ -59,9 +69,13 @@ pub const TAG_CHAT: u8 = crate::chat::TAG_CHAT;
 /// Host -> peers: host-signed `SignedDiffEnvelope` with `DiffKind::CheckpointRestore`.
 /// Peers verify the host's Ed25519 signature and atomically replace their `WorldDoc`.
 const TAG_CHECKPOINT_RESTORE: u8 = 0x09;
+/// Optional joiner -> host access-control credentials sent immediately after
+/// `TAG_HELLO` and before `TAG_VV` to validate active `topic_id` and explicit
+/// host-approved invite tokens when the world is locked or topic-gated.
+const TAG_AUTH: u8 = 0x0A;
 /// Host -> peers: host-signed raw checkpoint restore frame (`[32B host][64B sig][snapshot]`),
 /// available even when `worlds-core` is compiled with `default-features = false`.
-const TAG_RAW_CHECKPOINT_RESTORE: u8 = 0x0A;
+const TAG_RAW_CHECKPOINT_RESTORE: u8 = 0x0B;
 const RAW_RESTORE_DOMAIN: &[u8] = b"linkpoint-worlds:checkpoint-restore:v1";
 
 fn encode_raw_checkpoint_restore(host_secret: &SecretKey, snapshot: &[u8]) -> Vec<u8> {
@@ -104,6 +118,78 @@ pub const EMOTE_DATAGRAM_TAG: u8 = 0xE1;
 pub const EMOTE_DATAGRAM_LEN: usize = 8;
 /// Wire length of a host-relayed emote datagram (`[32B origin EndpointId][8B emote]`).
 pub const RELAYED_EMOTE_LEN: usize = 32 + EMOTE_DATAGRAM_LEN;
+
+const MAX_AUTH_TOKEN_BYTES: usize = 512;
+
+/// Access-control credentials presented by a joining peer during the `iroh` handshake.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinAuth {
+    /// Expected active world topic ID from the signed invite.
+    pub topic_id: Option<TopicId>,
+    /// Optional explicit host-approved token (for example, an approved invite signature
+    /// or local-client host token) permitting entry even when the world is locked.
+    pub token: Option<String>,
+}
+
+impl JoinAuth {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut flags = 0u8;
+        if self.topic_id.is_some() {
+            flags |= 0x01;
+        }
+        if self.token.is_some() {
+            flags |= 0x02;
+        }
+        let mut buf = Vec::with_capacity(
+            1 + if self.topic_id.is_some() { 32 } else { 0 }
+                + self.token.as_ref().map_or(0, String::len),
+        );
+        buf.push(flags);
+        if let Some(topic) = self.topic_id {
+            buf.extend_from_slice(&topic);
+        }
+        if let Some(token) = &self.token {
+            buf.extend_from_slice(token.as_bytes());
+        }
+        buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, BoxError> {
+        let Some(&flags) = bytes.first() else {
+            return Err("empty auth frame".into());
+        };
+        if flags & !0x03 != 0 {
+            return Err("unknown auth frame flags".into());
+        }
+        let mut offset = 1usize;
+        let topic_id = if flags & 0x01 != 0 {
+            if bytes.len() < offset + 32 {
+                return Err("truncated topic_id in auth frame".into());
+            }
+            let mut topic = [0u8; 32];
+            topic.copy_from_slice(&bytes[offset..offset + 32]);
+            offset += 32;
+            Some(topic)
+        } else {
+            None
+        };
+        let token = if flags & 0x02 != 0 {
+            let token_bytes = &bytes[offset..];
+            if token_bytes.is_empty() || token_bytes.len() > MAX_AUTH_TOKEN_BYTES {
+                return Err("invalid auth token length".into());
+            }
+            let text = std::str::from_utf8(token_bytes)
+                .map_err(|_| -> BoxError { "auth token is not valid UTF-8".into() })?;
+            Some(text.to_string())
+        } else {
+            if offset != bytes.len() {
+                return Err("trailing bytes in auth frame".into());
+            }
+            None
+        };
+        Ok(Self { topic_id, token })
+    }
+}
 
 /// Default bound on concurrently hosted peers (B2 host loop).
 pub const MAX_PEERS: usize = 16;
@@ -258,6 +344,96 @@ pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, Ve
     Ok((tag, buf))
 }
 
+async fn host_handshake_with_access(
+    conn: &Connection,
+    state: &HostState,
+    peer: &str,
+) -> Result<(SendStream, RecvStream), BoxError> {
+    // Host opens the stream: a QUIC bi-stream is invisible to the peer
+    // until data flows, so joiner-open + host-accept deadlocks on snapshot.
+    let (mut send, mut recv) = conn.open_bi().await?;
+
+    write_frame(&mut send, TAG_HELLO, &[]).await?;
+
+    // Read optional TAG_AUTH followed by TAG_VV (bounded wait; a peer that
+    // sends nothing gets a snapshot when unlocked/un-gated, never a hang).
+    let (auth, peer_vv) = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
+        .await
+    {
+        Ok(Ok((TAG_AUTH, auth_bytes))) => {
+            let parsed = match JoinAuth::decode(&auth_bytes) {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = write_frame(&mut send, TAG_STATUS, b"invalid auth").await;
+                    let _ = send.finish();
+                    conn.close(3u32.into(), b"invalid auth");
+                    return Err(e);
+                }
+            };
+            let vv = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await
+            {
+                Ok(Ok((TAG_VV, bytes))) => Some(bytes),
+                _ => None,
+            };
+            (Some(parsed), vv)
+        }
+        Ok(Ok((TAG_VV, bytes))) => (None, Some(bytes)),
+        _ => (None, None),
+    };
+
+    // Enforce live lock and active topic_id policy after reading optional TAG_AUTH.
+    let rejection: Option<(u32, &'static [u8], &'static str)> = {
+        let policy = state.access.lock().unwrap_or_else(|e| e.into_inner());
+        let is_allowed_peer =
+            peer == state.host_id.to_string() || policy.allowed_peers.contains(peer);
+        let has_approved_token = auth
+            .as_ref()
+            .and_then(|a| a.token.as_deref())
+            .map(|t| policy.approved_tokens.contains(t))
+            .unwrap_or(false);
+
+        if policy.locked && !is_allowed_peer && !has_approved_token {
+            Some((2, b"world locked", "world locked"))
+        } else if let Some(expected_topic) = policy.topic_id {
+            if !is_allowed_peer && !has_approved_token {
+                let presented_topic = auth.as_ref().and_then(|a| a.topic_id);
+                if presented_topic != Some(expected_topic) {
+                    Some((3, b"topic rotated", "topic rotated"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((code, reason, err_msg)) = rejection {
+        let _ = write_frame(&mut send, TAG_STATUS, reason).await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(50), send.stopped()).await;
+        conn.close(code.into(), reason);
+        return Err(err_msg.into());
+    }
+
+    let (tag, payload) = {
+        let w = state.world.lock().await;
+        match peer_vv.as_deref().and_then(|vv| w.export_updates_since(vv)) {
+            Some(delta) => (TAG_DELTA, delta),
+            None => (TAG_SNAPSHOT, w.export_snapshot()),
+        }
+    };
+    tokio::time::timeout(
+        INITIAL_SYNC_WRITE_TIMEOUT,
+        write_frame(&mut send, tag, &payload),
+    )
+    .await
+    .map_err(|_| -> BoxError { "timed out writing initial sync frame".into() })??;
+    Ok((send, recv))
+}
+
 async fn host_handshake(
     conn: &Connection,
     world: &Mutex<WorldDoc>,
@@ -304,6 +480,15 @@ async fn join_handshake(
     ticket: &str,
     doc: &WorldDoc,
 ) -> Result<JoinHandshake, BoxError> {
+    join_handshake_with_auth(endpoint, ticket, doc, None).await
+}
+
+async fn join_handshake_with_auth(
+    endpoint: &Endpoint,
+    ticket: &str,
+    doc: &WorldDoc,
+    auth: Option<&JoinAuth>,
+) -> Result<JoinHandshake, BoxError> {
     let ticket = EndpointTicket::from_str(ticket)?;
     let conn = endpoint
         .connect(ticket.endpoint_addr().clone(), ALPN)
@@ -315,8 +500,15 @@ async fn join_handshake(
     if tag != TAG_HELLO {
         return Err(format!("expected hello frame, got tag {tag}").into());
     }
+    if let Some(auth) = auth {
+        write_frame(&mut send, TAG_AUTH, &auth.encode()).await?;
+    }
     write_frame(&mut send, TAG_VV, &doc.version_vector()).await?;
     let (tag, initial) = read_frame(&mut recv).await?;
+    if tag == TAG_STATUS {
+        let reason = String::from_utf8_lossy(&initial).to_string();
+        return Err(reason.into());
+    }
     if tag != TAG_SNAPSHOT && tag != TAG_DELTA {
         return Err(format!("expected snapshot/delta frame, got tag {tag}").into());
     }
@@ -537,6 +729,14 @@ pub enum HostEvent {
     DiffAdmitted(String),
 }
 
+#[derive(Debug, Default)]
+struct HostAccessPolicy {
+    locked: bool,
+    topic_id: Option<TopicId>,
+    allowed_peers: HashSet<String>,
+    approved_tokens: HashSet<String>,
+}
+
 struct HostState {
     host_id: EndpointId,
     world: Arc<Mutex<WorldDoc>>,
@@ -548,6 +748,7 @@ struct HostState {
     emote_tx: broadcast::Sender<(String, [u8; EMOTE_DATAGRAM_LEN])>,
     chat_tx: broadcast::Sender<ChatMessage>,
     event_tx: broadcast::Sender<HostEvent>,
+    access: std::sync::Mutex<HostAccessPolicy>,
 }
 
 impl HostState {
@@ -709,6 +910,7 @@ impl HostSession {
             emote_tx,
             chat_tx,
             event_tx,
+            access: std::sync::Mutex::new(HostAccessPolicy::default()),
         });
         let accept_ep = endpoint.clone();
         let accept_state = state.clone();
@@ -823,6 +1025,83 @@ impl HostSession {
         Ok(())
     }
 
+    /// Lock or unlock the hosted world. When locked, new unapproved connections
+    /// are rejected during the `iroh` handshake while the host's own identity
+    /// key and explicitly allowed peers/tokens remain permitted.
+    pub fn set_locked(&self, locked: bool) {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .locked = locked;
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .locked
+    }
+
+    /// Set or clear the active invite `topic_id` enforced on incoming connections.
+    pub fn set_topic_id(&self, topic_id: Option<TopicId>) {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .topic_id = topic_id;
+    }
+
+    pub fn topic_id(&self) -> Option<TopicId> {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .topic_id
+    }
+
+    /// Rotate the active `topic_id` to `next_topic` and clear any previously
+    /// approved invite tokens so older invite links are immediately rejected.
+    pub fn rotate_topic(&self, next_topic: TopicId) {
+        let mut policy = self.state.access.lock().unwrap_or_else(|e| e.into_inner());
+        policy.topic_id = Some(next_topic);
+        policy.approved_tokens.clear();
+    }
+
+    /// Authorize a specific peer endpoint ID (e.g. a local 3D client identity)
+    /// to connect even when the world is locked or topic-gated.
+    pub fn allow_peer(&self, peer_id: impl Into<String>) {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allowed_peers
+            .insert(peer_id.into());
+    }
+
+    /// Register an explicit host-approved token (e.g. an approved invite
+    /// signature or local client token) that bypasses the lock gate until
+    /// `rotate_topic` is called.
+    pub fn approve_token(&self, token: impl Into<String>) {
+        self.state
+            .access
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .approved_tokens
+            .insert(token.into());
+    }
+
+    /// Access the live `LoroWorldDoc` managed by this host session.
+    pub fn world(&self) -> &Arc<Mutex<WorldDoc>> {
+        &self.state.world
+    }
+
+    /// Export a full `LoroWorldDoc` binary snapshot from the live hosted world.
+    pub async fn export_snapshot(&self) -> Vec<u8> {
+        self.state.world.lock().await.export_snapshot()
+    }
+
     /// Host-only: atomically restore the hosted world from `snapshot_bytes` while
     /// preserving current editor grants/revocations, persist via `on_change`, and
     /// broadcast a host-signed `DiffKind::CheckpointRestore` envelope to all connected peers.
@@ -869,7 +1148,17 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
         conn.close(1u32.into(), b"world full");
         return;
     }
-    let Ok((send, mut recv)) = host_handshake(&conn, &state.world).await else {
+    // Fast-path reject when locked and no explicit host-approved tokens exist.
+    {
+        let policy = state.access.lock().unwrap_or_else(|e| e.into_inner());
+        let is_allowed_peer =
+            peer == state.host_id.to_string() || policy.allowed_peers.contains(&peer);
+        if policy.locked && !is_allowed_peer && policy.approved_tokens.is_empty() {
+            conn.close(2u32.into(), b"world locked");
+            return;
+        }
+    }
+    let Ok((send, mut recv)) = host_handshake_with_access(&conn, &state, &peer).await else {
         return;
     };
     let send = Arc::new(Mutex::new(send));
@@ -1033,7 +1322,19 @@ impl PeerSession {
         doc: WorldDoc,
         display_name: Option<&str>,
     ) -> Result<Self, BoxError> {
-        Self::join_with_safety(endpoint, ticket, doc, display_name, None).await
+        Self::join_with_safety_and_auth(endpoint, ticket, doc, display_name, None, None).await
+    }
+
+    /// Join a hosted world presenting explicit access-control credentials
+    /// (active `topic_id` and/or host-approved token) during the `iroh` handshake.
+    pub async fn join_with_auth(
+        endpoint: &Endpoint,
+        ticket: &str,
+        doc: WorldDoc,
+        display_name: Option<&str>,
+        auth: Option<JoinAuth>,
+    ) -> Result<Self, BoxError> {
+        Self::join_with_safety_and_auth(endpoint, ticket, doc, display_name, None, auth).await
     }
 
     /// Join a hosted world with an optional local [`PeerSafetyStore`].
@@ -1046,6 +1347,19 @@ impl PeerSession {
         display_name: Option<&str>,
         safety: Option<Arc<crate::safety::PeerSafetyStore>>,
     ) -> Result<Self, BoxError> {
+        Self::join_with_safety_and_auth(endpoint, ticket, doc, display_name, safety, None).await
+    }
+
+    /// Join a hosted world with both an optional [`PeerSafetyStore`] and
+    /// optional [`JoinAuth`] credentials.
+    pub async fn join_with_safety_and_auth(
+        endpoint: &Endpoint,
+        ticket: &str,
+        doc: WorldDoc,
+        display_name: Option<&str>,
+        safety: Option<Arc<crate::safety::PeerSafetyStore>>,
+        auth: Option<JoinAuth>,
+    ) -> Result<Self, BoxError> {
         let JoinHandshake {
             conn,
             host,
@@ -1054,7 +1368,7 @@ impl PeerSession {
             delta,
             initial_bytes,
             snapshot_entities,
-        } = join_handshake(endpoint, ticket, &doc).await?;
+        } = join_handshake_with_auth(endpoint, ticket, &doc, auth.as_ref()).await?;
         // Re-wrap so owner reflects the imported document.
         let safety_store = safety
             .clone()
@@ -1316,7 +1630,6 @@ impl PeerSession {
             _ => None,
         }
     }
-
     /// Send a CRDT diff for host admission; returns the host's verdict.
     pub async fn send_diff(&self, diff: &[u8]) -> Result<String, BoxError> {
         {

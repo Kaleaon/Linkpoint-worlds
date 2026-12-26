@@ -32,6 +32,13 @@ const ENVELOPE_DOMAIN: &[u8] = b"linkpoint-worlds:signed-diff-envelope:v1";
 /// Maximum accepted diff payload size (8 MiB) to guard against memory exhaustion.
 pub const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
 
+/// Maximum serialized metadata overhead (author ID, signature, optional capability token, framing)
+/// allowed on top of `MAX_DIFF_BYTES` before rejecting an incoming CRDT envelope frame.
+pub const MAX_ENVELOPE_OVERHEAD: usize = 4096;
+
+/// Strict upper bound for an encoded `SignedDiffEnvelope` frame payload before decoding.
+pub const MAX_CRDT_ENVELOPE_FRAME_BYTES: usize = MAX_DIFF_BYTES + MAX_ENVELOPE_OVERHEAD;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffKind {
     /// Regular incremental CRDT update (`scene` / `terrain` edits).
