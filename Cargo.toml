@@ -35,6 +35,8 @@ glam = "0.29"
 iroh = "1"
 iroh-tickets = "1"
 loro = "1"
+serde.workspace = true
+serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
 
 [features]
