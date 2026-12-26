@@ -605,3 +605,112 @@ fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
     peer1.shutdown();
     host.shutdown();
 }
+
+#[test]
+fn two_peers_sync_transform_recolor_duplicate_and_local_only_undo() {
+    let mut host = NetHandle::start_local(NetMode::Host {
+        seed: 777,
+        radius: 32.0,
+        world_path: None,
+        no_save: true,
+    });
+    let ticket = wait_for_ticket(&host, Duration::from_secs(10));
+
+    let mut peer1 = NetHandle::start_local(NetMode::Join { ticket });
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = peer1.drain_events();
+            let _ = host.drain_events();
+            peer1.crdt.world_params() == Some((777, 32.0))
+        }),
+        "peer1 did not receive initial snapshot"
+    );
+
+    // Host spawns, transforms, recolors, and duplicates a prop.
+    let host_prop_id = host
+        .crdt
+        .spawn_prop(
+            PropKind::Cube,
+            [0.0, 32.5, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            PropKind::Cube.default_color(),
+        )
+        .expect("host spawn");
+
+    let rot = [0.0, 0.70710677, 0.0, 0.70710677];
+    let scale = [2.0, 3.5, 0.5];
+    let color = [0.22, 0.80, 0.48, 1.0];
+    host.crdt.begin_undo_gesture().expect("begin gesture");
+    host.crdt
+        .transform_prop(host_prop_id, [1.5, 32.5, -2.0], rot, scale)
+        .expect("transform");
+    host.crdt
+        .recolor_prop(host_prop_id, color)
+        .expect("recolor");
+    host.crdt.end_undo_gesture();
+
+    let dup_id = host
+        .crdt
+        .duplicate_prop(host_prop_id, [4.0, 32.5, -2.0])
+        .expect("duplicate");
+
+    // Peer spawns its own prop concurrently.
+    let peer_prop_id = peer1
+        .crdt
+        .spawn_prop(
+            PropKind::Sphere,
+            [-5.0, 32.5, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.2, 1.2, 1.2],
+            [0.64, 0.36, 0.90, 1.0],
+        )
+        .expect("peer spawn");
+
+    // Both peers converge to 3 props with exact transform, scale, and color.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = host.drain_events();
+            let _ = peer1.drain_events();
+            let peer_dup = peer1.crdt.get_prop(dup_id);
+            host.crdt.list_props().len() == 3
+                && peer1.crdt.list_props().len() == 3
+                && peer_dup.is_some_and(|p| {
+                    p.kind == PropKind::Cube
+                        && p.pos == [4.0, 32.5, -2.0]
+                        && p.rot == rot
+                        && p.scale == scale
+                        && p.color == color
+                })
+        }),
+        "peers did not converge on transform, recolor, and duplicate"
+    );
+
+    // Host undoes its duplicate: duplicate disappears on both peers, while peer1's prop stays.
+    assert!(host.crdt.undo().expect("host undo duplicate"));
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = host.drain_events();
+            let _ = peer1.drain_events();
+            host.crdt.get_prop(dup_id).is_none()
+                && peer1.crdt.get_prop(dup_id).is_none()
+                && host.crdt.get_prop(peer_prop_id).is_some()
+                && peer1.crdt.get_prop(peer_prop_id).is_some()
+        }),
+        "local-only undo did not propagate cleanly without affecting remote peer prop"
+    );
+
+    // Host redoes its duplicate: duplicate reappears on both peers.
+    assert!(host.crdt.redo().expect("host redo duplicate"));
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            let _ = host.drain_events();
+            let _ = peer1.drain_events();
+            peer1.crdt.get_prop(dup_id).is_some()
+        }),
+        "redo did not propagate to peer1"
+    );
+
+    peer1.shutdown();
+    host.shutdown();
+}

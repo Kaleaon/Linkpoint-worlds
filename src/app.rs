@@ -11,10 +11,15 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::MouseMotion;
 use bevy::input::ButtonState;
 use bevy::prelude::*;
-use bevy::window::WindowCloseRequested;
+use bevy::window::{PrimaryWindow, WindowCloseRequested};
 use bevy_rapier3d::prelude::*;
 use loro::TreeID;
 
+use crate::build_tools::{
+    apply_rotate_drag, apply_scale_drag, apply_translate_drag, compute_duplicate_position,
+    gizmo_axes_for_mode, pick_gizmo_axis, ray_axis_param, ray_plane_hit, BuildToolsState,
+    GizmoAxis, GizmoDragState, GizmoMode, InspectorField, InspectorUiState, COLOR_PALETTE,
+};
 use crate::controller::{SphericalController, StepInput};
 use crate::crdt::{PeerProfile, PropKind, SceneProp};
 use crate::net::{NetEvent, NetHandle, NetMode};
@@ -218,6 +223,8 @@ pub fn run_app(mode: NetMode) {
         .insert_resource(SyncedProps::default())
         .insert_resource(RemoteAvatars::default())
         .insert_resource(ChatUiState::default())
+        .insert_resource(BuildToolsState::default())
+        .insert_resource(InspectorUiState::default())
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!("Linkpoint Worlds — Spherical Vertical Slice ({mode_label})"),
@@ -229,27 +236,42 @@ pub fn run_app(mode: NetMode) {
         .add_plugins(RapierPhysicsPlugin::<NoUserData>::default())
         .add_systems(
             Startup,
-            (configure_rapier_zero_gravity, setup_scene, setup_hud),
+            (
+                configure_rapier_zero_gravity,
+                setup_scene,
+                setup_hud,
+                setup_inspector_ui,
+            ),
         )
         .add_systems(
             Update,
             (
-                poll_network_events,
-                chat_input_system,
-                rebuild_planet_if_needed,
-                player_controller_system,
-                emote_and_avatar_input_system,
-                placement_reticle_system,
-                prop_editing_system,
-                sync_crdt_props_system,
-                autosave_and_exit_system,
-                sync_remote_avatars_system,
-                sync_remote_avatar_visuals_system,
-                animate_avatars_system,
-                update_remote_nameplates_system,
-                stream_local_avatar_system,
-                update_hud_system,
-                update_chat_hud_system,
+                (
+                    poll_network_events,
+                    chat_input_system,
+                    inspector_text_input_system,
+                    rebuild_planet_if_needed,
+                    player_controller_system,
+                    emote_and_avatar_input_system,
+                    placement_reticle_system,
+                    inspector_ui_interaction_system,
+                    gizmo_interaction_and_draw_system,
+                    prop_editing_system,
+                )
+                    .chain(),
+                (
+                    sync_crdt_props_system,
+                    autosave_and_exit_system,
+                    sync_remote_avatars_system,
+                    sync_remote_avatar_visuals_system,
+                    animate_avatars_system,
+                    update_remote_nameplates_system,
+                    stream_local_avatar_system,
+                    update_hud_system,
+                    update_chat_hud_system,
+                    update_inspector_ui_system,
+                )
+                    .chain(),
             )
                 .chain(),
         )
@@ -394,6 +416,61 @@ struct RemoteNameplate {
 #[derive(Component)]
 struct RemoteNameplateText {
     peer_slot: u8,
+}
+
+#[derive(Component)]
+struct InspectorPanelRoot;
+
+#[derive(Component)]
+struct InspectorHeaderText;
+
+#[derive(Component)]
+struct InspectorFieldButton {
+    field: InspectorField,
+}
+
+#[derive(Component)]
+struct InspectorFieldValueText {
+    field: InspectorField,
+}
+
+#[derive(Component)]
+struct InspectorNudgeButton {
+    field: InspectorField,
+    delta_sign: f32,
+}
+
+#[derive(Component)]
+struct InspectorSwatchButton {
+    color: [f32; 4],
+}
+
+#[derive(Component)]
+struct InspectorModeButton {
+    mode: GizmoMode,
+}
+
+#[derive(Component)]
+struct InspectorSnapButton;
+
+#[derive(Component)]
+struct InspectorSnapText;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorAction {
+    Duplicate,
+    Undo,
+    Redo,
+    Delete,
+}
+
+#[derive(Component)]
+struct InspectorActionButton(InspectorAction);
+
+/// Returns `true` whenever world/build keyboard shortcuts must be suppressed because
+/// chat input or an Object Inspector numeric field currently has keyboard focus.
+pub fn build_shortcuts_blocked(chat_active: bool, inspector_focused: bool) -> bool {
+    chat_active || inspector_focused
 }
 
 fn configure_rapier_zero_gravity(mut rapier_cfg: Query<&mut RapierConfiguration>) {
@@ -555,6 +632,250 @@ fn setup_hud(mut commands: Commands) {
         });
 }
 
+fn setup_inspector_ui(mut commands: Commands) {
+    commands
+        .spawn((
+            InspectorPanelRoot,
+            Interaction::default(),
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(12.0),
+                right: Val::Px(12.0),
+                width: Val::Px(292.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(4.0),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.05, 0.07, 0.14, 0.88)),
+            Visibility::Hidden,
+        ))
+        .with_children(|panel| {
+            panel.spawn((
+                InspectorHeaderText,
+                Text::new("Object Inspector [I]\nNo prop selected"),
+                TextFont {
+                    font_size: 13.0,
+                    ..default()
+                },
+                TextColor(Color::srgb(0.95, 0.97, 1.0)),
+            ));
+
+            // Gizmo mode & snap toggle row.
+            panel
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(4.0),
+                    margin: UiRect::vertical(Val::Px(3.0)),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for mode in [GizmoMode::Translate, GizmoMode::Rotate, GizmoMode::Scale] {
+                        row.spawn((
+                            Button,
+                            InspectorModeButton { mode },
+                            Node {
+                                padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.16, 0.22, 0.34)),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                Text::new(mode.short_label()),
+                                TextFont {
+                                    font_size: 12.0,
+                                    ..default()
+                                },
+                                TextColor(Color::WHITE),
+                            ));
+                        });
+                    }
+
+                    row.spawn((
+                        Button,
+                        InspectorSnapButton,
+                        Node {
+                            padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgb(0.16, 0.22, 0.34)),
+                    ))
+                    .with_children(|btn| {
+                        btn.spawn((
+                            InspectorSnapText,
+                            Text::new("Snap: OFF"),
+                            TextFont {
+                                font_size: 12.0,
+                                ..default()
+                            },
+                            TextColor(Color::WHITE),
+                        ));
+                    });
+                });
+
+            // Numeric fields for Position, Euler Rotation, Scale, and RGBA Color.
+            for field in InspectorField::ALL {
+                panel
+                    .spawn(Node {
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(4.0),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn((
+                            Text::new(field.label()),
+                            Node {
+                                width: Val::Px(62.0),
+                                ..default()
+                            },
+                            TextFont {
+                                font_size: 12.0,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.82, 0.88, 0.96)),
+                        ));
+
+                        row.spawn((
+                            Button,
+                            InspectorNudgeButton {
+                                field,
+                                delta_sign: -1.0,
+                            },
+                            Node {
+                                width: Val::Px(22.0),
+                                justify_content: JustifyContent::Center,
+                                padding: UiRect::vertical(Val::Px(2.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.18, 0.22, 0.32)),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                Text::new("-"),
+                                TextFont {
+                                    font_size: 12.0,
+                                    ..default()
+                                },
+                                TextColor(Color::WHITE),
+                            ));
+                        });
+
+                        row.spawn((
+                            Button,
+                            InspectorFieldButton { field },
+                            Node {
+                                flex_grow: 1.0,
+                                padding: UiRect::axes(Val::Px(6.0), Val::Px(2.0)),
+                                justify_content: JustifyContent::FlexEnd,
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.10, 0.13, 0.22)),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                InspectorFieldValueText { field },
+                                Text::new("0.00"),
+                                TextFont {
+                                    font_size: 12.0,
+                                    ..default()
+                                },
+                                TextColor(Color::srgb(0.95, 0.98, 1.0)),
+                            ));
+                        });
+
+                        row.spawn((
+                            Button,
+                            InspectorNudgeButton {
+                                field,
+                                delta_sign: 1.0,
+                            },
+                            Node {
+                                width: Val::Px(22.0),
+                                justify_content: JustifyContent::Center,
+                                padding: UiRect::vertical(Val::Px(2.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.18, 0.22, 0.32)),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                Text::new("+"),
+                                TextFont {
+                                    font_size: 12.0,
+                                    ..default()
+                                },
+                                TextColor(Color::WHITE),
+                            ));
+                        });
+                    });
+            }
+
+            // Color palette swatches row.
+            panel
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(4.0),
+                    margin: UiRect::top(Val::Px(4.0)),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for &(_, rgba) in COLOR_PALETTE {
+                        row.spawn((
+                            Button,
+                            InspectorSwatchButton { color: rgba },
+                            Node {
+                                width: Val::Px(28.0),
+                                height: Val::Px(22.0),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(rgba[0], rgba[1], rgba[2], rgba[3])),
+                        ));
+                    }
+                });
+
+            // Quick action buttons row.
+            panel
+                .spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    column_gap: Val::Px(4.0),
+                    margin: UiRect::top(Val::Px(4.0)),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for (action, label) in [
+                        (InspectorAction::Duplicate, "Dup"),
+                        (InspectorAction::Undo, "Undo"),
+                        (InspectorAction::Redo, "Redo"),
+                        (InspectorAction::Delete, "Del"),
+                    ] {
+                        row.spawn((
+                            Button,
+                            InspectorActionButton(action),
+                            Node {
+                                flex_grow: 1.0,
+                                justify_content: JustifyContent::Center,
+                                padding: UiRect::vertical(Val::Px(4.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgb(0.18, 0.24, 0.36)),
+                        ))
+                        .with_children(|btn| {
+                            btn.spawn((
+                                Text::new(label),
+                                TextFont {
+                                    font_size: 12.0,
+                                    ..default()
+                                },
+                                TextColor(Color::WHITE),
+                            ));
+                        });
+                    }
+                });
+        });
+}
+
 fn poll_network_events(
     net: Res<NetResource>,
     mut world_state: ResMut<WorldState>,
@@ -667,8 +988,13 @@ fn chat_input_system(
     mut key_events: EventReader<KeyboardInput>,
     net: Res<NetResource>,
     remote_avatars: Res<RemoteAvatars>,
+    inspector_ui: Res<InspectorUiState>,
     mut chat_ui: ResMut<ChatUiState>,
 ) {
+    if inspector_ui.is_text_focused() {
+        key_events.clear();
+        return;
+    }
     if !chat_ui.input_active {
         // Drain stale key events while chat is unfocused.
         key_events.clear();
@@ -734,6 +1060,110 @@ fn chat_input_system(
     }
 }
 
+fn apply_inspector_field_value(
+    net: &NetHandle,
+    world_state: &mut WorldState,
+    field: InspectorField,
+    value: f32,
+) {
+    if !value.is_finite() {
+        world_state.status_line = "Inspector value must be finite".to_string();
+        return;
+    }
+    let Some(id) = world_state.selected_prop else {
+        return;
+    };
+    let Some(prop) = net.crdt.get_prop(id) else {
+        world_state.selected_prop = None;
+        return;
+    };
+    let (pos, rot, scale, color) = field.apply_to_prop(&prop, value);
+    let res = if field.is_color() {
+        net.crdt.recolor_prop(id, color)
+    } else {
+        net.crdt.transform_prop(id, pos, rot, scale)
+    };
+    match res {
+        Ok(()) => {
+            world_state.crdt_dirty = true;
+            world_state.mark_autosave_dirty();
+            world_state.status_line = format!("Updated {}", field.label());
+        }
+        Err(err) => {
+            world_state.status_line = format!("Inspector update failed: {err}");
+        }
+    }
+}
+
+fn inspector_text_input_system(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut key_events: EventReader<KeyboardInput>,
+    net: Res<NetResource>,
+    chat_ui: Res<ChatUiState>,
+    mut world_state: ResMut<WorldState>,
+    mut inspector_ui: ResMut<InspectorUiState>,
+) {
+    if chat_ui.input_active || !inspector_ui.is_text_focused() {
+        key_events.clear();
+        return;
+    }
+
+    let Some(field) = inspector_ui.focused_field else {
+        key_events.clear();
+        return;
+    };
+
+    if keys.just_pressed(KeyCode::Escape) {
+        inspector_ui.clear_focus();
+        key_events.clear();
+        return;
+    }
+
+    let commit_enter = keys.just_pressed(KeyCode::Enter);
+    let commit_tab = keys.just_pressed(KeyCode::Tab);
+    if commit_enter || commit_tab {
+        if let Ok(parsed) = inspector_ui.edit_buffer.trim().parse::<f32>() {
+            apply_inspector_field_value(&net.0, &mut world_state, field, parsed);
+        } else {
+            world_state.status_line = format!("Invalid number for {}", field.label());
+        }
+        if commit_tab {
+            let next_field = field.next();
+            inspector_ui.focused_field = Some(next_field);
+            inspector_ui.edit_buffer = world_state
+                .selected_prop
+                .and_then(|id| net.0.crdt.get_prop(id))
+                .map(|p| format!("{:.2}", next_field.read_from_prop(&p)))
+                .unwrap_or_default();
+        } else {
+            inspector_ui.clear_focus();
+        }
+        key_events.clear();
+        return;
+    }
+
+    for ev in key_events.read() {
+        if ev.state != ButtonState::Pressed {
+            continue;
+        }
+        match &ev.logical_key {
+            Key::Backspace => {
+                inspector_ui.edit_buffer.pop();
+            }
+            Key::Character(s) => {
+                for ch in s.chars() {
+                    if (ch.is_ascii_digit() || ch == '.' || ch == '-')
+                        && inspector_ui.edit_buffer.len() < 16
+                    {
+                        inspector_ui.edit_buffer.push(ch);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn rebuild_planet_if_needed(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -791,7 +1221,11 @@ fn player_controller_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut mouse_motion: EventReader<MouseMotion>,
-    (world_state, chat_ui): (Res<WorldState>, Res<ChatUiState>),
+    (world_state, chat_ui, inspector_ui): (
+        Res<WorldState>,
+        Res<ChatUiState>,
+        Res<InspectorUiState>,
+    ),
     mut player_q: Query<(&mut LocalPlayer, &mut Transform, &mut Velocity)>,
     mut camera_q: Query<&mut Transform, (With<OrbitCamera>, Without<LocalPlayer>)>,
 ) {
@@ -800,15 +1234,22 @@ fn player_controller_system(
     };
 
     let dt = time.delta_secs().min(0.05);
+    let shortcuts_blocked =
+        build_shortcuts_blocked(chat_ui.input_active, inspector_ui.is_text_focused());
+    let has_selection = world_state.selected_prop.is_some();
+    let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+
     let mut move_input = Vec2::ZERO;
-    if !chat_ui.input_active {
+    if !shortcuts_blocked {
         if keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp) {
             move_input.y += 1.0;
         }
-        if keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown) {
+        if (!has_selection && keys.pressed(KeyCode::KeyS)) || keys.pressed(KeyCode::ArrowDown) {
             move_input.y -= 1.0;
         }
-        if keys.pressed(KeyCode::KeyD) || keys.pressed(KeyCode::ArrowRight) {
+        if (!(has_selection && shift_held) && keys.pressed(KeyCode::KeyD))
+            || keys.pressed(KeyCode::ArrowRight)
+        {
             move_input.x += 1.0;
         }
         if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) {
@@ -825,14 +1266,15 @@ fn player_controller_system(
         look_delta = raw_mouse * 0.005;
     }
     // Keyboard camera orbit fallback for trackpads/testing.
-    if !chat_ui.input_active {
+    // `R` is gated off while a prop is selected so it cleanly switches to Rotate gizmo mode.
+    if !shortcuts_blocked {
         if keys.pressed(KeyCode::KeyQ) {
             look_delta.x -= 1.8 * dt;
         }
         if keys.pressed(KeyCode::KeyE) {
             look_delta.x += 1.8 * dt;
         }
-        if keys.pressed(KeyCode::KeyR) {
+        if !has_selection && keys.pressed(KeyCode::KeyR) {
             look_delta.y -= 1.2 * dt;
         }
         if keys.pressed(KeyCode::KeyF) {
@@ -843,7 +1285,7 @@ fn player_controller_system(
     let dir = player_tf.translation.normalize_or(Vec3::Y);
     let ground_r = surface_radius_at(dir, world_state.params.seed, world_state.params.radius);
     let is_grounded = player_tf.translation.length() <= ground_r + 1.35;
-    let jump_pressed = !chat_ui.input_active && keys.just_pressed(KeyCode::Space);
+    let jump_pressed = !shortcuts_blocked && keys.just_pressed(KeyCode::Space);
 
     let (new_vel, cam_pos, cam_rot) = player.controller.compute_step_velocity(StepInput {
         planet_center: Vec3::ZERO,
@@ -870,12 +1312,12 @@ fn player_controller_system(
 fn emote_and_avatar_input_system(
     keys: Res<ButtonInput<KeyCode>>,
     net: Res<NetResource>,
-    chat_ui: Res<ChatUiState>,
+    (chat_ui, inspector_ui): (Res<ChatUiState>, Res<InspectorUiState>),
     mut world_state: ResMut<WorldState>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     local_visual_q: Query<&MeshMaterial3d<StandardMaterial>, With<LocalAvatarVisual>>,
 ) {
-    if chat_ui.input_active {
+    if build_shortcuts_blocked(chat_ui.input_active, inspector_ui.is_text_focused()) {
         return;
     }
     let triggered_emote = if keys.just_pressed(KeyCode::Digit4) {
@@ -1010,17 +1452,529 @@ fn placement_reticle_system(
     reticle_tf.rotation = rot;
 }
 
+fn execute_duplicate_selected(net: &NetHandle, world_state: &mut WorldState) {
+    let Some(id) = world_state.selected_prop else {
+        return;
+    };
+    let Some(prop) = net.crdt.get_prop(id) else {
+        world_state.selected_prop = None;
+        return;
+    };
+    let new_pos =
+        compute_duplicate_position(Vec3::from_array(prop.pos), Vec3::from_array(prop.scale));
+    match net.crdt.duplicate_prop(id, new_pos.to_array()) {
+        Ok(new_id) => {
+            world_state.selected_prop = Some(new_id);
+            world_state.crdt_dirty = true;
+            world_state.mark_autosave_dirty();
+            world_state.status_line = format!("Duplicated {}", prop.kind.label());
+        }
+        Err(err) => {
+            world_state.status_line = format!("Duplicate failed: {err}");
+        }
+    }
+}
+
+fn execute_undo(net: &NetHandle, world_state: &mut WorldState, build_tools: &mut BuildToolsState) {
+    build_tools.active_drag = None;
+    match net.crdt.undo() {
+        Ok(true) => {
+            if let Some(id) = world_state.selected_prop {
+                if net.crdt.get_prop(id).is_none() {
+                    world_state.selected_prop = None;
+                }
+            }
+            world_state.crdt_dirty = true;
+            world_state.mark_autosave_dirty();
+            world_state.status_line = "Undid last build action".to_string();
+        }
+        Ok(false) => {
+            world_state.status_line = "Nothing to undo".to_string();
+        }
+        Err(err) => {
+            world_state.status_line = format!("Undo failed: {err}");
+        }
+    }
+}
+
+fn execute_redo(net: &NetHandle, world_state: &mut WorldState, build_tools: &mut BuildToolsState) {
+    build_tools.active_drag = None;
+    match net.crdt.redo() {
+        Ok(true) => {
+            if let Some(id) = world_state.selected_prop {
+                if net.crdt.get_prop(id).is_none() {
+                    world_state.selected_prop = None;
+                }
+            }
+            world_state.crdt_dirty = true;
+            world_state.mark_autosave_dirty();
+            world_state.status_line = "Redid build action".to_string();
+        }
+        Ok(false) => {
+            world_state.status_line = "Nothing to redo".to_string();
+        }
+        Err(err) => {
+            world_state.status_line = format!("Redo failed: {err}");
+        }
+    }
+}
+
+fn execute_delete_selected(
+    net: &NetHandle,
+    world_state: &mut WorldState,
+    build_tools: &mut BuildToolsState,
+) {
+    build_tools.active_drag = None;
+    if let Some(id) = world_state.selected_prop.take() {
+        if net.crdt.delete_prop(id).is_ok() {
+            world_state.crdt_dirty = true;
+            world_state.mark_autosave_dirty();
+            world_state.status_line = "Deleted selected prop".to_string();
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn inspector_ui_interaction_system(
+    net: Res<NetResource>,
+    (mut world_state, mut build_tools, mut inspector_ui): (
+        ResMut<WorldState>,
+        ResMut<BuildToolsState>,
+        ResMut<InspectorUiState>,
+    ),
+    panel_q: Query<&Interaction, With<InspectorPanelRoot>>,
+    field_btns: Query<(&Interaction, &InspectorFieldButton), Changed<Interaction>>,
+    nudge_btns: Query<(&Interaction, &InspectorNudgeButton), Changed<Interaction>>,
+    swatch_btns: Query<(&Interaction, &InspectorSwatchButton), Changed<Interaction>>,
+    (mode_btns, snap_btns, action_btns, all_btns): (
+        Query<(&Interaction, &InspectorModeButton), Changed<Interaction>>,
+        Query<&Interaction, (With<InspectorSnapButton>, Changed<Interaction>)>,
+        Query<(&Interaction, &InspectorActionButton), Changed<Interaction>>,
+        Query<&Interaction, With<Button>>,
+    ),
+) {
+    if !inspector_ui.open {
+        inspector_ui.pointer_over_ui = false;
+        return;
+    }
+
+    let panel_hovered = panel_q
+        .get_single()
+        .is_ok_and(|i| matches!(i, Interaction::Hovered | Interaction::Pressed));
+    let any_btn_hovered = all_btns
+        .iter()
+        .any(|i| matches!(i, Interaction::Hovered | Interaction::Pressed));
+    inspector_ui.pointer_over_ui = panel_hovered || any_btn_hovered;
+
+    for (interaction, btn) in &mode_btns {
+        if *interaction == Interaction::Pressed {
+            build_tools.gizmo_mode = btn.mode;
+            world_state.status_line = format!("Gizmo mode: {}", btn.mode.label());
+        }
+    }
+
+    for interaction in &snap_btns {
+        if *interaction == Interaction::Pressed {
+            build_tools.snap_enabled = !build_tools.snap_enabled;
+            world_state.status_line = format!(
+                "Snap: {}",
+                if build_tools.snap_enabled {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+            );
+        }
+    }
+
+    for (interaction, btn) in &field_btns {
+        if *interaction == Interaction::Pressed {
+            if let Some(prop) = world_state
+                .selected_prop
+                .and_then(|id| net.0.crdt.get_prop(id))
+            {
+                inspector_ui.focused_field = Some(btn.field);
+                inspector_ui.edit_buffer = format!("{:.2}", btn.field.read_from_prop(&prop));
+            }
+        }
+    }
+
+    for (interaction, btn) in &nudge_btns {
+        if *interaction == Interaction::Pressed {
+            inspector_ui.clear_focus();
+            if let Some(prop) = world_state
+                .selected_prop
+                .and_then(|id| net.0.crdt.get_prop(id))
+            {
+                let cur = btn.field.read_from_prop(&prop);
+                let next = cur + btn.delta_sign * btn.field.nudge_step(build_tools.snap_enabled);
+                apply_inspector_field_value(&net.0, &mut world_state, btn.field, next);
+            }
+        }
+    }
+
+    for (interaction, swatch) in &swatch_btns {
+        if *interaction == Interaction::Pressed {
+            inspector_ui.clear_focus();
+            if let Some(id) = world_state.selected_prop {
+                if net.0.crdt.recolor_prop(id, swatch.color).is_ok() {
+                    world_state.crdt_dirty = true;
+                    world_state.mark_autosave_dirty();
+                    world_state.status_line = "Updated prop color".to_string();
+                }
+            }
+        }
+    }
+
+    for (interaction, btn) in &action_btns {
+        if *interaction == Interaction::Pressed {
+            inspector_ui.clear_focus();
+            match btn.0 {
+                InspectorAction::Duplicate => execute_duplicate_selected(&net.0, &mut world_state),
+                InspectorAction::Undo => {
+                    execute_undo(&net.0, &mut world_state, &mut build_tools);
+                }
+                InspectorAction::Redo => {
+                    execute_redo(&net.0, &mut world_state, &mut build_tools);
+                }
+                InspectorAction::Delete => {
+                    execute_delete_selected(&net.0, &mut world_state, &mut build_tools);
+                }
+            }
+        }
+    }
+}
+
+fn gizmo_interaction_and_draw_system(
+    (keys, mouse_buttons): (Res<ButtonInput<KeyCode>>, Res<ButtonInput<MouseButton>>),
+    (net, synced, chat_ui, inspector_ui): (
+        Res<NetResource>,
+        Res<SyncedProps>,
+        Res<ChatUiState>,
+        Res<InspectorUiState>,
+    ),
+    (mut world_state, mut build_tools): (ResMut<WorldState>, ResMut<BuildToolsState>),
+    window_q: Query<&Window, With<PrimaryWindow>>,
+    camera_q: Query<(&Camera, &GlobalTransform), With<OrbitCamera>>,
+    mut tf_q: Query<&mut Transform>,
+    mut gizmos: Gizmos,
+) {
+    let Some(prop_id) = world_state.selected_prop else {
+        build_tools.hovered_axis = None;
+        build_tools.active_drag = None;
+        return;
+    };
+    let Some(prop) = net.0.crdt.get_prop(prop_id) else {
+        world_state.selected_prop = None;
+        build_tools.hovered_axis = None;
+        build_tools.active_drag = None;
+        return;
+    };
+
+    let cursor_ray = window_q
+        .get_single()
+        .ok()
+        .and_then(|w| w.cursor_position())
+        .and_then(|cursor| {
+            camera_q
+                .get_single()
+                .ok()
+                .and_then(|(cam, cam_gtf)| cam.viewport_to_world(cam_gtf, cursor).ok())
+        });
+
+    let cam_pos = camera_q
+        .get_single()
+        .map(|(_, gtf)| gtf.translation())
+        .unwrap_or(Vec3::ZERO);
+
+    let (origin, rot, scale) = if let Some(drag) = &build_tools.active_drag {
+        if drag.prop_id == prop_id {
+            (drag.current_pos, drag.current_rot, drag.current_scale)
+        } else {
+            (
+                Vec3::from_array(prop.pos),
+                Quat::from_array(prop.rot).normalize(),
+                Vec3::from_array(prop.scale),
+            )
+        }
+    } else {
+        (
+            Vec3::from_array(prop.pos),
+            Quat::from_array(prop.rot).normalize(),
+            Vec3::from_array(prop.scale),
+        )
+    };
+
+    let handle_len = (cam_pos.distance(origin) * 0.14).clamp(1.2, 4.5);
+    let axes = gizmo_axes_for_mode(build_tools.gizmo_mode, origin, rot);
+    let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let snap_active = build_tools.snap_enabled ^ shift_held;
+    let blocked = build_shortcuts_blocked(chat_ui.input_active, inspector_ui.is_text_focused());
+
+    if let Some(mut drag) = build_tools.active_drag.take() {
+        if keys.just_pressed(KeyCode::Escape) {
+            if let Some(&(entity, _)) = synced.entities.get(&drag.prop_id) {
+                if let Ok(mut tf) = tf_q.get_mut(entity) {
+                    tf.translation = drag.initial_pos;
+                    tf.rotation = drag.initial_rot;
+                    tf.scale = drag.initial_scale;
+                }
+            }
+            world_state.status_line = "Cancelled gizmo drag".to_string();
+        } else if mouse_buttons.pressed(MouseButton::Left) {
+            if let Some(ray) = cursor_ray {
+                match drag.mode {
+                    GizmoMode::Translate => {
+                        if let Some(param) = ray_axis_param(ray, drag.initial_pos, drag.axis_dir) {
+                            let step = snap_active.then_some(build_tools.snap_grid_m);
+                            drag.current_pos = apply_translate_drag(
+                                drag.initial_pos,
+                                drag.axis_dir,
+                                param - drag.start_axis_param,
+                                step,
+                            );
+                        }
+                    }
+                    GizmoMode::Rotate => {
+                        if let Some(hit) = ray_plane_hit(ray, drag.initial_pos, drag.axis_dir) {
+                            let cur_vec = (hit - drag.initial_pos).normalize_or_zero();
+                            if cur_vec.length_squared() > 0.25 {
+                                let sin_a = drag.start_ring_vec.cross(cur_vec).dot(drag.axis_dir);
+                                let cos_a = drag.start_ring_vec.dot(cur_vec).clamp(-1.0, 1.0);
+                                let delta_rad = sin_a.atan2(cos_a);
+                                let step = snap_active.then_some(build_tools.snap_angle_deg);
+                                drag.current_rot = apply_rotate_drag(
+                                    drag.initial_rot,
+                                    drag.axis_dir,
+                                    delta_rad,
+                                    step,
+                                );
+                            }
+                        }
+                    }
+                    GizmoMode::Scale => {
+                        if let Some(param) = ray_axis_param(ray, drag.initial_pos, drag.axis_dir) {
+                            let step = snap_active.then_some(build_tools.snap_scale_step);
+                            drag.current_scale = apply_scale_drag(
+                                drag.initial_scale,
+                                drag.axis,
+                                param - drag.start_axis_param,
+                                step,
+                            );
+                        }
+                    }
+                }
+                if let Some(&(entity, _)) = synced.entities.get(&drag.prop_id) {
+                    if let Ok(mut tf) = tf_q.get_mut(entity) {
+                        tf.translation = drag.current_pos;
+                        tf.rotation = drag.current_rot;
+                        tf.scale = drag.current_scale;
+                    }
+                }
+            }
+            build_tools.active_drag = Some(drag);
+        } else {
+            // Pointer released: commit one grouped undo entry to WorldCrdt.
+            let changed = drag.current_pos.distance_squared(drag.initial_pos) > 1e-6
+                || drag.current_rot.angle_between(drag.initial_rot) > 1e-4
+                || drag.current_scale.distance_squared(drag.initial_scale) > 1e-6;
+            if changed {
+                let _ = net.0.crdt.begin_undo_gesture();
+                let res = net.0.crdt.transform_prop(
+                    drag.prop_id,
+                    drag.current_pos.to_array(),
+                    drag.current_rot.to_array(),
+                    drag.current_scale.to_array(),
+                );
+                net.0.crdt.end_undo_gesture();
+                match res {
+                    Ok(()) => {
+                        world_state.crdt_dirty = true;
+                        world_state.mark_autosave_dirty();
+                        world_state.status_line = format!(
+                            "Committed {} ({})",
+                            drag.mode.short_label(),
+                            drag.axis.label()
+                        );
+                    }
+                    Err(err) => {
+                        world_state.status_line = format!("Transform commit failed: {err}");
+                    }
+                }
+            }
+        }
+    } else if !blocked && !inspector_ui.pointer_over_ui {
+        build_tools.hovered_axis = cursor_ray
+            .and_then(|ray| pick_gizmo_axis(ray, origin, axes, build_tools.gizmo_mode, handle_len));
+
+        if mouse_buttons.just_pressed(MouseButton::Left) {
+            if let (Some(axis), Some(ray)) = (build_tools.hovered_axis, cursor_ray) {
+                let axis_dir = axes[axis.index()].normalize_or(Vec3::X);
+                let start_axis_param = ray_axis_param(ray, origin, axis_dir).unwrap_or(0.0);
+                let start_ring_vec = ray_plane_hit(ray, origin, axis_dir)
+                    .map(|hit| (hit - origin).normalize_or(Vec3::X))
+                    .unwrap_or(Vec3::X);
+                build_tools.active_drag = Some(GizmoDragState {
+                    prop_id,
+                    mode: build_tools.gizmo_mode,
+                    axis,
+                    axis_dir,
+                    initial_pos: origin,
+                    initial_rot: rot,
+                    initial_scale: scale,
+                    current_pos: origin,
+                    current_rot: rot,
+                    current_scale: scale,
+                    start_axis_param,
+                    start_ring_vec,
+                });
+            }
+        }
+    } else {
+        build_tools.hovered_axis = None;
+    }
+
+    // Draw selection bounding wireframe and active 3D gizmo handles.
+    let (draw_pos, draw_rot, draw_scale) = if let Some(drag) = &build_tools.active_drag {
+        (drag.current_pos, drag.current_rot, drag.current_scale)
+    } else {
+        (origin, rot, scale)
+    };
+    let draw_axes = gizmo_axes_for_mode(build_tools.gizmo_mode, draw_pos, draw_rot);
+    gizmos.cuboid(
+        Transform {
+            translation: draw_pos,
+            rotation: draw_rot,
+            scale: draw_scale * 1.06,
+        },
+        Color::srgba(1.0, 0.92, 0.35, 0.75),
+    );
+
+    let active_axis = build_tools
+        .active_drag
+        .as_ref()
+        .map(|d| d.axis)
+        .or(build_tools.hovered_axis);
+
+    for axis in GizmoAxis::ALL {
+        let dir = draw_axes[axis.index()].normalize_or(Vec3::X);
+        let color = if active_axis == Some(axis) {
+            Color::srgb(1.0, 0.96, 0.35)
+        } else {
+            axis.base_color()
+        };
+        match build_tools.gizmo_mode {
+            GizmoMode::Translate => {
+                gizmos.arrow(draw_pos, draw_pos + dir * handle_len, color);
+            }
+            GizmoMode::Rotate => {
+                let ring_rot = Quat::from_rotation_arc(Vec3::Z, dir);
+                gizmos.circle(Isometry3d::new(draw_pos, ring_rot), handle_len, color);
+            }
+            GizmoMode::Scale => {
+                let tip = draw_pos + dir * handle_len;
+                gizmos.line(draw_pos, tip, color);
+                gizmos.cuboid(
+                    Transform::from_translation(tip)
+                        .with_rotation(draw_rot)
+                        .with_scale(Vec3::splat(handle_len * 0.12)),
+                    color,
+                );
+            }
+        }
+    }
+}
+
 fn prop_editing_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     net: Res<NetResource>,
     chat_ui: Res<ChatUiState>,
-    mut world_state: ResMut<WorldState>,
+    (mut world_state, mut build_tools, mut inspector_ui): (
+        ResMut<WorldState>,
+        ResMut<BuildToolsState>,
+        ResMut<InspectorUiState>,
+    ),
     player_q: Query<&Transform, With<LocalPlayer>>,
 ) {
-    if chat_ui.input_active {
+    if build_shortcuts_blocked(chat_ui.input_active, inspector_ui.is_text_focused()) {
         return;
     }
+
+    let ctrl_held = keys.pressed(KeyCode::ControlLeft)
+        || keys.pressed(KeyCode::ControlRight)
+        || keys.pressed(KeyCode::SuperLeft)
+        || keys.pressed(KeyCode::SuperRight);
+    let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+
+    // Toggle numeric Object Inspector overlay (`I`).
+    if keys.just_pressed(KeyCode::KeyI) && !ctrl_held {
+        inspector_ui.open = !inspector_ui.open;
+        if !inspector_ui.open {
+            inspector_ui.clear_focus();
+        }
+        world_state.status_line = format!(
+            "Object Inspector: {}",
+            if inspector_ui.open { "OPEN" } else { "CLOSED" }
+        );
+    }
+
+    // Toggle persistent grid/angle/scale snapping (`K`).
+    if keys.just_pressed(KeyCode::KeyK) && !ctrl_held {
+        build_tools.snap_enabled = !build_tools.snap_enabled;
+        world_state.status_line = format!(
+            "Snap: {}",
+            if build_tools.snap_enabled {
+                "ON"
+            } else {
+                "OFF"
+            }
+        );
+    }
+
+    // Undo (`Ctrl+Z`) and Redo (`Ctrl+Y` or `Ctrl+Shift+Z`).
+    if ctrl_held && keys.just_pressed(KeyCode::KeyZ) {
+        if shift_held {
+            execute_redo(&net.0, &mut world_state, &mut build_tools);
+        } else {
+            execute_undo(&net.0, &mut world_state, &mut build_tools);
+        }
+        return;
+    }
+    if ctrl_held && keys.just_pressed(KeyCode::KeyY) {
+        execute_redo(&net.0, &mut world_state, &mut build_tools);
+        return;
+    }
+
+    // Escape deselects the active prop so `R` and `S` return to camera orbit / movement.
+    if keys.just_pressed(KeyCode::Escape)
+        && build_tools.active_drag.is_none()
+        && world_state.selected_prop.is_some()
+    {
+        world_state.selected_prop = None;
+        world_state.status_line = "Deselected prop".to_string();
+    }
+
+    // Gizmo mode switching (`G` Translate, `R` Rotate, `S` Scale) gated behind active selection.
+    if world_state.selected_prop.is_some() && !ctrl_held {
+        if keys.just_pressed(KeyCode::KeyG) {
+            build_tools.gizmo_mode = GizmoMode::Translate;
+            world_state.status_line = "Gizmo mode: Translate (G)".to_string();
+        } else if keys.just_pressed(KeyCode::KeyR) {
+            build_tools.gizmo_mode = GizmoMode::Rotate;
+            world_state.status_line = "Gizmo mode: Rotate (R)".to_string();
+        } else if keys.just_pressed(KeyCode::KeyS) {
+            build_tools.gizmo_mode = GizmoMode::Scale;
+            world_state.status_line = "Gizmo mode: Scale (S)".to_string();
+        }
+    }
+
+    // Duplicate selected prop (`Shift+D`).
+    if shift_held && keys.just_pressed(KeyCode::KeyD) && world_state.selected_prop.is_some() {
+        execute_duplicate_selected(&net.0, &mut world_state);
+        return;
+    }
+
     if keys.just_pressed(KeyCode::Digit1) {
         world_state.selected_kind = PropKind::Cube;
     }
@@ -1035,8 +1989,12 @@ fn prop_editing_system(
         return;
     };
 
-    // Spawn a new primitive prop at the surface reticle.
-    if keys.just_pressed(KeyCode::KeyB) || mouse_buttons.just_pressed(MouseButton::Left) {
+    // Spawn a new primitive prop at the surface reticle (skip left-click if over UI or gizmo).
+    let left_click_spawn = mouse_buttons.just_pressed(MouseButton::Left)
+        && !inspector_ui.pointer_over_ui
+        && build_tools.active_drag.is_none()
+        && build_tools.hovered_axis.is_none();
+    if keys.just_pressed(KeyCode::KeyB) || left_click_spawn {
         let (pos, rot) = compute_placement_transform(player_tf, world_state.params);
         let kind = world_state.selected_kind;
         match net.0.crdt.spawn_prop(
@@ -1073,8 +2031,8 @@ fn prop_editing_system(
         }
     }
 
-    // Move selected prop to current reticle (`M` or `G`).
-    if keys.just_pressed(KeyCode::KeyM) || keys.just_pressed(KeyCode::KeyG) {
+    // Move selected prop to current reticle (`M`).
+    if keys.just_pressed(KeyCode::KeyM) {
         if let Some(id) = world_state.selected_prop {
             let (pos, rot) = compute_placement_transform(player_tf, world_state.params);
             if net
@@ -1095,13 +2053,7 @@ fn prop_editing_system(
         || keys.just_pressed(KeyCode::Delete)
         || keys.just_pressed(KeyCode::Backspace)
     {
-        if let Some(id) = world_state.selected_prop.take() {
-            if net.0.crdt.delete_prop(id).is_ok() {
-                world_state.crdt_dirty = true;
-                world_state.mark_autosave_dirty();
-                world_state.status_line = "Deleted selected prop".to_string();
-            }
-        }
+        execute_delete_selected(&net.0, &mut world_state, &mut build_tools);
     }
 
     // Host/Offline-only hotkey: F5 saves a manual checkpoint snapshot.
@@ -1176,12 +2128,11 @@ fn autosave_and_exit_system(
 
 fn sync_crdt_props_system(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    net: Res<NetResource>,
+    (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
+    (net, build_tools): (Res<NetResource>, Res<BuildToolsState>),
     mut world_state: ResMut<WorldState>,
     mut synced: ResMut<SyncedProps>,
-    mut tf_q: Query<&mut Transform>,
+    mut prop_q: Query<(&mut Transform, &MeshMaterial3d<StandardMaterial>)>,
 ) {
     if !world_state.crdt_dirty {
         return;
@@ -1204,18 +2155,24 @@ fn sync_crdt_props_system(
         }
     }
 
-    // Spawn new props or update transforms of existing ones.
+    // Spawn new props or update transforms and base_color of existing ones.
+    let dragged_id = build_tools.active_drag.as_ref().map(|d| d.prop_id);
     for prop in &props {
         let pos = Vec3::from_array(prop.pos);
         let rot = Quat::from_array(prop.rot).normalize();
         let scale = Vec3::from_array(prop.scale);
-        let is_selected = world_state.selected_prop == Some(prop.id);
+        let base_color = Color::srgba(prop.color[0], prop.color[1], prop.color[2], prop.color[3]);
 
         if let Some(&(entity, _)) = synced.entities.get(&prop.id) {
-            if let Ok(mut tf) = tf_q.get_mut(entity) {
-                tf.translation = pos;
-                tf.rotation = rot;
-                tf.scale = if is_selected { scale * 1.12 } else { scale };
+            if let Ok((mut tf, mat_handle)) = prop_q.get_mut(entity) {
+                if dragged_id != Some(prop.id) {
+                    tf.translation = pos;
+                    tf.rotation = rot;
+                    tf.scale = scale;
+                }
+                if let Some(mat) = materials.get_mut(&mat_handle.0) {
+                    mat.base_color = base_color;
+                }
             }
         } else {
             let (mesh, collider) = match prop.kind {
@@ -1230,8 +2187,6 @@ fn sync_crdt_props_system(
                 ),
             };
 
-            let base_color =
-                Color::srgba(prop.color[0], prop.color[1], prop.color[2], prop.color[3]);
             let entity = commands
                 .spawn((
                     Mesh3d(mesh),
@@ -1637,8 +2592,12 @@ fn update_chat_hud_system(
 }
 
 fn update_hud_system(
-    world_state: Res<WorldState>,
-    synced: Res<SyncedProps>,
+    (world_state, synced, build_tools, inspector_ui): (
+        Res<WorldState>,
+        Res<SyncedProps>,
+        Res<BuildToolsState>,
+        Res<InspectorUiState>,
+    ),
     mut hud_q: Query<&mut Text, With<HudText>>,
 ) {
     let Ok(mut text) = hud_q.get_single_mut() else {
@@ -1662,14 +2621,22 @@ fn update_hud_system(
     };
     let preset = AVATAR_PRESETS[world_state.avatar_preset_idx];
     let safe_label = if world_state.safe_mode { "ON" } else { "OFF" };
+    let snap_label = if build_tools.snap_enabled {
+        "ON"
+    } else {
+        "OFF"
+    };
+    let inspector_label = if inspector_ui.open { "OPEN" } else { "CLOSED" };
 
     text.0 = format!(
         "Linkpoint Worlds [{}]  |  Seed: {}  Radius: {:.1}m  |  Peers: {}/{}  Props: {}\n\
          Shape: [1] Cube  [2] Sphere  [3] Pillar  (Active: {})\n\
+         Gizmo: {}  |  Snap [K/Shift]: {}  |  Inspector [I]: {}\n\
+         Build: Left-Click/B Place  |  Tab Select  |  G/R/S Gizmo  |  M Reticle  |  Shift+D Dup  |  X Del\n\
+         Undo/Redo: Ctrl+Z Undo  |  Ctrl+Y Redo  |  Esc Deselect\n\
          Emotes: [4] Wave [5] Nod [6] Cheer [7] Clap [8] Sit [9] Shrug  |  [P] Voice\n\
          Avatar: [C] {}  |  [V] Safe Mode: {}\n\
-         Move: WASD + Space  |  Orbit: Right-Drag or Q/E/R/F\n\
-         Build: Left-Click/B Place  |  Tab Select  |  M Move  |  X Delete{}\n\
+         Move: WASD + Space  |  Orbit: Right-Drag or Q/E/R/F{}\n\
          Ticket: {}\n\
          Status: {}",
         world_state.mode_label,
@@ -1679,12 +2646,144 @@ fn update_hud_system(
         MAX_PEERS,
         synced.entities.len(),
         world_state.selected_kind.label(),
+        build_tools.gizmo_mode.label(),
+        snap_label,
+        inspector_label,
         preset.label,
         safe_label,
         checkpoint_hint,
         ticket_preview,
         world_state.status_line,
     );
+}
+
+#[allow(clippy::type_complexity)]
+fn update_inspector_ui_system(
+    (net, world_state, build_tools, inspector_ui): (
+        Res<NetResource>,
+        Res<WorldState>,
+        Res<BuildToolsState>,
+        Res<InspectorUiState>,
+    ),
+    mut panel_q: Query<&mut Visibility, With<InspectorPanelRoot>>,
+    mut header_q: Query<
+        &mut Text,
+        (
+            With<InspectorHeaderText>,
+            Without<InspectorFieldValueText>,
+            Without<InspectorSnapText>,
+        ),
+    >,
+    mut snap_text_q: Query<
+        &mut Text,
+        (
+            With<InspectorSnapText>,
+            Without<InspectorHeaderText>,
+            Without<InspectorFieldValueText>,
+        ),
+    >,
+    mut field_text_q: Query<
+        (&InspectorFieldValueText, &mut Text),
+        (Without<InspectorHeaderText>, Without<InspectorSnapText>),
+    >,
+    (mut field_bg_q, mut mode_bg_q, mut snap_bg_q): (
+        Query<
+            (&InspectorFieldButton, &mut BackgroundColor),
+            (Without<InspectorModeButton>, Without<InspectorSnapButton>),
+        >,
+        Query<
+            (&InspectorModeButton, &mut BackgroundColor),
+            (Without<InspectorFieldButton>, Without<InspectorSnapButton>),
+        >,
+        Query<
+            &mut BackgroundColor,
+            (
+                With<InspectorSnapButton>,
+                Without<InspectorFieldButton>,
+                Without<InspectorModeButton>,
+            ),
+        >,
+    ),
+) {
+    if let Ok(mut vis) = panel_q.get_single_mut() {
+        *vis = if inspector_ui.open {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+    if !inspector_ui.open {
+        return;
+    }
+
+    let selected = world_state.selected_prop.and_then(|id| {
+        let mut prop = net.0.crdt.get_prop(id)?;
+        if let Some(drag) = &build_tools.active_drag {
+            if drag.prop_id == id {
+                prop.pos = drag.current_pos.to_array();
+                prop.rot = drag.current_rot.to_array();
+                prop.scale = drag.current_scale.to_array();
+            }
+        }
+        Some(prop)
+    });
+
+    if let Ok(mut header) = header_q.get_single_mut() {
+        header.0 = match (&selected, inspector_ui.focused_field) {
+            (Some(prop), Some(field)) => format!(
+                "Object Inspector [I] — {}\nEditing {}: Enter=Apply Esc=Cancel",
+                prop.kind.label(),
+                field.label()
+            ),
+            (Some(prop), None) => format!(
+                "Object Inspector [I] — {}\nClick any value to edit | Tab=Next",
+                prop.kind.label()
+            ),
+            (None, _) => "Object Inspector [I]\nNo prop selected (press Tab)".to_string(),
+        };
+    }
+
+    if let Ok(mut snap_text) = snap_text_q.get_single_mut() {
+        snap_text.0 = if build_tools.snap_enabled {
+            "Snap: ON".to_string()
+        } else {
+            "Snap: OFF".to_string()
+        };
+    }
+
+    for (val_comp, mut text) in &mut field_text_q {
+        if inspector_ui.focused_field == Some(val_comp.field) {
+            text.0 = format!("{}_", inspector_ui.edit_buffer);
+        } else if let Some(ref prop) = selected {
+            text.0 = format!("{:.2}", val_comp.field.read_from_prop(prop));
+        } else {
+            text.0 = "--".to_string();
+        }
+    }
+
+    for (btn, mut bg) in &mut field_bg_q {
+        bg.0 = if inspector_ui.focused_field == Some(btn.field) {
+            Color::srgb(0.20, 0.38, 0.62)
+        } else {
+            Color::srgb(0.10, 0.13, 0.22)
+        };
+    }
+
+    for (btn, mut bg) in &mut mode_bg_q {
+        bg.0 = if build_tools.gizmo_mode == btn.mode {
+            Color::srgb(0.22, 0.52, 0.78)
+        } else {
+            Color::srgb(0.16, 0.22, 0.34)
+        };
+    }
+
+    if let Ok(mut bg) = snap_bg_q.get_single_mut() {
+        bg.0 = if build_tools.snap_enabled {
+            Color::srgb(0.18, 0.58, 0.36)
+        } else {
+            Color::srgb(0.16, 0.22, 0.34)
+        };
+    }
 }
 
 #[cfg(test)]
@@ -1752,5 +2851,13 @@ mod tests {
         assert_eq!(compute_nameplate_alpha(5.0), 1.0);
         assert!(compute_nameplate_alpha(30.0) > 0.0 && compute_nameplate_alpha(30.0) < 1.0);
         assert_eq!(compute_nameplate_alpha(65.0), 0.0);
+    }
+
+    #[test]
+    fn chat_or_inspector_focus_blocks_build_shortcuts() {
+        assert!(!build_shortcuts_blocked(false, false));
+        assert!(build_shortcuts_blocked(true, false));
+        assert!(build_shortcuts_blocked(false, true));
+        assert!(build_shortcuts_blocked(true, true));
     }
 }
