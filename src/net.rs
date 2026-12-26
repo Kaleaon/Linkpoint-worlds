@@ -97,6 +97,7 @@ pub enum NetEvent {
 /// Handle held by Bevy (or tests) to interact with the background `iroh` session.
 pub struct NetHandle {
     pub crdt: WorldCrdt,
+    local_secret: SecretKey,
     world_path: Option<PathBuf>,
     is_host_or_offline: bool,
     checkpoints: Arc<Mutex<LocalCheckpointStore>>,
@@ -113,16 +114,26 @@ impl NetHandle {
     /// Spawns the networking session on a dedicated Tokio runtime thread using
     /// the default `presets::N0` endpoint (relays + NAT traversal for WAN play).
     pub fn start(mode: NetMode) -> Self {
-        Self::start_with_local_only(mode, false)
+        Self::start_with_local_only(mode, false, None)
+    }
+
+    /// Spawns the networking session using an optional persistent Ed25519 `SecretKey`.
+    pub fn start_with_secret(mode: NetMode, secret_key: Option<SecretKey>) -> Self {
+        Self::start_with_local_only(mode, false, secret_key)
     }
 
     /// Spawns the networking session using a direct local-only `presets::Minimal`
     /// endpoint (ideal for LAN and deterministic offline/CI integration tests).
     pub fn start_local(mode: NetMode) -> Self {
-        Self::start_with_local_only(mode, true)
+        Self::start_with_local_only(mode, true, None)
     }
 
-    fn start_with_local_only(mode: NetMode, local_only: bool) -> Self {
+    fn start_with_local_only(
+        mode: NetMode,
+        local_only: bool,
+        secret_key: Option<SecretKey>,
+    ) -> Self {
+        let local_secret = secret_key.unwrap_or_else(SecretKey::generate);
         let (is_host_or_offline, world_path) = match &mode {
             NetMode::Host {
                 world_path,
@@ -197,10 +208,11 @@ impl NetHandle {
 
         if is_offline {
             let _ = event_tx.send(NetEvent::LocalIdentity {
-                peer_id: "local-offline".to_string(),
+                peer_id: local_secret.public().to_string(),
             });
         } else {
             let thread_crdt = crdt.clone();
+            let thread_secret = local_secret.clone();
             std::thread::Builder::new()
                 .name("iroh-net-runtime".into())
                 .spawn(move || {
@@ -211,6 +223,7 @@ impl NetHandle {
                     rt.block_on(async move {
                         let args = NetRuntimeArgs {
                             crdt: thread_crdt,
+                            local_secret: thread_secret,
                             event_tx: event_tx.clone(),
                             avatar_rx,
                             emote_rx,
@@ -235,6 +248,7 @@ impl NetHandle {
 
         Self {
             crdt,
+            local_secret,
             world_path,
             is_host_or_offline,
             checkpoints,
@@ -246,6 +260,16 @@ impl NetHandle {
             chat_tx,
             shutdown_tx: Some(shutdown_tx),
         }
+    }
+
+    /// Returns the local Ed25519 `SecretKey` used by this session for signing reports and packets.
+    pub fn local_secret_key(&self) -> SecretKey {
+        self.local_secret.clone()
+    }
+
+    /// Returns the local Ed25519 `EndpointId` (public key) for this session.
+    pub fn local_endpoint_id(&self) -> EndpointId {
+        self.local_secret.public()
     }
 
     /// Returns true when running in Host or Offline mode (eligible for saves and checkpoints).
@@ -545,6 +569,7 @@ async fn read_tagged_frame(recv: &mut RecvStream) -> Result<(u8, Vec<u8>)> {
 
 struct NetRuntimeArgs {
     crdt: WorldCrdt,
+    local_secret: SecretKey,
     event_tx: std::sync::mpsc::Sender<NetEvent>,
     avatar_rx: watch::Receiver<Option<(AvatarPacket, u32)>>,
     emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
@@ -559,6 +584,7 @@ async fn run_host(
 ) -> Result<()> {
     let NetRuntimeArgs {
         crdt,
+        local_secret: host_secret,
         event_tx,
         avatar_rx,
         mut emote_rx,
@@ -566,7 +592,6 @@ async fn run_host(
         mut shutdown_rx,
         local_only,
     } = args;
-    let host_secret = SecretKey::generate();
     let endpoint = if local_only {
         Endpoint::builder(presets::Minimal)
             .secret_key(host_secret.clone())
@@ -959,6 +984,7 @@ async fn handle_host_peer(
 async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
     let NetRuntimeArgs {
         crdt,
+        local_secret,
         event_tx,
         avatar_rx,
         mut emote_rx,
@@ -968,11 +994,15 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
     } = args;
     let ticket = EndpointTicket::from_str(ticket_str.trim()).context("parse EndpointTicket")?;
     let endpoint = if local_only {
-        Endpoint::bind(presets::Minimal)
+        Endpoint::builder(presets::Minimal)
+            .secret_key(local_secret)
+            .bind()
             .await
             .context("bind local iroh join endpoint")?
     } else {
-        Endpoint::bind(presets::N0)
+        Endpoint::builder(presets::N0)
+            .secret_key(local_secret)
+            .bind()
             .await
             .context("bind iroh join endpoint")?
     };

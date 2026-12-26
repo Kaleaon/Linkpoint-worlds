@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use linkpoint_worlds::app::run_app;
+use linkpoint_worlds::app::{run_app_with_config, AppConfig};
 use linkpoint_worlds::net::NetMode;
 
 #[derive(Parser, Debug)]
@@ -11,6 +11,12 @@ use linkpoint_worlds::net::NetMode;
     about = "Playable Bevy + Rapier + Loro + iroh spherical planetoid vertical slice"
 )]
 struct Cli {
+    /// Path to the segregated federated safety vault JSON file (defaults to ~/.linkpoint-worlds/safety.json).
+    #[arg(long, global = true)]
+    safety_vault: Option<PathBuf>,
+    /// HTTP/HTTPS endpoint URL for delivering Ed25519-signed abuse reports.
+    #[arg(long, global = true)]
+    report_endpoint: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -88,5 +94,23 @@ fn main() {
         },
     };
 
-    run_app(mode);
+    let safety_vault_path = cli.safety_vault.or_else(|| {
+        std::env::var_os("LINKPOINT_SAFETY_VAULT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let report_endpoint = cli.report_endpoint.or_else(|| {
+        std::env::var("LINKPOINT_REPORT_ENDPOINT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    run_app_with_config(
+        mode,
+        AppConfig {
+            safety_vault_path,
+            report_endpoint,
+        },
+    );
 }
