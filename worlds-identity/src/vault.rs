@@ -317,6 +317,22 @@ impl EncryptedVault {
         }
         let salt = random_bytes::<16>().map_err(|_| VaultError::RngFailed)?;
         let nonce = random_bytes::<24>().map_err(|_| VaultError::RngFailed)?;
+        Self::seal_with_passphrase_with_random(payload, passphrase, params, salt, nonce)
+    }
+
+    /// Seal a [`VaultPayload`] using a user passphrase with caller-supplied CSPRNG
+    /// `salt` and `nonce` (used by `wasm32` bindings and deterministic golden tests).
+    pub fn seal_with_passphrase_with_random(
+        payload: &VaultPayload,
+        passphrase: &str,
+        params: Argon2idParams,
+        salt: [u8; 16],
+        nonce: [u8; 24],
+    ) -> Result<Self, VaultError> {
+        if passphrase.is_empty() {
+            return Err(VaultError::EmptyPassphrase);
+        }
+        params.validate().map_err(|_| VaultError::KdfFailed)?;
         let root_did = payload.restore_root_keypair().to_did_key();
         let kdf = VaultKdf::Argon2id { salt, params };
 
@@ -353,6 +369,29 @@ impl EncryptedVault {
         }
         let salt = random_bytes::<32>().map_err(|_| VaultError::RngFailed)?;
         let nonce = random_bytes::<24>().map_err(|_| VaultError::RngFailed)?;
+        Self::seal_with_passkey_prf_with_random(
+            payload,
+            credential_id,
+            rp_id,
+            prf_output,
+            salt,
+            nonce,
+        )
+    }
+
+    /// Seal a [`VaultPayload`] using a platform passkey's WebAuthn/CTAP2 PRF output
+    /// with caller-supplied CSPRNG `salt` and `nonce`.
+    pub fn seal_with_passkey_prf_with_random(
+        payload: &VaultPayload,
+        credential_id: Vec<u8>,
+        rp_id: String,
+        prf_output: &[u8],
+        salt: [u8; 32],
+        nonce: [u8; 24],
+    ) -> Result<Self, VaultError> {
+        if prf_output.is_empty() {
+            return Err(VaultError::EmptyPasskeyOutput);
+        }
         let root_did = payload.restore_root_keypair().to_did_key();
         let kdf = VaultKdf::PasskeyPrf {
             credential_id,
