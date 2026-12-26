@@ -11,7 +11,9 @@ sealed class TextureEntryDecodeResult {
         val allAssetIds: Set<String> get() = textureIds + materialIds
     }
 
-    data class Malformed(val reason: String) : TextureEntryDecodeResult()
+    data class Malformed(
+        val reason: String,
+    ) : TextureEntryDecodeResult()
 }
 
 /**
@@ -35,8 +37,9 @@ object TextureEntryDecoder {
     private val HEX = "0123456789abcdef".toCharArray()
 
     fun decode(base64: String): TextureEntryDecodeResult {
-        val bytes = decodeBase64(base64)
-            ?: return TextureEntryDecodeResult.Malformed("invalid base64 encoding")
+        val bytes =
+            decodeBase64(base64)
+                ?: return TextureEntryDecodeResult.Malformed("invalid base64 encoding")
         return decodeBytes(bytes)
     }
 
@@ -51,8 +54,9 @@ object TextureEntryDecoder {
         val materialIds = LinkedHashSet<String>()
 
         // 1. Texture UUIDs
-        val defaultTex = reader.readUuid()
-            ?: return TextureEntryDecodeResult.Malformed("truncated default texture UUID")
+        val defaultTex =
+            reader.readUuid()
+                ?: return TextureEntryDecodeResult.Malformed("truncated default texture UUID")
         if (defaultTex != WorldValidator.ZERO_UUID && defaultTex !in WorldValidator.BUILTIN_TEXTURE_UUIDS) {
             textureIds += defaultTex
         }
@@ -60,28 +64,31 @@ object TextureEntryDecoder {
             return TextureEntryDecodeResult.Malformed("truncated TextureEntry: missing 0x00 face-override terminator")
         }
         while (true) {
-            val bits = reader.readFaceBitfield()
-                ?: return TextureEntryDecodeResult.Malformed("truncated texture face bitfield")
+            val bits =
+                reader.readFaceBitfield()
+                    ?: return TextureEntryDecodeResult.Malformed("truncated texture face bitfield")
             if (bits == 0L) break
-            val faceTex = reader.readUuid()
-                ?: return TextureEntryDecodeResult.Malformed("truncated per-face texture UUID")
+            val faceTex =
+                reader.readUuid()
+                    ?: return TextureEntryDecodeResult.Malformed("truncated per-face texture UUID")
             if (faceTex != WorldValidator.ZERO_UUID && faceTex !in WorldValidator.BUILTIN_TEXTURE_UUIDS) {
                 textureIds += faceTex
             }
         }
 
         // 2..10. Skip fixed-size fields to reach optional MaterialID UUIDs (field 11).
-        val fixedFieldSizes = intArrayOf(
-            4, // RGBA
-            4, // RepeatU
-            4, // RepeatV
-            2, // OffsetU
-            2, // OffsetV
-            2, // Rotation
-            1, // Material (bump/shiny)
-            1, // Media
-            1, // Glow
-        )
+        val fixedFieldSizes =
+            intArrayOf(
+                4, // RGBA
+                4, // RepeatU
+                4, // RepeatV
+                2, // OffsetU
+                2, // OffsetV
+                2, // Rotation
+                1, // Material (bump/shiny)
+                1, // Media
+                1, // Glow
+            )
         for (size in fixedFieldSizes) {
             if (reader.atEnd()) return TextureEntryDecodeResult.Decoded(textureIds, materialIds)
             if (!reader.skipField(size)) {
@@ -94,16 +101,19 @@ object TextureEntryDecoder {
             if (reader.remaining() < 16) {
                 return TextureEntryDecodeResult.Malformed("truncated default material UUID")
             }
-            val defaultMat = reader.readUuid()
-                ?: return TextureEntryDecodeResult.Malformed("truncated default material UUID")
+            val defaultMat =
+                reader.readUuid()
+                    ?: return TextureEntryDecodeResult.Malformed("truncated default material UUID")
             if (defaultMat != WorldValidator.ZERO_UUID) materialIds += defaultMat
             if (!reader.atEnd()) {
                 while (true) {
-                    val bits = reader.readFaceBitfield()
-                        ?: return TextureEntryDecodeResult.Malformed("truncated material face bitfield")
+                    val bits =
+                        reader.readFaceBitfield()
+                            ?: return TextureEntryDecodeResult.Malformed("truncated material face bitfield")
                     if (bits == 0L) break
-                    val faceMat = reader.readUuid()
-                        ?: return TextureEntryDecodeResult.Malformed("truncated per-face material UUID")
+                    val faceMat =
+                        reader.readUuid()
+                            ?: return TextureEntryDecodeResult.Malformed("truncated per-face material UUID")
                     if (faceMat != WorldValidator.ZERO_UUID) materialIds += faceMat
                 }
             }
@@ -112,10 +122,13 @@ object TextureEntryDecoder {
         return TextureEntryDecodeResult.Decoded(textureIds, materialIds)
     }
 
-    private class Reader(private val data: ByteArray) {
+    private class Reader(
+        private val data: ByteArray,
+    ) {
         private var pos = 0
 
         fun atEnd(): Boolean = pos >= data.size
+
         fun remaining(): Int = data.size - pos
 
         fun readUuid(): String? {
@@ -159,49 +172,7 @@ object TextureEntryDecoder {
     }
 
     /** Pure-Kotlin RFC 4648 standard Base64 decoder (ignores ASCII whitespace). */
-    internal fun decodeBase64(input: String): ByteArray? {
-        val cleaned = buildString(input.length) {
-            for (c in input) {
-                if (c != ' ' && c != '\n' && c != '\r' && c != '\t') append(c)
-            }
-        }
-        if (cleaned.isEmpty()) return ByteArray(0)
-        if (cleaned.length % 4 != 0) return null
-
-        val padding = when {
-            cleaned.endsWith("==") -> 2
-            cleaned.endsWith("=") -> 1
-            else -> 0
-        }
-        val out = ByteArray((cleaned.length / 4) * 3 - padding)
-        var outPos = 0
-        var i = 0
-        while (i < cleaned.length) {
-            val c0 = base64Val(cleaned[i])
-            val c1 = base64Val(cleaned[i + 1])
-            val isLast = i + 4 == cleaned.length
-            val c2 = if (isLast && padding == 2) 0 else base64Val(cleaned[i + 2])
-            val c3 = if (isLast && padding >= 1) 0 else base64Val(cleaned[i + 3])
-            if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return null
-            if (!isLast && (cleaned[i + 2] == '=' || cleaned[i + 3] == '=')) return null
-
-            val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
-            out[outPos++] = ((triple ushr 16) and 0xFF).toByte()
-            if (outPos < out.size) out[outPos++] = ((triple ushr 8) and 0xFF).toByte()
-            if (outPos < out.size) out[outPos++] = (triple and 0xFF).toByte()
-            i += 4
-        }
-        return out
-    }
-
-    private fun base64Val(c: Char): Int = when (c) {
-        in 'A'..'Z' -> c.code - 'A'.code
-        in 'a'..'z' -> c.code - 'a'.code + 26
-        in '0'..'9' -> c.code - '0'.code + 52
-        '+' -> 62
-        '/' -> 63
-        else -> -1
-    }
+    internal fun decodeBase64(input: String): ByteArray? = PureBase64.decodeOrNull(input)
 }
 
 /**
@@ -239,13 +210,22 @@ object PrimGeometry {
             return 1
         }
 
-        val profileSides = when (profileCurve and 0x0F) {
-            0 -> 1 // Circle
-            1 -> 4 // Square
-            2, 3, 4 -> 3 // Isometric / Equilateral / Right triangle
-            5 -> 1 // Half-circle (sphere)
-            else -> return null
-        }
+        val profileSides =
+            when (profileCurve and 0x0F) {
+                0 -> 1
+
+                // Circle
+                1 -> 4
+
+                // Square
+                2, 3, 4 -> 3
+
+                // Isometric / Equilateral / Right triangle
+                5 -> 1
+
+                // Half-circle (sphere)
+                else -> return null
+            }
 
         val isLinePath = pathCurve == 16
         val isRevolutionPath = pathCurve == 32 || pathCurve == 48
