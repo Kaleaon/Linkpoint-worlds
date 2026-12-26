@@ -1300,4 +1300,209 @@ mod tests {
         let parsed = decode_and_verify_payload(&invite.encode_compact(), 1_700_000_100).unwrap();
         assert_eq!(parsed, invite);
     }
+
+    #[test]
+    fn shared_web_test_vectors_match_rust_verifier() {
+        const NOW_UNIX: u64 = 1_700_000_100;
+        const ISSUED_AT: u64 = 1_700_000_000;
+        const FUTURE_EXP: u64 = 4_102_444_800; // 2100-01-01T00:00:00Z
+        const PAST_EXP: u64 = 1_700_000_050;
+
+        // RFC 8032 Section 7.1 Test Vector 1 & 2 secret keys
+        let secret_a: [u8; 32] =
+            hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let secret_b: [u8; 32] =
+            hex::decode("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+                .unwrap()
+                .try_into()
+                .unwrap();
+
+        let key_a = SigningKey::from_bytes(&secret_a);
+        let pubkey_a = key_a.verifying_key().to_bytes();
+        let key_b = SigningKey::from_bytes(&secret_b);
+
+        let ticket_a = EndpointTicket {
+            node_id: pubkey_a,
+            addrs: vec!["127.0.0.1:4433".into()],
+            relay_url: Some("https://relay.linkpoint.world".into()),
+        };
+
+        let sphere_world = WorldConfig {
+            world_name: "Solstice Sphere".into(),
+            manifold: ManifoldKind::Sphere,
+            radius: 72.0,
+            world_seed: 123456789,
+            gen_version: 1,
+            topic_id: [0x42u8; 32],
+            owner_pubkey: pubkey_a,
+            locked: false,
+            privacy: crate::world::InstancePrivacy::InviteOnly,
+            max_peers: crate::world::DEFAULT_MAX_PEERS,
+        };
+        let valid_sphere = InvitePayload::create_signed_with_expiry(
+            &sphere_world,
+            &ticket_a,
+            &key_a,
+            ISSUED_AT,
+            Some(FUTURE_EXP),
+        );
+        assert!(decode_and_verify_payload(&valid_sphere.encode_compact(), NOW_UNIX).is_ok());
+
+        let ring_world = WorldConfig {
+            world_name: "Orbital Ring".into(),
+            manifold: ManifoldKind::Ring,
+            radius: 256.0,
+            world_seed: 987654321,
+            gen_version: 1,
+            topic_id: [0x24u8; 32],
+            owner_pubkey: pubkey_a,
+            locked: false,
+            privacy: crate::world::InstancePrivacy::InviteOnly,
+            max_peers: crate::world::DEFAULT_MAX_PEERS,
+        };
+        let valid_ring = InvitePayload::create_signed_with_expiry(
+            &ring_world,
+            &ticket_a,
+            &key_a,
+            ISSUED_AT,
+            Some(FUTURE_EXP),
+        );
+        assert!(decode_and_verify_payload(&valid_ring.encode_compact(), NOW_UNIX).is_ok());
+
+        let mut tampered_name = valid_sphere.clone();
+        tampered_name.world_name = "Hijacked World".into();
+        assert_eq!(
+            decode_and_verify_payload(&tampered_name.encode_compact(), NOW_UNIX).unwrap_err(),
+            InviteError::InvalidSignature
+        );
+
+        let mut mutated_sig = valid_sphere.clone();
+        mutated_sig.signature[0] ^= 0xff;
+        assert_eq!(
+            decode_and_verify_payload(&mutated_sig.encode_compact(), NOW_UNIX).unwrap_err(),
+            InviteError::InvalidSignature
+        );
+
+        // Signed by key_b (so pk = pubkey_b) but embedded ticket belongs to pubkey_a
+        let mismatched_pk = InvitePayload::create_signed_with_expiry(
+            &sphere_world,
+            &ticket_a,
+            &key_b,
+            ISSUED_AT,
+            Some(FUTURE_EXP),
+        );
+        assert_eq!(
+            decode_and_verify_payload(&mismatched_pk.encode_compact(), NOW_UNIX).unwrap_err(),
+            InviteError::InvalidSignature
+        );
+
+        let expired = InvitePayload::create_signed_with_expiry(
+            &sphere_world,
+            &ticket_a,
+            &key_a,
+            ISSUED_AT,
+            Some(PAST_EXP),
+        );
+        assert_eq!(
+            decode_and_verify_payload(&expired.encode_compact(), NOW_UNIX).unwrap_err(),
+            InviteError::Expired {
+                expires_at: PAST_EXP
+            }
+        );
+
+        let unsupported_version_token = URL_SAFE_NO_PAD.encode(br#"{"v":99}"#);
+        assert_eq!(
+            decode_and_verify_payload(&unsupported_version_token, NOW_UNIX).unwrap_err(),
+            InviteError::UnsupportedVersion {
+                found: 99,
+                supported: INVITE_PROTOCOL_VERSION,
+            }
+        );
+
+        let legacy_json = json!({
+            "v": INVITE_PROTOCOL_VERSION,
+            "mode": "direct",
+            "ticket": ticket_a.encode(),
+            "world_name": "Legacy Planet",
+            "host_name": "Nova",
+            "expires_at": FUTURE_EXP,
+        });
+        let legacy_token = URL_SAFE_NO_PAD.encode(legacy_json.to_string().as_bytes());
+
+        let expected_doc = json!({
+            "now_unix": NOW_UNIX,
+            "vectors": [
+                {
+                    "name": "valid_sphere",
+                    "token": valid_sphere.encode_compact(),
+                    "expected_status": "verified",
+                    "expected_world_name": "Solstice Sphere",
+                    "expected_manifold": "sphere",
+                    "expected_radius": 72
+                },
+                {
+                    "name": "valid_ring_group",
+                    "token": valid_ring.encode_compact(),
+                    "expected_status": "verified",
+                    "expected_world_name": "Orbital Ring",
+                    "expected_manifold": "ring",
+                    "expected_radius": 256
+                },
+                {
+                    "name": "tampered_world_name",
+                    "token": tampered_name.encode_compact(),
+                    "expected_status": "invalid_signature"
+                },
+                {
+                    "name": "mutated_signature",
+                    "token": mutated_sig.encode_compact(),
+                    "expected_status": "invalid_signature"
+                },
+                {
+                    "name": "mismatched_pk",
+                    "token": mismatched_pk.encode_compact(),
+                    "expected_status": "invalid_signature"
+                },
+                {
+                    "name": "expired",
+                    "token": expired.encode_compact(),
+                    "expected_status": "expired"
+                },
+                {
+                    "name": "unsupported_version",
+                    "token": unsupported_version_token,
+                    "expected_status": "malformed",
+                    "expected_error_code": "unsupported_version"
+                },
+                {
+                    "name": "malformed_encoding",
+                    "token": "!!!not-base64url!!!",
+                    "expected_status": "malformed"
+                },
+                {
+                    "name": "legacy_unsigned",
+                    "token": legacy_token,
+                    "expected_status": "legacy",
+                    "expected_world_name": "Legacy Planet"
+                }
+            ]
+        });
+
+        let fixture_raw = include_str!("../../web/shared/test-vectors.json");
+        let fixture_doc: Value = serde_json::from_str(fixture_raw).unwrap_or_else(|e| {
+            panic!(
+                "invalid web/shared/test-vectors.json: {e}\nexpected:\n{}",
+                serde_json::to_string_pretty(&expected_doc).unwrap()
+            );
+        });
+        assert_eq!(
+            fixture_doc,
+            expected_doc,
+            "web/shared/test-vectors.json is out of sync with worlds-core; expected:\n{}",
+            serde_json::to_string_pretty(&expected_doc).unwrap()
+        );
+    }
 }

@@ -836,6 +836,17 @@
     </div>
   </dialog>
 
+  <dialog class="modal-dialog" id="restore-checkpoint-modal" aria-labelledby="restore-modal-title" aria-describedby="restore-modal-desc">
+    <div class="modal">
+      <h3 id="restore-modal-title" tabindex="-1">Restore Checkpoint?</h3>
+      <p id="restore-modal-desc">Restoring <strong id="restore-modal-name"></strong> will replace the live world state for everyone currently in the session. Current editor permissions will be preserved.</p>
+      <div class="actions-row" style="justify-content:flex-end;">
+        <button type="button" class="btn-secondary" id="btn-restore-cancel" onclick="closeRestoreCheckpointModal()">Cancel</button>
+        <button type="button" class="btn-danger" id="btn-restore-confirm" onclick="confirmRestoreCheckpoint()">Restore Checkpoint</button>
+      </div>
+    </div>
+  </dialog>
+
   <script>
     let selectedManifold = 'sphere';
     let historyFilter = 'all';
@@ -843,7 +854,10 @@
     let lastHistorySnapshotKey = null;
     let lastActiveMetaKey = null;
     let lastIpcModalKey = null;
+    let lastCheckpointsKey = null;
     let ipcModalReturnFocusEl = null;
+    let pendingRestoreCheckpointName = null;
+    let restoreModalReturnFocusEl = null;
     let toastTimer = null;
 
     function formatShape(kind) {
@@ -1046,20 +1060,24 @@
 
     async function rotateTopic() {
       const res = await api('/api/rotate-topic', {});
-      if (res.ok) {
-        showToast('Invite link reset — older invite links will no longer work.');
-        await refreshState();
+      if (!res.ok) {
+        showToast(res.error || 'Could not reset invite link.', true);
+        return;
       }
+      showToast('Invite link reset — older invite links will no longer work.');
+      await refreshState();
     }
 
     async function toggleLock() {
       if (!currentState || !currentState.session) return;
       const next = !currentState.session.world.locked;
       const res = await api('/api/lock', { locked: next });
-      if (res.ok) {
-        showToast(next ? 'World locked — new visitors cannot join.' : 'World unlocked.');
-        await refreshState();
+      if (!res.ok) {
+        showToast(res.error || 'Could not update world lock.', true);
+        return;
       }
+      showToast(next ? 'World locked — new visitors cannot join.' : 'World unlocked.');
+      await refreshState();
     }
 
     async function updateActivePrivacy(privacy) {
@@ -1105,7 +1123,7 @@
       const name = input ? input.value.trim() : '';
       const res = await api('/api/checkpoints/save', name ? { name } : {});
       if (!res.ok) {
-        showToast(res.error || 'Could not save checkpoint.');
+        showToast(res.error || 'Could not save checkpoint.', true);
         return;
       }
       if (input) input.value = '';
@@ -1113,10 +1131,51 @@
       await refreshState();
     }
 
-    async function restoreCheckpoint(name) {
+    function openRestoreCheckpointModal(name, triggerEl) {
+      const modal = document.getElementById('restore-checkpoint-modal');
+      const nameEl = document.getElementById('restore-modal-name');
+      if (!modal || !nameEl) return;
+      pendingRestoreCheckpointName = name;
+      restoreModalReturnFocusEl = triggerEl instanceof HTMLElement
+        ? triggerEl
+        : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      nameEl.textContent = `"${name}"`;
+      if (!modal.open) {
+        modal.showModal();
+      }
+      const cancelBtn = document.getElementById('btn-restore-cancel');
+      if (cancelBtn) cancelBtn.focus();
+    }
+
+    function closeRestoreCheckpointModal() {
+      const modal = document.getElementById('restore-checkpoint-modal');
+      pendingRestoreCheckpointName = null;
+      if (modal && modal.open) {
+        modal.close();
+      }
+      const target = restoreModalReturnFocusEl;
+      restoreModalReturnFocusEl = null;
+      if (target && target.isConnected) {
+        target.focus();
+      }
+    }
+
+    async function confirmRestoreCheckpoint() {
+      const name = pendingRestoreCheckpointName;
+      closeRestoreCheckpointModal();
+      if (!name) return;
+      await executeRestoreCheckpoint(name);
+    }
+
+    function restoreCheckpoint(name, triggerEl) {
+      if (!name) return;
+      openRestoreCheckpointModal(name, triggerEl);
+    }
+
+    async function executeRestoreCheckpoint(name) {
       const res = await api('/api/checkpoints/restore', { name });
       if (!res.ok) {
-        showToast(res.error || 'Could not restore checkpoint.');
+        showToast(res.error || 'Could not restore checkpoint.', true);
         return;
       }
       showToast(`Restored checkpoint "${name}".`);
@@ -1345,9 +1404,31 @@
       return did.length > 22 ? `${did.slice(0, 14)}…${did.slice(-6)}` : did;
     }
 
+    function normalizePresenceStatus(status) {
+      switch (status) {
+        case 'join_me':
+        case 'online':
+        case 'ask_me':
+        case 'busy':
+        case 'offline':
+          return status;
+        default:
+          return 'offline';
+      }
+    }
+
+    function createActionButton(label, className, onClick) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = className;
+      btn.textContent = label;
+      btn.addEventListener('click', onClick);
+      return btn;
+    }
+
     function renderSocial() {
       if (!currentState) return;
-      const status = currentState.presence_status || 'online';
+      const status = normalizePresenceStatus(currentState.presence_status || 'online');
       const selectEl = document.getElementById('presence-select');
       if (selectEl && document.activeElement !== selectEl) {
         selectEl.value = status;
@@ -1362,60 +1443,102 @@
       }
 
       // Render pending friend requests, incoming invite requests, and approved invites.
-      const banners = [];
+      const bannerNodes = [];
       const pendingFriends = (currentState.pending_friend_requests || []).filter(r => !r.outgoing);
       for (const req of pendingFriends) {
-        banners.push(`
-          <div class="request-banner">
-            <div>
-              <strong>Friend Request from ${escapeHtml(req.display_name)}</strong>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">
-                <code>${escapeHtml(shortDid(req.peer_did))}</code>${req.note ? ` · "${escapeHtml(req.note)}"` : ''}
-              </div>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              <button class="btn-primary" onclick="acceptFriendRequest('${escapeHtml(req.peer_did)}', true)">Accept &amp; Trust</button>
-              <button class="btn-secondary" onclick="acceptFriendRequest('${escapeHtml(req.peer_did)}', false)">Accept</button>
-              <button class="btn-danger" onclick="rejectFriendRequest('${escapeHtml(req.peer_did)}')">Decline</button>
-            </div>
-          </div>
-        `);
+        const peerDid = req.peer_did;
+        const banner = document.createElement('div');
+        banner.className = 'request-banner';
+
+        const info = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = `Friend Request from ${req.display_name ?? ''}`;
+        const sub = document.createElement('div');
+        sub.style.fontSize = '12px';
+        sub.style.color = 'var(--muted)';
+        sub.style.marginTop = '2px';
+        const code = document.createElement('code');
+        code.textContent = shortDid(peerDid);
+        sub.appendChild(code);
+        if (req.note) {
+          sub.appendChild(document.createTextNode(` · "${req.note}"`));
+        }
+        info.appendChild(title);
+        info.appendChild(sub);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions-row';
+        actions.style.marginTop = '0';
+        actions.appendChild(createActionButton('Accept & Trust', 'btn-primary', () => acceptFriendRequest(peerDid, true)));
+        actions.appendChild(createActionButton('Accept', 'btn-secondary', () => acceptFriendRequest(peerDid, false)));
+        actions.appendChild(createActionButton('Decline', 'btn-danger', () => rejectFriendRequest(peerDid)));
+
+        banner.appendChild(info);
+        banner.appendChild(actions);
+        bannerNodes.push(banner);
       }
 
       const inviteReqs = currentState.pending_invite_requests || [];
       for (const req of inviteReqs) {
-        banners.push(`
-          <div class="request-banner invite-req">
-            <div>
-              <strong>Invite Request from ${escapeHtml(req.requester_name)}</strong>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">
-                <code>${escapeHtml(shortDid(req.peer_did))}</code>${req.message ? ` · "${escapeHtml(req.message)}"` : ''}
-              </div>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              <button class="btn-primary" onclick="respondInviteRequest('${escapeHtml(req.request_id)}', true)">Approve Invite</button>
-              <button class="btn-danger" onclick="respondInviteRequest('${escapeHtml(req.request_id)}', false)">Decline</button>
-            </div>
-          </div>
-        `);
+        const requestId = req.request_id;
+        const banner = document.createElement('div');
+        banner.className = 'request-banner invite-req';
+
+        const info = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = `Invite Request from ${req.requester_name ?? ''}`;
+        const sub = document.createElement('div');
+        sub.style.fontSize = '12px';
+        sub.style.color = 'var(--muted)';
+        sub.style.marginTop = '2px';
+        const code = document.createElement('code');
+        code.textContent = shortDid(req.peer_did);
+        sub.appendChild(code);
+        if (req.message) {
+          sub.appendChild(document.createTextNode(` · "${req.message}"`));
+        }
+        info.appendChild(title);
+        info.appendChild(sub);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions-row';
+        actions.style.marginTop = '0';
+        actions.appendChild(createActionButton('Approve Invite', 'btn-primary', () => respondInviteRequest(requestId, true)));
+        actions.appendChild(createActionButton('Decline', 'btn-danger', () => respondInviteRequest(requestId, false)));
+
+        banner.appendChild(info);
+        banner.appendChild(actions);
+        bannerNodes.push(banner);
       }
 
       const receivedInvs = currentState.received_invites || [];
       for (const inv of receivedInvs) {
-        banners.push(`
-          <div class="request-banner approved-inv">
-            <div>
-              <strong>${escapeHtml(inv.host_name)} approved your invite to "${escapeHtml(inv.world_name)}"</strong>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">Scoped Ed25519-signed invite ready to join.</div>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              <button class="btn-primary" onclick="acceptReceivedInvite('${escapeHtml(inv.request_id)}')">Join World</button>
-              <button class="btn-secondary" onclick="dismissReceivedInvite('${escapeHtml(inv.request_id)}')">Dismiss</button>
-            </div>
-          </div>
-        `);
+        const requestId = inv.request_id;
+        const banner = document.createElement('div');
+        banner.className = 'request-banner approved-inv';
+
+        const info = document.createElement('div');
+        const title = document.createElement('strong');
+        title.textContent = `${inv.host_name ?? ''} approved your invite to "${inv.world_name ?? ''}"`;
+        const sub = document.createElement('div');
+        sub.style.fontSize = '12px';
+        sub.style.color = 'var(--muted)';
+        sub.style.marginTop = '2px';
+        sub.textContent = 'Scoped Ed25519-signed invite ready to join.';
+        info.appendChild(title);
+        info.appendChild(sub);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions-row';
+        actions.style.marginTop = '0';
+        actions.appendChild(createActionButton('Join World', 'btn-primary', () => acceptReceivedInvite(requestId)));
+        actions.appendChild(createActionButton('Dismiss', 'btn-secondary', () => dismissReceivedInvite(requestId)));
+
+        banner.appendChild(info);
+        banner.appendChild(actions);
+        bannerNodes.push(banner);
       }
-      document.getElementById('social-banners').innerHTML = banners.join('');
+      document.getElementById('social-banners').replaceChildren(...bannerNodes);
 
       // Render Friends Roster
       const friends = currentState.friends || [];
@@ -1424,56 +1547,124 @@
 
       const listEl = document.getElementById('friends-list');
       if (friends.length === 0 && outgoing.length === 0) {
-        listEl.innerHTML = '<div class="empty-state">No friends yet. Copy your Friend Code above and share it with a friend to connect.</div>';
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'empty-state';
+        emptyEl.textContent = 'No friends yet. Copy your Friend Code above and share it with a friend to connect.';
+        listEl.replaceChildren(emptyEl);
         return;
       }
 
-      const rows = friends.map(f => {
-        const st = f.blocked ? 'offline' : (f.status || 'offline');
-        const joinBtn = f.blocked
-          ? '<span class="pill locked">Blocked</span>'
-          : f.joinability === 'open'
-            ? `<button class="btn-primary" onclick="joinFriend('${escapeHtml(f.peer_did)}')">Join Friend</button>`
-            : f.joinability === 'request_invite'
-              ? `<button class="btn-warn" onclick="requestInvite('${escapeHtml(f.peer_did)}')">Request Invite</button>`
-              : '';
-        return `
-          <div class="history-item">
-            <div class="history-info">
-              <div class="friend-row-title">
-                <span class="status-dot ${st}"></span>
-                <strong>${escapeHtml(f.display_name)}</strong>
-                <span class="pill status-${st}">${formatStatusLabel(st)}</span>
-                ${f.world_title && !f.blocked ? `<span class="pill">In: ${escapeHtml(f.world_title)}</span>` : ''}
-                ${f.trusted && !f.blocked ? '<span class="pill live">Trusted</span>' : ''}
-              </div>
-              <small><code>${escapeHtml(shortDid(f.peer_did))}</code></small>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              ${joinBtn}
-              ${!f.blocked ? `<button class="btn-secondary" onclick="toggleTrustPeer('${escapeHtml(f.peer_did)}', ${!f.trusted})">${f.trusted ? 'Untrust' : 'Trust'}</button>` : ''}
-              <button class="${f.blocked ? 'btn-secondary' : 'btn-danger'}" onclick="toggleBlockPeer('${escapeHtml(f.peer_did)}', ${!f.blocked})">${f.blocked ? 'Unblock' : 'Block'}</button>
-              <button class="btn-secondary" onclick="removeFriend('${escapeHtml(f.peer_did)}')">Remove</button>
-            </div>
-          </div>
-        `;
-      });
+      const rowNodes = [];
+      for (const f of friends) {
+        const peerDid = f.peer_did;
+        const blocked = Boolean(f.blocked);
+        const trusted = Boolean(f.trusted);
+        const st = blocked ? 'offline' : normalizePresenceStatus(f.status || 'offline');
+
+        const row = document.createElement('div');
+        row.className = 'history-item';
+
+        const info = document.createElement('div');
+        info.className = 'history-info';
+
+        const titleRow = document.createElement('div');
+        titleRow.className = 'friend-row-title';
+
+        const statusDot = document.createElement('span');
+        statusDot.className = `status-dot ${st}`;
+        titleRow.appendChild(statusDot);
+
+        const nameEl = document.createElement('strong');
+        nameEl.textContent = String(f.display_name ?? '');
+        titleRow.appendChild(nameEl);
+
+        const statusPill = document.createElement('span');
+        statusPill.className = `pill status-${st}`;
+        statusPill.textContent = formatStatusLabel(st);
+        titleRow.appendChild(statusPill);
+
+        if (f.world_title && !blocked) {
+          const worldPill = document.createElement('span');
+          worldPill.className = 'pill';
+          worldPill.textContent = `In: ${f.world_title}`;
+          titleRow.appendChild(worldPill);
+        }
+        if (trusted && !blocked) {
+          const trustedPill = document.createElement('span');
+          trustedPill.className = 'pill live';
+          trustedPill.textContent = 'Trusted';
+          titleRow.appendChild(trustedPill);
+        }
+
+        const small = document.createElement('small');
+        const code = document.createElement('code');
+        code.textContent = shortDid(peerDid);
+        small.appendChild(code);
+
+        info.appendChild(titleRow);
+        info.appendChild(small);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions-row';
+        actions.style.marginTop = '0';
+
+        if (blocked) {
+          const blockedPill = document.createElement('span');
+          blockedPill.className = 'pill locked';
+          blockedPill.textContent = 'Blocked';
+          actions.appendChild(blockedPill);
+        } else if (f.joinability === 'open') {
+          actions.appendChild(createActionButton('Join Friend', 'btn-primary', () => joinFriend(peerDid)));
+        } else if (f.joinability === 'request_invite') {
+          actions.appendChild(createActionButton('Request Invite', 'btn-warn', () => requestInvite(peerDid)));
+        }
+
+        if (!blocked) {
+          actions.appendChild(createActionButton(trusted ? 'Untrust' : 'Trust', 'btn-secondary', () => toggleTrustPeer(peerDid, !trusted)));
+        }
+        actions.appendChild(createActionButton(blocked ? 'Unblock' : 'Block', blocked ? 'btn-secondary' : 'btn-danger', () => toggleBlockPeer(peerDid, !blocked)));
+        actions.appendChild(createActionButton('Remove', 'btn-secondary', () => removeFriend(peerDid)));
+
+        row.appendChild(info);
+        row.appendChild(actions);
+        rowNodes.push(row);
+      }
 
       for (const out of outgoing) {
-        rows.push(`
-          <div class="history-item" style="opacity:0.8;">
-            <div class="history-info">
-              <div class="friend-row-title">
-                <span class="status-dot offline"></span>
-                <strong>${escapeHtml(out.display_name)}</strong>
-                <span class="pill">Pending Acceptance</span>
-              </div>
-              <small><code>${escapeHtml(shortDid(out.peer_did))}</code></small>
-            </div>
-          </div>
-        `);
+        const row = document.createElement('div');
+        row.className = 'history-item';
+        row.style.opacity = '0.8';
+
+        const info = document.createElement('div');
+        info.className = 'history-info';
+
+        const titleRow = document.createElement('div');
+        titleRow.className = 'friend-row-title';
+
+        const statusDot = document.createElement('span');
+        statusDot.className = 'status-dot offline';
+        titleRow.appendChild(statusDot);
+
+        const nameEl = document.createElement('strong');
+        nameEl.textContent = String(out.display_name ?? '');
+        titleRow.appendChild(nameEl);
+
+        const pendingPill = document.createElement('span');
+        pendingPill.className = 'pill';
+        pendingPill.textContent = 'Pending Acceptance';
+        titleRow.appendChild(pendingPill);
+
+        const small = document.createElement('small');
+        const code = document.createElement('code');
+        code.textContent = shortDid(out.peer_did);
+        small.appendChild(code);
+
+        info.appendChild(titleRow);
+        info.appendChild(small);
+        row.appendChild(info);
+        rowNodes.push(row);
       }
-      listEl.innerHTML = rows.join('');
+      listEl.replaceChildren(...rowNodes);
     }
 
     function escapeHtml(str) {
@@ -1829,22 +2020,27 @@
         if (isHost) {
           cpPanel.style.display = 'block';
           const cps = s.checkpoints || [];
-          if (cps.length === 0) {
-            cpList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No checkpoints saved yet. Save a named snapshot before major edits.</div>';
-          } else {
-            cpList.innerHTML = cps.slice().reverse().map(cp => `
-              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
-                <div style="min-width:0; overflow-wrap:anywhere;">
-                  <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
-                  <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
-                  <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
+          const checkpointsKey = JSON.stringify(cps);
+          if (checkpointsKey !== lastCheckpointsKey) {
+            lastCheckpointsKey = checkpointsKey;
+            if (cps.length === 0) {
+              cpList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No checkpoints saved yet. Save a named snapshot before major edits.</div>';
+            } else {
+              cpList.innerHTML = cps.slice().reverse().map(cp => `
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
+                  <div style="min-width:0; overflow-wrap:anywhere;">
+                    <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
+                    <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
+                    <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
+                  </div>
+                  <button type="button" class="btn-secondary" data-checkpoint-name="${escapeHtml(cp.name)}">Restore</button>
                 </div>
-                <button class="btn-secondary" onclick="restoreCheckpoint('${escapeHtml(cp.name)}')">Restore</button>
-              </div>
-            `).join('');
+              `).join('');
+            }
           }
         } else {
           cpPanel.style.display = 'none';
+          lastCheckpointsKey = null;
         }
 
         const diagEl = document.getElementById('diag-summary');
@@ -1856,6 +2052,7 @@
       } else {
         banner.classList.remove('visible');
         lastActiveMetaKey = null;
+        lastCheckpointsKey = null;
       }
 
       if (currentState.pending_deep_link) {
@@ -1939,6 +2136,42 @@
           } else if (e.key === 'End') {
             e.preventDefault();
             setHistoryFilter('bookmarked', true);
+          }
+        });
+      }
+
+      const cpList = document.getElementById('checkpoints-list');
+      if (cpList) {
+        cpList.addEventListener('click', (e) => {
+          const btn = e.target instanceof Element ? e.target.closest('button[data-checkpoint-name]') : null;
+          if (!btn) return;
+          const name = btn.getAttribute('data-checkpoint-name');
+          if (name) {
+            restoreCheckpoint(name, btn);
+          }
+        });
+      }
+
+      const restoreModal = document.getElementById('restore-checkpoint-modal');
+      if (restoreModal) {
+        restoreModal.addEventListener('cancel', (e) => {
+          e.preventDefault();
+          closeRestoreCheckpointModal();
+        });
+        restoreModal.addEventListener('keydown', (e) => {
+          if (e.key !== 'Tab' || !restoreModal.open) return;
+          const focusables = Array.from(
+            restoreModal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+          ).filter(el => el.offsetParent !== null);
+          if (focusables.length === 0) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !restoreModal.contains(document.activeElement))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
           }
         });
       }

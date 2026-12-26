@@ -288,27 +288,70 @@ impl WorldHost {
         name: Option<&str>,
         automatic: bool,
     ) -> Result<CheckpointMeta, String> {
+        let bytes = {
+            let guard = self.shared.lock().unwrap();
+            guard.doc.to_json().to_string().into_bytes()
+        };
+        self.save_checkpoint_bytes(name, automatic, bytes)
+    }
+
+    /// Saves raw snapshot bytes (such as a live `LoroWorldDoc` snapshot from
+    /// `HostSession`) into the host's disk-backed [`CheckpointStore`].
+    pub fn save_checkpoint_bytes(
+        &self,
+        name: Option<&str>,
+        automatic: bool,
+        snapshot_bytes: Vec<u8>,
+    ) -> Result<CheckpointMeta, String> {
         let mut guard = self.shared.lock().unwrap();
         let now = current_unix_secs();
         let acl_epoch = guard.doc.revision;
-        let bytes = guard.doc.to_json().to_string().into_bytes();
         match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(explicit) => guard
                 .checkpoints
-                .save_persisted(explicit, acl_epoch, now, bytes, automatic)
+                .save_persisted(explicit, acl_epoch, now, snapshot_bytes, automatic)
                 .map_err(|e| e.to_string()),
             None if automatic => guard
                 .checkpoints
-                .save_automatic(acl_epoch, now, bytes)
+                .save_automatic(acl_epoch, now, snapshot_bytes)
                 .map_err(|e| e.to_string()),
             None => {
                 let default_name = format!("checkpoint-{now}");
                 guard
                     .checkpoints
-                    .save_persisted(default_name, acl_epoch, now, bytes, false)
+                    .save_persisted(default_name, acl_epoch, now, snapshot_bytes, false)
                     .map_err(|e| e.to_string())
             }
         }
+    }
+
+    /// Loads raw checkpoint snapshot bytes and metadata without mutating `WorldHost` state,
+    /// returning `(meta, snapshot_bytes, next_revision)`.
+    pub fn get_checkpoint_bytes(
+        &self,
+        name: &str,
+    ) -> Result<(CheckpointMeta, Vec<u8>, u64), String> {
+        let guard = self.shared.lock().unwrap();
+        let meta = guard
+            .checkpoints
+            .get_meta(name)
+            .cloned()
+            .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
+        let bytes = guard
+            .checkpoints
+            .get(name)
+            .ok_or_else(|| format!("checkpoint '{name}' not found"))?
+            .to_vec();
+        let next_revision = guard.doc.revision.max(meta.acl_epoch) + 1;
+        Ok((meta, bytes, next_revision))
+    }
+
+    /// Advances `WorldHost`'s monotonic revision after a live `HostSession` checkpoint
+    /// restore succeeds, preserving current `locked`, `topic_id`, and `owner_pubkey`.
+    pub fn record_checkpoint_restore_revision(&self, next_revision: u64) -> u64 {
+        let mut guard = self.shared.lock().unwrap();
+        guard.doc.revision = guard.doc.revision.max(next_revision);
+        guard.doc.revision
     }
 
     /// Lists all checkpoints stored for the active hosted world.
