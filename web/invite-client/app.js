@@ -155,21 +155,14 @@
     return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
   }
 
-  function buildHostInvite(worldName, hostName, mode) {
-    const shortId = state.identity.did.slice(-8);
-    const ticket = `iroh1_${shortId}_${randomHex(8)}`;
-    const payload = {
-      v: 1,
-      mode,
-      ticket,
-      world_name: worldName,
-      host_name: hostName,
-      expires_at: Math.floor(Date.now() / 1000) + 60 * 60 * 6,
-    };
-    if (mode === "gossip_swarm") {
-      payload.topic_id = `gossip_${randomHex(16)}`;
-    }
-    const redirectBase = new URL("join.html", window.location.href).href;
+  async function buildHostInvite(worldName, _hostName, _mode) {
+    const payload = await C.createSignedInvite(state.identity, {
+      worldName,
+      manifold: "sphere",
+      radius: 64,
+      expiresAt: Math.floor(Date.now() / 1000) + 60 * 60 * 6,
+    });
+    const redirectBase = new URL("../invite/index.html", window.location.href).href;
     const links = C.buildInviteLinks(payload, redirectBase);
     return { payload, links };
   }
@@ -207,7 +200,7 @@
       document.getElementById("invite-qr-container").innerHTML = QR.renderQrSvg(
         s.invite.links.httpsFragmentUrl
       );
-      document.getElementById("advanced-raw-ticket").textContent = `Raw ticket: ${s.invite.payload.ticket}`;
+      document.getElementById("advanced-raw-ticket").textContent = `Raw ticket: ${s.invite.payload.t}`;
       document.getElementById("advanced-deep-link").textContent = `Desktop URI: ${s.invite.links.deepLink}`;
       document.getElementById("advanced-ticket-toggle").open = false;
 
@@ -228,12 +221,12 @@
     renderIdentityChrome();
   }
 
-  function enterHostedWorld(modeOverride) {
+  async function enterHostedWorld(modeOverride) {
     hideInviteError();
     const worldName = document.getElementById("input-world-name").value.trim() || "My Planet";
     const hostName = document.getElementById("input-display-name").value.trim() || "Explorer";
     const mode = modeOverride || state.selectedMode;
-    const invite = buildHostInvite(worldName, hostName, mode);
+    const invite = await buildHostInvite(worldName, hostName, mode);
     state.activeSession = {
       worldName,
       hostName,
@@ -244,23 +237,26 @@
     renderWorldScreen();
   }
 
-  function joinFromInput(rawInput) {
+  async function joinFromInput(rawInput) {
     state.lastAttemptedInvite = rawInput;
-    const res = C.parseInviteInput(rawInput);
+    const res = await C.parseInviteInput(rawInput);
     if (!res.ok) {
       showInviteError(res);
       return false;
     }
     hideInviteError();
+    const isRawTicket = res.kind === "raw_ticket";
+    const worldName = isRawTicket ? "Direct World" : res.payload.n;
+    const hostName = isRawTicket ? res.ticket.n.slice(0, 12) : "Friend";
     state.activeSession = {
-      worldName: res.payload.world_name,
-      hostName: res.payload.host_name || "Friend",
-      mode: res.payload.mode,
+      worldName,
+      hostName,
+      mode: isRawTicket ? "direct" : "gossip_swarm",
       isHost: false,
       invite: null,
     };
     renderWorldScreen();
-    showToast(`Joined ${res.payload.world_name}!`);
+    showToast(`Joined ${worldName}!`);
     return true;
   }
 
@@ -400,16 +396,16 @@
       setInvitePanelOpen(isHidden);
     });
 
-    document.getElementById("invite-switch-direct").addEventListener("click", () => {
+    document.getElementById("invite-switch-direct").addEventListener("click", async () => {
       if (state.activeSession && state.activeSession.isHost) {
-        enterHostedWorld("direct");
+        await enterHostedWorld("direct");
         setInvitePanelOpen(true);
       }
     });
 
-    document.getElementById("invite-switch-swarm").addEventListener("click", () => {
+    document.getElementById("invite-switch-swarm").addEventListener("click", async () => {
       if (state.activeSession && state.activeSession.isHost) {
-        enterHostedWorld("gossip_swarm");
+        await enterHostedWorld("gossip_swarm");
         setInvitePanelOpen(true);
       }
     });
@@ -577,9 +573,9 @@
     bindEvents();
     await ensureFirstLaunchIdentity();
 
-    // Auto-join if opened with a deep-link fragment (#t=...)
+    // Auto-join if opened with a signed deep-link fragment (#<compact>)
     if (window.location.hash && window.location.hash.length > 1) {
-      joinFromInput(window.location.href);
+      await joinFromInput(window.location.href);
     }
   }
 
