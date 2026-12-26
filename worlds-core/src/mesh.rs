@@ -10,6 +10,7 @@
 //!   10 Hz (`Mid`), and closed after a grace period when peers leave 50 m or disconnect.
 
 use std::collections::{BTreeSet, HashMap};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,10 +30,11 @@ use crate::acl::current_unix_secs;
 use crate::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
 use crate::crdt::AuthorizedWorldCrdt;
 use crate::envelope::{DiffKind, SignedDiffEnvelope, MAX_CRDT_ENVELOPE_FRAME_BYTES};
-use crate::mesh_packet::{
+pub use crate::mesh_packet::{
     AvatarPacket, GossipMessage, PresenceHeartbeat, SyncRequest, SyncResponse, TickFilter,
-    AVATAR_DATAGRAM_ALPN, MSG_CRDT_DIFF, MSG_SYNC_RESP,
+    AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
 };
+use crate::mesh_packet::{MSG_CRDT_DIFF, MSG_SYNC_RESP};
 use crate::swarm::elect_sync_responder;
 use crate::verify::{verify_and_import_envelope, ModerationEvent, ModerationReason};
 
@@ -395,11 +397,20 @@ impl AvatarMeshNode {
         bootstrap_addrs: Vec<EndpointAddr>,
     ) -> Result<Self> {
         let secret_key = world.lock().unwrap().local_secret();
-        let endpoint = Endpoint::builder(presets::N0)
-            .secret_key(secret_key)
-            .relay_mode(config.relay_mode.clone())
-            .bind()
-            .await?;
+        let endpoint = if matches!(config.relay_mode, RelayMode::Disabled) {
+            Endpoint::builder(presets::Minimal)
+                .secret_key(secret_key)
+                .relay_mode(RelayMode::Disabled)
+                .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?
+                .bind()
+                .await?
+        } else {
+            Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                .relay_mode(config.relay_mode.clone())
+                .bind()
+                .await?
+        };
 
         let my_id = endpoint.id();
         let stats = Arc::new(MeshStats::default());
@@ -749,7 +760,9 @@ fn spawn_gossip_receiver(
                     }
                 }
             }
-            let _ = inner.gossip_joined_tx.send(true);
+            // Persist joined state even when no waiter has subscribed yet
+            // (`watch::Sender::send` drops the update when receiver count is 0).
+            inner.gossip_joined_tx.send_replace(true);
             if request_sync_on_join {
                 let _ = sync_trigger_tx.send(());
             }
@@ -892,10 +905,20 @@ fn spawn_gossip_receiver(
                                 let signed_delta = {
                                     let guard = inner.world.lock().unwrap();
                                     if guard.is_host() {
-                                        guard
-                                            .export_authoritative_delta(&req.version_vector)
-                                            .ok()
-                                            .and_then(|env| env.encode().ok())
+                                        let local_vv = guard.doc.oplog_vv();
+                                        let has_new_ops =
+                                            local_vv.iter().any(|(peer, &counter)| {
+                                                req.version_vector.get(peer).copied().unwrap_or(0)
+                                                    < counter
+                                            });
+                                        if has_new_ops {
+                                            guard
+                                                .export_authoritative_delta(&req.version_vector)
+                                                .ok()
+                                                .and_then(|env| env.encode().ok())
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
