@@ -7,16 +7,71 @@
  *   self-service redelivery even when the creator's origin node is offline.
  */
 
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { blake3Hex } from '../crypto/blake3.mjs';
 import { isRawUnencryptedMesh } from '../crypto/encryption.mjs';
 import { codedError } from '../errors.mjs';
 
+function writeFileAtomic(targetPath, data) {
+  const tmpPath = `${targetPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, data);
+  fs.renameSync(tmpPath, targetPath);
+}
+
 export class PinnedBlobStore {
-  constructor() {
-    /** @type {Map<string, { blake3Hash: string, blobBytes: Buffer, creatorDid: string, pinnedAt: string, sizeBytes: number, assetFormat: string, keyBase64Url: string, aad: string }>} */
+  constructor({ storageDir = null } = {}) {
+    this.storageDir = storageDir ? path.resolve(storageDir) : null;
+    /** @type {Map<string, { blake3Hash: string, blobBytes?: Buffer, filePath: string | null, creatorDid: string, pinnedAt: string, sizeBytes: number, assetFormat: string, keyBase64Url: string, aad: string, pinned: boolean, storageBackend: string }>} */
     this.blobs = new Map();
     /** @type {Map<string, boolean>} creatorDid -> online status */
     this.creatorNodeOnline = new Map();
+
+    if (this.storageDir) {
+      fs.mkdirSync(this.storageDir, { recursive: true });
+      this._loadFromDisk();
+    }
+  }
+
+  _loadFromDisk() {
+    if (!this.storageDir || !fs.existsSync(this.storageDir)) return;
+    const entries = fs.readdirSync(this.storageDir);
+    for (const entry of entries) {
+      if (!entry.endsWith('.meta.json')) continue;
+      const metaPath = path.join(this.storageDir, entry);
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        if (!meta || typeof meta.blake3Hash !== 'string' || !/^[0-9a-f]{64}$/.test(meta.blake3Hash)) {
+          continue;
+        }
+        const blobPath = path.join(this.storageDir, `${meta.blake3Hash}.enc`);
+        if (!fs.existsSync(blobPath)) continue;
+        const buf = fs.readFileSync(blobPath);
+        // Guardrail: never load raw unencrypted meshes or tampered envelopes from disk
+        if (isRawUnencryptedMesh(buf).isRaw) continue;
+        if (buf.length < 30 || buf[0] !== 0x01) continue;
+        if (blake3Hex(buf) !== meta.blake3Hash) continue;
+
+        this.blobs.set(meta.blake3Hash, {
+          blake3Hash: meta.blake3Hash,
+          filePath: blobPath,
+          creatorDid: meta.creatorDid,
+          assetFormat: meta.assetFormat || 'glb',
+          keyBase64Url: meta.keyBase64Url,
+          aad: meta.aad || 'linkpoint-worlds-asset-v1',
+          sizeBytes: buf.length,
+          pinned: true,
+          storageBackend: meta.storageBackend || 'iroh-blobs-hub-pin',
+          pinnedAt: meta.pinnedAt || new Date().toISOString(),
+        });
+        if (meta.creatorDid && !this.creatorNodeOnline.has(meta.creatorDid)) {
+          this.creatorNodeOnline.set(meta.creatorDid, true);
+        }
+      } catch {
+        // Skip corrupt metadata entries without crashing startup
+      }
+    }
   }
 
   setCreatorNodeStatus(creatorDid, online) {
@@ -49,9 +104,37 @@ export class PinnedBlobStore {
     }
 
     const blake3Hash = blake3Hex(buf);
+    const pinnedAt = new Date().toISOString();
+    let filePath = null;
+
+    if (this.storageDir) {
+      filePath = path.join(this.storageDir, `${blake3Hash}.enc`);
+      const metaPath = path.join(this.storageDir, `${blake3Hash}.meta.json`);
+      writeFileAtomic(filePath, buf);
+      writeFileAtomic(
+        metaPath,
+        JSON.stringify(
+          {
+            blake3Hash,
+            creatorDid,
+            assetFormat,
+            keyBase64Url,
+            aad,
+            sizeBytes: buf.length,
+            pinned: true,
+            storageBackend: 'iroh-blobs-hub-pin',
+            pinnedAt,
+          },
+          null,
+          2,
+        ),
+      );
+    }
+
     const record = {
       blake3Hash,
-      blobBytes: Buffer.from(buf),
+      filePath,
+      ...(filePath ? {} : { blobBytes: Buffer.from(buf) }),
       creatorDid,
       assetFormat,
       keyBase64Url,
@@ -59,7 +142,7 @@ export class PinnedBlobStore {
       sizeBytes: buf.length,
       pinned: true,
       storageBackend: 'iroh-blobs-hub-pin',
-      pinnedAt: new Date().toISOString(),
+      pinnedAt,
     };
     this.blobs.set(blake3Hash, record);
     if (!this.creatorNodeOnline.has(creatorDid)) {
@@ -74,8 +157,23 @@ export class PinnedBlobStore {
     };
   }
 
+  _readBlobBytes(record) {
+    if (record.blobBytes) return record.blobBytes;
+    if (record.filePath && fs.existsSync(record.filePath)) {
+      return fs.readFileSync(record.filePath);
+    }
+    return null;
+  }
+
   getBlobRecord(blake3Hash) {
-    return this.blobs.get(blake3Hash) || null;
+    const record = this.blobs.get(blake3Hash);
+    if (!record) return null;
+    const blobBytes = this._readBlobBytes(record);
+    if (!blobBytes) return null;
+    return {
+      ...record,
+      blobBytes,
+    };
   }
 
   /**
@@ -83,7 +181,7 @@ export class PinnedBlobStore {
    * Succeeds even when the creator's origin node is offline.
    */
   streamEncryptedAsset(blake3Hash) {
-    const record = this.blobs.get(blake3Hash);
+    const record = this.getBlobRecord(blake3Hash);
     if (!record) {
       throw codedError(
         'BLOB_NOT_FOUND',
