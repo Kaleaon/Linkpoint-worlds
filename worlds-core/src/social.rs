@@ -45,6 +45,7 @@ use crate::identity::{decode_did_key, encode_did_key, Identity, FRIENDS_FILE, SA
 use crate::safety::PeerSafetyStore;
 use crate::signed_invite::{now_unix_secs, parse_join_input, InvitePayload, JoinInput};
 use crate::transport::WorldHost;
+use crate::world::InstancePrivacy;
 
 /// Dedicated `iroh` ALPN for DID-signed friend requests, cross-world presence
 /// beacons, and Join Friend / Request Invite handshakes.
@@ -155,8 +156,13 @@ impl PresenceStatus {
     }
 
     /// Compute the advertised joinability for a mutual friend given the local
-    /// status and whether a hosted world is active and/or locked.
-    pub fn effective_joinability(self, hosting_active: bool, world_locked: bool) -> Joinability {
+    /// status, whether a hosted world is active/locked, and its [`InstancePrivacy`].
+    pub fn effective_joinability(
+        self,
+        hosting_active: bool,
+        world_locked: bool,
+        privacy: InstancePrivacy,
+    ) -> Joinability {
         if !hosting_active {
             return Joinability::Unavailable;
         }
@@ -164,7 +170,7 @@ impl PresenceStatus {
             PresenceStatus::Busy | PresenceStatus::Offline => Joinability::Unavailable,
             PresenceStatus::AskMe => Joinability::RequestInvite,
             PresenceStatus::JoinMe | PresenceStatus::Online => {
-                if world_locked {
+                if world_locked || privacy == InstancePrivacy::InviteOnly {
                     Joinability::RequestInvite
                 } else {
                     Joinability::Open
@@ -1104,6 +1110,13 @@ impl SocialNode {
         &self.safety
     }
 
+    /// Returns `true` if `endpoint_id` corresponds to a confirmed mutual friend
+    /// in the local social graph.
+    pub fn is_mutual_friend(&self, endpoint_id: EndpointId) -> bool {
+        let did = endpoint_id_to_did(endpoint_id);
+        self.state.read().unwrap().friends.is_friend(&did)
+    }
+
     /// Update the active hosted world handle and immediately broadcast fresh
     /// presence beacons to all non-blocked mutual friends.
     pub async fn set_hosted_world(&self, host: Option<Arc<WorldHost>>) -> usize {
@@ -1713,14 +1726,14 @@ async fn broadcast_presence_inner(
         let mut guard = state.write().unwrap();
         let status = guard.local_status;
         let host_opt = hosted_world.read().unwrap().clone();
-        let (hosting_active, world_locked, raw_title) = match host_opt {
+        let (hosting_active, world_locked, privacy, raw_title) = match host_opt {
             Some(ref h) => {
                 let cfg = h.current_config();
-                (true, cfg.locked, Some(cfg.world_name))
+                (true, cfg.locked, cfg.privacy, Some(cfg.world_name))
             }
-            None => (false, false, None),
+            None => (false, false, InstancePrivacy::InviteOnly, None),
         };
-        let joinability = status.effective_joinability(hosting_active, world_locked);
+        let joinability = status.effective_joinability(hosting_active, world_locked, privacy);
         let world_title = if status.exposes_world_title() {
             raw_title
         } else {
@@ -2023,7 +2036,7 @@ fn process_incoming_envelope(
                 });
             };
             let cfg = host.current_config();
-            match status.effective_joinability(true, cfg.locked) {
+            match status.effective_joinability(true, cfg.locked, cfg.privacy) {
                 Joinability::Open => {
                     let invite = host.create_invite(Some(DEFAULT_SCOPED_INVITE_TTL_SECS));
                     Some(SocialMessage::InviteResponse {
@@ -2281,27 +2294,39 @@ mod tests {
     #[test]
     fn presence_beacon_joinability_and_privacy_guardrails() {
         assert_eq!(
-            PresenceStatus::JoinMe.effective_joinability(true, false),
+            PresenceStatus::JoinMe.effective_joinability(true, false, InstancePrivacy::Public),
             Joinability::Open
         );
         assert_eq!(
-            PresenceStatus::Online.effective_joinability(true, false),
+            PresenceStatus::JoinMe.effective_joinability(true, false, InstancePrivacy::Friends),
             Joinability::Open
         );
         assert_eq!(
-            PresenceStatus::Online.effective_joinability(true, true),
+            PresenceStatus::Online.effective_joinability(true, false, InstancePrivacy::FriendsPlus),
+            Joinability::Open
+        );
+        assert_eq!(
+            PresenceStatus::Online.effective_joinability(true, false, InstancePrivacy::InviteOnly),
             Joinability::RequestInvite
         );
         assert_eq!(
-            PresenceStatus::AskMe.effective_joinability(true, false),
+            PresenceStatus::JoinMe.effective_joinability(true, false, InstancePrivacy::InviteOnly),
             Joinability::RequestInvite
         );
         assert_eq!(
-            PresenceStatus::Busy.effective_joinability(true, false),
+            PresenceStatus::Online.effective_joinability(true, true, InstancePrivacy::Friends),
+            Joinability::RequestInvite
+        );
+        assert_eq!(
+            PresenceStatus::AskMe.effective_joinability(true, false, InstancePrivacy::Public),
+            Joinability::RequestInvite
+        );
+        assert_eq!(
+            PresenceStatus::Busy.effective_joinability(true, false, InstancePrivacy::Public),
             Joinability::Unavailable
         );
         assert_eq!(
-            PresenceStatus::Offline.effective_joinability(true, false),
+            PresenceStatus::Offline.effective_joinability(true, false, InstancePrivacy::Public),
             Joinability::Unavailable
         );
         assert!(!PresenceStatus::Busy.exposes_world_title());

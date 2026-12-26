@@ -162,6 +162,11 @@ pub use mesh_packet::{
     AvatarPacket as MeshAvatarPacket, GossipMessage, PresenceHeartbeat, TickFilter,
     AVATAR_DATAGRAM_ALPN, MSG_PRESENCE, QUIC_MIN_MTU,
 };
+pub use net::{
+    HostAdmissionPolicy, HostSession, ModerationError, PeerInfo, CLOSE_CODE_BANNED,
+    CLOSE_CODE_BLOCKED, CLOSE_CODE_KICKED, CLOSE_CODE_LOCKED, CLOSE_CODE_PRIVACY_DENIED,
+    CLOSE_CODE_WORLD_FULL, MAX_PEERS,
+};
 pub use p2p_blobs::{
     BlobSource, EncryptedDiskBlobCache, FetchSource, IrohBlobsSwarm,
     SwarmMetrics as BlobSwarmMetrics, DEFAULT_MAX_CACHE_BYTES,
@@ -220,4 +225,5 @@ pub use watermark::{
     apply_watermark_in_ram, compute_perceptual_3d_hash, extract_watermark, ExtractedWatermark,
     WatermarkPatch, WATERMARK_TOTAL_BITS,
 };
+pub use world::{InstancePrivacy, DEFAULT_MAX_PEERS, MAX_MAX_PEERS, MIN_MAX_PEERS};
 pub use world_doc::{PeerProfile, SceneProp};

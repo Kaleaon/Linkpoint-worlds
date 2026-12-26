@@ -620,7 +620,13 @@
             <div class="active-title" id="active-name">World Name</div>
             <div class="meta-grid" id="active-meta"></div>
           </div>
-          <div class="actions-row" style="margin-top:0;">
+          <div class="actions-row" style="margin-top:0; align-items:center;">
+            <select id="active-privacy-select" class="status-select" aria-label="Instance Privacy" onchange="updateActivePrivacy(this.value)" style="display:none; max-width:100%; padding:8px 10px; border-radius:10px; border:1px solid var(--border-control); background:var(--panel-alt); color:var(--text); font-size:13px;">
+              <option value="public">Public</option>
+              <option value="friends_plus">Friends+</option>
+              <option value="friends">Friends</option>
+              <option value="invite_only">Invite Only</option>
+            </select>
             <button type="button" class="btn-secondary" id="btn-reset-invite" onclick="rotateTopic()">Reset Invite Link</button>
             <button type="button" class="btn-warn" id="btn-toggle-lock" onclick="toggleLock()">Lock World</button>
             <button type="button" class="btn-danger" onclick="leaveWorld()">Leave World</button>
@@ -634,6 +640,20 @@
         <div class="clipboard-fallback" id="clipboard-fallback">
           <div>Automatic copy was blocked. Select and press Ctrl+C (or Cmd+C) to copy your invite link:</div>
           <input type="text" id="clipboard-fallback-input" readonly />
+        </div>
+        <div id="roster-panel" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;">
+            <div>
+              <strong style="font-size:14px;">Connected Visitors</strong>
+              <div style="font-size:12px; color:var(--muted);">Manage active guests or ban disruptive visitors without resetting your invite link.</div>
+            </div>
+            <span class="pill" id="roster-count-pill">0 / 16</span>
+          </div>
+          <div id="roster-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+          <div id="banned-peers-panel" style="display:none; margin-top:10px;">
+            <div style="font-size:12px; font-weight:600; color:var(--muted); margin-bottom:6px;">Session Bans</div>
+            <div id="banned-peers-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
         </div>
         <div id="checkpoints-panel" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
           <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
@@ -694,7 +714,21 @@
             <div class="radius-badge" id="radius-value">64 m</div>
           </div>
 
-          <button type="button" class="btn-primary full-width" id="btn-host-world" onclick="hostWorld()">
+          <label class="field-label" for="world-privacy" style="margin-top:14px;">Instance Privacy</label>
+          <select id="world-privacy" style="width:100%; max-width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border-control); background:var(--panel-alt); color:var(--text); font-size:14px;">
+            <option value="invite_only" selected>Invite Only — only invited guests</option>
+            <option value="friends">Friends — mutual friends only</option>
+            <option value="friends_plus">Friends+ — friends &amp; their guests</option>
+            <option value="public">Public — anyone with the link</option>
+          </select>
+
+          <label class="field-label" for="world-max-peers" style="margin-top:14px;">Max Visitors</label>
+          <div class="slider-row">
+            <input type="range" id="world-max-peers" min="1" max="64" step="1" value="16" oninput="updateCapacityLabel()" />
+            <div class="radius-badge" id="max-peers-value">16</div>
+          </div>
+
+          <button type="button" class="btn-primary full-width" id="btn-host-world" onclick="hostWorld()" style="margin-top:14px;">
             Create World &amp; Copy Invite Link
           </button>
           <div class="alert" id="host-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
@@ -842,6 +876,34 @@
       document.getElementById('circumference-label').textContent = `(~${circ} m around)`;
     }
 
+    function updateCapacityLabel() {
+      const cap = Number(document.getElementById('world-max-peers').value);
+      document.getElementById('max-peers-value').textContent = `${cap}`;
+    }
+
+    function formatPrivacyLabel(privacy) {
+      switch (privacy) {
+        case 'public': return 'Public';
+        case 'friends_plus': return 'Friends+';
+        case 'friends': return 'Friends';
+        case 'invite_only': return 'Invite Only';
+        default: return 'Invite Only';
+      }
+    }
+
+    function formatRoleLabel(role) {
+      switch (role) {
+        case 'owner': return 'Owner';
+        case 'editor': return 'Editor';
+        default: return 'Visitor';
+      }
+    }
+
+    function shortEndpointId(id) {
+      if (!id) return '';
+      return id.length > 18 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id;
+    }
+
     function showToast(msg, isError = false) {
       const el = document.getElementById('toast');
       el.textContent = msg;
@@ -910,7 +972,15 @@
       setAlert('host-alert', '', '');
       const world_name = document.getElementById('world-title').value.trim();
       const radius = Number(document.getElementById('world-radius').value);
-      const res = await api('/api/host', { world_name, manifold: selectedManifold, radius });
+      const privacy = document.getElementById('world-privacy').value;
+      const max_peers = Number(document.getElementById('world-max-peers').value);
+      const res = await api('/api/host', {
+        world_name,
+        manifold: selectedManifold,
+        radius,
+        privacy,
+        max_peers,
+      });
       if (!res.ok) {
         setAlert('host-alert', 'error', res.error || 'Could not create world.');
         return;
@@ -990,6 +1060,38 @@
         showToast(next ? 'World locked — new visitors cannot join.' : 'World unlocked.');
         await refreshState();
       }
+    }
+
+    async function updateActivePrivacy(privacy) {
+      const res = await api('/api/privacy', { privacy });
+      if (!res.ok) {
+        showToast(res.error || 'Could not update instance privacy.', true);
+        return;
+      }
+      showToast(`Instance privacy set to ${formatPrivacyLabel(privacy)}.`);
+      await refreshState();
+    }
+
+    async function kickPeer(endpointId, label) {
+      const res = await api('/api/moderation/kick', { endpoint_id: endpointId });
+      if (!res.ok) {
+        showToast(res.error || 'Could not kick visitor.', true);
+        return;
+      }
+      showToast(`Kicked ${label || shortEndpointId(endpointId)}.`);
+      await refreshState();
+    }
+
+    async function banPeer(endpointId, banned, label) {
+      const res = await api('/api/moderation/ban', { endpoint_id: endpointId, banned });
+      if (!res.ok) {
+        showToast(res.error || 'Could not update session ban.', true);
+        return;
+      }
+      showToast(banned
+        ? `Banned ${label || shortEndpointId(endpointId)} for this session.`
+        : `Unbanned ${shortEndpointId(endpointId)}.`);
+      await refreshState();
     }
 
     async function leaveWorld() {
@@ -1622,6 +1724,9 @@
           manifold: w.manifold,
           radius: w.radius,
           locked: Boolean(w.locked),
+          privacy: w.privacy || 'invite_only',
+          peer_count: s.peer_count || 0,
+          max_peers: w.max_peers || 16,
         });
         if (activeMetaKey !== lastActiveMetaKey) {
           lastActiveMetaKey = activeMetaKey;
@@ -1630,6 +1735,10 @@
             `<span class="pill">${escapeHtml(formatShape(w.manifold))}</span>`,
             `<span class="pill">${w.radius} m radius</span>`,
           ];
+          if (s.role === 'host') {
+            meta.push(`<span class="pill">${escapeHtml(formatPrivacyLabel(w.privacy || 'invite_only'))}</span>`);
+            meta.push(`<span class="pill">${s.peer_count || 0} / ${w.max_peers || 16} visitors</span>`);
+          }
           if (w.locked) {
             meta.push('<span class="pill locked">Locked</span>');
           }
@@ -1637,12 +1746,71 @@
         }
 
         const isHost = s.role === 'host';
+        const privacySel = document.getElementById('active-privacy-select');
+        if (privacySel) {
+          privacySel.style.display = isHost ? 'inline-block' : 'none';
+          if (isHost && document.activeElement !== privacySel) {
+            privacySel.value = w.privacy || 'invite_only';
+          }
+        }
         document.getElementById('btn-reset-invite').style.display = isHost ? 'inline-block' : 'none';
         const lockBtn = document.getElementById('btn-toggle-lock');
         lockBtn.style.display = isHost ? 'inline-block' : 'none';
         const lockLabel = w.locked ? 'Unlock World' : 'Lock World';
         if (lockBtn.textContent !== lockLabel) {
           lockBtn.textContent = lockLabel;
+        }
+
+        const rosterPanel = document.getElementById('roster-panel');
+        const rosterList = document.getElementById('roster-list');
+        const rosterCountPill = document.getElementById('roster-count-pill');
+        const bannedPanel = document.getElementById('banned-peers-panel');
+        const bannedList = document.getElementById('banned-peers-list');
+        if (isHost) {
+          rosterPanel.style.display = 'block';
+          const peers = Array.isArray(s.peers) ? s.peers : [];
+          const maxPeers = w.max_peers || 16;
+          rosterCountPill.textContent = `${peers.length} / ${maxPeers}`;
+          if (peers.length === 0) {
+            rosterList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No visitors connected yet. Share your invite link above.</div>';
+          } else {
+            rosterList.innerHTML = peers.map(p => {
+              const displayName = p.display_name || shortEndpointId(p.endpoint_id);
+              const safeId = escapeHtml(p.endpoint_id);
+              const safeName = escapeHtml(displayName);
+              return `
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
+                  <div style="min-width:0; overflow-wrap:anywhere;">
+                    <strong style="font-size:13px;">${safeName}</strong>
+                    <span class="pill" style="margin-left:6px;">${escapeHtml(formatRoleLabel(p.role))}</span>
+                    <div style="font-size:11px; color:var(--muted); margin-top:2px;"><code>${escapeHtml(shortEndpointId(p.endpoint_id))}</code></div>
+                  </div>
+                  <div class="actions-row" style="margin-top:0;">
+                    <button type="button" class="btn-warn" onclick="kickPeer('${safeId}', '${safeName}')">Kick</button>
+                    <button type="button" class="btn-danger" onclick="banPeer('${safeId}', true, '${safeName}')">Ban</button>
+                  </div>
+                </div>
+              `;
+            }).join('');
+          }
+          const bannedPeers = Array.isArray(s.banned_peers) ? s.banned_peers : [];
+          if (bannedPeers.length > 0) {
+            bannedPanel.style.display = 'block';
+            bannedList.innerHTML = bannedPeers.map(ep => {
+              const safeEp = escapeHtml(ep);
+              return `
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; background:rgba(7,11,24,0.4); border:1px solid var(--border); border-radius:8px;">
+                  <code style="font-size:12px; min-width:0; overflow-wrap:anywhere;">${escapeHtml(shortEndpointId(ep))}</code>
+                  <button type="button" class="btn-secondary" onclick="banPeer('${safeEp}', false)">Unban</button>
+                </div>
+              `;
+            }).join('');
+          } else {
+            bannedPanel.style.display = 'none';
+            bannedList.innerHTML = '';
+          }
+        } else {
+          rosterPanel.style.display = 'none';
         }
 
         const linkRow = document.getElementById('invite-link-row');
@@ -1807,6 +1975,7 @@
 
     initKeyboardAndDialogHandlers();
     updateRadiusLabel();
+    updateCapacityLabel();
     refreshState();
     setInterval(refreshState, 1500);
   </script>
