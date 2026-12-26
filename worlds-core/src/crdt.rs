@@ -1230,6 +1230,10 @@ impl AuthorizedWorldCrdt {
         self.local_id
     }
 
+    pub(crate) fn local_secret(&self) -> SecretKey {
+        self.local_secret.clone()
+    }
+
     pub fn host_id(&self) -> EndpointId {
         self.host_id
     }
@@ -1461,6 +1465,47 @@ impl AuthorizedWorldCrdt {
             None,
             snap,
         ))
+    }
+
+    /// Host-only: export a host-signed authoritative delta (`ExportMode::updates(vv)`) in
+    /// response to a peer's `MSG_SYNC_REQ`.
+    pub fn export_authoritative_delta(
+        &self,
+        vv: &loro::VersionVector,
+    ) -> Result<SignedDiffEnvelope, WorldError> {
+        self.ensure_host()?;
+        let delta = self
+            .doc
+            .export(ExportMode::updates(vv))
+            .map_err(|e| WorldError::Loro(e.to_string()))?;
+        Ok(SignedDiffEnvelope::sign(
+            &self.local_secret,
+            DiffKind::AuthoritativeSnapshot,
+            self.acl.acl_epoch,
+            None,
+            delta,
+        ))
+    }
+
+    /// Export only operations authored by this peer's bound Loro `PeerID` in incremental update
+    /// format (never a snapshot and never containing foreign peer operations). Returns `Ok(None)`
+    /// when this peer has not authored any local operations yet.
+    pub fn export_local_updates(&self) -> Result<Option<Vec<u8>>, WorldError> {
+        let local_peer = peer_id_for_endpoint(&self.local_id);
+        let mut vv = self.doc.oplog_vv();
+        if vv.get(&local_peer).copied().unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        vv.remove(&local_peer);
+        let delta = self
+            .doc
+            .export(ExportMode::updates(&vv))
+            .map_err(|e| WorldError::Loro(e.to_string()))?;
+        if delta.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(delta))
+        }
     }
 
     /// Host-only: save a named `ExportMode::Snapshot` checkpoint for one-step rollback.
