@@ -29,7 +29,7 @@
 //! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
 //! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
 //! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
-//! - [`backup`], [`deeplink`], [`invite`], [`session`]: Deep-link world invites, passkey PRF / recovery kit backup, and onboarding / P2P session orchestration.
+//! - [`backup`], [`signed_invite`], [`session`]: Signed deep-link world invites, passkey PRF / recovery kit backup, and onboarding / P2P session orchestration.
 //!
 //! Also provides hybrid client prediction with resilient remote WASM
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
@@ -64,7 +64,6 @@ pub mod checkpoint;
 pub mod compat;
 pub mod crdt_worker;
 pub mod datagram;
-pub mod deeplink;
 pub mod encrypted_cache;
 pub mod envelope;
 pub mod error;
@@ -75,7 +74,6 @@ pub mod health;
 pub mod history;
 pub mod identity;
 pub mod inverse_compiler;
-pub mod invite;
 pub mod ipc;
 pub mod loader;
 pub mod manifest;
@@ -96,6 +94,7 @@ pub mod sandbox;
 pub mod session;
 pub mod session_core;
 pub mod session_keys;
+pub mod signed_invite;
 pub mod sim;
 pub mod social;
 pub mod swarm;
@@ -110,13 +109,12 @@ pub mod world;
 pub mod world_doc;
 
 // Internal/consolidated modules re-exported under their canonical owners
-// (`manifold`, `world_doc`, `net::direct`, `mesh`, `acl::permissions`, `invite::signed`)
+// (`manifold`, `world_doc`, `net::direct`, `mesh`, `acl::permissions`)
 pub(crate) mod controller;
 pub(crate) mod crdt;
 pub(crate) mod direct;
 pub(crate) mod mesh_packet;
 pub(crate) mod permissions;
-pub(crate) mod signed_invite;
 
 pub use acl::{AclState, CapabilityToken, Role};
 pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
