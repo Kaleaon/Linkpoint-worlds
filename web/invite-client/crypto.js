@@ -7,6 +7,17 @@
  * - Signed invite URLs keep encoded payloads strictly in the `#<compact>` URL fragment.
  * - Unencrypted private keys and raw tickets are never sent to any server.
  */
+import {
+  RAW_TICKET_PREFIX,
+  canonicalSigningBytes,
+  decodeEndpointTicket,
+  fromBase64Url,
+  parseInviteInput,
+  toBase64Url,
+  toHex,
+  verifyInviteSignature,
+} from "../shared/invite-verifier.js";
+
 (function (global) {
   const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
   const DID_HKDF_SALT = new TextEncoder().encode("linkpoint-worlds:did:v1");
@@ -58,20 +69,6 @@
       WORDLIST[i] = EXTRA_WORDS[extraIdx++];
     }
     seen.add(WORDLIST[i]);
-  }
-
-  function toBase64Url(bytes) {
-    let bin = "";
-    for (const b of bytes) bin += String.fromCharCode(b);
-    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  }
-
-  function fromBase64Url(str) {
-    const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
-    const bin = atob(padded);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
   }
 
   function base58Encode(bytes) {
@@ -354,51 +351,13 @@
   }
 
   // Signed invite codec (wire-compatible with worlds-core/src/signed_invite.rs and web/invite/index.html)
-  const RAW_TICKET_PREFIX = "lpticket1_";
-  const MAX_INVITE_PAYLOAD_BYTES = 4096;
-
-  function toHex(bytes) {
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  }
+  // Verification, canonical signing bytes, and input parsing are delegated to ../shared/invite-verifier.js.
 
   function encodeEndpointTicket(publicKeyBytes, addrs, relayUrl) {
     const obj = { n: toHex(publicKeyBytes), a: addrs };
     if (relayUrl) obj.r = relayUrl;
     const raw = new TextEncoder().encode(JSON.stringify(obj));
     return RAW_TICKET_PREFIX + toBase64Url(raw);
-  }
-
-  function decodeEndpointTicket(ticketStr) {
-    const trimmed = (ticketStr || "").trim();
-    if (!trimmed.startsWith(RAW_TICKET_PREFIX)) return null;
-    const b64 = trimmed.slice(RAW_TICKET_PREFIX.length);
-    if (!b64 || b64.length > MAX_INVITE_PAYLOAD_BYTES) return null;
-    try {
-      const text = new TextDecoder().decode(fromBase64Url(b64));
-      const val = JSON.parse(text);
-      if (!val || typeof val.n !== "string" || val.n.length !== 64 || !Array.isArray(val.a) || val.a.length === 0) {
-        return null;
-      }
-      return val;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  // Matches canonical_signing_bytes in worlds-core/src/signed_invite.rs (BTreeMap alphabetical key order)
-  function canonicalSigningBytes(payload) {
-    const ordered = {};
-    if (typeof payload.exp === "number") ordered.exp = payload.exp;
-    ordered.iat = payload.iat;
-    ordered.m = payload.m;
-    ordered.n = payload.n;
-    ordered.pk = payload.pk;
-    ordered.r = payload.r;
-    ordered.sd = payload.sd;
-    ordered.t = payload.t;
-    ordered.tp = payload.tp;
-    ordered.v = payload.v;
-    return new TextEncoder().encode("linkpoint-world-invite-v1:" + JSON.stringify(ordered));
   }
 
   async function createSignedInvite(identity, opts) {
@@ -441,24 +400,6 @@
     return payload;
   }
 
-  async function verifyInviteSignature(payload) {
-    try {
-      const pkBytes = fromBase64Url(payload.pk);
-      const sigBytes = fromBase64Url(payload.sig);
-      if (pkBytes.length !== 32 || sigBytes.length !== 64) return false;
-      const pubKey = await crypto.subtle.importKey(
-        "raw",
-        pkBytes,
-        { name: "Ed25519" },
-        false,
-        ["verify"]
-      );
-      return await crypto.subtle.verify("Ed25519", pubKey, sigBytes, canonicalSigningBytes(payload));
-    } catch (_) {
-      return true; // Skip WebCrypto Ed25519 verification on browsers without Ed25519 support
-    }
-  }
-
   function encodeInvite(payload) {
     const json = new TextEncoder().encode(JSON.stringify(payload));
     return toBase64Url(json);
@@ -474,129 +415,6 @@
     };
   }
 
-  async function parseInviteInput(input, nowUnix = Math.floor(Date.now() / 1000)) {
-    const trimmed = (input || "").trim();
-    if (!trimmed) {
-      return {
-        ok: false,
-        errorCode: "invalid_link",
-        message: "This invite link doesn't look right. Ask your friend for a fresh invite link or paste the invite code below.",
-        action: "paste",
-      };
-    }
-
-    if (trimmed.startsWith(RAW_TICKET_PREFIX)) {
-      const ticket = decodeEndpointTicket(trimmed);
-      if (!ticket) {
-        return {
-          ok: false,
-          errorCode: "invalid_link",
-          message: "This invite link doesn't look right. Ask your friend for a fresh invite link or paste the invite code below.",
-          action: "paste",
-        };
-      }
-      return { ok: true, kind: "raw_ticket", ticket, code: trimmed };
-    }
-
-    let token = trimmed;
-    if (trimmed.startsWith("linkpoint://")) {
-      const hashIdx = trimmed.indexOf("#");
-      if (hashIdx === -1) {
-        return {
-          ok: false,
-          errorCode: "invalid_link",
-          message: "This invite link doesn't look right. Ask your friend for a fresh invite link or paste the invite code below.",
-          action: "paste",
-        };
-      }
-      const host = trimmed.slice("linkpoint://".length, hashIdx).replace(/\/+$/, "");
-      if (host !== "join") {
-        return {
-          ok: false,
-          errorCode: "invalid_link",
-          message: "This invite link doesn't look right. Ask your friend for a fresh invite link or paste the invite code below.",
-          action: "paste",
-        };
-      }
-      token = trimmed.slice(hashIdx + 1).replace(/^(invite|p)=/, "").trim();
-    } else if (trimmed.startsWith("https://") || trimmed.startsWith("http://") || trimmed.startsWith("file://")) {
-      const hashIdx = trimmed.indexOf("#");
-      if (hashIdx === -1) {
-        return {
-          ok: false,
-          errorCode: "invalid_link",
-          message: "This invite link is incomplete. Ask your friend to copy a fresh invite link.",
-          action: "paste",
-        };
-      }
-      token = trimmed.slice(hashIdx + 1).replace(/^(invite|p)=/, "").trim();
-    }
-
-    if (!token || token.length > MAX_INVITE_PAYLOAD_BYTES) {
-      return {
-        ok: false,
-        errorCode: "invalid_link",
-        message: "This invite link doesn't look right. Ask your friend for a fresh invite link or paste the invite code below.",
-        action: "paste",
-      };
-    }
-
-    try {
-      const jsonStr = new TextDecoder().decode(fromBase64Url(token));
-      const payload = JSON.parse(jsonStr);
-      if (
-        !payload ||
-        payload.v !== 1 ||
-        !payload.t ||
-        !payload.tp ||
-        !payload.n ||
-        !payload.m ||
-        typeof payload.r !== "number" ||
-        !payload.sd ||
-        !payload.pk ||
-        typeof payload.iat !== "number" ||
-        !payload.sig
-      ) {
-        throw new Error("invalid");
-      }
-      const decodedTicket = decodeEndpointTicket(payload.t);
-      if (!decodedTicket || decodedTicket.n !== toHex(fromBase64Url(payload.pk))) {
-        return {
-          ok: false,
-          errorCode: "invalid_signature",
-          message: "This invite link couldn't be verified and may have been altered or corrupted. Ask your friend for a fresh invite link.",
-          action: "paste",
-        };
-      }
-      // Verify Ed25519 signature before expiry checks
-      const sigOk = await verifyInviteSignature(payload);
-      if (!sigOk) {
-        return {
-          ok: false,
-          errorCode: "invalid_signature",
-          message: "This invite link couldn't be verified and may have been altered or corrupted. Ask your friend for a fresh invite link.",
-          action: "paste",
-        };
-      }
-      if (typeof payload.exp === "number" && nowUnix > payload.exp) {
-        return {
-          ok: false,
-          errorCode: "expired_host",
-          message: "This invite has expired because the host's session ended. Ask your friend for a new invite link.",
-          action: "paste",
-        };
-      }
-      return { ok: true, kind: "invite", payload, code: token };
-    } catch (_) {
-      return {
-        ok: false,
-        errorCode: "invalid_link",
-        message: "This invite link doesn't look right. Ask your friend for a fresh invite link or paste the invite code below.",
-        action: "paste",
-      };
-    }
-  }
-
   global.LinkpointCrypto = {
     toBase64Url,
     fromBase64Url,
@@ -610,6 +428,9 @@
     decryptWithPasskeyPrf,
     exportRecoveryKitFile,
     restoreFromRecoveryKitFile,
+    decodeEndpointTicket,
+    canonicalSigningBytes,
+    verifyInviteSignature,
     createSignedInvite,
     encodeInvite,
     buildInviteLinks,

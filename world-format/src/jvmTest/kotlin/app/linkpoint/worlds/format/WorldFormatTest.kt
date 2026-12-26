@@ -2966,6 +2966,7 @@ fun main() {
     }
 
     runProceduralAndXmlEscapeTests(classic)
+    runBase64Tests()
 
     println("world-format tests: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
@@ -4514,4 +4515,94 @@ private fun runProceduralAndXmlEscapeTests(classic: WorldManifest) {
         check("LlsdXml.encodeGltfMaterial XML parses back to original JSON", decodedData == gltfJson, decodedData)
     }
 
+}
+
+private fun runBase64Tests() {
+    // Empty and whitespace-only inputs.
+    check("PureBase64.encode empty", PureBase64.encode(ByteArray(0)) == "")
+    check("PureBase64.decode empty", PureBase64.decode("").isEmpty())
+    check("PureBase64.decode ASCII whitespace-only", PureBase64.decode(" \t\r\n ").isEmpty())
+    check("TextureEntryDecoder.decodeBase64 empty", TextureEntryDecoder.decodeBase64("")?.isEmpty() == true)
+    check(
+        "TextureEntryDecoder.decodeBase64 ASCII whitespace-only",
+        TextureEntryDecoder.decodeBase64(" \t\r\n ")?.isEmpty() == true,
+    )
+
+    // RFC 4648 1-, 2-, and 3-byte padding vectors.
+    val vectors = listOf(
+        "f" to "Zg==",
+        "fo" to "Zm8=",
+        "foo" to "Zm9v",
+        "foob" to "Zm9vYg==",
+        "fooba" to "Zm9vYmE=",
+        "foobar" to "Zm9vYmFy",
+    )
+    for ((plain, expectedB64) in vectors) {
+        val raw = plain.encodeToByteArray()
+        val encoded = PureBase64.encode(raw)
+        check("PureBase64.encode('$plain')", encoded == expectedB64, "got='$encoded'")
+        check("PureBase64.decode('$expectedB64')", PureBase64.decode(expectedB64).contentEquals(raw))
+        check(
+            "TextureEntryDecoder.decodeBase64('$expectedB64')",
+            TextureEntryDecoder.decodeBase64(expectedB64)?.contentEquals(raw) == true,
+        )
+    }
+
+    // Full 0x00..0xFF binary round-trip.
+    val allBytes = ByteArray(256) { it.toByte() }
+    val allBytesEncoded = PureBase64.encode(allBytes)
+    check(
+        "PureBase64.encode matches java.util.Base64 for 0x00..0xFF",
+        allBytesEncoded == Base64.getEncoder().encodeToString(allBytes),
+    )
+    check("PureBase64.decode round-trips 0x00..0xFF", PureBase64.decode(allBytesEncoded).contentEquals(allBytes))
+    check(
+        "TextureEntryDecoder.decodeBase64 round-trips 0x00..0xFF",
+        TextureEntryDecoder.decodeBase64(allBytesEncoded)?.contentEquals(allBytes) == true,
+    )
+
+    // ASCII whitespace (' ', '\n', '\r', '\t') is ignored during decode.
+    val withAsciiWs = " \tZm9v\r\nYmFy \n"
+    val foobarBytes = "foobar".encodeToByteArray()
+    check("PureBase64.decode strips ASCII whitespace", PureBase64.decode(withAsciiWs).contentEquals(foobarBytes))
+    check(
+        "TextureEntryDecoder.decodeBase64 strips ASCII whitespace",
+        TextureEntryDecoder.decodeBase64(withAsciiWs)?.contentEquals(foobarBytes) == true,
+    )
+
+    // Invalid inputs: mid-string padding, malformed padding, non-zero trailing pad bits,
+    // invalid characters, invalid lengths, and non-ASCII Unicode whitespace.
+    val invalidInputs = listOf(
+        "mid-string-double-pad" to "AA==AA==",
+        "mid-string-single-pad" to "AAA=AAAA",
+        "single-pad-char" to "=",
+        "double-pad-only" to "==",
+        "triple-pad-only" to "===",
+        "quad-pad-only" to "====",
+        "three-pad-chars" to "A===",
+        "pad-in-third-pos-only" to "AA=A",
+        "pad-in-second-pos" to "A=AA",
+        "missing-double-pad" to "Zg",
+        "missing-single-pad" to "Zm8",
+        "non-zero-pad-bits-2" to "Zh==",
+        "non-zero-pad-bits-1" to "Zm9=",
+        "invalid-char-bang" to "Zm9!",
+        "invalid-char-url-safe" to "Zm-_",
+        "invalid-length-1" to "A",
+        "invalid-length-5" to "AAAAA",
+        "unicode-nbsp-whitespace" to "Zm9v\u00A0YmFy",
+    )
+    for ((label, bad) in invalidInputs) {
+        checkThrows("PureBase64.decode rejects $label") {
+            PureBase64.decode(bad)
+        }
+        check(
+            "PureBase64.decodeOrNull returns null for $label",
+            PureBase64.decodeOrNull(bad) == null,
+        )
+        check(
+            "TextureEntryDecoder.decodeBase64 returns null for $label",
+            TextureEntryDecoder.decodeBase64(bad) == null,
+        )
+    }
 }

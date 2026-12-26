@@ -50,6 +50,12 @@ pub enum AssetError {
     #[error("invalid binary format: {0}")]
     InvalidFormat(String),
 
+    #[error("unsupported required glTF extension '{extension}': {export_hint}")]
+    UnsupportedGltfExtension {
+        extension: String,
+        export_hint: String,
+    },
+
     #[error("mesh has too few vertices ({vertex_count}) to embed {required_bits}-bit watermark")]
     MeshTooSmallForWatermark {
         vertex_count: usize,

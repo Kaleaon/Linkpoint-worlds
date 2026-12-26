@@ -16,7 +16,6 @@ use iroh_relay::server::{
 use iroh_relay::{RelayConfig, RelayMap};
 use tokio::sync::Mutex;
 use worlds_core::acl::Role;
-use worlds_core::crdt::{AuthorizedWorldCrdt, CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 use worlds_core::envelope::{DiffKind, SignedDiffEnvelope};
 use worlds_core::identity::{
     load_hosted_world, save_hosted_world, Identity, CHECKPOINTS_DIR, CHECKPOINT_INDEX_FILE,
@@ -27,6 +26,7 @@ use worlds_core::net::{bind_relay_with_key, HostSession, PeerSession, MAX_PEERS}
 use worlds_core::terrain::PlanetParams;
 use worlds_core::verify::{verify_and_import_envelope, ImportOutcome, ModerationReason};
 use worlds_core::world_doc::WorldDoc;
+use worlds_core::{AuthorizedWorldCrdt, CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 
 const NOW: u64 = 1_750_000_000;
 
