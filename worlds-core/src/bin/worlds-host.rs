@@ -199,11 +199,11 @@ async fn main() {
                             .ok_or("usage: worlds-host checkpoint restore <name> [--state <dir>]")?;
                         let store = CheckpointStore::open(&state_dir, max_auto)?;
                         let snapshot = store
-                            .get(name)
+                            .load(name)?
                             .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
                         let mut world = load_hosted_world(&state_dir)?
                             .unwrap_or_else(|| WorldDoc::from_doc(loro::LoroDoc::new()));
-                        world.replace_from_checkpoint_snapshot(snapshot)?;
+                        world.replace_from_checkpoint_snapshot(&snapshot)?;
                         save_hosted_world(&state_dir, &world)?;
                         println!(
                             "restored checkpoint '{}' ({} entities; {} editor grant(s) preserved)",

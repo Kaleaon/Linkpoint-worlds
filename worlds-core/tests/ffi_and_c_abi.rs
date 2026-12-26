@@ -980,3 +980,56 @@ fn c_abi_functions_work_end_to_end() {
         worlds_session_free(session);
     }
 }
+
+#[cfg(feature = "uniffi")]
+#[test]
+fn ffi_procedural_generate_and_validate_roundtrip() {
+    use worlds_core::ffi::{generate_procedural_world_json, validate_procedural_spec_json};
+
+    let recipe = r#"{
+        "version": 1,
+        "seed": "4294967297",
+        "operators": [
+            { "id": "base", "kind": "terrain", "op": "fbm_heightfield", "inputs": [], "params": { "resolution": 32 } },
+            { "id": "eroded", "kind": "terrain", "op": "hydraulic_erosion", "inputs": ["base"], "params": { "iterations": 200 } },
+            { "id": "stone", "kind": "material", "op": "cellular_stone", "inputs": [], "params": { "resolution": 32 } },
+            { "id": "keep", "kind": "architecture", "op": "modular_bastion", "inputs": ["eroded", "stone"], "params": { "floors": 2 } }
+        ],
+        "outputs": {
+            "terrainHeightmap": "eroded",
+            "architectureMeshes": ["keep"],
+            "materials": { "slot_stone": "stone" }
+        }
+    }"#;
+
+    let report = validate_procedural_spec_json(recipe.to_string());
+    assert!(
+        report.is_ok,
+        "expected valid recipe, got {}",
+        report.rendered
+    );
+
+    let w1 = generate_procedural_world_json(recipe.to_string()).expect("generate w1");
+    let w2 = generate_procedural_world_json(recipe.to_string()).expect("generate w2");
+    assert_eq!(w1.content_hash_hex, w2.content_hash_hex);
+    assert_eq!(w1.content_hash_hex.len(), 64);
+
+    let hf = w1.terrain_heightmap.expect("terrain heightmap");
+    assert_eq!(hf.width, 32);
+    assert_eq!(hf.heightmap_r32.len(), 32 * 32 * 4);
+    assert_eq!(w1.architecture_meshes.len(), 1);
+    assert_eq!(w1.materials.len(), 1);
+
+    let bad_recipe = r#"{
+        "version": 1,
+        "seed": "1",
+        "operators": [
+            { "id": "s", "kind": "architecture", "op": "stair_flight", "inputs": [] },
+            { "id": "e", "kind": "terrain", "op": "hydraulic_erosion", "inputs": [], "params": { "iterations": 200000 } }
+        ]
+    }"#;
+    let bad_report = validate_procedural_spec_json(bad_recipe.to_string());
+    assert!(!bad_report.is_ok);
+    assert!(bad_report.issues.len() >= 3);
+    assert!(generate_procedural_world_json(bad_recipe.to_string()).is_err());
+}

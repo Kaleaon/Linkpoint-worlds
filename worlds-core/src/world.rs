@@ -3,19 +3,17 @@
 
 use rand::rngs::OsRng;
 use rand::{Rng, RngCore};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
+
+pub use crate::net::{InstancePrivacy, DEFAULT_MAX_PEERS, MAX_MAX_PEERS, MIN_MAX_PEERS};
 
 pub const DEFAULT_WORLD_RADIUS_METERS: f64 = 64.0;
 pub const MIN_WORLD_RADIUS_METERS: f64 = 16.0;
 pub const MAX_WORLD_RADIUS_METERS: f64 = 1024.0;
 pub const DEFAULT_GEN_VERSION: u32 = 1;
 pub const MAX_WORLD_NAME_LEN: usize = 64;
-pub const MIN_MAX_PEERS: usize = 1;
-pub const MAX_MAX_PEERS: usize = 64;
-pub const DEFAULT_MAX_PEERS: usize = 16;
 
 /// 32-byte unique per-world gossip topic identifier (replaces hardcoded `PLANET_TOPIC`).
 pub type TopicId = [u8; 32];
@@ -55,57 +53,6 @@ impl ManifoldKind {
 }
 
 impl fmt::Display for ManifoldKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Instance access privacy tier (VRChat-aligned hosting privacy controls).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InstancePrivacy {
-    Public,
-    FriendsPlus,
-    Friends,
-    #[default]
-    InviteOnly,
-}
-
-impl InstancePrivacy {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            InstancePrivacy::Public => "public",
-            InstancePrivacy::FriendsPlus => "friends_plus",
-            InstancePrivacy::Friends => "friends",
-            InstancePrivacy::InviteOnly => "invite_only",
-        }
-    }
-
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            InstancePrivacy::Public => "Public",
-            InstancePrivacy::FriendsPlus => "Friends+",
-            InstancePrivacy::Friends => "Friends",
-            InstancePrivacy::InviteOnly => "Invite Only",
-        }
-    }
-
-    pub fn from_str_loose(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "public" | "open" => Some(InstancePrivacy::Public),
-            "friends_plus" | "friends+" | "friendsplus" | "friends-plus" => {
-                Some(InstancePrivacy::FriendsPlus)
-            }
-            "friends" | "friends_only" | "friends-only" => Some(InstancePrivacy::Friends),
-            "invite_only" | "invite-only" | "inviteonly" | "invite" | "private" => {
-                Some(InstancePrivacy::InviteOnly)
-            }
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for InstancePrivacy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
