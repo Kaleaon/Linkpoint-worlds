@@ -544,9 +544,9 @@ impl HostState {
                 peers
                     .iter()
                     .filter(|(id, h)| {
-                        id.as_str() != sender_key
-                            && h.endpoint_id != msg.sender
-                            && within_chat_range(msg.channel, sender_pos, h.last_pos)
+                        id.as_str() == sender_key
+                            || h.endpoint_id == msg.sender
+                            || within_chat_range(msg.channel, sender_pos, h.last_pos)
                     })
                     .map(|(_, h)| h.send.clone())
                     .collect()

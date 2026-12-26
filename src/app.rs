@@ -169,10 +169,10 @@ pub fn run_app(mode: NetMode) {
         NetMode::Join { .. } => PlanetParams::default(),
     };
 
-    let mode_label = match &mode {
-        NetMode::Host { .. } => "HOST",
-        NetMode::Join { .. } => "JOIN",
-        NetMode::Offline { .. } => "OFFLINE",
+    let (mode_label, initial_local_slot) = match &mode {
+        NetMode::Host { .. } => ("HOST", Some(0)),
+        NetMode::Join { .. } => ("JOIN", None),
+        NetMode::Offline { .. } => ("OFFLINE", Some(0)),
     };
 
     let net_handle = NetHandle::start(mode);
@@ -206,6 +206,7 @@ pub fn run_app(mode: NetMode) {
             autosave_pending: false,
             autosave_timer: Timer::from_seconds(2.0, TimerMode::Once),
             local_peer_id: None,
+            local_slot: initial_local_slot,
             local_display_name: format!("Player ({mode_label})"),
             avatar_preset_idx: 0,
             max_lod0_triangles: DEFAULT_MAX_LOD0_TRIANGLES,
@@ -277,6 +278,7 @@ struct WorldState {
     autosave_pending: bool,
     autosave_timer: Timer,
     local_peer_id: Option<String>,
+    local_slot: Option<u8>,
     local_display_name: String,
     avatar_preset_idx: usize,
     max_lod0_triangles: u32,
@@ -316,9 +318,15 @@ struct RemoteAvatars {
     nameplates: HashMap<u8, (Entity, Entity)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChatFeedEntry {
+    Message(ChatMessage),
+    Status(String),
+}
+
 #[derive(Resource)]
 struct ChatUiState {
-    messages: VecDeque<ChatMessage>,
+    entries: VecDeque<ChatFeedEntry>,
     input_active: bool,
     input_buffer: String,
     channel: ChatChannel,
@@ -329,7 +337,7 @@ struct ChatUiState {
 impl Default for ChatUiState {
     fn default() -> Self {
         Self {
-            messages: VecDeque::with_capacity(CHAT_INBOX_CAPACITY),
+            entries: VecDeque::with_capacity(CHAT_INBOX_CAPACITY),
             input_active: false,
             input_buffer: String::new(),
             channel: ChatChannel::Say,
@@ -340,12 +348,153 @@ impl Default for ChatUiState {
 }
 
 impl ChatUiState {
-    fn push_message(&mut self, msg: ChatMessage) {
-        if self.messages.len() >= CHAT_INBOX_CAPACITY {
-            self.messages.pop_front();
+    fn push_entry(&mut self, entry: ChatFeedEntry) {
+        if self.entries.len() >= CHAT_INBOX_CAPACITY {
+            self.entries.pop_front();
         }
-        self.messages.push_back(msg);
+        self.entries.push_back(entry);
     }
+
+    fn push_message(&mut self, msg: ChatMessage) {
+        self.push_entry(ChatFeedEntry::Message(msg));
+    }
+
+    fn push_status(&mut self, notice: String) {
+        self.push_entry(ChatFeedEntry::Status(notice));
+    }
+}
+
+/// Returns connected remote peer slots in deterministic ascending order, skipping `local_slot`.
+fn connected_dm_slots(remote_avatars: &RemoteAvatars, local_slot: Option<u8>) -> Vec<u8> {
+    let mut slots: Vec<u8> = remote_avatars
+        .peer_ids
+        .keys()
+        .chain(remote_avatars.targets.keys())
+        .copied()
+        .filter(|&slot| Some(slot) != local_slot)
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
+}
+
+/// Cycles `current` forward or backward across sorted `available_slots`.
+fn cycle_dm_target_slot(current: Option<u8>, available_slots: &[u8], forward: bool) -> Option<u8> {
+    if available_slots.is_empty() {
+        return None;
+    }
+    let Some(curr) = current else {
+        return Some(available_slots[0]);
+    };
+    match available_slots.iter().position(|&slot| slot == curr) {
+        Some(idx) => {
+            let next_idx = if forward {
+                (idx + 1) % available_slots.len()
+            } else {
+                (idx + available_slots.len() - 1) % available_slots.len()
+            };
+            Some(available_slots[next_idx])
+        }
+        None => Some(available_slots[0]),
+    }
+}
+
+/// Formats a peer slot using one consistent label scheme: `You`, `Host`, or `Peer #N`.
+fn format_peer_slot_label(slot: u8, local_slot: Option<u8>) -> String {
+    if local_slot == Some(slot) {
+        "You".to_string()
+    } else if slot == 0 {
+        "Host".to_string()
+    } else {
+        format!("Peer #{slot}")
+    }
+}
+
+/// Formats the sender of a `ChatMessage` using the consistent `You` / `Host` / `Peer #N` scheme.
+fn format_chat_sender_label(
+    msg: &ChatMessage,
+    local_peer_id: Option<&str>,
+    local_slot: Option<u8>,
+) -> String {
+    if local_peer_id.is_some_and(|id| id == msg.sender_id) || local_slot == Some(msg.sender_slot) {
+        "You".to_string()
+    } else if msg.sender_slot == 0 {
+        "Host".to_string()
+    } else {
+        format!("Peer #{}", msg.sender_slot)
+    }
+}
+
+fn format_chat_hud_text(
+    chat_ui: &ChatUiState,
+    remote_avatars: &RemoteAvatars,
+    local_peer_id: Option<&str>,
+    local_slot: Option<u8>,
+) -> String {
+    let mut lines = Vec::new();
+    let start = chat_ui.entries.len().saturating_sub(6);
+    for entry in chat_ui.entries.iter().skip(start) {
+        match entry {
+            ChatFeedEntry::Message(msg) => {
+                let sender_label = format_chat_sender_label(msg, local_peer_id, local_slot);
+                let channel_label = match (msg.channel, msg.recipient_slot) {
+                    (ChatChannel::DirectMessage, Some(target_slot)) => {
+                        format!("DM->{}", format_peer_slot_label(target_slot, local_slot))
+                    }
+                    (channel, _) => channel.label().to_string(),
+                };
+                lines.push(format!("[{channel_label}] {sender_label}: {}", msg.body));
+            }
+            ChatFeedEntry::Status(notice) => {
+                lines.push(format!("[Notice] {notice}"));
+            }
+        }
+    }
+
+    if !chat_ui.typing_peers.is_empty() {
+        let mut slots: Vec<u8> = chat_ui.typing_peers.iter().copied().collect();
+        slots.sort_unstable();
+        let labels: Vec<String> = slots
+            .into_iter()
+            .map(|slot| format_peer_slot_label(slot, local_slot))
+            .collect();
+        lines.push(format!("... {} typing", labels.join(", ")));
+    }
+
+    if chat_ui.input_active {
+        let available_slots = connected_dm_slots(remote_avatars, local_slot);
+        let prompt = match chat_ui.channel {
+            ChatChannel::DirectMessage => {
+                let active_target = chat_ui
+                    .dm_target_slot
+                    .filter(|slot| available_slots.contains(slot))
+                    .or_else(|| available_slots.first().copied());
+                match active_target {
+                    Some(slot) => {
+                        let target_label = format_peer_slot_label(slot, local_slot);
+                        format!(
+                            "[DM->{target_label}] (Tab: channel, Left/Right: peer, Esc: cancel) > {}_",
+                            chat_ui.input_buffer
+                        )
+                    }
+                    None => format!(
+                        "[DM->No peers connected] (Tab: channel, Esc: cancel) > {}_",
+                        chat_ui.input_buffer
+                    ),
+                }
+            }
+            other => format!(
+                "[{}] (Tab: channel, Esc: cancel) > {}_",
+                other.label(),
+                chat_ui.input_buffer
+            ),
+        };
+        lines.push(prompt);
+    } else {
+        lines.push("Chat: Press [Enter] or [T] to type".to_string());
+    }
+
+    lines.join("\n")
 }
 
 #[derive(Component)]
@@ -587,7 +736,10 @@ fn poll_network_events(
                 world_state.peer_count = world_state.peer_count.max(2);
                 world_state.crdt_dirty = true;
                 if chat_ui.dm_target_slot.is_none() {
-                    chat_ui.dm_target_slot = Some(0);
+                    chat_ui.dm_target_slot =
+                        connected_dm_slots(&remote_avatars, world_state.local_slot)
+                            .first()
+                            .copied();
                 }
             }
             NetEvent::PeerJoined {
@@ -599,7 +751,10 @@ fn poll_network_events(
                 world_state.peer_count = (world_state.peer_count + 1).min(MAX_PEERS);
                 world_state.status_line = format!("Peer #{peer_slot} ({short}...) joined");
                 if chat_ui.dm_target_slot.is_none() {
-                    chat_ui.dm_target_slot = Some(peer_slot);
+                    chat_ui.dm_target_slot =
+                        connected_dm_slots(&remote_avatars, world_state.local_slot)
+                            .first()
+                            .copied();
                 }
             }
             NetEvent::PeerLeft { peer_slot } => {
@@ -609,7 +764,10 @@ fn poll_network_events(
                 remote_avatars.social.remove(&peer_slot);
                 chat_ui.typing_peers.remove(&peer_slot);
                 if chat_ui.dm_target_slot == Some(peer_slot) {
-                    chat_ui.dm_target_slot = remote_avatars.targets.keys().next().copied();
+                    chat_ui.dm_target_slot =
+                        connected_dm_slots(&remote_avatars, world_state.local_slot)
+                            .first()
+                            .copied();
                 }
                 world_state.status_line = format!("Peer #{peer_slot} disconnected");
             }
@@ -644,7 +802,22 @@ fn poll_network_events(
                 }
             }
             NetEvent::ChatReceived(msg) => {
+                if world_state
+                    .local_peer_id
+                    .as_deref()
+                    .is_some_and(|id| id == msg.sender_id)
+                {
+                    world_state.local_slot = Some(msg.sender_slot);
+                } else if Some(msg.sender_slot) != world_state.local_slot {
+                    remote_avatars
+                        .peer_ids
+                        .entry(msg.sender_slot)
+                        .or_insert_with(|| msg.sender_id.clone());
+                }
                 chat_ui.push_message(msg);
+            }
+            NetEvent::ChatStatus(notice) => {
+                chat_ui.push_status(notice);
             }
             NetEvent::RemoteEmote { peer_slot, packet } => {
                 let entry = remote_avatars.social.entry(peer_slot).or_default();
@@ -666,6 +839,7 @@ fn chat_input_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut key_events: EventReader<KeyboardInput>,
     net: Res<NetResource>,
+    world_state: Res<WorldState>,
     remote_avatars: Res<RemoteAvatars>,
     mut chat_ui: ResMut<ChatUiState>,
 ) {
@@ -685,22 +859,53 @@ fn chat_input_system(
         return;
     }
 
+    let available_dm_slots = connected_dm_slots(&remote_avatars, world_state.local_slot);
+    if chat_ui.channel == ChatChannel::DirectMessage
+        && !chat_ui
+            .dm_target_slot
+            .is_some_and(|slot| available_dm_slots.contains(&slot))
+    {
+        chat_ui.dm_target_slot = available_dm_slots.first().copied();
+    }
+
     if keys.just_pressed(KeyCode::Tab) {
         chat_ui.channel = chat_ui.channel.next();
-        if chat_ui.channel == ChatChannel::DirectMessage && chat_ui.dm_target_slot.is_none() {
-            chat_ui.dm_target_slot = remote_avatars.targets.keys().next().copied().or(Some(0));
+        if chat_ui.channel == ChatChannel::DirectMessage
+            && !chat_ui
+                .dm_target_slot
+                .is_some_and(|slot| available_dm_slots.contains(&slot))
+        {
+            chat_ui.dm_target_slot = available_dm_slots.first().copied();
+        }
+    }
+
+    if chat_ui.channel == ChatChannel::DirectMessage {
+        if keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::ArrowDown) {
+            chat_ui.dm_target_slot =
+                cycle_dm_target_slot(chat_ui.dm_target_slot, &available_dm_slots, true);
+        } else if keys.just_pressed(KeyCode::ArrowLeft) || keys.just_pressed(KeyCode::ArrowUp) {
+            chat_ui.dm_target_slot =
+                cycle_dm_target_slot(chat_ui.dm_target_slot, &available_dm_slots, false);
         }
     }
 
     if keys.just_pressed(KeyCode::Enter) {
         let body = std::mem::take(&mut chat_ui.input_buffer);
         if !body.trim().is_empty() {
-            let recipient = if chat_ui.channel == ChatChannel::DirectMessage {
-                chat_ui.dm_target_slot.or(Some(0))
+            if chat_ui.channel == ChatChannel::DirectMessage {
+                let recipient = chat_ui
+                    .dm_target_slot
+                    .filter(|slot| available_dm_slots.contains(slot))
+                    .or_else(|| available_dm_slots.first().copied());
+                if let Some(slot) = recipient {
+                    net.0
+                        .send_chat(ChatChannel::DirectMessage, Some(slot), body);
+                } else {
+                    chat_ui.push_status("No peers connected for DM".to_string());
+                }
             } else {
-                None
-            };
-            net.0.send_chat(chat_ui.channel, recipient, body);
+                net.0.send_chat(chat_ui.channel, None, body);
+            }
         }
         chat_ui.input_active = false;
         key_events.clear();
@@ -1589,6 +1794,8 @@ fn stream_local_avatar_system(
 }
 
 fn update_chat_hud_system(
+    world_state: Res<WorldState>,
+    remote_avatars: Res<RemoteAvatars>,
     chat_ui: Res<ChatUiState>,
     mut chat_q: Query<&mut Text, With<ChatHudText>>,
 ) {
@@ -1596,44 +1803,12 @@ fn update_chat_hud_system(
         return;
     };
 
-    let mut lines = Vec::new();
-    let start = chat_ui.messages.len().saturating_sub(6);
-    for msg in chat_ui.messages.iter().skip(start) {
-        let short_id = &msg.sender_id[..msg.sender_id.len().min(8)];
-        let ch = msg.channel.label();
-        lines.push(format!("[{ch}] {short_id}: {}", msg.body));
-    }
-
-    if !chat_ui.typing_peers.is_empty() {
-        let mut slots: Vec<u8> = chat_ui.typing_peers.iter().copied().collect();
-        slots.sort_unstable();
-        let labels: Vec<String> = slots
-            .into_iter()
-            .map(|s| {
-                if s == 0 {
-                    "Host".to_string()
-                } else {
-                    format!("Peer #{s}")
-                }
-            })
-            .collect();
-        lines.push(format!("... {} typing", labels.join(", ")));
-    }
-
-    if chat_ui.input_active {
-        let ch_label = match chat_ui.channel {
-            ChatChannel::DirectMessage => format!("DM->#{}", chat_ui.dm_target_slot.unwrap_or(0)),
-            other => other.label().to_string(),
-        };
-        lines.push(format!(
-            "[{ch_label}] (Tab: channel, Esc: cancel) > {}_",
-            chat_ui.input_buffer
-        ));
-    } else {
-        lines.push("Chat: Press [Enter] or [T] to type".to_string());
-    }
-
-    text.0 = lines.join("\n");
+    text.0 = format_chat_hud_text(
+        &chat_ui,
+        &remote_avatars,
+        world_state.local_peer_id.as_deref(),
+        world_state.local_slot,
+    );
 }
 
 fn update_hud_system(
@@ -1752,5 +1927,111 @@ mod tests {
         assert_eq!(compute_nameplate_alpha(5.0), 1.0);
         assert!(compute_nameplate_alpha(30.0) > 0.0 && compute_nameplate_alpha(30.0) < 1.0);
         assert_eq!(compute_nameplate_alpha(65.0), 0.0);
+    }
+
+    #[test]
+    fn dm_recipient_cycling_is_deterministic_and_skips_local_slot() {
+        let mut remote_avatars = RemoteAvatars::default();
+        remote_avatars.peer_ids.insert(0, "host-id".to_string());
+        remote_avatars.peer_ids.insert(3, "peer3-id".to_string());
+        remote_avatars
+            .targets
+            .insert(1, (Vec3::ZERO, Quat::IDENTITY));
+        remote_avatars
+            .targets
+            .insert(2, (Vec3::ZERO, Quat::IDENTITY));
+
+        // Joined peer at slot 1 skips its own slot and orders remaining peers deterministically.
+        let slots = connected_dm_slots(&remote_avatars, Some(1));
+        assert_eq!(slots, vec![0, 2, 3]);
+
+        // Forward cycling wraps around.
+        assert_eq!(cycle_dm_target_slot(None, &slots, true), Some(0));
+        assert_eq!(cycle_dm_target_slot(Some(0), &slots, true), Some(2));
+        assert_eq!(cycle_dm_target_slot(Some(2), &slots, true), Some(3));
+        assert_eq!(cycle_dm_target_slot(Some(3), &slots, true), Some(0));
+
+        // Backward cycling wraps around.
+        assert_eq!(cycle_dm_target_slot(Some(0), &slots, false), Some(3));
+        assert_eq!(cycle_dm_target_slot(Some(3), &slots, false), Some(2));
+
+        // Solo mode has no DM slots.
+        let solo = RemoteAvatars::default();
+        assert!(connected_dm_slots(&solo, Some(0)).is_empty());
+        assert_eq!(cycle_dm_target_slot(Some(0), &[], true), None);
+    }
+
+    #[test]
+    fn chat_hud_uses_consistent_peer_labels_and_renders_inline_notices() {
+        let mut remote_avatars = RemoteAvatars::default();
+        remote_avatars
+            .peer_ids
+            .insert(0, "host-endpoint-9999".to_string());
+        remote_avatars
+            .peer_ids
+            .insert(2, "peer2-endpoint-8888".to_string());
+
+        let mut chat_ui = ChatUiState {
+            input_active: true,
+            input_buffer: "hi".to_string(),
+            channel: ChatChannel::DirectMessage,
+            dm_target_slot: Some(2),
+            ..Default::default()
+        };
+        chat_ui.push_message(ChatMessage {
+            channel: ChatChannel::Say,
+            sender_slot: 1,
+            sender_id: "local-endpoint-1111".to_string(),
+            recipient_slot: None,
+            timestamp_ms: 1000,
+            body: "my echoed say".to_string(),
+        });
+        chat_ui.push_message(ChatMessage {
+            channel: ChatChannel::Whisper,
+            sender_slot: 0,
+            sender_id: "host-endpoint-9999".to_string(),
+            recipient_slot: None,
+            timestamp_ms: 1001,
+            body: "host whisper".to_string(),
+        });
+        chat_ui.push_message(ChatMessage {
+            channel: ChatChannel::DirectMessage,
+            sender_slot: 2,
+            sender_id: "peer2-endpoint-8888".to_string(),
+            recipient_slot: Some(1),
+            timestamp_ms: 1002,
+            body: "hey there".to_string(),
+        });
+        chat_ui.push_status("chat rate limited".to_string());
+        chat_ui.typing_peers.insert(0);
+        chat_ui.typing_peers.insert(2);
+
+        let rendered = format_chat_hud_text(
+            &chat_ui,
+            &remote_avatars,
+            Some("local-endpoint-1111"),
+            Some(1),
+        );
+        assert!(rendered.contains("[Say] You: my echoed say"));
+        assert!(rendered.contains("[Whisper] Host: host whisper"));
+        assert!(rendered.contains("[DM->You] Peer #2: hey there"));
+        assert!(rendered.contains("[Notice] chat rate limited"));
+        assert!(rendered.contains("... Host, Peer #2 typing"));
+        assert!(
+            rendered.contains("[DM->Peer #2] (Tab: channel, Left/Right: peer, Esc: cancel) > hi_")
+        );
+        // No unmapped 8-character endpoint IDs should appear anywhere in the chat HUD.
+        assert!(!rendered.contains("local-en"));
+        assert!(!rendered.contains("host-end"));
+        assert!(!rendered.contains("peer2-en"));
+
+        // Solo DM prompt shows no peers connected.
+        let solo_rendered = format_chat_hud_text(
+            &chat_ui,
+            &RemoteAvatars::default(),
+            Some("host-endpoint-9999"),
+            Some(0),
+        );
+        assert!(solo_rendered.contains("[DM->No peers connected]"));
     }
 }

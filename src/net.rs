@@ -25,14 +25,17 @@ use crate::persistence::{
     LocalCheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS,
 };
 use crate::protocol::{
-    decode_chat_delivery_frame, decode_chat_request_frame, encode_chat_delivery_frame,
-    encode_chat_request_frame, is_chat_frame, sanitize_chat_body, within_chat_range,
-    AvatarDatagram, AvatarPacket, ChatChannel, ChatMessage, ChatRateLimiter, EmotePacket, ALPN,
-    MAX_PEERS,
+    decode_chat_delivery_frame, decode_chat_request_frame, decode_chat_status_frame,
+    encode_chat_delivery_frame, encode_chat_request_frame, encode_chat_status_frame, is_chat_frame,
+    is_chat_status_frame, sanitize_chat_body, within_chat_range, AvatarDatagram, AvatarPacket,
+    ChatChannel, ChatMessage, ChatRateLimiter, EmotePacket, ALPN, MAX_PEERS, STATUS_CHAT_INVALID,
+    STATUS_CHAT_RATE_LIMITED, STATUS_CHAT_RECIPIENT_NOT_FOUND, TAG_CHAT_STATUS,
 };
 
 /// Wire message tag for regular Loro snapshots / incremental CRDT diffs.
 pub const MSG_CRDT_DIFF: u8 = 0x01;
+/// Wire message tag for host -> peer chat status / error notices.
+pub const MSG_CHAT_STATUS: u8 = TAG_CHAT_STATUS;
 /// Wire message tag for host-signed checkpoint rollback snapshots.
 pub const MSG_CHECKPOINT_RESTORE: u8 = 0x05;
 /// Wire message tag for ephemeral in-world chat frames.
@@ -91,7 +94,17 @@ pub enum NetEvent {
         packet: EmotePacket,
     },
     ChatReceived(ChatMessage),
+    ChatStatus(String),
     Error(String),
+}
+
+enum OutboundChat {
+    Message {
+        channel: ChatChannel,
+        recipient_slot: Option<u8>,
+        body: String,
+    },
+    RawFrame(Vec<u8>),
 }
 
 /// Handle held by Bevy (or tests) to interact with the background `iroh` session.
@@ -105,7 +118,7 @@ pub struct NetHandle {
     offline_event_tx: Option<std::sync::mpsc::Sender<NetEvent>>,
     avatar_tx: watch::Sender<Option<(AvatarPacket, u32)>>,
     emote_tx: mpsc::UnboundedSender<EmotePacket>,
-    chat_tx: mpsc::UnboundedSender<(ChatChannel, Option<u8>, String)>,
+    chat_tx: mpsc::UnboundedSender<OutboundChat>,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -183,7 +196,7 @@ impl NetHandle {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<NetEvent>();
         let (avatar_tx, avatar_rx) = watch::channel::<Option<(AvatarPacket, u32)>>(None);
         let (emote_tx, emote_rx) = mpsc::unbounded_channel::<EmotePacket>();
-        let (chat_tx, chat_rx) = mpsc::unbounded_channel::<(ChatChannel, Option<u8>, String)>();
+        let (chat_tx, chat_rx) = mpsc::unbounded_channel::<OutboundChat>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (restore_tx, restore_rx) = if matches!(mode, NetMode::Host { .. }) {
             let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -378,7 +391,16 @@ impl NetHandle {
             }
             return;
         }
-        let _ = self.chat_tx.send((channel, recipient_slot, body));
+        let _ = self.chat_tx.send(OutboundChat::Message {
+            channel,
+            recipient_slot,
+            body,
+        });
+    }
+
+    /// Queues a raw `MSG_CHAT` payload for transmission (used by tests to exercise host validation).
+    pub fn send_raw_chat_frame(&self, payload: Vec<u8>) {
+        let _ = self.chat_tx.send(OutboundChat::RawFrame(payload));
     }
 
     /// Publishes an 8-byte ephemeral `EmotePacket` over unreliable QUIC datagrams.
@@ -473,9 +495,9 @@ fn route_host_chat(
     peers: &PeerTable,
     host_pos: Option<[f32; 3]>,
     event_tx: &std::sync::mpsc::Sender<NetEvent>,
-) {
+) -> std::result::Result<(), &'static str> {
     let Some(frame) = encode_chat_delivery_frame(msg) else {
-        return;
+        return Err(STATUS_CHAT_INVALID);
     };
 
     let sender_pos = if msg.sender_slot == 0 {
@@ -490,23 +512,35 @@ fn route_host_chat(
     match msg.channel {
         ChatChannel::DirectMessage => {
             let Some(recipient_slot) = msg.recipient_slot else {
-                return;
+                return Err(STATUS_CHAT_INVALID);
             };
-            if recipient_slot == 0 || msg.sender_slot == 0 {
+            if recipient_slot == 0 {
                 let _ = event_tx.send(NetEvent::ChatReceived(msg.clone()));
-            }
-            if let Ok(table) = peers.lock() {
-                if recipient_slot != 0 {
-                    if let Some(rcpt) = table.get(&recipient_slot) {
-                        let _ = rcpt.frame_tx.send((MSG_CHAT, frame.clone()));
+                if msg.sender_slot != 0 {
+                    if let Ok(table) = peers.lock() {
+                        if let Some(sender) = table.get(&msg.sender_slot) {
+                            let _ = sender.frame_tx.send((MSG_CHAT, frame));
+                        }
                     }
                 }
-                if msg.sender_slot != 0 && msg.sender_slot != recipient_slot {
-                    if let Some(sender) = table.get(&msg.sender_slot) {
-                        let _ = sender.frame_tx.send((MSG_CHAT, frame));
-                    }
+                return Ok(());
+            }
+
+            let Ok(table) = peers.lock() else {
+                return Err(STATUS_CHAT_RECIPIENT_NOT_FOUND);
+            };
+            let Some(rcpt) = table.get(&recipient_slot) else {
+                return Err(STATUS_CHAT_RECIPIENT_NOT_FOUND);
+            };
+            let _ = rcpt.frame_tx.send((MSG_CHAT, frame.clone()));
+            if msg.sender_slot == 0 {
+                let _ = event_tx.send(NetEvent::ChatReceived(msg.clone()));
+            } else if msg.sender_slot != recipient_slot {
+                if let Some(sender) = table.get(&msg.sender_slot) {
+                    let _ = sender.frame_tx.send((MSG_CHAT, frame));
                 }
             }
+            Ok(())
         }
         ChatChannel::Whisper | ChatChannel::Say | ChatChannel::Shout => {
             if msg.sender_slot == 0 || within_chat_range(msg.channel, sender_pos, host_pos) {
@@ -514,13 +548,14 @@ fn route_host_chat(
             }
             if let Ok(table) = peers.lock() {
                 for (&slot, peer) in table.iter() {
-                    if slot != msg.sender_slot
-                        && within_chat_range(msg.channel, sender_pos, peer.last_pos)
+                    if slot == msg.sender_slot
+                        || within_chat_range(msg.channel, sender_pos, peer.last_pos)
                     {
                         let _ = peer.frame_tx.send((MSG_CHAT, frame.clone()));
                     }
                 }
             }
+            Ok(())
         }
     }
 }
@@ -548,7 +583,7 @@ struct NetRuntimeArgs {
     event_tx: std::sync::mpsc::Sender<NetEvent>,
     avatar_rx: watch::Receiver<Option<(AvatarPacket, u32)>>,
     emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
-    chat_rx: mpsc::UnboundedReceiver<(ChatChannel, Option<u8>, String)>,
+    chat_rx: mpsc::UnboundedReceiver<OutboundChat>,
     shutdown_rx: watch::Receiver<bool>,
     local_only: bool,
 }
@@ -640,8 +675,22 @@ async fn run_host(
     let chat_event_tx = event_tx.clone();
     let host_chat_id = host_id.clone();
     let host_chat_task = tokio::spawn(async move {
-        while let Some((channel, recipient_slot, body)) = chat_rx.recv().await {
+        while let Some(outbound) = chat_rx.recv().await {
+            let OutboundChat::Message {
+                channel,
+                recipient_slot,
+                body,
+            } = outbound
+            else {
+                let _ = chat_event_tx.send(NetEvent::ChatStatus(STATUS_CHAT_INVALID.to_string()));
+                continue;
+            };
+            if (channel == ChatChannel::DirectMessage) != recipient_slot.is_some() {
+                let _ = chat_event_tx.send(NetEvent::ChatStatus(STATUS_CHAT_INVALID.to_string()));
+                continue;
+            }
             let Some(sanitized) = sanitize_chat_body(&body) else {
+                let _ = chat_event_tx.send(NetEvent::ChatStatus(STATUS_CHAT_INVALID.to_string()));
                 continue;
             };
             let msg = ChatMessage {
@@ -653,7 +702,9 @@ async fn run_host(
                 body: sanitized,
             };
             let pos = host_pos_for_chat.lock().ok().and_then(|g| *g);
-            route_host_chat(&msg, &peers_for_chat, pos, &chat_event_tx);
+            if let Err(err_status) = route_host_chat(&msg, &peers_for_chat, pos, &chat_event_tx) {
+                let _ = chat_event_tx.send(NetEvent::ChatStatus(err_status.to_string()));
+            }
         }
     });
 
@@ -796,6 +847,7 @@ async fn handle_host_peer(
     write_tagged_frame(&mut send, MSG_CRDT_DIFF, &snapshot).await?;
 
     let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+    let peer_frame_tx = frame_tx.clone();
     {
         let mut table = peers.lock().expect("peer table lock");
         table.insert(
@@ -923,20 +975,36 @@ async fn handle_host_peer(
                 }
             }
             MSG_CHAT => {
-                if is_chat_frame(&payload) {
-                    if let Some(req) = decode_chat_request_frame(&payload) {
-                        if chat_rate_limiter.try_acquire(Instant::now()) {
-                            let msg = ChatMessage {
-                                channel: req.channel,
-                                sender_slot: peer_slot,
-                                sender_id: remote_id.clone(),
-                                recipient_slot: req.recipient_slot,
-                                timestamp_ms: now_utc_ms(),
-                                body: req.body,
-                            };
-                            let current_host_pos = host_pos.lock().ok().and_then(|g| *g);
-                            route_host_chat(&msg, &peers, current_host_pos, &event_tx);
-                        }
+                let req = if is_chat_frame(&payload) {
+                    decode_chat_request_frame(&payload)
+                } else {
+                    None
+                };
+                let Some(req) = req else {
+                    if let Some(status_frame) = encode_chat_status_frame(STATUS_CHAT_INVALID) {
+                        let _ = peer_frame_tx.send((MSG_CHAT_STATUS, status_frame));
+                    }
+                    continue;
+                };
+                if !chat_rate_limiter.try_acquire(Instant::now()) {
+                    if let Some(status_frame) = encode_chat_status_frame(STATUS_CHAT_RATE_LIMITED) {
+                        let _ = peer_frame_tx.send((MSG_CHAT_STATUS, status_frame));
+                    }
+                    continue;
+                }
+                let msg = ChatMessage {
+                    channel: req.channel,
+                    sender_slot: peer_slot,
+                    sender_id: remote_id.clone(),
+                    recipient_slot: req.recipient_slot,
+                    timestamp_ms: now_utc_ms(),
+                    body: req.body,
+                };
+                let current_host_pos = host_pos.lock().ok().and_then(|g| *g);
+                if let Err(err_status) = route_host_chat(&msg, &peers, current_host_pos, &event_tx)
+                {
+                    if let Some(status_frame) = encode_chat_status_frame(err_status) {
+                        let _ = peer_frame_tx.send((MSG_CHAT_STATUS, status_frame));
                     }
                 }
             }
@@ -1010,10 +1078,25 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
     });
 
     let chat_out_tx = outbound_tx.clone();
+    let chat_status_event_tx = event_tx.clone();
     let chat_forward_task = tokio::spawn(async move {
-        while let Some((channel, recipient_slot, body)) = chat_rx.recv().await {
-            if let Some(frame) = encode_chat_request_frame(channel, recipient_slot, &body) {
-                let _ = chat_out_tx.send((MSG_CHAT, frame));
+        while let Some(outbound) = chat_rx.recv().await {
+            match outbound {
+                OutboundChat::Message {
+                    channel,
+                    recipient_slot,
+                    body,
+                } => {
+                    if let Some(frame) = encode_chat_request_frame(channel, recipient_slot, &body) {
+                        let _ = chat_out_tx.send((MSG_CHAT, frame));
+                    } else {
+                        let _ = chat_status_event_tx
+                            .send(NetEvent::ChatStatus(STATUS_CHAT_INVALID.to_string()));
+                    }
+                }
+                OutboundChat::RawFrame(frame) => {
+                    let _ = chat_out_tx.send((MSG_CHAT, frame));
+                }
             }
         }
     });
@@ -1179,6 +1262,13 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
                         if is_chat_frame(&bytes) {
                             if let Some(msg) = decode_chat_delivery_frame(&bytes) {
                                 let _ = event_tx.send(NetEvent::ChatReceived(msg));
+                            }
+                        }
+                    }
+                    MSG_CHAT_STATUS => {
+                        if is_chat_status_frame(&bytes) {
+                            if let Some(status) = decode_chat_status_frame(&bytes) {
+                                let _ = event_tx.send(NetEvent::ChatStatus(status));
                             }
                         }
                     }

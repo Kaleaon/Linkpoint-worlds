@@ -21,7 +21,7 @@ use iroh_relay::{RelayConfig, RelayMap};
 use tokio::sync::Mutex;
 use worlds_core::chat::{
     ChatChannel, ChatMessage, CHAT_INBOX_CAPACITY, MAX_CHAT_BODY_BYTES, STATUS_CHAT_INVALID,
-    STATUS_CHAT_RATE_LIMITED,
+    STATUS_CHAT_RATE_LIMITED, STATUS_CHAT_RECIPIENT_NOT_FOUND,
 };
 use worlds_core::manifold::Manifold;
 use worlds_core::net::{bind_relay_with_key, HostSession, PeerSession, MAX_PEERS};
@@ -189,11 +189,15 @@ async fn tag_chat_channels_distance_dms_rate_limit_and_safety() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let vv_before_chat = world.lock().await.version_vector();
 
-    // 1. Whisper (10 m): Bob receives it, Charlie (50 m) does not.
+    // 1. Whisper (10 m): Alice receives self-echo, Bob receives it, Charlie (50 m) does not.
     alice
         .send_chat(ChatChannel::Whisper, None, "secret\x07\nwhisper")
         .await
         .expect("send whisper");
+    let alice_whisper = alice
+        .recv_chat(Duration::from_secs(5))
+        .await
+        .expect("alice receives whisper self-echo");
     let bob_whisper = bob
         .recv_chat(Duration::from_secs(5))
         .await
@@ -202,6 +206,7 @@ async fn tag_chat_channels_distance_dms_rate_limit_and_safety() {
     assert_eq!(bob_whisper.sender, alice_key.public());
     assert_eq!(bob_whisper.text, "secret\nwhisper");
     assert!(bob_whisper.timestamp_ms > 0);
+    assert_eq!(alice_whisper, bob_whisper);
     assert!(
         charlie
             .recv_chat(Duration::from_millis(250))
@@ -210,11 +215,15 @@ async fn tag_chat_channels_distance_dms_rate_limit_and_safety() {
         "charlie at 50m must not receive whisper"
     );
 
-    // 2. Say (20 m): Bob receives it, Charlie (50 m) does not.
+    // 2. Say (20 m): Alice receives self-echo, Bob receives it, Charlie (50 m) does not.
     alice
         .send_chat(ChatChannel::Say, None, "hello nearby")
         .await
         .expect("send say");
+    let alice_say = alice
+        .recv_chat(Duration::from_secs(5))
+        .await
+        .expect("alice receives say self-echo");
     let bob_say = bob
         .recv_chat(Duration::from_secs(5))
         .await
@@ -222,6 +231,7 @@ async fn tag_chat_channels_distance_dms_rate_limit_and_safety() {
     assert_eq!(bob_say.channel, ChatChannel::Say);
     assert_eq!(bob_say.sender, alice_key.public());
     assert_eq!(bob_say.text, "hello nearby");
+    assert_eq!(alice_say, bob_say);
     assert!(
         charlie
             .recv_chat(Duration::from_millis(250))
@@ -230,11 +240,15 @@ async fn tag_chat_channels_distance_dms_rate_limit_and_safety() {
         "charlie at 50m must not receive say"
     );
 
-    // 3. Shout (100 m): both Bob (5 m) and Charlie (50 m) receive it.
+    // 3. Shout (100 m): Alice receives self-echo, and both Bob (5 m) and Charlie (50 m) receive it.
     alice
         .send_chat(ChatChannel::Shout, None, "hello planet")
         .await
         .expect("send shout");
+    let alice_shout = alice
+        .recv_chat(Duration::from_secs(5))
+        .await
+        .expect("alice receives shout self-echo");
     let bob_shout = bob
         .recv_chat(Duration::from_secs(5))
         .await
@@ -247,6 +261,7 @@ async fn tag_chat_channels_distance_dms_rate_limit_and_safety() {
     assert_eq!(charlie_shout.channel, ChatChannel::Shout);
     assert_eq!(charlie_shout.sender, alice_key.public());
     assert_eq!(charlie_shout.text, "hello planet");
+    assert_eq!(alice_shout, bob_shout);
 
     // 4. DirectMessage: Bob receives it, Alice receives confirmation echo, Charlie receives nothing.
     alice
@@ -276,6 +291,22 @@ async fn tag_chat_channels_distance_dms_rate_limit_and_safety() {
             .await
             .is_none(),
         "charlie must never receive another peer's DM"
+    );
+
+    // 4b. DirectMessage to an absent peer: no sender echo, host replies with recipient-not-found status.
+    let absent_peer = key_for(99).public();
+    alice
+        .send_chat(ChatChannel::DirectMessage, Some(absent_peer), "nobody home")
+        .await
+        .expect("send dm to absent peer");
+    let status_missing = alice
+        .recv_status(Duration::from_secs(5))
+        .await
+        .expect("status for missing dm recipient");
+    assert_eq!(status_missing, STATUS_CHAT_RECIPIENT_NOT_FOUND);
+    assert!(
+        alice.recv_chat(Duration::from_millis(250)).await.is_none(),
+        "undelivered DM must not echo back to sender"
     );
 
     // 5. PeerSafetyStore mute/block drops incoming TAG_CHAT before WorldSession::drain_chat.

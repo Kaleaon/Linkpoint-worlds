@@ -515,7 +515,10 @@ fn peers_sync_profiles_and_exchange_ephemeral_emotes_with_zero_crdt_writes() {
 
 #[test]
 fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
-    use linkpoint_worlds::protocol::{flags, ChatChannel};
+    use linkpoint_worlds::protocol::{
+        flags, ChatChannel, STATUS_CHAT_INVALID, STATUS_CHAT_RATE_LIMITED,
+        STATUS_CHAT_RECIPIENT_NOT_FOUND,
+    };
 
     let mut host = NetHandle::start_local(NetMode::Host {
         seed: 777,
@@ -571,31 +574,145 @@ fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
         "host did not observe TYPING flag on remote avatar"
     );
 
-    // Exchange Say and DirectMessage chat frames.
+    // 1. Exchange Whisper, Say, and Shout from joined peer1 and verify host delivery + peer1 self-echo,
+    // plus a valid DirectMessage from host to peer1.
+    peer1.send_chat(ChatChannel::Whisper, None, "psst\x07 whisper");
     peer1.send_chat(ChatChannel::Say, None, "hello\x07 host");
+    peer1.send_chat(ChatChannel::Shout, None, "shout across planet");
     host.send_chat(ChatChannel::DirectMessage, Some(1), "private reply");
 
+    let mut host_got_whisper = false;
     let mut host_got_say = false;
+    let mut host_got_shout = false;
+    let mut peer1_echo_whisper = false;
+    let mut peer1_echo_say = false;
+    let mut peer1_echo_shout = false;
     let mut peer1_got_dm = false;
     assert!(
         wait_until(Duration::from_secs(10), || {
             for ev in host.drain_events() {
                 if let NetEvent::ChatReceived(msg) = ev {
+                    if msg.channel == ChatChannel::Whisper && msg.body == "psst whisper" {
+                        host_got_whisper = true;
+                    }
                     if msg.channel == ChatChannel::Say && msg.body == "hello host" {
                         host_got_say = true;
+                    }
+                    if msg.channel == ChatChannel::Shout && msg.body == "shout across planet" {
+                        host_got_shout = true;
                     }
                 }
             }
             for ev in peer1.drain_events() {
                 if let NetEvent::ChatReceived(msg) = ev {
+                    if msg.channel == ChatChannel::Whisper
+                        && msg.body == "psst whisper"
+                        && msg.sender_slot == 1
+                        && msg.timestamp_ms > 0
+                    {
+                        peer1_echo_whisper = true;
+                    }
+                    if msg.channel == ChatChannel::Say
+                        && msg.body == "hello host"
+                        && msg.sender_slot == 1
+                        && msg.timestamp_ms > 0
+                    {
+                        peer1_echo_say = true;
+                    }
+                    if msg.channel == ChatChannel::Shout
+                        && msg.body == "shout across planet"
+                        && msg.sender_slot == 1
+                        && msg.timestamp_ms > 0
+                    {
+                        peer1_echo_shout = true;
+                    }
                     if msg.channel == ChatChannel::DirectMessage && msg.body == "private reply" {
                         peer1_got_dm = true;
                     }
                 }
             }
-            host_got_say && peer1_got_dm
+            host_got_whisper
+                && host_got_say
+                && host_got_shout
+                && peer1_echo_whisper
+                && peer1_echo_say
+                && peer1_echo_shout
+                && peer1_got_dm
         }),
-        "chat messages did not arrive (host_got_say={host_got_say}, peer1_got_dm={peer1_got_dm})"
+        "chat messages/self-echoes did not arrive (host=({host_got_whisper},{host_got_say},{host_got_shout}), peer1_echo=({peer1_echo_whisper},{peer1_echo_say},{peer1_echo_shout}), peer1_got_dm={peer1_got_dm})"
+    );
+
+    // 2. DirectMessage to an absent peer slot produces no sender echo and returns a status error.
+    peer1.send_chat(ChatChannel::DirectMessage, Some(7), "undelivered dm");
+    let mut peer1_got_missing_status = false;
+    let mut peer1_got_undelivered_echo = false;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let _ = host.drain_events();
+            for ev in peer1.drain_events() {
+                match ev {
+                    NetEvent::ChatStatus(status) if status == STATUS_CHAT_RECIPIENT_NOT_FOUND => {
+                        peer1_got_missing_status = true;
+                    }
+                    NetEvent::ChatReceived(msg) if msg.body == "undelivered dm" => {
+                        peer1_got_undelivered_echo = true;
+                    }
+                    _ => {}
+                }
+            }
+            peer1_got_missing_status
+        }),
+        "peer1 did not receive recipient-not-found status for DM to absent slot"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    for ev in peer1.drain_events() {
+        if let NetEvent::ChatReceived(msg) = ev {
+            if msg.body == "undelivered dm" {
+                peer1_got_undelivered_echo = true;
+            }
+        }
+    }
+    assert!(
+        !peer1_got_undelivered_echo,
+        "DM to absent slot must not echo back to sender"
+    );
+
+    // 3. Invalid raw chat frame sent to host returns STATUS_CHAT_INVALID.
+    peer1.send_raw_chat_frame(vec![0xFF, 0x00]);
+    let mut peer1_got_invalid_status = false;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let _ = host.drain_events();
+            for ev in peer1.drain_events() {
+                if let NetEvent::ChatStatus(status) = ev {
+                    if status == STATUS_CHAT_INVALID {
+                        peer1_got_invalid_status = true;
+                    }
+                }
+            }
+            peer1_got_invalid_status
+        }),
+        "peer1 did not receive invalid-frame chat status from host"
+    );
+
+    // 4. Exceeding ChatRateLimiter emits STATUS_CHAT_RATE_LIMITED instead of dropping silently.
+    for i in 0..10 {
+        peer1.send_chat(ChatChannel::Say, None, format!("burst-{i}"));
+    }
+    let mut peer1_got_rate_limited = false;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let _ = host.drain_events();
+            for ev in peer1.drain_events() {
+                if let NetEvent::ChatStatus(status) = ev {
+                    if status == STATUS_CHAT_RATE_LIMITED {
+                        peer1_got_rate_limited = true;
+                    }
+                }
+            }
+            peer1_got_rate_limited
+        }),
+        "peer1 did not receive rate-limit chat status from host"
     );
 
     // Chat must never mutate WorldCrdt props.

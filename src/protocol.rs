@@ -77,14 +77,32 @@ impl EmoteKind {
 /// Framed chat tag matching `worlds-core::chat::TAG_CHAT` (`0x08`).
 pub const TAG_CHAT: u8 = 0x08;
 
+/// Framed chat status tag matching `worlds-core::net::TAG_STATUS` (`0x03`).
+pub const TAG_CHAT_STATUS: u8 = 0x03;
+
 /// 5-byte magic prefix distinguishing chat frames from Loro CRDT updates on the reliable stream.
 pub const CHAT_FRAME_MAGIC: [u8; 5] = [b'L', b'P', b'C', b'H', TAG_CHAT];
+
+/// 5-byte magic prefix identifying host -> peer chat status notice frames on the reliable stream.
+pub const CHAT_STATUS_MAGIC: [u8; 5] = [b'L', b'P', b'C', b'S', TAG_CHAT_STATUS];
 
 /// Binary wire version for chat frames.
 pub const CHAT_PAYLOAD_VERSION: u8 = 1;
 
 /// Maximum UTF-8 chat body length in bytes.
 pub const MAX_CHAT_BODY_BYTES: usize = 2048;
+
+/// Maximum UTF-8 chat status notice length in bytes.
+pub const MAX_CHAT_STATUS_BYTES: usize = 256;
+
+/// Status notice returned when a chat frame is empty, malformed, or > 2048 bytes.
+pub const STATUS_CHAT_INVALID: &str = "chat message invalid or too long";
+
+/// Status notice returned when a peer exceeds the chat rate limiter.
+pub const STATUS_CHAT_RATE_LIMITED: &str = "chat rate limited";
+
+/// Status notice returned when a direct message recipient is not connected.
+pub const STATUS_CHAT_RECIPIENT_NOT_FOUND: &str = "chat recipient not found";
 
 /// Maximum buffered chat messages in the UI/session inbox (drop-oldest).
 pub const CHAT_INBOX_CAPACITY: usize = 256;
@@ -244,6 +262,50 @@ pub fn sanitize_chat_body(raw: &str) -> Option<String> {
 /// Returns `true` if a reliable stream frame carries a `TAG_CHAT` payload.
 pub fn is_chat_frame(bytes: &[u8]) -> bool {
     bytes.len() >= CHAT_FRAME_MAGIC.len() && bytes[..CHAT_FRAME_MAGIC.len()] == CHAT_FRAME_MAGIC
+}
+
+/// Returns `true` if a reliable stream frame carries a `TAG_CHAT_STATUS` payload.
+pub fn is_chat_status_frame(bytes: &[u8]) -> bool {
+    bytes.len() >= CHAT_STATUS_MAGIC.len() && bytes[..CHAT_STATUS_MAGIC.len()] == CHAT_STATUS_MAGIC
+}
+
+/// Encodes a host -> peer `TAG_CHAT_STATUS` error/notice frame.
+pub fn encode_chat_status_frame(status: &str) -> Option<Vec<u8>> {
+    let cleaned: String = status.chars().filter(|&c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CHAT_STATUS_BYTES {
+        return None;
+    }
+    let msg_bytes = trimmed.as_bytes();
+    let msg_len = u16::try_from(msg_bytes.len()).ok()?;
+    let mut out = Vec::with_capacity(CHAT_STATUS_MAGIC.len() + 3 + msg_bytes.len());
+    out.extend_from_slice(&CHAT_STATUS_MAGIC);
+    out.push(CHAT_PAYLOAD_VERSION);
+    out.extend_from_slice(&msg_len.to_le_bytes());
+    out.extend_from_slice(msg_bytes);
+    Some(out)
+}
+
+/// Decodes a host -> peer `TAG_CHAT_STATUS` error/notice frame.
+pub fn decode_chat_status_frame(bytes: &[u8]) -> Option<String> {
+    if !is_chat_status_frame(bytes) || bytes.len() < CHAT_STATUS_MAGIC.len() + 3 {
+        return None;
+    }
+    let p = &bytes[CHAT_STATUS_MAGIC.len()..];
+    if p[0] != CHAT_PAYLOAD_VERSION {
+        return None;
+    }
+    let msg_len = u16::from_le_bytes([p[1], p[2]]) as usize;
+    if msg_len == 0 || msg_len > MAX_CHAT_STATUS_BYTES || p.len() != 3 + msg_len {
+        return None;
+    }
+    let raw = std::str::from_utf8(&p[3..]).ok()?;
+    let cleaned: String = raw.chars().filter(|&c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CHAT_STATUS_BYTES {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Encodes a client -> host `TAG_CHAT` request frame for the Bevy reliable stream.
@@ -653,5 +715,29 @@ mod tests {
                 packet: emote,
             })
         );
+    }
+
+    #[test]
+    fn chat_status_frame_round_trips_and_rejects_malformed() {
+        let encoded =
+            encode_chat_status_frame(STATUS_CHAT_RATE_LIMITED).expect("valid status frame");
+        assert!(is_chat_status_frame(&encoded));
+        assert!(!is_chat_frame(&encoded));
+        assert_eq!(
+            decode_chat_status_frame(&encoded).as_deref(),
+            Some(STATUS_CHAT_RATE_LIMITED)
+        );
+
+        assert!(encode_chat_status_frame("   ").is_none());
+        assert!(encode_chat_status_frame(&"x".repeat(MAX_CHAT_STATUS_BYTES + 1)).is_none());
+        assert!(decode_chat_status_frame(&[]).is_none());
+
+        let mut bad_version = encoded.clone();
+        bad_version[CHAT_STATUS_MAGIC.len()] = CHAT_PAYLOAD_VERSION + 1;
+        assert!(decode_chat_status_frame(&bad_version).is_none());
+
+        let mut truncated = encoded;
+        truncated.pop();
+        assert!(decode_chat_status_frame(&truncated).is_none());
     }
 }
