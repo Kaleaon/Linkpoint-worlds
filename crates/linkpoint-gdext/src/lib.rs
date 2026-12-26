@@ -5,35 +5,20 @@
 //! `AvatarPacket` codec, versioned `Linkpoint-Android` invite links,
 //! `WorldSession` peer safety hooks, and `VoiceSession` voice controls.
 
-use std::sync::Arc;
-use std::time::Duration;
-
 use glam::{Vec2, Vec3};
 use godot::prelude::*;
-use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointId, SecretKey};
 use linkpoint_core::{
     AvatarManifest, AvatarPacket, AvatarSafetyPolicy, ChatChannel, ChatSessionState, EmotePacket,
     ManifoldKind, SphericalController, WorldCrdt, WorldInviteLink, EMOTE_FLAG_VOICE_ACTIVE,
 };
-use worlds_core::manifold::Manifold;
-use worlds_core::terrain::PlanetParams;
-use worlds_core::world_doc::WorldDoc;
 use worlds_core::{
-    parse_ed25519_key, AbuseReportRequest, AdmittedPeers, AvatarOverride, PeerSafetyStore,
-    ReportCategory, ReportTargetType, VoiceConfig, VoiceSession, WorldSession,
+    AbuseReportRequest, AvatarOverride, BlockingWorldSession, ReportCategory, ReportTargetType,
 };
 
 struct LinkpointWorldsExtension;
 
 #[gdextension]
 unsafe impl ExtensionLibrary for LinkpointWorldsExtension {}
-
-fn parse_peer_id(peer_key: &str) -> Option<EndpointId> {
-    parse_ed25519_key(peer_key)
-        .ok()
-        .or_else(|| peer_key.parse::<EndpointId>().ok())
-}
 
 fn parse_avatar_override(mode: &str) -> Result<Option<AvatarOverride>, ()> {
     match mode.trim().to_ascii_lowercase().as_str() {
@@ -66,120 +51,44 @@ fn parse_report_category(raw: &str) -> Option<ReportCategory> {
 /// Pure-Rust backing state for `LinkpointWorldBridge`'s safety and voice hooks,
 /// running voice/network tasks on a dedicated background Tokio runtime off the Godot render thread.
 pub struct GdSessionState {
-    runtime: tokio::runtime::Runtime,
-    session: Arc<WorldSession>,
-    voice: Arc<VoiceSession>,
-    reporter_secret: SecretKey,
+    inner: BlockingWorldSession,
 }
 
 impl GdSessionState {
     pub fn new(world_name: &str) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("background tokio runtime for linkpoint-gdext");
-
-        let mut key_bytes = [0u8; 32];
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        key_bytes[..16].copy_from_slice(&now.to_le_bytes());
-        key_bytes[16..].copy_from_slice(&(std::process::id() as u128).to_le_bytes());
-        let reporter_secret = SecretKey::from_bytes(&key_bytes);
-
-        let endpoint = runtime
-            .block_on(async {
-                Endpoint::builder(presets::Minimal)
-                    .secret_key(reporter_secret.clone())
-                    .bind()
-                    .await
-            })
-            .expect("bind minimal iroh endpoint for linkpoint-gdext");
-
-        let safety = Arc::new(PeerSafetyStore::new());
-        let admitted = AdmittedPeers::new();
-        let (voice, _handler) = VoiceSession::new_with_safety(
-            endpoint,
-            admitted,
-            VoiceConfig::default(),
-            Arc::clone(&safety),
-        );
-        let voice = Arc::new(voice);
-
-        let world = Arc::new(WorldDoc::new(
-            PlanetParams::default(),
-            Manifold::Sphere,
-            world_name,
-            &reporter_secret.public().to_string(),
-        ));
-        let session =
-            Arc::new(WorldSession::new(world, safety).with_voice_session(Arc::clone(&voice)));
-
         Self {
-            runtime,
-            session,
-            voice,
-            reporter_secret,
+            inner: BlockingWorldSession::new(world_name, None)
+                .expect("initialize blocking world session for linkpoint-gdext"),
         }
     }
 
     pub fn mute_peer(&self, peer_key: &str) -> bool {
-        let Some(peer) = parse_peer_id(peer_key) else {
-            return false;
-        };
-        self.session.mute_peer(peer);
-        true
+        self.inner.mute_peer(peer_key).is_ok()
     }
-
     pub fn unmute_peer(&self, peer_key: &str) -> bool {
-        let Some(peer) = parse_peer_id(peer_key) else {
-            return false;
-        };
-        self.session.unmute_peer(peer);
-        true
+        self.inner.unmute_peer(peer_key).is_ok()
     }
-
     pub fn block_peer(&self, peer_key: &str) -> bool {
-        let Some(peer) = parse_peer_id(peer_key) else {
-            return false;
-        };
-        self.session.block_peer(peer);
-        true
+        self.inner.block_peer(peer_key).is_ok()
     }
-
     pub fn unblock_peer(&self, peer_key: &str) -> bool {
-        let Some(peer) = parse_peer_id(peer_key) else {
-            return false;
-        };
-        self.session.unblock_peer(peer);
-        true
+        self.inner.unblock_peer(peer_key).is_ok()
     }
-
     pub fn set_avatar_override(&self, peer_key: &str, mode: &str) -> bool {
-        let Some(peer) = parse_peer_id(peer_key) else {
-            return false;
-        };
         let Ok(override_) = parse_avatar_override(mode) else {
             return false;
         };
-        self.session.set_avatar_override(peer, override_);
-        true
+        self.inner.set_avatar_override(peer_key, override_).is_ok()
     }
-
     pub fn set_safe_mode(&self, enabled: bool) {
-        self.session.set_safe_mode(enabled);
+        self.inner.set_safe_mode(enabled);
     }
-
     pub fn is_safe_mode(&self) -> bool {
-        self.session.safety.is_safe_mode()
+        self.inner.is_safe_mode()
     }
-
     pub fn set_report_endpoint_url(&self, url: &str) {
-        self.session.set_report_endpoint_url(url);
+        self.inner.set_report_endpoint_url(url);
     }
-
     pub fn submit_abuse_report(
         &self,
         target_type: &str,
@@ -199,40 +108,25 @@ impl GdSessionState {
             notes: notes.to_string(),
             timestamp_ms,
         };
-        let session = Arc::clone(&self.session);
-        let secret = self.reporter_secret.clone();
-        self.runtime
-            .block_on(session.submit_abuse_report(&secret, request, Duration::from_secs(10)))
+        self.inner
+            .submit_abuse_report(request)
             .map(|(_, status)| status)
             .map_err(|e| e.to_string())
     }
-
     pub fn set_voice_enabled(&self, enabled: bool) {
-        self.voice.set_voice_enabled(enabled);
+        self.inner.set_voice_enabled(enabled);
     }
-
     pub fn set_muted(&self, muted: bool) {
-        self.voice.set_muted(muted);
+        self.inner.set_muted(muted);
     }
-
     pub fn set_deafened(&self, deafened: bool) {
-        self.voice.set_deafened(deafened);
+        self.inner.set_deafened(deafened);
     }
-
     pub fn set_peer_volume(&self, peer_key: &str, volume: f32) -> bool {
-        let Some(peer) = parse_peer_id(peer_key) else {
-            return false;
-        };
-        self.voice.set_peer_volume(peer, volume);
-        true
+        self.inner.set_peer_volume(peer_key, volume).is_ok()
     }
-
     pub fn set_peer_muted(&self, peer_key: &str, muted: bool) -> bool {
-        let Some(peer) = parse_peer_id(peer_key) else {
-            return false;
-        };
-        self.voice.set_peer_muted(peer, muted);
-        true
+        self.inner.set_peer_muted(peer_key, muted).is_ok()
     }
 }
 
@@ -715,68 +609,36 @@ impl LinkpointWorldBridge {
 mod tests {
     use super::*;
     use linkpoint_core::{encode_chat_delivery, ChatMessage, AVATAR_FLAG_TYPING};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use worlds_core::{format_ed25519_key, SignedAbuseReport};
+    use worlds_core::format_ed25519_key;
 
     #[test]
-    fn gdext_session_safety_voice_and_abuse_report() {
-        let peer_secret = SecretKey::from_bytes(&[13u8; 32]);
-        let peer_id = peer_secret.public();
-        let peer_key = format_ed25519_key(peer_id);
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (port, server_handle) = rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let handle = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-                let parsed = SignedAbuseReport::from_json_str(&body).expect("valid report JSON");
-                parsed.verify().expect("valid Ed25519 signature");
-                let resp =
-                    "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                socket.write_all(resp.as_bytes()).await.unwrap();
-                parsed
-            });
-            (port, handle)
-        });
-
+    fn gdext_session_adapter_conversions_and_forwarding() {
+        let peer_key = format_ed25519_key(iroh::SecretKey::from_bytes(&[13u8; 32]).public());
         let state = GdSessionState::new("GDExt Safety World");
-        state.set_report_endpoint_url(&format!("http://127.0.0.1:{port}/v1/reports"));
 
-        assert!(state.mute_peer(&peer_key));
-        assert!(state.session.safety.is_muted(peer_id));
-        assert!(state.set_peer_muted(&peer_key, true));
-        assert!(state.set_peer_volume(&peer_key, 0.75));
-
+        assert!(state.mute_peer(&peer_key) && !state.mute_peer("invalid-peer-key"));
+        assert!(state.set_peer_muted(&peer_key, true) && state.set_peer_volume(&peer_key, 0.75));
+        assert!(!state.set_peer_volume("invalid-peer-key", 0.5));
         state.set_safe_mode(true);
         assert!(state.is_safe_mode());
         assert!(state.set_avatar_override(&peer_key, "force_capsule"));
-
+        assert!(state.set_avatar_override(&peer_key, "default"));
+        assert!(!state.set_avatar_override(&peer_key, "unknown_mode"));
+        assert!(!state.set_avatar_override("invalid-peer-key", "show_gltf"));
         state.set_voice_enabled(true);
         state.set_muted(false);
         state.set_deafened(true);
-        assert!(state.voice.state().local_mic.deafened);
-
-        assert!(state.block_peer(&peer_key));
-        assert!(state.session.safety.is_blocked(peer_id));
-
-        let status = state
-            .submit_abuse_report(
-                "peer",
-                &peer_key,
-                "harassment",
-                "GDExt abuse report test",
-                1_734_123_456_900,
-            )
-            .expect("submit_abuse_report succeeds");
-        assert_eq!(status, 202);
-        let received = rt.block_on(server_handle).unwrap();
-        assert_eq!(received.notes, "GDExt abuse report test");
+        assert!(state.inner.is_local_deafened());
+        assert!(state.block_peer(&peer_key) && state.unblock_peer(&peer_key));
+        assert!(state.unmute_peer(&peer_key));
+        assert_eq!(
+            state.submit_abuse_report("bad", &peer_key, "harassment", "n", 1),
+            Err("invalid target_type 'bad'".to_string())
+        );
+        assert_eq!(
+            state.submit_abuse_report("peer", &peer_key, "bad", "n", 1),
+            Err("invalid category 'bad'".to_string())
+        );
     }
 
     #[test]

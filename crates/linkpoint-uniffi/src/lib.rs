@@ -6,23 +6,17 @@
 //! `AvatarPacket` wire codec.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
 use glam::{Vec2, Vec3};
-use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointId, SecretKey};
 use linkpoint_core::{
     AvatarManifest, AvatarPacket, AvatarRigProfile, ChatChannel, ChatError, ChatSessionState,
     CompatError, IdentityMapping, InventoryReceipt, LicensePermissions, LinkpointIdentityClaim,
     ManifoldKind, SphericalController, WorldCrdt, WorldInviteLink, SCHEMA_VERSION,
 };
-use worlds_core::manifold::Manifold;
-use worlds_core::terrain::PlanetParams;
-use worlds_core::world_doc::WorldDoc;
 use worlds_core::{
-    parse_ed25519_key, AbuseReportRequest, AdmittedPeers, AvatarOverride, PeerSafetyStore,
-    ReportCategory, ReportTargetType, VoiceConfig, VoiceSession, WorldSession,
+    AbuseReportRequest, AvatarOverride, BlockingSessionError, BlockingWorldSession, ReportCategory,
+    ReportTargetType,
 };
 
 uniffi::setup_scaffolding!();
@@ -57,6 +51,19 @@ impl From<CompatError> for LinkpointFfiError {
     fn from(value: CompatError) -> Self {
         Self::Compat {
             reason: value.to_string(),
+        }
+    }
+}
+
+impl From<BlockingSessionError> for LinkpointFfiError {
+    fn from(value: BlockingSessionError) -> Self {
+        match value {
+            BlockingSessionError::InvalidPeerKey { peer_key, reason } => {
+                Self::InvalidPeerKey { peer_key, reason }
+            }
+            other => Self::Session {
+                reason: other.to_string(),
+            },
         }
     }
 }
@@ -562,18 +569,6 @@ pub struct FfiAbuseReportResult {
     pub status_code: u16,
 }
 
-fn parse_peer_id(peer_key: &str) -> Result<EndpointId, LinkpointFfiError> {
-    if let Ok(id) = parse_ed25519_key(peer_key) {
-        return Ok(id);
-    }
-    peer_key
-        .parse::<EndpointId>()
-        .map_err(|e| LinkpointFfiError::InvalidPeerKey {
-            peer_key: peer_key.to_string(),
-            reason: e.to_string(),
-        })
-}
-
 /// Thread-safe UniFFI handle wrapping `WorldSession`, `VoiceSession`, and `PeerSafetyStore`
 /// for `Linkpoint-Android`.
 ///
@@ -582,10 +577,7 @@ fn parse_peer_id(peer_key: &str) -> Result<EndpointId, LinkpointFfiError> {
 /// segregated federated vault to preserve Second Life TPV isolation.
 #[derive(uniffi::Object)]
 pub struct FfiWorldSession {
-    runtime: tokio::runtime::Runtime,
-    session: Arc<WorldSession>,
-    voice: Arc<VoiceSession>,
-    reporter_secret: SecretKey,
+    inner: BlockingWorldSession,
 }
 
 #[uniffi::export]
@@ -595,119 +587,47 @@ impl FfiWorldSession {
         world_name: String,
         report_endpoint_url: Option<String>,
     ) -> Result<Self, LinkpointFfiError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| LinkpointFfiError::Session {
-                reason: format!("failed to build background runtime: {e}"),
-            })?;
-
-        let mut key_bytes = [0u8; 32];
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        key_bytes[..16].copy_from_slice(&now.to_le_bytes());
-        key_bytes[16..].copy_from_slice(&(std::process::id() as u128).to_le_bytes());
-        let reporter_secret = SecretKey::from_bytes(&key_bytes);
-        let endpoint = runtime
-            .block_on(async {
-                Endpoint::builder(presets::Minimal)
-                    .secret_key(reporter_secret.clone())
-                    .bind()
-                    .await
-            })
-            .map_err(|e| LinkpointFfiError::Session {
-                reason: format!("failed to bind iroh voice endpoint: {e}"),
-            })?;
-
-        let safety = Arc::new(PeerSafetyStore::new());
-        let admitted = AdmittedPeers::new();
-        let (voice, _handler) = VoiceSession::new_with_safety(
-            endpoint,
-            admitted,
-            VoiceConfig::default(),
-            Arc::clone(&safety),
-        );
-        let voice = Arc::new(voice);
-
-        let world = Arc::new(WorldDoc::new(
-            PlanetParams::default(),
-            Manifold::Sphere,
-            &world_name,
-            &reporter_secret.public().to_string(),
-        ));
-        let mut session = WorldSession::new(world, safety).with_voice_session(Arc::clone(&voice));
-        if let Some(url) = report_endpoint_url {
-            session = session.with_report_endpoint_url(url);
-        }
-
         Ok(Self {
-            runtime,
-            session: Arc::new(session),
-            voice,
-            reporter_secret,
+            inner: BlockingWorldSession::new(&world_name, report_endpoint_url.as_deref())?,
         })
     }
 
     pub fn mute_peer(&self, peer_key: String) -> Result<(), LinkpointFfiError> {
-        let peer = parse_peer_id(&peer_key)?;
-        self.session.mute_peer(peer);
-        Ok(())
+        Ok(self.inner.mute_peer(&peer_key)?)
     }
-
     pub fn unmute_peer(&self, peer_key: String) -> Result<(), LinkpointFfiError> {
-        let peer = parse_peer_id(&peer_key)?;
-        self.session.unmute_peer(peer);
-        Ok(())
+        Ok(self.inner.unmute_peer(&peer_key)?)
     }
-
     pub fn block_peer(&self, peer_key: String) -> Result<(), LinkpointFfiError> {
-        let peer = parse_peer_id(&peer_key)?;
-        self.session.block_peer(peer);
-        Ok(())
+        Ok(self.inner.block_peer(&peer_key)?)
     }
-
     pub fn unblock_peer(&self, peer_key: String) -> Result<(), LinkpointFfiError> {
-        let peer = parse_peer_id(&peer_key)?;
-        self.session.unblock_peer(peer);
-        Ok(())
+        Ok(self.inner.unblock_peer(&peer_key)?)
     }
-
     pub fn is_peer_muted(&self, peer_key: String) -> Result<bool, LinkpointFfiError> {
-        let peer = parse_peer_id(&peer_key)?;
-        Ok(self.session.safety.is_muted(peer))
+        Ok(self.inner.is_peer_muted(&peer_key)?)
     }
-
     pub fn is_peer_blocked(&self, peer_key: String) -> Result<bool, LinkpointFfiError> {
-        let peer = parse_peer_id(&peer_key)?;
-        Ok(self.session.safety.is_blocked(peer))
+        Ok(self.inner.is_peer_blocked(&peer_key)?)
     }
-
     pub fn set_avatar_override(
         &self,
         peer_key: String,
         override_: Option<FfiAvatarOverride>,
     ) -> Result<(), LinkpointFfiError> {
-        let peer = parse_peer_id(&peer_key)?;
-        self.session
-            .set_avatar_override(peer, override_.map(Into::into));
-        Ok(())
+        Ok(self
+            .inner
+            .set_avatar_override(&peer_key, override_.map(Into::into))?)
     }
-
     pub fn set_safe_mode(&self, enabled: bool) {
-        self.session.set_safe_mode(enabled);
+        self.inner.set_safe_mode(enabled);
     }
-
     pub fn is_safe_mode(&self) -> bool {
-        self.session.safety.is_safe_mode()
+        self.inner.is_safe_mode()
     }
-
     pub fn set_report_endpoint_url(&self, url: String) {
-        self.session.set_report_endpoint_url(url);
+        self.inner.set_report_endpoint_url(url);
     }
-
     pub fn submit_abuse_report(
         &self,
         target_type: FfiReportTargetType,
@@ -716,8 +636,6 @@ impl FfiWorldSession {
         notes: String,
         timestamp_ms: u64,
     ) -> Result<FfiAbuseReportResult, LinkpointFfiError> {
-        let session = Arc::clone(&self.session);
-        let secret = self.reporter_secret.clone();
         let request = AbuseReportRequest {
             target_type: target_type.into(),
             target_id,
@@ -725,12 +643,7 @@ impl FfiWorldSession {
             notes,
             timestamp_ms,
         };
-        let (report, status_code) = self
-            .runtime
-            .block_on(session.submit_abuse_report(&secret, request, Duration::from_secs(10)))
-            .map_err(|e| LinkpointFfiError::Session {
-                reason: e.to_string(),
-            })?;
+        let (report, status_code) = self.inner.submit_abuse_report(request)?;
         let report_json = report
             .to_json_string()
             .map_err(|e| LinkpointFfiError::Json {
@@ -741,74 +654,41 @@ impl FfiWorldSession {
             status_code,
         })
     }
-
     pub fn save_safety_vault(&self, path: String) -> Result<(), LinkpointFfiError> {
-        self.session
-            .safety
-            .save_to_federated_vault(Path::new(&path))
-            .map_err(|e| LinkpointFfiError::Session {
-                reason: e.to_string(),
-            })
+        Ok(self.inner.save_safety_vault(Path::new(&path))?)
     }
-
     pub fn load_safety_vault(&self, path: String) -> Result<(), LinkpointFfiError> {
-        let loaded = PeerSafetyStore::load_from_federated_vault(Path::new(&path)).map_err(|e| {
-            LinkpointFfiError::Session {
-                reason: e.to_string(),
-            }
-        })?;
-        for peer in loaded.muted_peers() {
-            self.session.mute_peer(peer);
-        }
-        for peer in loaded.blocked_peers() {
-            self.session.block_peer(peer);
-        }
-        self.session.set_safe_mode(loaded.is_safe_mode());
-        Ok(())
+        Ok(self.inner.load_safety_vault(Path::new(&path))?)
     }
-
     pub fn set_voice_enabled(&self, enabled: bool) {
-        self.voice.set_voice_enabled(enabled);
+        self.inner.set_voice_enabled(enabled);
     }
-
     pub fn set_muted(&self, muted: bool) {
-        self.voice.set_muted(muted);
+        self.inner.set_muted(muted);
     }
-
     pub fn toggle_mute(&self) -> bool {
-        self.voice.toggle_mute()
+        self.inner.toggle_mute()
     }
-
     pub fn set_deafened(&self, deafened: bool) {
-        self.voice.set_deafened(deafened);
+        self.inner.set_deafened(deafened);
     }
-
     pub fn toggle_deafen(&self) -> bool {
-        self.voice.toggle_deafen()
+        self.inner.toggle_deafen()
     }
-
     pub fn set_peer_volume(&self, peer_key: String, volume: f32) -> Result<(), LinkpointFfiError> {
-        let peer = parse_peer_id(&peer_key)?;
-        self.voice.set_peer_volume(peer, volume);
-        Ok(())
+        Ok(self.inner.set_peer_volume(&peer_key, volume)?)
     }
-
     pub fn set_peer_muted(&self, peer_key: String, muted: bool) -> Result<(), LinkpointFfiError> {
-        let peer = parse_peer_id(&peer_key)?;
-        self.voice.set_peer_muted(peer, muted);
-        Ok(())
+        Ok(self.inner.set_peer_muted(&peer_key, muted)?)
     }
-
     pub fn is_voice_enabled(&self) -> bool {
-        self.voice.state().local_mic.voice_enabled
+        self.inner.is_voice_enabled()
     }
-
     pub fn is_local_muted(&self) -> bool {
-        self.voice.state().local_mic.muted
+        self.inner.is_local_muted()
     }
-
     pub fn is_local_deafened(&self) -> bool {
-        self.voice.state().local_mic.deafened
+        self.inner.is_local_deafened()
     }
 }
 
@@ -909,9 +789,7 @@ impl Default for FfiChatSession {
 mod tests {
     use super::*;
     use linkpoint_core::{encode_chat_delivery, ChatMessage, AVATAR_FLAG_TYPING};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use worlds_core::{format_ed25519_key, SignedAbuseReport};
+    use worlds_core::format_ed25519_key;
 
     #[test]
     fn ffi_chat_send_drain_and_typing_state() {
@@ -990,68 +868,38 @@ mod tests {
     }
 
     #[test]
-    fn ffi_world_session_safety_voice_and_abuse_report() {
-        let peer_secret = SecretKey::from_bytes(&[7u8; 32]);
-        let peer_key = format_ed25519_key(peer_secret.public());
-
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (port, server_handle) = rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let handle = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-                let parsed = SignedAbuseReport::from_json_str(&body).expect("valid report JSON");
-                parsed.verify().expect("valid Ed25519 signature");
-                let resp =
-                    "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                socket.write_all(resp.as_bytes()).await.unwrap();
-                parsed
-            });
-            (port, handle)
-        });
-
-        let session = FfiWorldSession::new(
-            "UniFFI Safety World".to_string(),
-            Some(format!("http://127.0.0.1:{port}/v1/reports")),
-        )
-        .expect("FfiWorldSession initializes");
+    fn ffi_world_session_adapter_conversions_and_errors() {
+        let peer_key = format_ed25519_key(iroh::SecretKey::from_bytes(&[7u8; 32]).public());
+        let session = FfiWorldSession::new("UniFFI Safety World".to_string(), None).unwrap();
 
         session.mute_peer(peer_key.clone()).unwrap();
         assert!(session.is_peer_muted(peer_key.clone()).unwrap());
-        session.set_peer_muted(peer_key.clone(), true).unwrap();
-        session.set_peer_volume(peer_key.clone(), 0.5).unwrap();
-
-        session.set_safe_mode(true);
-        assert!(session.is_safe_mode());
         session
             .set_avatar_override(peer_key.clone(), Some(FfiAvatarOverride::ForceCapsule))
             .unwrap();
-
+        session.set_safe_mode(true);
         session.set_voice_enabled(true);
-        assert!(session.is_voice_enabled());
-        session.set_muted(false);
-        assert!(!session.is_local_muted());
         session.set_deafened(true);
-        assert!(session.is_local_deafened());
-
+        assert!(
+            session.is_safe_mode() && session.is_voice_enabled() && session.is_local_deafened()
+        );
         session.block_peer(peer_key.clone()).unwrap();
-        assert!(session.is_peer_blocked(peer_key.clone()).unwrap());
-
-        let result = session
-            .submit_abuse_report(
-                FfiReportTargetType::Peer,
-                peer_key,
-                FfiReportCategory::Harassment,
-                "UniFFI abuse report test".to_string(),
-                1_734_123_456_800,
-            )
-            .expect("submit_abuse_report succeeds");
-        assert_eq!(result.status_code, 202);
-        let server_report = rt.block_on(server_handle).unwrap();
-        assert_eq!(server_report.notes, "UniFFI abuse report test");
+        assert!(session.is_peer_blocked(peer_key).unwrap());
+        assert!(matches!(
+            session.mute_peer("bad-peer-key".to_string()),
+            Err(LinkpointFfiError::InvalidPeerKey { ref peer_key, .. }) if peer_key == "bad-peer-key"
+        ));
+        assert!(matches!(
+            session.load_safety_vault("/nonexistent/linkpoint/vault.json".to_string()),
+            Err(LinkpointFfiError::Session { .. })
+        ));
+        assert_eq!(
+            ReportTargetType::from(FfiReportTargetType::Peer),
+            ReportTargetType::Peer
+        );
+        assert_eq!(
+            ReportCategory::from(FfiReportCategory::Harassment),
+            ReportCategory::Harassment
+        );
     }
 }
