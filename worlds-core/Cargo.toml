@@ -21,6 +21,7 @@ extras = [
     "dep:hex",
     "dep:hkdf",
     "dep:postcard",
+    "dep:qrcode",
     "dep:rand",
     "dep:rustls",
     "dep:rustls-pki-types",

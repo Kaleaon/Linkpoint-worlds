@@ -26,7 +26,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uniffi.workspace = true
-worlds-core.workspace = true
+worlds-core = { workspace = true, features = ["full"] }
 
 [dev-dependencies]
 iroh.workspace = true

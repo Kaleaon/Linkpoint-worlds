@@ -29,7 +29,7 @@
 //! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
 //! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
 //! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
-//! - [`backup`], [`deeplink`], [`invite`], [`session`]: Deep-link world invites, passkey PRF / recovery kit backup, and onboarding / P2P session orchestration.
+//! - [`backup`], [`signed_invite`], [`session`]: Signed deep-link world invites, passkey PRF / recovery kit backup, and onboarding / P2P session orchestration.
 //!
 //! Also provides hybrid client prediction with resilient remote WASM
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
@@ -105,8 +105,6 @@ pub mod crdt_worker;
 #[cfg(feature = "extras")]
 pub mod datagram;
 #[cfg(feature = "extras")]
-pub mod deeplink;
-#[cfg(feature = "extras")]
 pub mod direct;
 #[cfg(feature = "extras")]
 pub mod encrypted_cache;
@@ -124,8 +122,6 @@ pub mod history;
 pub mod identity;
 #[cfg(feature = "extras")]
 pub mod inverse_compiler;
-#[cfg(feature = "extras")]
-pub mod invite;
 #[cfg(feature = "extras")]
 pub mod ipc;
 #[cfg(feature = "extras")]
@@ -156,7 +152,7 @@ pub mod report;
 pub mod runtime;
 #[cfg(feature = "wasm")]
 pub mod sandbox;
-#[cfg(feature = "gossip")]
+#[cfg(feature = "full")]
 pub mod session;
 #[cfg(feature = "extras")]
 pub mod session_keys;
@@ -286,7 +282,7 @@ pub use report::{
 };
 #[cfg(feature = "wasm")]
 pub use runtime::InteractiveItemRuntime;
-#[cfg(feature = "gossip")]
+#[cfg(feature = "full")]
 pub use session::{
     read_frame, run_planet_swarm, run_session, write_frame, AbuseReportRequest, ChatFrame,
     DatagramChannel, InMemorySwarmHub, PeerRole, RenderedAvatar, SessionCreatorRpcTransport,

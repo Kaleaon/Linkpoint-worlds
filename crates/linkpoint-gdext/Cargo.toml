@@ -20,7 +20,7 @@ godot.workspace = true
 iroh.workspace = true
 linkpoint-core.workspace = true
 tokio.workspace = true
-worlds-core.workspace = true
+worlds-core = { workspace = true, features = ["full"] }
 
 [dev-dependencies]
 iroh.workspace = true
