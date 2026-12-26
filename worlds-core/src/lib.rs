@@ -120,6 +120,7 @@ pub use acl::{AclState, CapabilityToken, Role};
 pub use aoi::{AoiAction, AoiConfig, AoiManager, AoiTier, PeerEntry};
 pub use asset_loader::{
     AssetFailureReason, AssetRenderState, EncryptedAssetLoader, LoadedAsset, PlaceholderKind,
+    UnsupportedGltfExtensionKind,
 };
 pub use authority::{
     DiffVerifier, HostAuthority, ObjectReturnOutcome, VerifyError, SFU_ESCALATION_THRESHOLD,
@@ -156,7 +157,10 @@ pub use envelope::{
     MSG_CHECKPOINT_RESTORE, MSG_CRDT_DIFF, MSG_SYNC_REQ,
 };
 pub use error::AssetError;
-pub use glb::{GpuUploadBuffer, VolatileMesh, GLB_MAGIC};
+pub use glb::{
+    AlphaMode, EmbeddedTexture, GpuUploadBuffer, MeshSubmesh, PbrMaterial, PbrTextureRef,
+    PrimitiveTopology, TextureSampler, VolatileMesh, GLB_MAGIC,
+};
 pub use health::{
     BadgeSeverity, BlockedActionKind, BlockedActionNotice, HealthStatus, ItemHealthBadge,
     ItemStatusBadge, ReconnectAction,
