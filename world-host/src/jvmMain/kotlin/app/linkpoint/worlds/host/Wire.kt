@@ -536,8 +536,17 @@ object ObjectUpdateEncoder {
         return w.toByteArray()
     }
 
+    /**
+     * Canonical deterministic full UUID for a scene object ID.
+     * Valid UUID strings are parsed directly; non-UUID starter/template IDs
+     * are deterministically hashed with UUID v3 (MD5 name-based).
+     */
+    fun fullIdFor(objectId: String): UUID =
+        runCatching { UUID.fromString(objectId) }
+            .getOrElse { UUID.nameUUIDFromBytes(objectId.toByteArray(Charsets.UTF_8)) }
+
     fun objectDataFromWorldObject(o: WorldObject, localId: Long, parentLocalId: Long): ByteArray {
-        val fullId = runCatching { UUID.fromString(o.id) }.getOrElse { UUID.nameUUIDFromBytes(o.id.toByteArray()) }
+        val fullId = fullIdFor(o.id)
         val w = WireWriter()
         writeObjectData(
             w, localId, fullId, parentLocalId, PCODE_PRIM,
@@ -550,7 +559,7 @@ object ObjectUpdateEncoder {
     }
 
     fun fromWorldObject(o: WorldObject, localId: Long, parentLocalId: Long): ByteArray {
-        val fullId = runCatching { UUID.fromString(o.id) }.getOrElse { UUID.nameUUIDFromBytes(o.id.toByteArray()) }
+        val fullId = fullIdFor(o.id)
         return full(
             localId, fullId, parentLocalId, PCODE_PRIM,
             floatArrayOf(o.position[0].toFloat(), o.position[1].toFloat(), o.position[2].toFloat()),

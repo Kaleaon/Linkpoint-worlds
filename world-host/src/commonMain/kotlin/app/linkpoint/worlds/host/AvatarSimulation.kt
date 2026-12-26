@@ -150,6 +150,7 @@ class AvatarState(
     var sitWorldPosition: Vec3? = null,
     var lastUpdateTimeMs: Long = 0L,
     internal var airborne: Boolean = false,
+    internal var rotationDirty: Boolean = false,
 ) {
     val isSeated: Boolean get() = parentLocalId != 0L
 
@@ -185,6 +186,12 @@ class AvatarSimulation(val terrain: HostTerrain) {
         return Vec3(cx, cy, cz)
     }
 
+    private fun rotationDiffers(a: Quat, b: Quat): Boolean =
+        abs(a.x - b.x) > 1e-4f ||
+            abs(a.y - b.y) > 1e-4f ||
+            abs(a.z - b.z) > 1e-4f ||
+            abs(a.w - b.w) > 1e-4f
+
     fun applyAgentUpdate(
         state: AvatarState,
         bodyRotation: Quat,
@@ -202,7 +209,11 @@ class AvatarSimulation(val terrain: HostTerrain) {
         if (nowFlying) {
             state.airborne = false
         }
-        state.rotation = bodyRotation.normalized()
+        val normalizedRot = bodyRotation.normalized()
+        if (rotationDiffers(normalizedRot, state.rotation)) {
+            state.rotationDirty = true
+        }
+        state.rotation = normalizedRot
         state.controlFlags = controlFlags
         state.lastUpdateTimeMs = nowMs
     }
@@ -224,6 +235,7 @@ class AvatarSimulation(val terrain: HostTerrain) {
         state.velocity = Vec3.ZERO
         state.controlFlags = state.controlFlags and AgentControlFlags.STAND_UP.inv()
         state.airborne = false
+        state.rotationDirty = false
         state.sitWorldPosition = clampPosition(
             objectWorldPos.x + cleanOffset.x,
             objectWorldPos.y + cleanOffset.y,
@@ -241,6 +253,7 @@ class AvatarSimulation(val terrain: HostTerrain) {
         state.velocity = Vec3.ZERO
         state.controlFlags = state.controlFlags and AgentControlFlags.STAND_UP.inv()
         state.airborne = false
+        state.rotationDirty = false
         state.lastUpdateTimeMs = nowMs
         return true
     }
@@ -260,6 +273,7 @@ class AvatarSimulation(val terrain: HostTerrain) {
         state.position = clamped
         state.velocity = Vec3.ZERO
         state.airborne = false
+        state.rotationDirty = false
         if (lookAtX.isFinite() && lookAtY.isFinite() && (abs(lookAtX) > 1e-4f || abs(lookAtY) > 1e-4f)) {
             state.rotation = Quat.fromLookAt(lookAtX, lookAtY)
         }
@@ -278,6 +292,7 @@ class AvatarSimulation(val terrain: HostTerrain) {
             if (state.velocity != Vec3.ZERO) {
                 state.velocity = Vec3.ZERO
             }
+            state.rotationDirty = false
             return StepResult(moved = false, stoodUp = false)
         }
 
@@ -305,8 +320,10 @@ class AvatarSimulation(val terrain: HostTerrain) {
         val running = (flags and (AgentControlFlags.FAST_AT or AgentControlFlags.FAST_LEFT)) != 0
         val hasHorizontalInput = fwd != 0f || left != 0f
 
+        val rotationDirty = state.rotationDirty
+
         // Stationary idle avatar: do not trigger spurious gravity/terse ticks.
-        if (!hasHorizontalInput && turnDir == 0f && !flying && up <= 0f && !state.airborne && oldVel == Vec3.ZERO) {
+        if (!hasHorizontalInput && turnDir == 0f && !flying && up <= 0f && !state.airborne && oldVel == Vec3.ZERO && !rotationDirty) {
             return StepResult(moved = false, stoodUp = false)
         }
 
@@ -380,15 +397,13 @@ class AvatarSimulation(val terrain: HostTerrain) {
         val posChanged = abs(newPos.x - oldPos.x) > 1e-4f ||
             abs(newPos.y - oldPos.y) > 1e-4f ||
             abs(newPos.z - oldPos.z) > 1e-4f
-        val rotChanged = abs(newRot.x - oldRot.x) > 1e-4f ||
-            abs(newRot.y - oldRot.y) > 1e-4f ||
-            abs(newRot.z - oldRot.z) > 1e-4f ||
-            abs(newRot.w - oldRot.w) > 1e-4f
+        val rotChanged = rotationDirty || rotationDiffers(newRot, oldRot)
         val velStopped = (oldVel != Vec3.ZERO) && (newVel == Vec3.ZERO)
 
         state.position = newPos
         state.rotation = newRot
         state.velocity = newVel
+        state.rotationDirty = false
 
         return StepResult(moved = posChanged || rotChanged || velStopped, stoodUp = false)
     }

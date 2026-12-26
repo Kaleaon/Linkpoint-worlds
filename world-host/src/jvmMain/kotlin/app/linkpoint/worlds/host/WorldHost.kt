@@ -2,6 +2,8 @@ package app.linkpoint.worlds.host
 
 import app.linkpoint.worlds.format.Json
 import app.linkpoint.worlds.format.LpWorldPackage
+import app.linkpoint.worlds.format.PlatformTierBadge
+import app.linkpoint.worlds.format.ValidationReport
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.format.WorldObject
 import app.linkpoint.worlds.format.XmlEscape
@@ -52,6 +54,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class WorldHost(
     val pkg: LpWorldPackage,
     val config: HostConfig = HostConfig(),
+    val validationReport: ValidationReport = pkg.validate(),
 ) : AutoCloseable {
 
     init {
@@ -74,12 +77,12 @@ class WorldHost(
     // Scene local ids: objects 1..n in scene order, avatars from 1_000_000.
     private val localIdByObjectId: Map<String, Long> =
         pkg.scene.objects.mapIndexed { i, o -> o.id to (i + 1L) }.toMap()
+    private val objectByLocalId: Map<Long, WorldObject> =
+        pkg.scene.objects.mapIndexed { i, o -> (i + 1L) to o }.toMap()
     private val objectById: Map<String, WorldObject> =
         pkg.scene.objects.associateBy { it.id }
     private val objectByFullId: Map<UUID, WorldObject> =
-        pkg.scene.objects.associateBy { o ->
-            runCatching { UUID.fromString(o.id) }.getOrElse { UUID.nameUUIDFromBytes(o.id.toByteArray()) }
-        }
+        pkg.scene.objects.associateBy { o -> ObjectUpdateEncoder.fullIdFor(o.id) }
     val simulation: AvatarSimulation = AvatarSimulation(terrain)
 
     private val preEncodedTerrainPackets: List<ByteArray> by lazy {
@@ -338,6 +341,17 @@ class WorldHost(
         val m = pkg.manifest
         val nick = regionName.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
             .ifBlank { "linkpoint-world" }
+        val validationStatus = when {
+            validationReport.ok && validationReport.issues.isEmpty() -> "ok"
+            validationReport.ok -> "warnings"
+            else -> "errors"
+        }
+        val tierBadge = if (!validationReport.ok) {
+            PlatformTierBadge.NEEDS_FIXES
+        } else {
+            validationReport.tierSummary.badge
+        }
+        val platformTiers = validationReport.tierSummary.tiers
         return jsonObj(
             "entryId" to "lan:${m.id}".json(),
             "entryKind" to "lan_invite".json(),
@@ -366,12 +380,27 @@ class WorldHost(
             "verification" to jsonObj(
                 "signed" to false.json(),
                 "authorKey" to m.author.key.json(),
-                "validationStatus" to "unchecked".json(),
+                "validationStatus" to validationStatus.json(),
+                "validationSummary" to validationReport.toSummary().toJson(),
             ),
             "platformSupport" to jsonObj(
                 "classicViewer" to true.json(),
                 "manifoldViewer" to false.json(),
                 "textClient" to true.json(),
+                "tierBadge" to tierBadge.takeIf { it != PlatformTierBadge.UNKNOWN }?.name?.lowercase()?.json(),
+                "platformTiers" to platformTiers.takeIf { it.isNotEmpty() }?.let { tiers ->
+                    Json.Arr(
+                        tiers.map { t ->
+                            jsonObj(
+                                "tier" to t.tier.name.lowercase().json(),
+                                "status" to t.status.name.lowercase().json(),
+                                "budgetBytes" to t.budgetBytes.json(),
+                                "packageBytes" to t.packageBytes.json(),
+                                "summary" to t.summary.takeIf { it.isNotEmpty() }.json(),
+                            )
+                        },
+                    )
+                },
             ),
         )
     }
@@ -800,7 +829,7 @@ class WorldHost(
                 if (!matchesAgentData(r, client)) return
                 val flags = r.u32()
                 val objectId = r.uuid()
-                val obj = pkg.scene.objects.firstOrNull { it.id == objectId.toString() }
+                val obj = objectByFullId[objectId]
                 val w = WireWriter().u32(flags).uuid(objectId).uuid(UUID(0, 0)).uuid(UUID(0, 0))
                 repeat(5) { w.u32(0x7FFFFFFFL) }
                 w.s32(0).u8(0).s32(0).u32(0).uuid(UUID(0, 0))
@@ -868,10 +897,11 @@ class WorldHost(
     }
 
     private fun removeClientAndBroadcastKill(client: Client) {
+        val wasBound = synchronized(client) { client.address != null }
         val removedCircuit = clientsByCircuit.remove(client.circuitCode, client)
         clientsByAgent.remove(client.agentId, client)
         clientsByCapToken.remove(client.capToken, client)
-        if (!removedCircuit) return
+        if (!removedCircuit || !wasBound) return
         val remaining = clientsByCircuit.values.filter { it !== client && it.address != null }
         if (remaining.isNotEmpty()) {
             val killBody = WireWriter().u8(1).u32(client.avatarLocalId).toByteArray()
@@ -891,9 +921,10 @@ class WorldHost(
         dtSec: Float = 1f / config.tickRateHz.coerceAtLeast(1),
         nowMs: Long = System.currentTimeMillis(),
     ) {
-        // Evict inactive clients and notify remaining peers with KillObject.
-        val timedOut = clientsByCircuit.values.filter {
-            it.address != null && nowMs - it.lastActivityMs > config.clientTimeoutMs
+        // Evict inactive bound clients (with KillObject) and timed-out unbound HTTP logins (silently).
+        val timedOut = clientsByCircuit.values.filter { client ->
+            val timeoutMs = if (client.address != null) config.clientTimeoutMs else config.unboundLoginTimeoutMs
+            nowMs - client.lastActivityMs > timeoutMs
         }
         for (stale in timedOut) {
             removeClientAndBroadcastKill(stale)
@@ -1067,11 +1098,10 @@ class WorldHost(
 
     private fun sendObjectProperties(client: Client, localIds: List<Long>) {
         if (localIds.isEmpty()) return
-        val byLocal = pkg.scene.objects.associateBy { localIdByObjectId[it.id] }
         val w = WireWriter().u8(localIds.size.coerceAtMost(255))
         for (localId in localIds.take(255)) {
-            val obj = byLocal[localId]
-            val objectId = obj?.let { runCatching { UUID.fromString(it.id) }.getOrNull() } ?: UUID(0, localId)
+            val obj = objectByLocalId[localId]
+            val objectId = obj?.let { ObjectUpdateEncoder.fullIdFor(it.id) } ?: UUID(0, localId)
             w.uuid(objectId).uuid(UUID(0, 0)).uuid(UUID(0, 0)).uuid(UUID(0, 0))
                 .u64(1_700_000_000_000_000L)
                 .u32(0x7FFFFFFFL).u32(0x7FFFFFFFL).u32(0L).u32(0L).u32(0x0008E000L)
@@ -1153,7 +1183,7 @@ fun main(args: Array<String>) {
         bindAddress = opt("--bind") ?: "127.0.0.1",
         inviteCode = opt("--invite"),
     )
-    val host = WorldHost(pkg, config).start()
+    val host = WorldHost(pkg, config, report).start()
     println("Serving '${host.regionName}' (${pkg.scene.objects.size} objects)")
     println("  login URI : ${host.loginUrl}")
     println("  access    : ${config.authModeLabel}")

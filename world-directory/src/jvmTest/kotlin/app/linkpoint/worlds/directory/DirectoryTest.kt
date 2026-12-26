@@ -264,6 +264,16 @@ fun main() {
             "got maturity=${entry?.maturity}, warnings=${entry?.contentWarnings}, license=${entry?.license}",
         )
         check("announce document contains no invite code", "secret-code" !in announced.render())
+        check(
+            "announced /directory.json populates real validationStatus, validationSummary, tierBadge, and platformTiers",
+            entry != null &&
+                entry.verification.validationStatus in setOf("ok", "warnings") &&
+                entry.verification.validationSummary != null &&
+                entry.verification.summaryHeadline() != "Unchecked" &&
+                entry.platformSupport.tierBadge != PlatformTierBadge.UNKNOWN &&
+                entry.platformSupport.platformTiers.size == 3,
+            "got verification=${entry?.verification}, platform=${entry?.platformSupport}",
+        )
 
         val refused = DirectoryClient.join("http://127.0.0.1:18805", "wrong-code")
         check("wrong invite code refused", refused is JoinResult.Refused, "got $refused")
@@ -272,6 +282,14 @@ fun main() {
         if (accepted is JoinResult.Accepted) {
             check("join returns viewer destination",
                 accepted.loginUri == "http://127.0.0.1:18805/login" && accepted.gridName.isNotEmpty())
+            check(
+                "join entry preserves real validationStatus, validationSummary, and tierBadge",
+                accepted.entry.verification.validationStatus in setOf("ok", "warnings") &&
+                    accepted.entry.verification.validationSummary != null &&
+                    accepted.entry.platformSupport.tierBadge != PlatformTierBadge.UNKNOWN &&
+                    accepted.entry.platformSupport.platformTiers.size == 3,
+                "got verification=${accepted.entry.verification}, platform=${accepted.entry.platformSupport}",
+            )
         }
     } finally {
         host.close()
