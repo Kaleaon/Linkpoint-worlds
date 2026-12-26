@@ -29,7 +29,7 @@
 //! - [`checkpoint`]: Compact `LoroDoc` checkpoint persistence (excluding 30 Hz ticks).
 //! - [`health`]: Non-blocking degraded item health badges with manual reconnect actions.
 //! - [`runtime`]: Hybrid runtime orchestrating failover, backoff probing, reconciliation, and escalation/handoffs.
-//! - [`backup`], [`deeplink`], [`invite`], [`session`]: Deep-link world invites, passkey PRF / recovery kit backup, and onboarding / P2P session orchestration.
+//! - [`backup`], [`signed_invite`], [`session`]: Signed deep-link world invites, passkey PRF / recovery kit backup, and onboarding / P2P session orchestration.
 //!
 //! Also provides hybrid client prediction with resilient remote WASM
 //! fallback, encrypted streaming placeholder loading, bounded BLAKE3
@@ -58,7 +58,6 @@ pub mod controller;
 pub mod crdt;
 pub mod crdt_worker;
 pub mod datagram;
-pub mod deeplink;
 pub mod direct;
 pub mod encrypted_cache;
 pub mod envelope;
@@ -68,7 +67,6 @@ pub mod health;
 pub mod history;
 pub mod identity;
 pub mod inverse_compiler;
-pub mod invite;
 pub mod ipc;
 pub mod loader;
 pub mod manifold;
