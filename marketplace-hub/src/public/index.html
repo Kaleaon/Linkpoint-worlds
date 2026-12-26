@@ -46,6 +46,17 @@
     >Catalog</button>
     <button
       type="button"
+      id="tab-btn-wishlist"
+      class="tab"
+      data-role="buyer"
+      data-tab="wishlist"
+      role="tab"
+      aria-selected="false"
+      aria-controls="tab-wishlist"
+      tabindex="-1"
+    >Wishlist <span class="pill" id="wishlistCountBadge">0</span></button>
+    <button
+      type="button"
       id="tab-btn-cart"
       class="tab"
       data-role="buyer"
@@ -162,6 +173,15 @@
       </div>
 
       <div id="catalogGrid" class="grid"></div>
+    </section>
+
+    <!-- BUYER TAB: WISHLIST -->
+    <section id="tab-wishlist" class="panel" role="tabpanel" aria-labelledby="tab-btn-wishlist" tabindex="0" hidden>
+      <div class="card">
+        <h2>Saved Wishlist</h2>
+        <p class="muted">Bookmark items while browsing, move them to your cart later, or send them as a gift.</p>
+      </div>
+      <div id="wishlistGrid" class="grid mt-14"></div>
     </section>
 
     <!-- BUYER TAB: CART & CHECKOUT -->
@@ -410,10 +430,29 @@
         <button id="closeGiftBtn" class="btn ghost">Close</button>
       </div>
       <form id="giftForm" class="form-stack mt-14">
-        <label class="field">
+        <label class="field" for="giftRecipientSelect">
           <span>Recipient</span>
           <select id="giftRecipientSelect" required></select>
         </label>
+        <label class="field hidden" id="giftCustomDidField" for="giftCustomDidInput">
+          <span>Custom Recipient ID</span>
+          <input
+            type="text"
+            id="giftCustomDidInput"
+            placeholder="Paste recipient resident ID"
+            autocomplete="off"
+          />
+        </label>
+        <label class="field" for="giftMessageInput">
+          <span>Personal Gift Note (optional)</span>
+          <textarea
+            id="giftMessageInput"
+            rows="3"
+            placeholder="Add a short personal message for the recipient..."
+          ></textarea>
+          <span class="muted field-hint" id="giftMessageCounter">0 / 280 characters</span>
+        </label>
+        <div id="giftModalError" class="form-error hidden" role="alert"></div>
         <div class="row-between mt-8">
           <button type="button" id="cancelGiftBtn" class="btn ghost">Cancel</button>
           <button type="submit" class="btn primary">Add Gift to Cart</button>

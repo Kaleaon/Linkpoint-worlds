@@ -582,7 +582,51 @@ details summary:hover {
   font-size: 0.84rem;
 }
 
-.status-card.unlisted {
+.status-card.unlisted,
+.listing-card.unlisted {
   opacity: 0.85;
   border-style: dashed;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  filter: none;
+}
+
+.cart-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gift-note-preview,
+.gift-note-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(168, 85, 247, 0.1);
+  border: 1px solid rgba(168, 85, 247, 0.3);
+  color: var(--text);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.field-hint {
+  font-size: 0.78rem;
+  margin: 0;
+}
+
+.field-hint.over-limit {
+  color: #f87171;
+}
+
+.form-error {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+  font-size: 0.85rem;
 }

@@ -15,6 +15,8 @@ import { codedError } from '../errors.mjs';
 import { createSignedLicenseReceipt, verifyLicenseReceipt } from '../schemas/openSchemas.mjs';
 import { assertNoRawCardData } from './paymentGateway.mjs';
 
+export const MAX_GIFT_MESSAGE_LENGTH = 280;
+
 export class CheckoutService {
   constructor({
     hubIdentity,
@@ -33,12 +35,89 @@ export class CheckoutService {
     this.revocationService = revocationService;
     this.enforceFreebieClaimLimit = enforceFreebieClaimLimit;
 
-    /** @type {Map<string, Array<{ cartItemId: string, listingId: string, giftToDid: string | null }>>} */
+    /** @type {Map<string, Array<{ cartItemId: string, listingId: string, giftToDid: string | null, giftMessage: string | null }>>} */
     this.carts = new Map();
+    /** @type {Map<string, Array<{ listingId: string, savedAt: string }>>} */
+    this.wishlists = new Map();
     /** @type {Map<string, object>} orderId -> order */
     this.orders = new Map();
     /** @type {Map<string, object>} licenseId -> license record */
     this.licenses = new Map();
+  }
+
+  getWishlist(buyerDid) {
+    const rawItems = this.wishlists.get(buyerDid) || [];
+    const items = rawItems
+      .map((entry) => {
+        const listing = this.catalogService.getListing(entry.listingId);
+        if (!listing) return null;
+        return {
+          listingId: listing.listingId,
+          title: listing.title,
+          description: listing.description,
+          category: listing.category,
+          maturityRating: listing.maturityRating,
+          storefrontName: listing.storefrontName,
+          creatorDid: listing.creatorDid,
+          priceCents: listing.priceCents,
+          currency: listing.currency,
+          permissions: listing.permissions,
+          demoEnabled: listing.demoEnabled,
+          wasmScriptId: listing.wasmScriptId,
+          status: listing.status,
+          unlisted: listing.status === 'unlisted',
+          averageRating: listing.averageRating,
+          reviewCount: listing.reviewCount,
+          savedAt: entry.savedAt,
+        };
+      })
+      .filter(Boolean);
+
+    return {
+      buyerDid,
+      items,
+      itemCount: items.length,
+    };
+  }
+
+  addToWishlist({ buyerDid, listingId }) {
+    if (!isValidDidKey(buyerDid)) {
+      throw codedError('INVALID_DID', 'Invalid buyerDid');
+    }
+    const listing = this.catalogService.getListing(listingId);
+    if (!listing) {
+      throw codedError('LISTING_NOT_FOUND', `Listing not found: ${listingId}`);
+    }
+    if (!this.wishlists.has(buyerDid)) {
+      this.wishlists.set(buyerDid, []);
+    }
+    const entries = this.wishlists.get(buyerDid);
+    if (entries.some((entry) => entry.listingId === listingId)) {
+      return this.getWishlist(buyerDid);
+    }
+    if (listing.status === 'unlisted') {
+      throw codedError(
+        'LISTING_UNLISTED',
+        `Listing ${listingId} is currently unlisted and cannot be added to wishlist`,
+      );
+    }
+    entries.push({
+      listingId,
+      savedAt: new Date().toISOString(),
+    });
+    return this.getWishlist(buyerDid);
+  }
+
+  removeFromWishlist({ buyerDid, listingId }) {
+    if (!isValidDidKey(buyerDid)) {
+      throw codedError('INVALID_DID', 'Invalid buyerDid');
+    }
+    const entries = this.wishlists.get(buyerDid) || [];
+    this.wishlists.set(
+      buyerDid,
+      entries.filter((entry) => entry.listingId !== listingId),
+    );
+    return this.getWishlist(buyerDid);
   }
 
   getCart(buyerDid) {
@@ -57,6 +136,7 @@ export class CheckoutService {
           currency: listing.currency,
           permissions: listing.permissions,
           giftToDid: item.giftToDid,
+          giftMessage: item.giftMessage || null,
           recipientDid: item.giftToDid || buyerDid,
           feeBreakdown: this.payoutService.calculateFeeSplit(listing.priceCents),
         };
@@ -73,13 +153,37 @@ export class CheckoutService {
     };
   }
 
-  addToCart({ buyerDid, listingId, giftToDid = null }) {
+  addToCart({ buyerDid, listingId, giftToDid = null, giftMessage = null }) {
     if (!isValidDidKey(buyerDid)) {
       throw codedError('INVALID_DID', 'Invalid buyerDid');
     }
-    if (giftToDid && !isValidDidKey(giftToDid)) {
-      throw codedError('INVALID_GIFT_DID', 'Invalid giftToDid recipient DID');
+
+    let normalizedGiftToDid = null;
+    if (giftToDid !== null && giftToDid !== undefined && giftToDid !== '') {
+      if (typeof giftToDid !== 'string' || !isValidDidKey(giftToDid.trim())) {
+        throw codedError('INVALID_GIFT_DID', 'Invalid giftToDid recipient DID');
+      }
+      normalizedGiftToDid = giftToDid.trim();
     }
+
+    let normalizedGiftMessage = null;
+    if (giftMessage !== null && giftMessage !== undefined) {
+      if (typeof giftMessage !== 'string') {
+        throw codedError('INVALID_GIFT_MESSAGE', 'Gift note must be a string', 400);
+      }
+      const trimmed = giftMessage.trim();
+      if (trimmed.length > MAX_GIFT_MESSAGE_LENGTH) {
+        throw codedError(
+          'INVALID_GIFT_MESSAGE',
+          `Gift note cannot exceed ${MAX_GIFT_MESSAGE_LENGTH} characters`,
+          400,
+        );
+      }
+      if (normalizedGiftToDid && trimmed.length > 0) {
+        normalizedGiftMessage = trimmed;
+      }
+    }
+
     const listing = this.catalogService.getListing(listingId);
     if (!listing) {
       throw codedError('LISTING_NOT_FOUND', `Listing not found: ${listingId}`);
@@ -93,7 +197,8 @@ export class CheckoutService {
     this.carts.get(buyerDid).push({
       cartItemId: `ci_${crypto.randomBytes(4).toString('hex')}`,
       listingId,
-      giftToDid: giftToDid || null,
+      giftToDid: normalizedGiftToDid,
+      giftMessage: normalizedGiftMessage,
     });
     return this.getCart(buyerDid);
   }
@@ -244,6 +349,7 @@ export class CheckoutService {
         buyerDid: item.recipientDid,
         purchaserDid: buyerDid,
         isGift: Boolean(item.giftToDid && item.giftToDid !== buyerDid),
+        giftMessage: item.giftMessage || null,
         creatorDid: listing.creatorDid,
         wasmScriptId: listing.wasmScriptId,
         settlementRef: itemSettlementRef,
