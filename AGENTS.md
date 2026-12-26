@@ -193,6 +193,7 @@ Releases are managed by `.github/workflows/release.yml` via three isolated per-p
 Security and reliability guardrails:
 
 - **Triggers**: Pushed semantic version tags (`v*`) publish a GitHub Release; manual `workflow_dispatch` runs perform dry-run build, test, archive, payload, and checksum verification without publishing.
+- **Tag-to-manifest version parity**: The `verify-release-tag` job runs `scripts/verify-release-tag.sh` before any build job starts, validating `RELEASE_TAG` syntax on every run and asserting on `push` tag events that `${RELEASE_TAG#v}` matches `Cargo.toml` (`package.version`, `workspace.package.version`, and all workspace member versions). `build-linkpoint-worlds-crate` also asserts on `push` events that the packaged `.crate` filename matches `linkpoint-worlds-${RELEASE_TAG#v}.crate`. `workflow_dispatch` dry-runs validate tag syntax and skip Cargo version parity.
 - **Least-privilege permissions**: Top-level `permissions` and every build job keep `contents: read`. Write scopes (`contents: write`, `id-token: write`, `attestations: write`) are isolated to the `publish` job.
 - **Action pinning**: Pin every GitHub Action in `.github/workflows/` to a full 40-character commit SHA with a version comment (for example, `# v4.4.0`).
 - **Injection safety**: Never interpolate `${{ github.ref_name }}`, `${{ github.event.* }}`, or `${{ inputs.* }}` directly inside `run:` shell scripts. Pass dynamic values through step `env:` variables and double-quote them.
@@ -201,9 +202,12 @@ Security and reliability guardrails:
 
 ### Local Build & Packaging Verification
 
-Verify each release target locally before tagging:
+Verify tag-to-manifest version parity and each release target locally before tagging:
 
 ```sh
+# 0. Verify release tag syntax and Cargo manifest version parity
+bash scripts/verify-release-tag.sh v<version>
+
 # 1. worlds-core Linux x86_64 binary
 (cd worlds-core && cargo test --locked && cargo build --release --locked)
 ./target/release/worlds-host
