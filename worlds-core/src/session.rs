@@ -542,7 +542,7 @@ impl CreatorRpcTransport for SessionCreatorRpcTransport {
 pub struct WorldSession {
     pub safety: Arc<PeerSafetyStore>,
     pub world: Arc<WorldDoc>,
-    voice: Option<Arc<VoiceSession>>,
+    voice: RwLock<Option<Arc<VoiceSession>>>,
     avatars: RwLock<HashMap<EndpointId, PeerAvatarRecord>>,
     chat_inbox: RwLock<VecDeque<ChatMessage>>,
     voice_inbox: RwLock<Vec<VoiceFrame>>,
@@ -571,7 +571,7 @@ impl WorldSession {
         Self {
             safety,
             world,
-            voice: None,
+            voice: RwLock::new(None),
             avatars: RwLock::new(HashMap::new()),
             chat_inbox: RwLock::new(VecDeque::with_capacity(CHAT_INBOX_CAPACITY)),
             voice_inbox: RwLock::new(Vec::new()),
@@ -681,14 +681,20 @@ impl WorldSession {
 
     /// Attach a [`VoiceSession`] so local mute/unmute/block/unblock actions synchronize
     /// spatial voice muting and signaling admission immediately.
-    pub fn with_voice_session(mut self, voice: Arc<VoiceSession>) -> Self {
-        self.voice = Some(voice);
+    pub fn with_voice_session(self, voice: Arc<VoiceSession>) -> Self {
+        *self.voice.write().unwrap() = Some(voice);
         self
+    }
+
+    /// Attach or replace the [`VoiceSession`] on an existing [`WorldSession`] (for example,
+    /// after asynchronous QUIC `Endpoint::bind` completes off the UI thread).
+    pub fn attach_voice_session(&self, voice: Arc<VoiceSession>) {
+        *self.voice.write().unwrap() = Some(voice);
     }
 
     /// Returns the attached [`VoiceSession`], if any.
     pub fn voice_session(&self) -> Option<Arc<VoiceSession>> {
-        self.voice.as_ref().map(Arc::clone)
+        self.voice.read().unwrap().as_ref().map(Arc::clone)
     }
 
     /// Configure a full HTTPS (or loopback HTTP) abuse report endpoint URL.
@@ -722,7 +728,7 @@ impl WorldSession {
     /// and synchronizes `VoiceSession::set_peer_muted` without holding `PeerSafetyStore` locks.
     pub fn mute_peer(&self, peer: EndpointId) {
         self.safety.mute_peer(peer);
-        if let Some(voice) = &self.voice {
+        if let Some(voice) = self.voice_session() {
             voice.set_peer_muted(peer, true);
         }
     }
@@ -730,7 +736,7 @@ impl WorldSession {
     pub fn unmute_peer(&self, peer: EndpointId) {
         self.safety.unmute_peer(peer);
         let still_blocked = self.safety.is_blocked(peer);
-        if let Some(voice) = &self.voice {
+        if let Some(voice) = self.voice_session() {
             voice.set_peer_muted(peer, still_blocked);
         }
     }
@@ -741,7 +747,7 @@ impl WorldSession {
     pub fn block_peer(&self, peer: EndpointId) {
         self.safety.block_peer(peer);
         self.avatars.write().unwrap().remove(&peer);
-        if let Some(voice) = &self.voice {
+        if let Some(voice) = self.voice_session() {
             voice.revoke_peer(&peer);
         }
     }
@@ -749,7 +755,7 @@ impl WorldSession {
     pub fn unblock_peer(&self, peer: EndpointId) {
         self.safety.unblock_peer(peer);
         let still_muted = self.safety.is_muted(peer);
-        if let Some(voice) = &self.voice {
+        if let Some(voice) = self.voice_session() {
             if !still_muted {
                 voice.set_peer_muted(peer, false);
             }
