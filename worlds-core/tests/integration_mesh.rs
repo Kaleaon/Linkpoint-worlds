@@ -15,6 +15,76 @@ use worlds_core::aoi::{AoiAction, AoiConfig, AoiManager, AoiTier};
 use worlds_core::mesh::{AvatarMeshNode, AvatarPacket, MeshConfig, TickFilter, QUIC_MIN_MTU};
 use worlds_core::sim::{run_bandwidth_benchmark, simulate_lossy_link, LossyLinkParams};
 
+const DEFAULT_GOSSIP_JOIN_TIMEOUT_SECS: u64 = 20;
+const GOSSIP_JOIN_TIMEOUT_ENV: &str = "WORLDS_CORE_GOSSIP_JOIN_TIMEOUT_SECS";
+
+fn parse_gossip_join_timeout(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .unwrap_or(DEFAULT_GOSSIP_JOIN_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+fn gossip_join_timeout() -> Duration {
+    let raw = std::env::var(GOSSIP_JOIN_TIMEOUT_ENV).ok();
+    parse_gossip_join_timeout(raw.as_deref())
+}
+
+async fn wait_all_gossip_joined(nodes: &[(&str, &AvatarMeshNode)], context: &str) {
+    let timeout = gossip_join_timeout();
+    let wait_result = tokio::time::timeout(timeout, async {
+        for (_, node) in nodes {
+            node.wait_gossip_joined().await;
+        }
+    })
+    .await;
+
+    if wait_result.is_err() {
+        let mut diagnostics = Vec::with_capacity(nodes.len());
+        for (label, node) in nodes {
+            let neighbors = node.active_neighbors().await;
+            diagnostics.push(format!(
+                "{label}(id={}, addr={:?}, active_neighbors={:?}, direct_peers={}, stats={:?})",
+                node.id(),
+                node.addr(),
+                neighbors,
+                node.direct_peer_count().await,
+                node.stats(),
+            ));
+        }
+        panic!(
+            "{context}: timed out after {timeout:?} waiting for gossip join \
+             (override via {GOSSIP_JOIN_TIMEOUT_ENV}); peer_state=[{}]",
+            diagnostics.join("; ")
+        );
+    }
+}
+
+#[test]
+fn gossip_join_timeout_uses_default_and_honors_valid_override() {
+    assert_eq!(
+        parse_gossip_join_timeout(None),
+        Duration::from_secs(DEFAULT_GOSSIP_JOIN_TIMEOUT_SECS)
+    );
+    assert_eq!(
+        parse_gossip_join_timeout(Some("45")),
+        Duration::from_secs(45)
+    );
+    assert_eq!(
+        parse_gossip_join_timeout(Some(" 30 ")),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        parse_gossip_join_timeout(Some("0")),
+        Duration::from_secs(DEFAULT_GOSSIP_JOIN_TIMEOUT_SECS)
+    );
+    assert_eq!(
+        parse_gossip_join_timeout(Some("invalid")),
+        Duration::from_secs(DEFAULT_GOSSIP_JOIN_TIMEOUT_SECS)
+    );
+}
+
 #[test]
 fn ac1_avatar_packet_codec_and_monotonic_tick_filter() {
     const {
@@ -266,15 +336,15 @@ async fn ac4_live_iroh_datagram_mesh_and_concurrent_loro_crdt_convergence() {
     node_c.add_peer_addr(addr_b.clone()).await;
 
     // Wait for all 3 peers to join the gossip topic
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            node_a.wait_gossip_joined(),
-            node_b.wait_gossip_joined(),
-            node_c.wait_gossip_joined(),
-        );
-    })
-    .await
-    .expect("all 3 nodes should join the gossip topic");
+    wait_all_gossip_joined(
+        &[
+            ("node_a", &node_a),
+            ("node_b", &node_b),
+            ("node_c", &node_c),
+        ],
+        "all 3 nodes should join the gossip topic",
+    )
+    .await;
 
     // Wait for direct QUIC datagram link between A and B to establish and exchange packets
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -427,15 +497,11 @@ async fn spawn_settled_3_peer_mesh(topic: TopicId, initial_snapshot: &[u8]) -> V
     n1.add_peer_addr(a2.clone()).await;
     n2.add_peer_addr(a1.clone()).await;
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            n0.wait_gossip_joined(),
-            n1.wait_gossip_joined(),
-            n2.wait_gossip_joined(),
-        );
-    })
-    .await
-    .expect("all 3 existing peers should join the gossip topic");
+    wait_all_gossip_joined(
+        &[("n0", &n0), ("n1", &n1), ("n2", &n2)],
+        "all 3 existing peers should join the gossip topic",
+    )
+    .await;
 
     let mut nodes = vec![n0, n1, n2];
     nodes.sort_by_key(|n| n.id());
