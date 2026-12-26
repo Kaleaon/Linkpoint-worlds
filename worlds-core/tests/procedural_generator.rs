@@ -480,6 +480,338 @@ fn optional_budgets_and_outputs_default_cleanly() {
 }
 
 #[test]
+fn omitted_budgets_enforces_default_max_operators_128() {
+    let ops_129: Vec<ProceduralOperator> = (0..129)
+        .map(|i| ProceduralOperator {
+            id: format!("n{i}"),
+            kind: ProceduralOperatorKind::Terrain,
+            op: "fbm_heightfield".to_string(),
+            inputs: vec![],
+            params: Default::default(),
+        })
+        .collect();
+
+    let spec = ProceduralSpec {
+        version: ProceduralLimits::CURRENT_VERSION,
+        seed: "1".to_string(),
+        budgets: None,
+        operators: ops_129.clone(),
+        outputs: ProceduralOutputs::default(),
+    };
+
+    let err = ProceduralEngine::generate(&spec)
+        .expect_err("129 operators with omitted budgets must be rejected");
+    assert!(
+        matches!(
+            err,
+            ProceduralError::InvalidBudget {
+                field: "maxOperators",
+                ..
+            }
+        ),
+        "expected InvalidBudget(maxOperators), got {err:?}"
+    );
+
+    let report = spec.validate_report();
+    assert!(!report.is_ok());
+    assert!(
+        report.issues.iter().any(|i| i.code == "procedural-budget"
+            && i.message.contains("128")
+            && !i.remediation.trim().is_empty()),
+        "expected procedural-budget issue mentioning 128 with remediation, got:\n{}",
+        report.render()
+    );
+
+    // Explicit budgets.maxOperators >= 129 allows 129 operators (within hard cap 256).
+    let explicit_spec = ProceduralSpec {
+        budgets: Some(ProceduralBudgets {
+            max_operators: Some(150),
+            ..ProceduralBudgets::default()
+        }),
+        ..spec
+    };
+    assert!(explicit_spec.validate_report().is_ok());
+}
+
+#[test]
+fn multi_issue_validation_report_collects_all_violations_with_remediation() {
+    let invalid = ProceduralSpec {
+        version: 99,
+        seed: "not-a-seed".to_string(),
+        budgets: None,
+        operators: vec![
+            ProceduralOperator {
+                id: "bad_stair".to_string(),
+                kind: ProceduralOperatorKind::Architecture,
+                op: "stair_flight".to_string(),
+                inputs: vec![],
+                params: Default::default(),
+            },
+            ProceduralOperator {
+                id: "bad_facade".to_string(),
+                kind: ProceduralOperatorKind::Architecture,
+                op: "facade_grammar".to_string(),
+                inputs: vec![],
+                params: Default::default(),
+            },
+            ProceduralOperator {
+                id: "bad_pbr".to_string(),
+                kind: ProceduralOperatorKind::Material,
+                op: "pbr_compose".to_string(),
+                inputs: vec![],
+                params: Default::default(),
+            },
+            ProceduralOperator {
+                id: "huge_terrain".to_string(),
+                kind: ProceduralOperatorKind::Terrain,
+                op: "fbm_heightfield".to_string(),
+                inputs: vec![],
+                params: [("resolution".to_string(), ProceduralParam::Num(1024.0))]
+                    .into_iter()
+                    .collect(),
+            },
+            ProceduralOperator {
+                id: "bad_erode".to_string(),
+                kind: ProceduralOperatorKind::Terrain,
+                op: "hydraulic_erosion".to_string(),
+                inputs: vec![], // missing required terrain input
+                params: [("iterations".to_string(), ProceduralParam::Num(200_000.0))]
+                    .into_iter()
+                    .collect(),
+            },
+            ProceduralOperator {
+                id: "bad_terrace".to_string(),
+                kind: ProceduralOperatorKind::Terrain,
+                op: "terrace_clamp".to_string(),
+                inputs: vec![], // missing required terrain input
+                params: Default::default(),
+            },
+            ProceduralOperator {
+                id: "huge_mat".to_string(),
+                kind: ProceduralOperatorKind::Material,
+                op: "cellular_stone".to_string(),
+                inputs: vec![],
+                params: [(
+                    "resolution".to_string(),
+                    ProceduralParam::Num(512.0), // exceeds default 256
+                )]
+                .into_iter()
+                .collect(),
+            },
+        ],
+        outputs: ProceduralOutputs::default(),
+    };
+
+    let report = invalid.validate_report();
+    assert!(!report.is_ok());
+    assert!(
+        report.issues.len() >= 9,
+        "expected all issues collected in one report, got {}:\n{}",
+        report.issues.len(),
+        report.render()
+    );
+    let codes: std::collections::HashSet<&str> =
+        report.issues.iter().map(|i| i.code.as_str()).collect();
+    for expected in [
+        "procedural-version",
+        "procedural-seed",
+        "procedural-op",
+        "procedural-input",
+        "procedural-param",
+    ] {
+        assert!(
+            codes.contains(expected),
+            "missing expected error code '{expected}' in:\n{}",
+            report.render()
+        );
+    }
+    for issue in &report.issues {
+        assert!(
+            !issue.message.trim().is_empty() && !issue.remediation.trim().is_empty(),
+            "every validation issue must include plain-language message and remediation: {issue:?}"
+        );
+    }
+}
+
+#[test]
+fn canonical_operator_registry_parity_across_rust_kotlin_and_docs() {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use worlds_core::procedural::OPERATOR_REGISTRY;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root");
+    let registry_json =
+        std::fs::read_to_string(repo_root.join("docs/procedural-operator-registry.json"))
+            .expect("read docs/procedural-operator-registry.json");
+    let registry: serde_json::Value =
+        serde_json::from_str(&registry_json).expect("parse operator registry JSON");
+
+    // 1. Verify exact 9 operators in JSON registry match Rust OPERATOR_REGISTRY.
+    let json_ops = registry["operators"].as_array().expect("operators array");
+    assert_eq!(
+        json_ops.len(),
+        9,
+        "canonical registry must have 9 operators"
+    );
+    assert_eq!(
+        OPERATOR_REGISTRY.len(),
+        json_ops.len(),
+        "Rust OPERATOR_REGISTRY length mismatch"
+    );
+
+    let mut canonical_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for entry in json_ops {
+        let op = entry["op"].as_str().expect("op").to_string();
+        let kind = entry["kind"].as_str().expect("kind").to_string();
+        canonical_pairs.insert((kind, op));
+    }
+
+    let rust_pairs: BTreeSet<(String, String)> = OPERATOR_REGISTRY
+        .iter()
+        .map(|s| (s.kind.as_str().to_string(), s.op.to_string()))
+        .collect();
+    assert_eq!(
+        rust_pairs, canonical_pairs,
+        "Rust OPERATOR_REGISTRY does not match docs/procedural-operator-registry.json"
+    );
+
+    // 2. Verify limit constants match JSON registry in Rust ProceduralLimits.
+    let limits = &registry["limits"];
+    assert_eq!(
+        limits["DEFAULT_MAX_OPERATORS"].as_u64(),
+        Some(ProceduralLimits::DEFAULT_MAX_OPERATORS as u64)
+    );
+    assert_eq!(
+        limits["MAX_OPERATORS"].as_u64(),
+        Some(ProceduralLimits::MAX_OPERATORS as u64)
+    );
+    assert_eq!(
+        limits["MAX_TERRAIN_RESOLUTION"].as_u64(),
+        Some(u64::from(ProceduralLimits::MAX_TERRAIN_RESOLUTION))
+    );
+    assert_eq!(
+        limits["MAX_EROSION_ITERATIONS"].as_u64(),
+        Some(ProceduralLimits::MAX_EROSION_ITERATIONS as u64)
+    );
+    assert_eq!(
+        limits["MAX_VERTICES"].as_u64(),
+        Some(ProceduralLimits::MAX_VERTICES as u64)
+    );
+    assert_eq!(
+        limits["DEFAULT_MAX_VERTICES"].as_u64(),
+        Some(ProceduralLimits::DEFAULT_MAX_VERTICES as u64)
+    );
+    assert_eq!(
+        limits["MAX_TEXTURE_RESOLUTION"].as_u64(),
+        Some(ProceduralLimits::MAX_TEXTURE_RESOLUTION as u64)
+    );
+    assert_eq!(
+        limits["DEFAULT_MAX_TEXTURE_RESOLUTION"].as_u64(),
+        Some(ProceduralLimits::DEFAULT_MAX_TEXTURE_RESOLUTION as u64)
+    );
+    assert_eq!(
+        limits["MAX_INSTANCES"].as_u64(),
+        Some(ProceduralLimits::MAX_INSTANCES as u64)
+    );
+    assert_eq!(
+        limits["DEFAULT_MAX_INSTANCES"].as_u64(),
+        Some(ProceduralLimits::DEFAULT_MAX_INSTANCES as u64)
+    );
+
+    // 3. Verify Kotlin Procedural.kt and Validator.kt match the exact 9 operators and limit constants.
+    let kotlin_procedural = std::fs::read_to_string(
+        repo_root
+            .join("world-format/src/commonMain/kotlin/app/linkpoint/worlds/format/Procedural.kt"),
+    )
+    .expect("read Procedural.kt");
+    let kotlin_validator = std::fs::read_to_string(
+        repo_root
+            .join("world-format/src/commonMain/kotlin/app/linkpoint/worlds/format/Validator.kt"),
+    )
+    .expect("read Validator.kt");
+
+    for (_, op) in &canonical_pairs {
+        assert!(
+            kotlin_procedural.contains(&format!("op = \"{op}\"")),
+            "Procedural.kt missing canonical operator '{op}'"
+        );
+    }
+    for planned in registry["plannedOperators"]
+        .as_array()
+        .expect("plannedOperators")
+    {
+        let p = planned.as_str().expect("planned op");
+        assert!(
+            !kotlin_procedural.contains(&format!("op = \"{p}\"")),
+            "Procedural.kt must not register unimplemented planned operator '{p}'"
+        );
+    }
+    for required_const in [
+        "const val DEFAULT_MAX_OPERATORS: Int = 128",
+        "const val MAX_TERRAIN_RESOLUTION: Int = 512",
+        "const val MAX_EROSION_ITERATIONS: Int = 100_000",
+        "const val DEFAULT_MAX_TEXTURE_RESOLUTION: Int = 256",
+    ] {
+        assert!(
+            kotlin_procedural.contains(required_const),
+            "Procedural.kt missing limit constant: {required_const}"
+        );
+    }
+    for validator_ref in [
+        "ProceduralOperatorRegistry",
+        "DEFAULT_MAX_OPERATORS",
+        "MAX_TERRAIN_RESOLUTION",
+        "MAX_EROSION_ITERATIONS",
+    ] {
+        assert!(
+            kotlin_validator.contains(validator_ref),
+            "Validator.kt missing canonical registry/limit reference: {validator_ref}"
+        );
+    }
+
+    // 4. Verify docs/WORLD-FORMAT.md Section 11.2 lists only the 9 implemented operators
+    //    in its table and moves planned operators into a clearly labeled note.
+    let world_format_md = std::fs::read_to_string(repo_root.join("docs/WORLD-FORMAT.md"))
+        .expect("read docs/WORLD-FORMAT.md");
+    let sec_11_2_start = world_format_md
+        .find("### 11.2 Operator Categories")
+        .expect("Section 11.2 header");
+    let sec_11_3_start = world_format_md[sec_11_2_start..]
+        .find("### 11.3")
+        .map(|o| sec_11_2_start + o)
+        .expect("Section 11.3 header");
+    let sec_11_2 = &world_format_md[sec_11_2_start..sec_11_3_start];
+
+    let table_lines: String = sec_11_2
+        .lines()
+        .filter(|l| l.trim_start().starts_with('|'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (_, op) in &canonical_pairs {
+        assert!(
+            table_lines.contains(&format!("`{op}`")),
+            "Section 11.2 table missing implemented operator `{op}`"
+        );
+    }
+    for planned in registry["plannedOperators"]
+        .as_array()
+        .expect("plannedOperators")
+    {
+        let p = planned.as_str().expect("planned op");
+        assert!(
+            !table_lines.contains(&format!("`{p}`")),
+            "Section 11.2 implemented table must not advertise planned operator `{p}`"
+        );
+        assert!(
+            sec_11_2.contains(&format!("`{p}`")) && sec_11_2.to_lowercase().contains("planned"),
+            "Section 11.2 must mention `{p}` in a clearly labeled planned-operators note"
+        );
+    }
+}
+
+#[test]
 fn section_11_recipe_hashes_match_baseline_bit_for_bit() {
     let world = ProceduralEngine::generate_from_json(SECTION_11_RECIPE_JSON)
         .expect("Section 11 recipe should generate");

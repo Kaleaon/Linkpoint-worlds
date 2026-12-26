@@ -107,16 +107,18 @@ Kaleaon/Linkpoint-worlds
 │                      `GltfMaterial`, `LlMesh`, `TerrainDecoder`, `Environment`)
 │                      to precompiled Filament 1.81.0 `.filamat` pipelines for
 │                      standalone and embedded preview.
-├── worlds-core/       [Rust workspace crate — B1 + B2 core landed (canonical per D11); FFI/JNI planned]
-│                      Track B `f64` manifold math (`sphere`/`ring`/`flat`) & `SphericalController`
-│                      (`DVec3`/`DQuat` + camera-relative `f32` render helper), deterministic
-│                      seeded terrain (`LocalPlanet`), Loro CRDT `WorldDoc` (24-byte `f64` positions +
-│                      host-side admission + delta sync + bounded `CrdtWorker` actor), persistent
-│                      `Identity`, multi-peer iroh `HostSession`/`PeerSession` (`worlds-host` CLI),
-│                      and validated 48-byte avatar datagrams with monotonic tick filtering and
-│                      bounded pose subscribers (`cargo test --workspace`); FFI/JNI bridge + chat (B2),
-│                      swarm/blobs (B3), and ring terrain/daemon/moderation (B4) specified in
-│                      SUBSYSTEM-SPECS.md §1–§3.
+├── worlds-core/       [Rust workspace crate — Canonical Track B core (D11), with feature flags]
+│                      Single canonical implementation of `f64` manifold math (`sphere`/`ring`/`flat`),
+│                      deterministic seeded terrain (`LocalPlanet`), Loro CRDT `WorldDoc` (24-byte `f64`
+│                      positions + D5 host-side admission + delta sync + bounded `CrdtWorker` actor),
+│                      persistent `Identity`, multi-peer iroh `HostSession`/`PeerSession`
+│                      (`ALPN = b"linkpoint-worlds/1"`, `worlds-host` CLI), and validated 48-byte
+│                      `AvatarPacket` datagrams with monotonic tick filtering (`cargo test --workspace`).
+│                      Optional subsystems (`wasm`, `backup`, `gossip`, `extras`) are gated behind
+│                      Cargo features so thin consumers can depend on `default-features = false`.
+├── crates/            [Rust FFI & compat facades delegating to lean `worlds-core`]
+│                      `linkpoint-core` (compat schemas + thin delegate over `worlds-core`),
+│                      `linkpoint-gdext` (Godot 4 GDExtension), `linkpoint-uniffi` (Kotlin UniFFI).
 ├── worlds-identity/   [Rust crate — Landed (zero-dependency reference)]
 │                      Root DID (`did:key`), 24-word BIP-39 recovery phrase,
 │                      encrypted vault (`lpvault/v1`: Argon2id/Passkey PRF +
@@ -298,14 +300,16 @@ so [Linkpoint-Android](https://github.com/Kaleaon/Linkpoint-Android) reuses the 
 same identity, deep-link ticket, CRDT, and packet logic. See
 [ADR-0001](adr/ADR-0001-shared-rust-core-godot4-jolt.md) and
 [LINKPOINT-COMPATIBILITY-CONTRACT.md](LINKPOINT-COMPATIBILITY-CONTRACT.md).
-It owns everything that must agree bit-for-bit between peers:
+It delegates networking, CRDT admission, and avatar packet codecs to canonical
+`worlds-core` (`default-features = false`, DECISIONS D11) so every peer agrees
+bit-for-bit on:
 
 - manifold definitions and `glam` parallel-transport gravity/up-vector math,
 - deterministic terrain generation from seed,
-- the `loro` CRDT schema (`LoroDoc`) and diff admission rules,
-- `iroh` endpoint, `EndpointTicket` deep-link encode/decode, and P2P sync,
+- the canonical `worlds-core` `loro` CRDT schema (`WorldDoc`) and D5 host-side diff admission rules,
+- canonical `iroh` endpoint (`ALPN = b"linkpoint-worlds/1"`), `EndpointTicket` deep-link encode/decode, and tagged P2P sync,
 - versioned `Linkpoint-Android` compatibility schemas (`schema_version: 1`),
-- 32-byte ephemeral `AvatarPacket` codec and tick filtering.
+- validated 48-byte ephemeral `AvatarPacket` codec and wrap-safe tick filtering.
 
 **3D Engine & Physics (locked in ADR-0001):**
 
@@ -344,6 +348,6 @@ not just in the title.
   - Draw calls `<= 120` per frame; visible scene `<= 250k` triangles; avatar LOD0
     `<= 20k` triangles (automatic `capsule_fallback` above budget).
   - Memory `<= 512 MB` total RSS (`<= 180 MB` GPU textures); cellular avatar datagrams
-    capped at 20 Hz (`640 B/s` per remote avatar at 32 B/packet).
+    capped at 20 Hz (`960 B/s` per remote avatar at 48 B/packet).
 - **Flip phone**: a text client later — chat, who's nearby, world list —
   over the same protocol, no 3D. The protocol must never *require* a GPU.
