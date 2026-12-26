@@ -3,10 +3,12 @@
  * Managed Reference Marketplace Hub with Federated DID Licenses.
  */
 
+import path from 'node:path';
 import { generateDidIdentity } from './crypto/did.mjs';
 import { encryptAssetBundle } from './crypto/encryption.mjs';
 import { createSignedProvenanceManifest } from './schemas/openSchemas.mjs';
 import { PinnedBlobStore } from './services/blobStore.mjs';
+import { MediaStore } from './services/mediaStore.mjs';
 import { DelegatedPaymentGateway } from './services/paymentGateway.mjs';
 import { PayoutService, DEFAULT_COMMISSION_SCHEDULE } from './services/payoutService.mjs';
 import { CatalogService } from './services/catalogService.mjs';
@@ -17,9 +19,15 @@ import { FederatedWorldVerifier } from './services/worldVerifier.mjs';
 import { AuthService } from './services/authService.mjs';
 
 export class ManagedMarketplaceHub {
-  constructor({ commissionSchedule = DEFAULT_COMMISSION_SCHEDULE } = {}) {
+  constructor({ commissionSchedule = DEFAULT_COMMISSION_SCHEDULE, dataDir = null } = {}) {
+    this.dataDir = dataDir ? path.resolve(dataDir) : null;
     this.hubIdentity = generateDidIdentity('linkpoint-managed-hub');
-    this.blobStore = new PinnedBlobStore();
+    this.blobStore = new PinnedBlobStore({
+      storageDir: this.dataDir ? path.join(this.dataDir, 'blobs') : null,
+    });
+    this.mediaStore = new MediaStore({
+      storageDir: this.dataDir ? path.join(this.dataDir, 'media') : null,
+    });
     this.paymentGateway = new DelegatedPaymentGateway();
     this.payoutService = new PayoutService({
       paymentGateway: this.paymentGateway,
@@ -90,6 +98,9 @@ export class ManagedMarketplaceHub {
     demoEnabled = true,
     wasmScriptId = null,
     previewMeshSpec = null,
+    tags = [],
+    thumbnailUrl = null,
+    galleryImages = [],
     createdAt = null,
   }) {
     const encrypted = encryptAssetBundle(rawMeshBytes);
@@ -114,6 +125,9 @@ export class ManagedMarketplaceHub {
       demoEnabled,
       wasmScriptId,
       previewMeshSpec,
+      tags,
+      thumbnailUrl,
+      galleryImages,
       encryptedBlobBytes: encrypted.blobBytes,
       contentKeyBase64Url: encrypted.keyBase64Url,
       assetFormat,
@@ -176,8 +190,8 @@ export class ManagedMarketplaceHub {
  * Creates a pre-seeded ManagedMarketplaceHub with realistic creators, buyer,
  * gift friend, encrypted signed 3D listings, and initial reviews.
  */
-export function createSeededHub() {
-  const hub = new ManagedMarketplaceHub();
+export function createSeededHub({ dataDir = null, commissionSchedule = DEFAULT_COMMISSION_SCHEDULE } = {}) {
+  const hub = new ManagedMarketplaceHub({ dataDir, commissionSchedule });
 
   const creatorNova = hub.registerIdentity('Nova Atelier');
   const creatorKestrel = hub.registerIdentity('Kestrel Foundry');
@@ -223,6 +237,7 @@ export function createSeededHub() {
     demoEnabled: true,
     wasmScriptId: 'wasm_visor_hud_v2',
     previewMeshSpec: { shape: 'visor', accentColor: '#38bdf8', vertices: 4280, lods: 3 },
+    tags: ['cyberpunk', 'visor', 'hud', 'rigged'],
     createdAt: new Date(baseTimeMs - 1000).toISOString(),
   });
 
@@ -240,6 +255,7 @@ export function createSeededHub() {
     demoEnabled: true,
     wasmScriptId: 'wasm_skiff_flight_v1',
     previewMeshSpec: { shape: 'skiff', accentColor: '#a855f7', vertices: 12450, lods: 4 },
+    tags: ['hovercraft', 'flight', 'glider', 'sci-fi'],
     createdAt: new Date(baseTimeMs - 2000).toISOString(),
   });
 
@@ -257,6 +273,7 @@ export function createSeededHub() {
     demoEnabled: true,
     wasmScriptId: null,
     previewMeshSpec: { shape: 'cloak', accentColor: '#f472b6', vertices: 8920, lods: 3 },
+    tags: ['cloak', 'fashion', 'constellation', 'giftable'],
     createdAt: new Date(baseTimeMs - 3000).toISOString(),
   });
 
@@ -274,6 +291,7 @@ export function createSeededHub() {
     demoEnabled: false,
     wasmScriptId: 'wasm_pavilion_lights_v1',
     previewMeshSpec: { shape: 'dome', accentColor: '#34d399', vertices: 15800, lods: 4 },
+    tags: ['pavilion', 'dome', 'glass', 'lighting'],
     createdAt: new Date(baseTimeMs - 4000).toISOString(),
   });
 
@@ -291,6 +309,7 @@ export function createSeededHub() {
     demoEnabled: true,
     wasmScriptId: null,
     previewMeshSpec: { shape: 'beacon', accentColor: '#4ade80', vertices: 1640, lods: 2 },
+    tags: ['freebie', 'starter', 'beacon', 'prop'],
     createdAt: new Date(baseTimeMs - 5000).toISOString(),
   });
 

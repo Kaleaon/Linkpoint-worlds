@@ -16,7 +16,6 @@ use iroh_relay::server::{
 use iroh_relay::{RelayConfig, RelayMap};
 use tokio::sync::Mutex;
 use worlds_core::acl::Role;
-use worlds_core::crdt::{AuthorizedWorldCrdt, CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 use worlds_core::envelope::{DiffKind, SignedDiffEnvelope};
 use worlds_core::identity::{
     load_hosted_world, save_hosted_world, Identity, CHECKPOINTS_DIR, CHECKPOINT_INDEX_FILE,
@@ -27,6 +26,7 @@ use worlds_core::net::{bind_relay_with_key, HostSession, PeerSession, MAX_PEERS}
 use worlds_core::terrain::PlanetParams;
 use worlds_core::verify::{verify_and_import_envelope, ImportOutcome, ModerationReason};
 use worlds_core::world_doc::WorldDoc;
+use worlds_core::{AuthorizedWorldCrdt, CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 
 const NOW: u64 = 1_750_000_000;
 
@@ -518,4 +518,56 @@ async fn live_host_session_checkpoint_restore_syncs_connected_peer_and_keeps_rev
     host_session.shutdown().await;
     let _ = std::fs::remove_dir_all(&host_dir);
     let _ = std::fs::remove_dir_all(&peer_dir);
+}
+
+#[test]
+fn save_manual_default_latest_checkpoint_and_legacy_manifest_without_acl_epoch() {
+    let state_dir = temp_state_dir("manual-legacy");
+    let mut store = CheckpointStore::open(&state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS).unwrap();
+    assert!(store.latest_checkpoint().is_none());
+
+    let first = store
+        .save_manual_default(0, NOW, b"snap-1".to_vec())
+        .unwrap();
+    assert_eq!(first.name, format!("manual-{NOW}"));
+    assert!(!first.automatic);
+
+    let second = store
+        .save_manual_default(0, NOW, b"snap-2".to_vec())
+        .unwrap();
+    assert_eq!(second.name, format!("manual-{NOW}-1"));
+    assert!(!second.automatic);
+
+    assert_eq!(
+        store.latest_checkpoint(),
+        Some((second.name.clone(), b"snap-2".to_vec()))
+    );
+
+    // Overwrite index.json with a legacy manifest omitting `acl_epoch` and using a custom file_name.
+    let cp_dir = state_dir.join(CHECKPOINTS_DIR);
+    let legacy_blob = b"legacy-blob-bytes";
+    std::fs::write(cp_dir.join("old-fnv-12345678.loro"), legacy_blob).unwrap();
+    let legacy_json = format!(
+        r#"{{
+  "version": 1,
+  "latest_name": "old-manual",
+  "max_auto_checkpoints": 20,
+  "entries": [
+    {{"name": "old-manual", "created_at_unix_secs": 1700000001, "snapshot_bytes_len": {}, "automatic": false, "file_name": "old-fnv-12345678.loro"}}
+  ]
+}}"#,
+        legacy_blob.len()
+    );
+    std::fs::write(cp_dir.join(CHECKPOINT_INDEX_FILE), legacy_json).unwrap();
+
+    let reloaded = CheckpointStore::open(&state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS).unwrap();
+    let meta = reloaded.get_meta("old-manual").expect("legacy meta");
+    assert_eq!(meta.acl_epoch, 0);
+    assert_eq!(meta.file_name, "old-fnv-12345678.loro");
+    assert_eq!(
+        reloaded.latest_checkpoint(),
+        Some(("old-manual".to_string(), legacy_blob.to_vec()))
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

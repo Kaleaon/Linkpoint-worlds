@@ -1,23 +1,25 @@
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::presets;
 use iroh::protocol::Router;
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointId, SecretKey};
 use iroh_gossip::Gossip;
 use iroh_tickets::endpoint::EndpointTicket;
-use loro::LoroDoc;
 use tokio_util::sync::CancellationToken;
 use worlds_core::swarm::{run_planet_swarm_with_rejoin, SwarmConfig};
+use worlds_core::AuthorizedWorldCrdt;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
+    let secret_key = SecretKey::generate();
     let memory_lookup = MemoryLookup::new();
     let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(secret_key.clone())
         .address_lookup(memory_lookup.clone())
         .bind()
         .await?;
@@ -28,21 +30,20 @@ async fn main() -> Result<()> {
 
     endpoint.online().await;
     let my_id = endpoint.id();
-    let doc = Arc::new(LoroDoc::new());
 
-    let (role, bootstrap_peers): (&'static str, Vec<EndpointId>) = match args
-        .get(1)
-        .map(|s| s.as_str())
-    {
+    let (role, world, bootstrap_peers): (
+        &'static str,
+        Arc<Mutex<AuthorizedWorldCrdt>>,
+        Vec<EndpointId>,
+    ) = match args.get(1).map(|s| s.as_str()) {
         Some("host") => {
-            let world = doc.get_map("world");
-            world.insert("seed", 42_i64)?;
-            world.insert("radius", 50.0_f64)?;
-            doc.commit();
+            let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_host(
+                secret_key, 42, 50.0,
+            )?));
 
             let ticket = EndpointTicket::new(endpoint.addr());
             println!("Hosting planet! Share this ticket with 8+ players:\n\n{ticket}\n");
-            ("host", vec![])
+            ("host", world, vec![])
         }
         Some("join") => {
             let ticket_args = &args[2..];
@@ -62,11 +63,15 @@ async fn main() -> Result<()> {
                 memory_lookup.add_endpoint_info(addr);
                 peers.push(peer_id);
             }
+            let host_id = peers[0];
+            let world = Arc::new(Mutex::new(AuthorizedWorldCrdt::new_joiner(
+                secret_key, host_id,
+            )?));
             println!(
                 "Joining planet via {} bootstrap peer(s): {peers:?}",
                 peers.len()
             );
-            ("joiner", peers)
+            ("joiner", world, peers)
         }
         _ => {
             eprintln!(
@@ -87,7 +92,7 @@ async fn main() -> Result<()> {
     run_planet_swarm_with_rejoin(
         role,
         my_id,
-        doc,
+        world,
         gossip,
         bootstrap_peers,
         shutdown,

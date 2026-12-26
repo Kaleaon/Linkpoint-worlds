@@ -321,7 +321,9 @@ test('Storefront E2E: empty cart guard, FREE pricing, freebie claim/duplicate gu
     assert.equal(paidBannerVisible, true, 'Payment security banner should be visible for paid/mixed carts');
 
     await cdp.evaluate('document.getElementById("checkoutBtn").click()');
-    await cdp.waitFor('document.querySelector("#checkoutResult .badge")?.textContent?.trim() === "Already Claimed"');
+    await cdp.waitFor(
+      'document.querySelector("#checkoutResult .badge")?.textContent?.trim() === "Already Claimed" && document.getElementById("srAlertRegion").textContent.trim().length > 0',
+    );
     const conflictResult = await cdp.evaluate(`(() => ({
       badge: document.querySelector('#checkoutResult .badge')?.textContent?.trim(),
       body: document.getElementById('checkoutResult').textContent,
@@ -345,7 +347,9 @@ test('Storefront E2E: empty cart guard, FREE pricing, freebie claim/duplicate gu
       sel.value = 'pm_tok_decline_0002';
       document.getElementById('devTestCheckoutBtn').click();
     })()`);
-    await cdp.waitFor('document.querySelector("#devCheckoutResult .badge")?.textContent?.trim() === "Payment Declined"');
+    await cdp.waitFor(
+      'document.querySelector("#devCheckoutResult .badge")?.textContent?.trim() === "Payment Declined" && /^Payment declined:/i.test(document.getElementById("srAlertRegion").textContent.trim())',
+    );
     const declinedResult = await cdp.evaluate(`(() => ({
       badge: document.querySelector('#devCheckoutResult .badge')?.textContent?.trim(),
       alertText: document.getElementById('srAlertRegion').textContent,
