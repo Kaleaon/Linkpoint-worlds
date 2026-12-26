@@ -22,7 +22,7 @@ from typing import Any
 from playwright.sync_api import Page, sync_playwright
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-INVITE_CLIENT_DIR = REPO_ROOT / "web" / "invite-client"
+WEB_ROOT_DIR = REPO_ROOT / "web"
 LOBBY_UI_HTML = REPO_ROOT / "worlds-lobby" / "src" / "ui.html"
 
 MOCK_LOBBY_STATE: dict[str, Any] = {
@@ -149,7 +149,7 @@ def assert_no_overflow(page: Page, label: str, viewport_width: int = 320) -> Non
 
 
 def run_checks(screenshot_dir: pathlib.Path | None = None) -> None:
-    invite_handler = functools.partial(QuietStaticHandler, directory=str(INVITE_CLIENT_DIR))
+    invite_handler = functools.partial(QuietStaticHandler, directory=str(WEB_ROOT_DIR))
     invite_server, invite_url = start_server(invite_handler)
     lobby_server, lobby_url = start_server(LobbyMockHandler)
 
@@ -160,7 +160,7 @@ def run_checks(screenshot_dir: pathlib.Path | None = None) -> None:
                 # 1. Invite client at 320x800
                 ctx = browser.new_context(viewport={"width": 320, "height": 800})
                 page = ctx.new_page()
-                page.goto(f"{invite_url}/index.html", wait_until="networkidle")
+                page.goto(f"{invite_url}/invite-client/index.html", wait_until="networkidle")
                 page.wait_for_function(
                     "() => document.getElementById('profile-did-full').textContent.length > 10"
                 )
@@ -273,7 +273,7 @@ def run_checks(screenshot_dir: pathlib.Path | None = None) -> None:
                 # 3. Desktop 1280x800 regression checks
                 ctx = browser.new_context(viewport={"width": 1280, "height": 800})
                 page = ctx.new_page()
-                page.goto(f"{invite_url}/index.html", wait_until="networkidle")
+                page.goto(f"{invite_url}/invite-client/index.html", wait_until="networkidle")
                 page.wait_for_function(
                     "() => document.getElementById('profile-did-full').textContent.length > 10"
                 )
