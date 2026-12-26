@@ -785,6 +785,7 @@ const CHECKPOINT_MANIFEST_VERSION: u32 = 1;
 pub struct CheckpointMeta {
     pub name: String,
     pub created_at_unix_secs: u64,
+    #[serde(default)]
     pub acl_epoch: u64,
     pub snapshot_bytes_len: usize,
     #[serde(default)]
@@ -1016,6 +1017,22 @@ impl CheckpointStore {
         Ok(meta)
     }
 
+    /// Saves a manual checkpoint with a deterministic timestamped `manual-<ts>` name.
+    pub fn save_manual_default(
+        &mut self,
+        acl_epoch: u64,
+        now_unix_secs: u64,
+        snapshot_bytes: Vec<u8>,
+    ) -> Result<CheckpointMeta, WorldError> {
+        let mut candidate = format!("manual-{now_unix_secs}");
+        let mut suffix = 1u32;
+        while self.entries.contains_key(&candidate) {
+            candidate = format!("manual-{now_unix_secs}-{suffix}");
+            suffix += 1;
+        }
+        self.save_persisted(candidate, acl_epoch, now_unix_secs, snapshot_bytes, false)
+    }
+
     /// Saves an automatic checkpoint with a deterministic timestamped name and enforces
     /// the automatic retention cap.
     pub fn save_automatic(
@@ -1058,6 +1075,16 @@ impl CheckpointStore {
 
     pub fn latest_name(&self) -> Option<&str> {
         self.latest_name.as_deref()
+    }
+
+    /// Returns `(name, snapshot_bytes)` for the latest saved checkpoint.
+    pub fn latest_checkpoint(&self) -> Option<(String, Vec<u8>)> {
+        let name = self
+            .latest_name
+            .clone()
+            .or_else(|| self.newest_entry_name())?;
+        let entry = self.entries.get(&name)?;
+        Some((name, entry.snapshot_bytes.clone()))
     }
 
     pub fn list(&self) -> Vec<CheckpointMeta> {
