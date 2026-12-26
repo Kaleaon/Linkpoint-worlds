@@ -2,16 +2,12 @@
 resolver = "2"
 members = [
     "crates/worlds-identity-wasm",
-    "planet-mvp",
-    "planet-gossip-mvp",
     "worlds-core",
     "worlds-identity",
     "worlds-lobby",
 ]
 default-members = [
     "crates/worlds-identity-wasm",
-    "planet-mvp",
-    "planet-gossip-mvp",
     "worlds-core",
     "worlds-identity",
     "worlds-lobby",
@@ -26,12 +22,10 @@ repository = "https://github.com/Kaleaon/Linkpoint-worlds"
 [workspace.dependencies]
 anyhow = "1"
 blake3 = "1.8"
-bytes = "1"
-iroh = "1"
+iroh = "=1.7.0"
 iroh-gossip = "0.103"
-iroh-tickets = "1"
-loro = "1"
-n0-future = "0.1"
+iroh-tickets = "=1.0.0"
+loro = "=1.20.0"
 postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,4 +33,3 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 uniffi = "0.33"
-worlds-core = { path = "worlds-core" }

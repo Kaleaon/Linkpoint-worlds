@@ -98,10 +98,13 @@
     rule. The canonical suite runs relay-only on fixed ports
     18806/18807 and is fully inside `worlds-core/verify.sh` — no
     exclusions.
-  - Out of scope, still duplicated elsewhere in the repo:
-    `planet-gossip-mvp` (own swarm/avatar frame) and the root crate's
-    glam `controller`. They are separate crates, not `worlds-core`;
-    folding them in is a later call.
+  - **Workspace-wide consolidation completed**: `planet-mvp`,
+    `planet-gossip-mvp`, `crates/linkpoint-*`, and the root Bevy crate
+    have been retired (with unique ACL session and swarm E2E tests plus
+    UniFFI/C-ABI bindings consolidated into `worlds-core`), and internal
+    `worlds-core` modules (`direct`, `session`, `mesh`, `mesh_packet`,
+    `avatar`, `protocol`, `swarm`) share the single canonical `ALPN`
+    (`b"linkpoint-worlds/1"`) and validated 48-byte `AvatarPacket`.
 - **D12. Keep iroh + Loro; admission envelope is the security core
   (Dec 14, 2026 research, [RESEARCH-2026-12-14.md](RESEARCH-2026-12-14.md)).**
   Nothing surveyed beats Rust `worlds-core` + iroh + Loro for Track B,
