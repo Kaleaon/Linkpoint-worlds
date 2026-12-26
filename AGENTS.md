@@ -41,13 +41,17 @@ This runs:
 
 ## Rust workspace verification
 
-Once a `Cargo.toml` workspace or crate is present, verify formatting, strict lints, and tests directly with:
+Once a `Cargo.toml` workspace or crate is present, verify formatting, strict lints, compilation, and tests directly with:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace --all-targets
 cargo test --workspace
+cargo build -p linkpoint-gdext
 ```
+
+For `worlds-core` gossip integration tests (`worlds-core/tests/integration_mesh.rs`), the default gossip topic join timeout is `20` seconds and can be overridden on slow CI runners with `WORLDS_CORE_GOSSIP_JOIN_TIMEOUT_SECS` (positive integer seconds, for example `WORLDS_CORE_GOSSIP_JOIN_TIMEOUT_SECS=30 cargo test -p worlds-core --test integration_mesh`).
 
 ## Module verification harnesses
 
@@ -66,13 +70,14 @@ bash world-directory/verify.sh
 bash explorer/verify.sh
 ```
 
-Or run each module's Gradle build and verification task (`verifyFormat`, `verifyHost`, `verifyDirectory`, `verifyExplorer`) with JDK 21:
+Or run the root Gradle build and verification tasks (`verifyFormat`, `verifyHost`, `verifyDirectory`, `verifyExplorer`) with JDK 21:
 
 ```sh
-(cd world-format && ./gradlew check)
-(cd world-host && ./gradlew check)
-(cd world-directory && ./gradlew check)
-(cd explorer && ./gradlew check)
+./gradlew check
+./gradlew :world-format:check
+./gradlew :world-host:check
+./gradlew :world-directory:check
+./gradlew :explorer:check
 ```
 
 ## UniFFI Kotlin and Android ARM64 verification
@@ -86,9 +91,10 @@ Requires `kotlinc` on `PATH` and a JNA JAR (`net.java.dev.jna:jna`, version `5.1
 ```bash
 set -euo pipefail
 
-cargo build -p linkpoint-uniffi --features bindgen-cli
-cargo run -p linkpoint-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
-  generate --library target/debug/liblinkpoint_uniffi.so \
+cargo build -p worlds-core --features "bindgen-cli c-abi"
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c worlds-core/include/worlds_core.h
+cargo run -p worlds-core --features bindgen-cli --bin uniffi-bindgen -- \
+  generate --library target/debug/libworlds_core.so \
   --language kotlin --out-dir target/uniffi-kotlin
 
 JNA_VERSION="5.16.0"
@@ -102,12 +108,12 @@ fi
 
 kotlinc \
   -cp "${JNA_JAR}" \
-  -d target/uniffi-kotlin/linkpoint_uniffi.jar \
-  target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
-test -s target/uniffi-kotlin/linkpoint_uniffi.jar
+  -d target/uniffi-kotlin/worlds_core.jar \
+  target/uniffi-kotlin/uniffi/worlds_core/worlds_core.kt
+test -s target/uniffi-kotlin/worlds_core.jar
 ```
 
-### 2. Cross-compile Android ARM64 shared libraries
+### 2. Cross-compile Android ARM64 shared library
 
 Requires the `aarch64-linux-android` Rust target (`rustup target add aarch64-linux-android`) and Android NDK (`ANDROID_NDK_LATEST_HOME` or `ANDROID_NDK_HOME`):
 
@@ -124,9 +130,8 @@ export CC_aarch64_linux_android="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
 export AR_aarch64_linux_android="${NDK_TOOLCHAIN}/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_TOOLCHAIN}/aarch64-linux-android24-clang"
 
-cargo build -p linkpoint-core -p linkpoint-uniffi -p linkpoint-gdext --target aarch64-linux-android
-test -s target/aarch64-linux-android/debug/liblinkpoint_uniffi.so
-test -s target/aarch64-linux-android/debug/liblinkpoint_gdext.so
+cargo build -p worlds-core --features uniffi --target aarch64-linux-android
+test -s target/aarch64-linux-android/debug/libworlds_core.so
 ```
 
 ## CI Parity Checks
@@ -166,13 +171,14 @@ PY
 
 ### 2. Rust Cargo Checks (run whenever `Cargo.toml` exists at the repository root)
 
-Matches the conditional `rust-ci` job in `.github/workflows/ci.yml`:
+Matches the conditional `rust-ci` and `test-cross-platform` jobs in `.github/workflows/ci.yml`:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo check --workspace --all-targets
 cargo test --workspace
+cargo build -p linkpoint-gdext
 ```
 
 ## CI Guardrails
@@ -188,11 +194,12 @@ Releases are managed by `.github/workflows/release.yml` via three isolated per-p
 
 - **`worlds-core-linux-x86_64`** (`build-worlds-core`): runs `cargo test --locked` and `cargo build --release --locked` in `worlds-core/`, packaging `bin/worlds-host`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-worlds-core-linux-x86_64-<version>.tar.gz`.
 - **`world-format-jvm`** (`build-world-format`): runs `world-format/verify.sh` on JDK 21 + pinned `kotlinc`, compiles `commonMain` and `jvmMain` into a reproducible `lib/world-format-<version>.jar` (excluding `jvmTest`), and packages `lib/world-format-<version>.jar`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-world-format-jvm-<version>.tar.gz`.
-- **`crate`** (`build-linkpoint-worlds-crate`): runs `cargo test --locked -p linkpoint-worlds` and `cargo package --locked -p linkpoint-worlds` at the repository root, packaging `crate/linkpoint-worlds-<crate-version>.crate`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-crate-<version>.tar.gz`.
+- **`crate`** (`build-linkpoint-worlds-crate`): runs `cargo test --locked -p worlds-core --lib` and `cargo package --locked -p worlds-core` at the repository root, packaging `crate/worlds-core-<crate-version>.crate`, `README.md`, and `release-manifest.json` into `linkpoint-worlds-crate-<version>.tar.gz`.
 
 Security and reliability guardrails:
 
 - **Triggers**: Pushed semantic version tags (`v*`) publish a GitHub Release; manual `workflow_dispatch` runs perform dry-run build, test, archive, payload, and checksum verification without publishing.
+- **Tag-to-manifest version parity**: The `verify-release-tag` job runs `scripts/verify-release-tag.sh` before any build job starts, validating `RELEASE_TAG` syntax on every run and asserting on `push` tag events that `${RELEASE_TAG#v}` matches `Cargo.toml` (`package.version`, `workspace.package.version`, and all workspace member versions). `build-linkpoint-worlds-crate` also asserts on `push` events that the packaged `.crate` filename matches `linkpoint-worlds-${RELEASE_TAG#v}.crate`. `workflow_dispatch` dry-runs validate tag syntax and skip Cargo version parity.
 - **Least-privilege permissions**: Top-level `permissions` and every build job keep `contents: read`. Write scopes (`contents: write`, `id-token: write`, `attestations: write`) are isolated to the `publish` job.
 - **Action pinning**: Pin every GitHub Action in `.github/workflows/` to a full 40-character commit SHA with a version comment (for example, `# v4.4.0`).
 - **Injection safety**: Never interpolate `${{ github.ref_name }}`, `${{ github.event.* }}`, or `${{ inputs.* }}` directly inside `run:` shell scripts. Pass dynamic values through step `env:` variables and double-quote them.
@@ -201,9 +208,12 @@ Security and reliability guardrails:
 
 ### Local Build & Packaging Verification
 
-Verify each release target locally before tagging:
+Verify tag-to-manifest version parity and each release target locally before tagging:
 
 ```sh
+# 0. Verify release tag syntax and Cargo manifest version parity
+bash scripts/verify-release-tag.sh v<version>
+
 # 1. worlds-core Linux x86_64 binary
 (cd worlds-core && cargo test --locked && cargo build --release --locked)
 ./target/release/worlds-host
@@ -214,10 +224,10 @@ JAVA_HOME="$JAVA_HOME" KOTLINC="$KOTLINC" bash world-format/verify.sh
 jar --create --file /tmp/world-format.jar --date "$(date -u -d "@$(git log -1 --format=%ct)" +%Y-%m-%dT%H:%M:%SZ)" -C /tmp/world-format-classes .
 jar tf /tmp/world-format.jar | grep '^app/linkpoint/worlds/format/.*\.class$'
 
-# 3. linkpoint-worlds Rust crate
-cargo test --locked -p linkpoint-worlds
-cargo package --locked -p linkpoint-worlds --list
-cargo package --locked -p linkpoint-worlds
+# 3. worlds-core Rust crate
+cargo test --locked -p worlds-core --lib
+cargo package --locked -p worlds-core --list
+cargo package --locked -p worlds-core
 ```
 
 ## Verifying Published Releases Locally

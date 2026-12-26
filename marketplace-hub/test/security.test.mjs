@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createHubServer } from '../src/server.mjs';
 import { blake3Hex } from '../src/crypto/blake3.mjs';
 import { createTabsController } from '../src/public/components/tabs.js';
+import { renderListPreservingFocus } from '../src/public/components/list-focus.js';
 import { escapeHtml } from '../src/public/app.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -360,6 +361,7 @@ test('Inert HTML canaries submitted via POST /api/listings render safely across 
       fetch: (url, opts) => fetch(url.startsWith('http') ? url : `${base}${url}`, opts),
       blake3Hex,
       createTabsController,
+      renderListPreservingFocus,
       announceStatus: () => {},
       announceAlert: () => {},
       AbortController,
