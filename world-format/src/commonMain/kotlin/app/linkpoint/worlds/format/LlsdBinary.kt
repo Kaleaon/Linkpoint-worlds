@@ -1,5 +1,7 @@
 package app.linkpoint.worlds.format
 
+import kotlin.io.encoding.Base64
+
 /**
  * Pure-Kotlin binary helpers, LLSD Binary codec (for SL LLMesh headers &
  * compressed LOD/skin/physics blocks), LLSD XML writer (for GltfMaterial
@@ -282,63 +284,23 @@ object LlsdXml {
     }
 }
 
-/** Pure-Kotlin RFC 4648 Base64 codec (for ExtraParams in commonMain). */
+/** Pure-Kotlin RFC 4648 Base64 codec (for ExtraParams and TextureEntry in commonMain). */
 object PureBase64 {
-    private const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    private val DECODE = IntArray(128) { -1 }.apply {
-        for (i in ALPHABET.indices) this[ALPHABET[i].code] = i
-    }
-
-    fun encode(data: ByteArray): String {
-        if (data.isEmpty()) return ""
-        val sb = StringBuilder(((data.size + 2) / 3) * 4)
-        var i = 0
-        while (i < data.size) {
-            val b0 = data[i].toInt() and 0xFF
-            val has1 = i + 1 < data.size
-            val has2 = i + 2 < data.size
-            val b1 = if (has1) data[i + 1].toInt() and 0xFF else 0
-            val b2 = if (has2) data[i + 2].toInt() and 0xFF else 0
-            val triple = (b0 shl 16) or (b1 shl 8) or b2
-            sb.append(ALPHABET[(triple ushr 18) and 0x3F])
-            sb.append(ALPHABET[(triple ushr 12) and 0x3F])
-            sb.append(if (has1) ALPHABET[(triple ushr 6) and 0x3F] else '=')
-            sb.append(if (has2) ALPHABET[triple and 0x3F] else '=')
-            i += 3
-        }
-        return sb.toString()
-    }
+    fun encode(data: ByteArray): String = Base64.Default.encode(data)
 
     fun decode(text: String): ByteArray {
-        val clean = text.filter { !it.isWhitespace() }
-        if (clean.isEmpty()) return ByteArray(0)
-        require(clean.length % 4 == 0) { "invalid base64 length ${clean.length}" }
-        val pad = when {
-            clean.endsWith("==") -> 2
-            clean.endsWith("=") -> 1
-            else -> 0
+        val clean = buildString(text.length) {
+            for (c in text) {
+                if (c != ' ' && c != '\n' && c != '\r' && c != '\t') append(c)
+            }
         }
-        val out = ByteArray((clean.length / 4) * 3 - pad)
-        var outPos = 0
-        var i = 0
-        while (i < clean.length) {
-            val c0 = decodeChar(clean[i])
-            val c1 = decodeChar(clean[i + 1])
-            val c2 = if (clean[i + 2] == '=') 0 else decodeChar(clean[i + 2])
-            val c3 = if (clean[i + 3] == '=') 0 else decodeChar(clean[i + 3])
-            val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
-            if (outPos < out.size) out[outPos++] = ((triple ushr 16) and 0xFF).toByte()
-            if (outPos < out.size) out[outPos++] = ((triple ushr 8) and 0xFF).toByte()
-            if (outPos < out.size) out[outPos++] = (triple and 0xFF).toByte()
-            i += 4
-        }
-        return out
+        return Base64.Default.decode(clean)
     }
 
-    private fun decodeChar(c: Char): Int {
-        val v = if (c.code in DECODE.indices) DECODE[c.code] else -1
-        require(v >= 0) { "invalid base64 character '$c'" }
-        return v
+    internal fun decodeOrNull(text: String): ByteArray? = try {
+        decode(text)
+    } catch (_: IllegalArgumentException) {
+        null
     }
 }
 
