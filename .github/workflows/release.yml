@@ -20,8 +20,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-release-tag:
+    name: Verify Release Tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag and Cargo version parity
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: bash scripts/verify-release-tag.sh
+
   build-worlds-core:
     name: Build (worlds-core-linux-x86_64)
+    needs: verify-release-tag
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -188,6 +209,7 @@ jobs:
 
   build-world-format:
     name: Build (world-format-jvm)
+    needs: verify-release-tag
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -391,6 +413,7 @@ jobs:
 
   build-linkpoint-worlds-crate:
     name: Build (linkpoint-worlds-crate)
+    needs: verify-release-tag
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -451,6 +474,14 @@ jobs:
           fi
           CRATE_SOURCE="${crates[0]}"
           CRATE_BASENAME="$(basename "$CRATE_SOURCE")"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            EXPECTED_CRATE_BASENAME="linkpoint-worlds-${RELEASE_TAG#v}.crate"
+            if [ "$CRATE_BASENAME" != "$EXPECTED_CRATE_BASENAME" ]; then
+              echo "Packaged crate filename mismatch: expected ${EXPECTED_CRATE_BASENAME}, got ${CRATE_BASENAME}" >&2
+              exit 1
+            fi
+          fi
 
           ARCHIVE_STEM="linkpoint-worlds-${TARGET}-${RELEASE_TAG}"
           STAGE_DIR="staging/${ARCHIVE_STEM}"
