@@ -577,32 +577,23 @@ fn parse_peer_id(peer_key: &str) -> Result<EndpointId, LinkpointFfiError> {
 /// Thread-safe UniFFI handle wrapping `WorldSession`, `VoiceSession`, and `PeerSafetyStore`
 /// for `Linkpoint-Android`.
 ///
-/// Voice signaling and HTTPS abuse report delivery run on an internal background Tokio runtime
+/// Async constructor and HTTPS abuse report delivery run on UniFFI's Tokio runtime
 /// off the client render thread, and `PeerSafetyStore` persistence stays strictly inside the
 /// segregated federated vault to preserve Second Life TPV isolation.
 #[derive(uniffi::Object)]
 pub struct FfiWorldSession {
-    runtime: tokio::runtime::Runtime,
     session: Arc<WorldSession>,
     voice: Arc<VoiceSession>,
     reporter_secret: SecretKey,
 }
 
-#[uniffi::export]
+#[uniffi::export(async_runtime = "tokio")]
 impl FfiWorldSession {
-    #[uniffi::constructor]
-    pub fn new(
+    #[uniffi::constructor(name = "create")]
+    pub async fn new(
         world_name: String,
         report_endpoint_url: Option<String>,
     ) -> Result<Self, LinkpointFfiError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| LinkpointFfiError::Session {
-                reason: format!("failed to build background runtime: {e}"),
-            })?;
-
         let mut key_bytes = [0u8; 32];
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -611,13 +602,10 @@ impl FfiWorldSession {
         key_bytes[..16].copy_from_slice(&now.to_le_bytes());
         key_bytes[16..].copy_from_slice(&(std::process::id() as u128).to_le_bytes());
         let reporter_secret = SecretKey::from_bytes(&key_bytes);
-        let endpoint = runtime
-            .block_on(async {
-                Endpoint::builder(presets::Minimal)
-                    .secret_key(reporter_secret.clone())
-                    .bind()
-                    .await
-            })
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(reporter_secret.clone())
+            .bind()
+            .await
             .map_err(|e| LinkpointFfiError::Session {
                 reason: format!("failed to bind iroh voice endpoint: {e}"),
             })?;
@@ -644,7 +632,6 @@ impl FfiWorldSession {
         }
 
         Ok(Self {
-            runtime,
             session: Arc::new(session),
             voice,
             reporter_secret,
@@ -708,7 +695,7 @@ impl FfiWorldSession {
         self.session.set_report_endpoint_url(url);
     }
 
-    pub fn submit_abuse_report(
+    pub async fn submit_abuse_report(
         &self,
         target_type: FfiReportTargetType,
         target_id: String,
@@ -725,9 +712,9 @@ impl FfiWorldSession {
             notes,
             timestamp_ms,
         };
-        let (report, status_code) = self
-            .runtime
-            .block_on(session.submit_abuse_report(&secret, request, Duration::from_secs(10)))
+        let (report, status_code) = session
+            .submit_abuse_report(&secret, request, Duration::from_secs(10))
+            .await
             .map_err(|e| LinkpointFfiError::Session {
                 reason: e.to_string(),
             })?;
@@ -989,36 +976,32 @@ mod tests {
         assert_eq!(b.world_seed(), Some(99));
     }
 
-    #[test]
-    fn ffi_world_session_safety_voice_and_abuse_report() {
+    #[tokio::test]
+    async fn ffi_world_session_safety_voice_and_abuse_report() {
         let peer_secret = SecretKey::from_bytes(&[7u8; 32]);
         let peer_key = format_ed25519_key(peer_secret.public());
 
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let (port, server_handle) = rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let handle = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-                let parsed = SignedAbuseReport::from_json_str(&body).expect("valid report JSON");
-                parsed.verify().expect("valid Ed25519 signature");
-                let resp =
-                    "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                socket.write_all(resp.as_bytes()).await.unwrap();
-                parsed
-            });
-            (port, handle)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+            let parsed = SignedAbuseReport::from_json_str(&body).expect("valid report JSON");
+            parsed.verify().expect("valid Ed25519 signature");
+            let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            parsed
         });
 
         let session = FfiWorldSession::new(
             "UniFFI Safety World".to_string(),
             Some(format!("http://127.0.0.1:{port}/v1/reports")),
         )
-        .expect("FfiWorldSession initializes");
+        .await
+        .expect("FfiWorldSession initializes asynchronously");
 
         session.mute_peer(peer_key.clone()).unwrap();
         assert!(session.is_peer_muted(peer_key.clone()).unwrap());
@@ -1049,9 +1032,17 @@ mod tests {
                 "UniFFI abuse report test".to_string(),
                 1_734_123_456_800,
             )
-            .expect("submit_abuse_report succeeds");
+            .await
+            .expect("submit_abuse_report succeeds asynchronously");
         assert_eq!(result.status_code, 202);
-        let server_report = rt.block_on(server_handle).unwrap();
-        assert_eq!(server_report.notes, "UniFFI abuse report test");
+        let parsed_result =
+            SignedAbuseReport::from_json_str(&result.report_json).expect("valid report_json");
+        parsed_result
+            .verify()
+            .expect("report_json has valid Ed25519 signature");
+        assert_eq!(parsed_result.notes, "UniFFI abuse report test");
+
+        let server_report = server_handle.await.unwrap();
+        assert_eq!(server_report, parsed_result);
     }
 }

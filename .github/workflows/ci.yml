@@ -153,11 +153,11 @@ jobs:
       - name: Cache Cargo dependencies and build outputs
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Cache JNA JAR for UniFFI Kotlin compilation
+      - name: Cache JNA and Coroutines JARs for UniFFI Kotlin compilation
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/linkpoint-uniffi-kotlin
-          key: ${{ runner.os }}-uniffi-jna-5.16.0
+          key: ${{ runner.os }}-uniffi-jna-5.16.0-coroutines-1.8.1
 
       - name: Build linkpoint-uniffi host library & bindgen CLI
         run: cargo build -p linkpoint-uniffi --features bindgen-cli
@@ -167,6 +167,8 @@ jobs:
         env:
           JNA_VERSION: '5.16.0'
           JNA_SHA256: '3f5233589a799eb66dc2969afa3433fb56859d3d787c58b9bc7dd9e86f0a250c'
+          COROUTINES_VERSION: '1.8.1'
+          COROUTINES_SHA256: 'f3d4f5de1c391bbcc20f3b3435ccbac013521e76b6902d7d59635ec15c1f797e'
         run: |
           set -euo pipefail
 
@@ -183,6 +185,7 @@ jobs:
 
           JNA_CACHE_DIR="${HOME}/.cache/linkpoint-uniffi-kotlin"
           JNA_JAR="${JNA_CACHE_DIR}/jna-${JNA_VERSION}.jar"
+          COROUTINES_JAR="${JNA_CACHE_DIR}/kotlinx-coroutines-core-jvm-${COROUTINES_VERSION}.jar"
           mkdir -p "${JNA_CACHE_DIR}"
 
           if [[ ! -f "${JNA_JAR}" ]]; then
@@ -199,10 +202,25 @@ jobs:
             trap - EXIT
           fi
 
+          if [[ ! -f "${COROUTINES_JAR}" ]]; then
+            COROUTINES_TMP="$(mktemp "${JNA_CACHE_DIR}/kotlinx-coroutines-core-jvm-${COROUTINES_VERSION}.jar.XXXXXX")"
+            trap 'rm -f "${COROUTINES_TMP}"' EXIT
+            if ! curl -fsSL --retry 3 --retry-delay 2 \
+              "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/${COROUTINES_VERSION}/kotlinx-coroutines-core-jvm-${COROUTINES_VERSION}.jar" \
+              -o "${COROUTINES_TMP}"; then
+              curl -fsSL --retry 3 --retry-delay 2 \
+                "https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/${COROUTINES_VERSION}/kotlinx-coroutines-core-jvm-${COROUTINES_VERSION}.jar" \
+                -o "${COROUTINES_TMP}"
+            fi
+            mv "${COROUTINES_TMP}" "${COROUTINES_JAR}"
+            trap - EXIT
+          fi
+
           printf '%s  %s\n' "${JNA_SHA256}" "${JNA_JAR}" | sha256sum -c -
+          printf '%s  %s\n' "${COROUTINES_SHA256}" "${COROUTINES_JAR}" | sha256sum -c -
 
           kotlinc \
-            -cp "${JNA_JAR}" \
+            -cp "${JNA_JAR}:${COROUTINES_JAR}" \
             -d target/uniffi-kotlin/linkpoint_uniffi.jar \
             target/uniffi-kotlin/uniffi/linkpoint_uniffi/linkpoint_uniffi.kt
           test -s target/uniffi-kotlin/linkpoint_uniffi.jar

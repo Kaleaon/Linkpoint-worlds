@@ -5,7 +5,9 @@
 //! `AvatarPacket` codec, versioned `Linkpoint-Android` invite links,
 //! `WorldSession` peer safety hooks, and `VoiceSession` voice controls.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use glam::{Vec2, Vec3};
@@ -63,22 +65,61 @@ fn parse_report_category(raw: &str) -> Option<ReportCategory> {
     }
 }
 
+/// Maximum completed abuse report outcomes retained before dropping the oldest entry.
+pub const MAX_PENDING_REPORT_OUTCOMES: usize = 64;
+
+/// Maximum concurrent in-flight background abuse report delivery tasks.
+pub const MAX_IN_FLIGHT_ABUSE_REPORTS: usize = 8;
+
+/// Completed outcome of an asynchronous abuse report submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbuseReportOutcome {
+    pub request_id: i64,
+    pub status_code: i32,
+    pub error: String,
+}
+
+#[derive(Default)]
+struct PendingVoiceSettings {
+    voice_enabled: Option<bool>,
+    muted: Option<bool>,
+    deafened: Option<bool>,
+    peer_volumes: HashMap<EndpointId, f32>,
+    peer_muted: HashMap<EndpointId, bool>,
+}
+
+enum VoiceSlot {
+    Pending(PendingVoiceSettings),
+    Ready(Arc<VoiceSession>),
+}
+
+static SHARED_GDEXT_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn shared_runtime() -> &'static tokio::runtime::Runtime {
+    SHARED_GDEXT_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("background tokio runtime for linkpoint-gdext")
+    })
+}
+
 /// Pure-Rust backing state for `LinkpointWorldBridge`'s safety and voice hooks,
 /// running voice/network tasks on a dedicated background Tokio runtime off the Godot render thread.
 pub struct GdSessionState {
-    runtime: tokio::runtime::Runtime,
+    runtime: &'static tokio::runtime::Runtime,
     session: Arc<WorldSession>,
-    voice: Arc<VoiceSession>,
+    voice: Arc<Mutex<VoiceSlot>>,
     reporter_secret: SecretKey,
+    next_report_request_id: AtomicI64,
+    report_outcomes: Arc<Mutex<VecDeque<AbuseReportOutcome>>>,
+    report_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl GdSessionState {
     pub fn new(world_name: &str) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("background tokio runtime for linkpoint-gdext");
+        let runtime = shared_runtime();
 
         let mut key_bytes = [0u8; 32];
         let now = std::time::SystemTime::now()
@@ -89,39 +130,71 @@ impl GdSessionState {
         key_bytes[16..].copy_from_slice(&(std::process::id() as u128).to_le_bytes());
         let reporter_secret = SecretKey::from_bytes(&key_bytes);
 
-        let endpoint = runtime
-            .block_on(async {
-                Endpoint::builder(presets::Minimal)
-                    .secret_key(reporter_secret.clone())
-                    .bind()
-                    .await
-            })
-            .expect("bind minimal iroh endpoint for linkpoint-gdext");
-
         let safety = Arc::new(PeerSafetyStore::new());
-        let admitted = AdmittedPeers::new();
-        let (voice, _handler) = VoiceSession::new_with_safety(
-            endpoint,
-            admitted,
-            VoiceConfig::default(),
-            Arc::clone(&safety),
-        );
-        let voice = Arc::new(voice);
-
         let world = Arc::new(WorldDoc::new(
             PlanetParams::default(),
             Manifold::Sphere,
             world_name,
             &reporter_secret.public().to_string(),
         ));
-        let session =
-            Arc::new(WorldSession::new(world, safety).with_voice_session(Arc::clone(&voice)));
+        let session = Arc::new(WorldSession::new(world, Arc::clone(&safety)));
+        let voice = Arc::new(Mutex::new(VoiceSlot::Pending(
+            PendingVoiceSettings::default(),
+        )));
+
+        let voice_slot = Arc::clone(&voice);
+        let session_bg = Arc::clone(&session);
+        let safety_bg = Arc::clone(&safety);
+        let secret_bg = reporter_secret.clone();
+        runtime.spawn(async move {
+            if let Ok(endpoint) = Endpoint::builder(presets::Minimal)
+                .secret_key(secret_bg)
+                .bind()
+                .await
+            {
+                let admitted = AdmittedPeers::new();
+                let (vs, _handler) = VoiceSession::new_with_safety(
+                    endpoint,
+                    admitted,
+                    VoiceConfig::default(),
+                    safety_bg,
+                );
+                let vs = Arc::new(vs);
+                {
+                    let mut guard = voice_slot.lock().expect("voice slot lock");
+                    if let VoiceSlot::Pending(pending) = &*guard {
+                        if let Some(enabled) = pending.voice_enabled {
+                            vs.set_voice_enabled(enabled);
+                        }
+                        if let Some(muted) = pending.muted {
+                            vs.set_muted(muted);
+                        }
+                        if let Some(deafened) = pending.deafened {
+                            vs.set_deafened(deafened);
+                        }
+                        for (&peer, &volume) in &pending.peer_volumes {
+                            vs.set_peer_volume(peer, volume);
+                        }
+                        for (&peer, &muted) in &pending.peer_muted {
+                            vs.set_peer_muted(peer, muted);
+                        }
+                    }
+                    *guard = VoiceSlot::Ready(Arc::clone(&vs));
+                }
+                session_bg.attach_voice_session(vs);
+            }
+        });
 
         Self {
             runtime,
             session,
             voice,
             reporter_secret,
+            next_report_request_id: AtomicI64::new(1),
+            report_outcomes: Arc::new(Mutex::new(VecDeque::with_capacity(
+                MAX_PENDING_REPORT_OUTCOMES,
+            ))),
+            report_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT_ABUSE_REPORTS)),
         }
     }
 
@@ -187,11 +260,21 @@ impl GdSessionState {
         category: &str,
         notes: &str,
         timestamp_ms: u64,
-    ) -> Result<u16, String> {
+    ) -> Result<i64, String> {
         let target_type = parse_target_type(target_type)
             .ok_or_else(|| format!("invalid target_type '{target_type}'"))?;
         let category = parse_report_category(category)
             .ok_or_else(|| format!("invalid category '{category}'"))?;
+        if target_id.trim().is_empty() {
+            return Err("abuse report target_id must not be blank".to_string());
+        }
+        if timestamp_ms == 0 {
+            return Err("abuse report timestamp_ms must be positive".to_string());
+        }
+        let permit = Arc::clone(&self.report_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| "too many abuse reports in flight".to_string())?;
+        let request_id = self.next_report_request_id.fetch_add(1, Ordering::Relaxed);
         let request = AbuseReportRequest {
             target_type,
             target_id: target_id.to_string(),
@@ -201,29 +284,85 @@ impl GdSessionState {
         };
         let session = Arc::clone(&self.session);
         let secret = self.reporter_secret.clone();
-        self.runtime
-            .block_on(session.submit_abuse_report(&secret, request, Duration::from_secs(10)))
-            .map(|(_, status)| status)
-            .map_err(|e| e.to_string())
+        let outcomes = Arc::clone(&self.report_outcomes);
+        self.runtime.spawn(async move {
+            let _permit = permit;
+            let outcome = match session
+                .submit_abuse_report(&secret, request, Duration::from_secs(10))
+                .await
+            {
+                Ok((_, status)) => AbuseReportOutcome {
+                    request_id,
+                    status_code: i32::from(status),
+                    error: String::new(),
+                },
+                Err(err) => AbuseReportOutcome {
+                    request_id,
+                    status_code: -1,
+                    error: err.to_string(),
+                },
+            };
+            let mut queue = outcomes.lock().expect("abuse report outcomes lock");
+            if queue.len() >= MAX_PENDING_REPORT_OUTCOMES {
+                queue.pop_front();
+            }
+            queue.push_back(outcome);
+        });
+        Ok(request_id)
+    }
+
+    /// Non-blocking drain of all completed abuse report outcomes.
+    pub fn drain_abuse_report_outcomes(&self) -> Vec<AbuseReportOutcome> {
+        self.report_outcomes
+            .lock()
+            .expect("abuse report outcomes lock")
+            .drain(..)
+            .collect()
     }
 
     pub fn set_voice_enabled(&self, enabled: bool) {
-        self.voice.set_voice_enabled(enabled);
+        let mut guard = self.voice.lock().expect("voice slot lock");
+        match &mut *guard {
+            VoiceSlot::Pending(pending) => pending.voice_enabled = Some(enabled),
+            VoiceSlot::Ready(voice) => voice.set_voice_enabled(enabled),
+        }
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.voice.set_muted(muted);
+        let mut guard = self.voice.lock().expect("voice slot lock");
+        match &mut *guard {
+            VoiceSlot::Pending(pending) => pending.muted = Some(muted),
+            VoiceSlot::Ready(voice) => voice.set_muted(muted),
+        }
     }
 
     pub fn set_deafened(&self, deafened: bool) {
-        self.voice.set_deafened(deafened);
+        let mut guard = self.voice.lock().expect("voice slot lock");
+        match &mut *guard {
+            VoiceSlot::Pending(pending) => pending.deafened = Some(deafened),
+            VoiceSlot::Ready(voice) => voice.set_deafened(deafened),
+        }
+    }
+
+    pub fn is_local_deafened(&self) -> bool {
+        let guard = self.voice.lock().expect("voice slot lock");
+        match &*guard {
+            VoiceSlot::Pending(pending) => pending.deafened.unwrap_or(false),
+            VoiceSlot::Ready(voice) => voice.state().local_mic.deafened,
+        }
     }
 
     pub fn set_peer_volume(&self, peer_key: &str, volume: f32) -> bool {
         let Some(peer) = parse_peer_id(peer_key) else {
             return false;
         };
-        self.voice.set_peer_volume(peer, volume);
+        let mut guard = self.voice.lock().expect("voice slot lock");
+        match &mut *guard {
+            VoiceSlot::Pending(pending) => {
+                pending.peer_volumes.insert(peer, volume);
+            }
+            VoiceSlot::Ready(voice) => voice.set_peer_volume(peer, volume),
+        }
         true
     }
 
@@ -231,7 +370,13 @@ impl GdSessionState {
         let Some(peer) = parse_peer_id(peer_key) else {
             return false;
         };
-        self.voice.set_peer_muted(peer, muted);
+        let mut guard = self.voice.lock().expect("voice slot lock");
+        match &mut *guard {
+            VoiceSlot::Pending(pending) => {
+                pending.peer_muted.insert(peer, muted);
+            }
+            VoiceSlot::Ready(voice) => voice.set_peer_muted(peer, muted),
+        }
         true
     }
 }
@@ -266,10 +411,24 @@ impl INode for LinkpointWorldBridge {
             chat: ChatSessionState::new(),
         }
     }
+
+    fn process(&mut self, _delta: f64) {
+        for outcome in self.session_state.drain_abuse_report_outcomes() {
+            let err = GString::from(outcome.error.as_str());
+            self.signals().abuse_report_completed().emit(
+                outcome.request_id,
+                outcome.status_code,
+                &err,
+            );
+        }
+    }
 }
 
 #[godot_api]
 impl LinkpointWorldBridge {
+    /// Emitted on the Godot main thread when a queued abuse report finishes delivery or fails.
+    #[signal]
+    fn abuse_report_completed(request_id: i64, status_code: i32, error: GString);
     /// Initializes a deterministic manifold world (`sphere`, `ring`, or `flat`).
     #[func]
     pub fn init_world(&mut self, seed: i64, manifold_name: GString, radius: f32) -> bool {
@@ -427,7 +586,8 @@ impl LinkpointWorldBridge {
         self.session_state.set_report_endpoint_url(&url.to_string());
     }
 
-    /// Signs and delivers an abuse report over HTTPS; returns HTTP status code or `-1` on error.
+    /// Validates inputs and queues an Ed25519-signed abuse report for background HTTPS delivery.
+    /// Returns a positive `request_id` immediately, or `-1` on validation or concurrency-limit error.
     #[func]
     pub fn submit_abuse_report(
         &self,
@@ -436,20 +596,34 @@ impl LinkpointWorldBridge {
         category: GString,
         notes: GString,
         timestamp_ms: i64,
-    ) -> i32 {
+    ) -> i64 {
         if timestamp_ms <= 0 {
             return -1;
         }
-        match self.session_state.submit_abuse_report(
-            &target_type.to_string(),
-            &target_id.to_string(),
-            &category.to_string(),
-            &notes.to_string(),
-            timestamp_ms as u64,
-        ) {
-            Ok(status) => i32::from(status),
-            Err(_) => -1,
+        self.session_state
+            .submit_abuse_report(
+                &target_type.to_string(),
+                &target_id.to_string(),
+                &category.to_string(),
+                &notes.to_string(),
+                timestamp_ms as u64,
+            )
+            .unwrap_or(-1)
+    }
+
+    /// Non-blocking drain of all completed abuse report outcomes as Godot dictionaries
+    /// (`request_id`, `status_code`, `error`).
+    #[func]
+    pub fn drain_abuse_report_results(&self) -> Array<VarDictionary> {
+        let mut out = Array::new();
+        for outcome in self.session_state.drain_abuse_report_outcomes() {
+            let mut dict = VarDictionary::new();
+            dict.set("request_id", outcome.request_id);
+            dict.set("status_code", outcome.status_code);
+            dict.set("error", outcome.error.as_str());
+            out.push(&dict);
         }
+        out
     }
 
     // ---- VoiceSession controls ---------------------------------------------
@@ -760,12 +934,12 @@ mod tests {
         state.set_voice_enabled(true);
         state.set_muted(false);
         state.set_deafened(true);
-        assert!(state.voice.state().local_mic.deafened);
+        assert!(state.is_local_deafened());
 
         assert!(state.block_peer(&peer_key));
         assert!(state.session.safety.is_blocked(peer_id));
 
-        let status = state
+        let request_id = state
             .submit_abuse_report(
                 "peer",
                 &peer_key,
@@ -773,10 +947,188 @@ mod tests {
                 "GDExt abuse report test",
                 1_734_123_456_900,
             )
-            .expect("submit_abuse_report succeeds");
-        assert_eq!(status, 202);
+            .expect("submit_abuse_report queues asynchronously");
+        assert!(request_id > 0);
+
         let received = rt.block_on(server_handle).unwrap();
         assert_eq!(received.notes, "GDExt abuse report test");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let outcome = loop {
+            let drained = state.drain_abuse_report_outcomes();
+            if let Some(found) = drained.into_iter().find(|o| o.request_id == request_id) {
+                break found;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for abuse report completion outcome"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(outcome.status_code, 202);
+        assert!(outcome.error.is_empty());
+    }
+
+    #[test]
+    fn gdext_submit_abuse_report_returns_immediately_against_hung_socket() {
+        let peer_secret = SecretKey::from_bytes(&[19u8; 32]);
+        let peer_key = format_ed25519_key(peer_secret.public());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, _hung_listener) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // Intentionally accept and hold the socket open without responding.
+            let handle = tokio::spawn(async move {
+                if let Ok((_sock, _)) = listener.accept().await {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+            (port, handle)
+        });
+
+        let state = GdSessionState::new("GDExt Hung Socket World");
+        state.set_report_endpoint_url(&format!("http://127.0.0.1:{port}/v1/reports"));
+
+        let started = std::time::Instant::now();
+        let request_id = state
+            .submit_abuse_report(
+                "peer",
+                &peer_key,
+                "spam",
+                "Non-blocking hung socket check",
+                1_734_123_456_901,
+            )
+            .expect("submit_abuse_report queues without blocking");
+        let elapsed = started.elapsed();
+
+        assert!(request_id > 0);
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "submit_abuse_report blocked caller for {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn gdext_submit_abuse_report_enforces_in_flight_concurrency_limit() {
+        let peer_secret = SecretKey::from_bytes(&[23u8; 32]);
+        let peer_key = format_ed25519_key(peer_secret.public());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, _hung_listener) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((sock, _)) = listener.accept().await {
+                    held.push(sock);
+                }
+            });
+            (port, handle)
+        });
+
+        let state = GdSessionState::new("GDExt Semaphore World");
+        state.set_report_endpoint_url(&format!("http://127.0.0.1:{port}/v1/reports"));
+
+        for i in 0..MAX_IN_FLIGHT_ABUSE_REPORTS {
+            let req_id = state
+                .submit_abuse_report(
+                    "peer",
+                    &peer_key,
+                    "spam",
+                    &format!("in-flight report {i}"),
+                    1_734_123_457_000 + i as u64,
+                )
+                .expect("should accept up to MAX_IN_FLIGHT_ABUSE_REPORTS");
+            assert!(req_id > 0);
+        }
+
+        let err = state
+            .submit_abuse_report(
+                "peer",
+                &peer_key,
+                "spam",
+                "overflow report",
+                1_734_123_457_999,
+            )
+            .expect_err("should reject when in-flight semaphore is exhausted");
+        assert!(err.contains("too many abuse reports in flight"));
+    }
+
+    #[test]
+    #[ignore = "release-mode latency benchmark; run with cargo test --release -p linkpoint-gdext -- --ignored --nocapture"]
+    fn bench_non_blocking_report_and_constructor_latency() {
+        use std::hint::black_box;
+
+        // Warm up shared runtime and OnceLock TLS ClientConfig.
+        let _warm = GdSessionState::new("Warmup World");
+        let _tls_warm = worlds_core::report::default_tls_client_config();
+
+        // 1. Cached ClientConfig lookup latency (100,000 iterations).
+        let tls_iters = 100_000u32;
+        let tls_start = std::time::Instant::now();
+        for _ in 0..tls_iters {
+            black_box(worlds_core::report::default_tls_client_config());
+        }
+        let tls_ns_per_call = tls_start.elapsed().as_nanos() as f64 / f64::from(tls_iters);
+
+        // 2. GdSessionState::new constructor latency (20 iterations).
+        let ctor_iters = 20usize;
+        let mut ctor_samples_ms = Vec::with_capacity(ctor_iters);
+        let mut states = Vec::with_capacity(ctor_iters);
+        for i in 0..ctor_iters {
+            let t0 = std::time::Instant::now();
+            let s = GdSessionState::new(&format!("Bench World {i}"));
+            ctor_samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            states.push(s);
+        }
+        let ctor_mean_ms = ctor_samples_ms.iter().sum::<f64>() / ctor_samples_ms.len() as f64;
+        let ctor_max_ms = ctor_samples_ms.iter().copied().fold(0.0f64, f64::max);
+
+        // 3. submit_abuse_report caller return latency against a hung local TCP socket.
+        let peer_secret = SecretKey::from_bytes(&[31u8; 32]);
+        let peer_key = format_ed25519_key(peer_secret.public());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, _hung) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((sock, _)) = listener.accept().await {
+                    held.push(sock);
+                }
+            });
+            (port, handle)
+        });
+
+        let state = &states[0];
+        state.set_report_endpoint_url(&format!("http://127.0.0.1:{port}/v1/reports"));
+        let submit_start = std::time::Instant::now();
+        let req_id = state
+            .submit_abuse_report(
+                "peer",
+                &peer_key,
+                "harassment",
+                "Release benchmark hung socket report",
+                1_734_123_458_000,
+            )
+            .expect("submit_abuse_report queues immediately");
+        let submit_ms = submit_start.elapsed().as_secs_f64() * 1000.0;
+
+        println!("BENCH cached_client_config_lookup_ns={tls_ns_per_call:.2}");
+        println!("BENCH gd_session_state_new_mean_ms={ctor_mean_ms:.4} max_ms={ctor_max_ms:.4}");
+        println!("BENCH submit_abuse_report_hung_socket_ms={submit_ms:.4} request_id={req_id}");
+
+        assert!(
+            tls_ns_per_call < 50.0,
+            "expected < 50 ns, got {tls_ns_per_call:.2} ns"
+        );
+        assert!(
+            ctor_mean_ms < 1.0,
+            "expected < 1 ms mean, got {ctor_mean_ms:.4} ms"
+        );
+        assert!(submit_ms < 1.0, "expected < 1 ms, got {submit_ms:.4} ms");
     }
 
     #[test]
