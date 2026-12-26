@@ -810,10 +810,14 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
 
       return sendJson(res, 404, { error: 'Not Found' });
     } catch (err) {
-      return sendJson(res, errorStatus(err), {
+      const payload = {
         error: err.message || 'Internal Server Error',
         code: err.code || 'INTERNAL_ERROR',
-      });
+      };
+      if (err.details !== undefined) {
+        payload.details = err.details;
+      }
+      return sendJson(res, errorStatus(err), payload);
     }
   });
 

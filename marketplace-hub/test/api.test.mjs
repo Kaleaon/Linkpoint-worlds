@@ -943,3 +943,78 @@ test('CRL HTTP sync: compact JSON, strong ETag, 304 Not Modified, signed delta s
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('HTTP API: FREEBIE_ALREADY_CLAIMED returns structured details without raw DID/listingId and EMPTY_CART omits details', async () => {
+  const { server, hub, actors } = createHubServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const buyerSession = await authenticateAs(base, actors.buyerMaya);
+    const freebie = hub.catalogService.searchListings({ freeOnly: true })[0];
+    const paidListing = hub.catalogService.searchListings().find((l) => l.priceCents > 0);
+    assert.ok(freebie && paidListing);
+
+    // 1. Empty cart checkout returns 400 EMPTY_CART with { error, code } and no details key
+    const emptyRes = await fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({}),
+    });
+    assert.equal(emptyRes.status, 400);
+    const emptyBody = await emptyRes.json();
+    assert.equal(emptyBody.code, 'EMPTY_CART');
+    assert.equal('details' in emptyBody, false);
+
+    // 2. Claim freebie once
+    await fetch(`${base}/api/cart/items`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ listingId: freebie.listingId }),
+    });
+    const firstClaim = await fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({}),
+    });
+    assert.equal(firstClaim.status, 201);
+
+    // 3. Mixed cart with paid item + duplicate freebie fails with 409 FREEBIE_ALREADY_CLAIMED without charging
+    await fetch(`${base}/api/cart/items`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ listingId: paidListing.listingId }),
+    });
+    const dupAddRes = await fetch(`${base}/api/cart/items`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ listingId: freebie.listingId }),
+    });
+    const { cart: mixedCart } = await dupAddRes.json();
+    const conflictItem = mixedCart.items.find((i) => i.listingId === freebie.listingId);
+    assert.ok(conflictItem);
+
+    const chargesBefore = hub.paymentGateway.charges.size;
+    const dupCheckoutRes = await fetch(`${base}/api/checkout`, {
+      method: 'POST',
+      headers: authHeaders(buyerSession.token),
+      body: JSON.stringify({ paymentMethodToken: 'pm_tok_visa_4242' }),
+    });
+    assert.equal(dupCheckoutRes.status, 409);
+    assert.equal(hub.paymentGateway.charges.size, chargesBefore, 'Must not charge payment gateway on conflict');
+    const dupBody = await dupCheckoutRes.json();
+    assert.equal(dupBody.code, 'FREEBIE_ALREADY_CLAIMED');
+    assert.ok(dupBody.error.includes(freebie.title));
+    assert.equal(dupBody.error.includes('did:key'), false);
+    assert.equal(dupBody.error.includes(freebie.listingId), false);
+    assert.deepEqual(dupBody.details, {
+      listingId: freebie.listingId,
+      listingTitle: freebie.title,
+      cartItemId: conflictItem.cartItemId,
+      isGift: false,
+    });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

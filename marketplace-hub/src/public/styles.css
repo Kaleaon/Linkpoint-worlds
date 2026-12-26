@@ -235,6 +235,11 @@ textarea::placeholder {
   cursor: pointer;
 }
 .btn:hover { filter: brightness(1.12); }
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  filter: none;
+}
 .btn.primary { background: var(--primary); color: #0b1120; border-color: var(--primary); }
 .btn.secondary {
   background: var(--accent-surface);
