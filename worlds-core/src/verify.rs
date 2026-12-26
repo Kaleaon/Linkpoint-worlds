@@ -3,7 +3,7 @@ use std::fmt;
 use iroh::EndpointId;
 use loro::LoroDoc;
 
-use crate::acl::{Role, TokenError};
+use crate::acl::{AclState, Role, TokenError};
 use crate::crdt::{peer_id_for_endpoint, AuthorizedWorldCrdt};
 use crate::envelope::{DiffKind, SignedDiffEnvelope, MAX_DIFF_BYTES};
 
@@ -74,13 +74,19 @@ pub enum ImportOutcome {
     },
 }
 
-/// Verify an incoming `SignedDiffEnvelope` (signature, capability token, issuer, revocation epoch,
-/// Loro peer-ID binding, and `acl` container immutability) **before** calling `LoroDoc::import`.
-pub fn verify_and_import_envelope(
-    world: &mut AuthorizedWorldCrdt,
+/// Verify an incoming `SignedDiffEnvelope` against a `LoroDoc`, host identity, and `AclState`
+/// **before** calling `LoroDoc::import`.
+///
+/// Enforces payload size cap, Ed25519 signature, revocation epoch, host-only operation rules,
+/// capability token verification, non-host snapshot rejection, Loro `PeerID` binding, and
+/// `acl` container immutability.
+pub fn verify_envelope_for_doc(
+    doc: &LoroDoc,
+    host_id: EndpointId,
+    acl: &AclState,
     envelope: &SignedDiffEnvelope,
     now_unix_secs: u64,
-) -> Result<ImportOutcome, ModerationEvent> {
+) -> Result<(), ModerationEvent> {
     let make_event = |reason: ModerationReason| ModerationEvent {
         author_id: envelope.author_id,
         acl_epoch: envelope.acl_epoch,
@@ -101,8 +107,7 @@ pub fn verify_and_import_envelope(
         return Err(make_event(ModerationReason::InvalidEnvelopeSignature));
     }
 
-    let host_id = world.host_id();
-    let current_epoch = world.acl_epoch();
+    let current_epoch = acl.acl_epoch;
 
     // 3. Reject replayed / stale epochs.
     if envelope.acl_epoch < current_epoch {
@@ -114,29 +119,7 @@ pub fn verify_and_import_envelope(
 
     // 4. Host-signed updates are authoritative for all DiffKinds.
     if envelope.author_id == host_id {
-        if envelope.kind == DiffKind::CheckpointRestore {
-            world
-                .replace_doc_from_host_restore(&envelope.diff_bytes)
-                .map_err(|e| make_event(ModerationReason::ImportFailed(e.to_string())))?;
-            return Ok(ImportOutcome::RestoredCheckpoint {
-                author_id: envelope.author_id,
-                acl_epoch: world.acl_epoch(),
-                bytes_len: envelope.diff_bytes.len(),
-            });
-        }
-
-        world
-            .doc
-            .import(&envelope.diff_bytes)
-            .map_err(|e| make_event(ModerationReason::ImportFailed(e.to_string())))?;
-        world.sync_acl_from_doc();
-
-        return Ok(ImportOutcome::Imported {
-            kind: envelope.kind,
-            author_id: envelope.author_id,
-            acl_epoch: world.acl_epoch(),
-            bytes_len: envelope.diff_bytes.len(),
-        });
+        return Ok(());
     }
 
     // 5. Non-host peers may ONLY submit IncrementalDiff envelopes.
@@ -168,7 +151,7 @@ pub fn verify_and_import_envelope(
 
     // If the host's ACL map already records this peer as Visitor at or above token.acl_epoch,
     // reject as revoked.
-    if let Some(&Role::Visitor) = world.acl_state().roles.get(&envelope.author_id) {
+    if let Some(&Role::Visitor) = acl.roles.get(&envelope.author_id) {
         if current_epoch >= token.acl_epoch {
             return Err(make_event(ModerationReason::RevokedPeer));
         }
@@ -198,8 +181,8 @@ pub fn verify_and_import_envelope(
     }
 
     // 8. Stage import on a forked LoroDoc to guarantee non-host diffs NEVER mutate `acl`.
-    let acl_before = world.doc.get_map("acl").get_deep_value();
-    let staged = world.doc.fork();
+    let acl_before = doc.get_map("acl").get_deep_value();
+    let staged = doc.fork();
     staged
         .import(&envelope.diff_bytes)
         .map_err(|e| make_event(ModerationReason::ImportFailed(e.to_string())))?;
@@ -208,7 +191,58 @@ pub fn verify_and_import_envelope(
         return Err(make_event(ModerationReason::UnauthorizedAclMutation));
     }
 
-    // 9. All verification checks passed — import into live LoroDoc.
+    Ok(())
+}
+
+/// Verify an incoming `SignedDiffEnvelope` (signature, capability token, issuer, revocation epoch,
+/// Loro peer-ID binding, and `acl` container immutability) **before** calling `LoroDoc::import`.
+pub fn verify_and_import_envelope(
+    world: &mut AuthorizedWorldCrdt,
+    envelope: &SignedDiffEnvelope,
+    now_unix_secs: u64,
+) -> Result<ImportOutcome, ModerationEvent> {
+    let make_event = |reason: ModerationReason| ModerationEvent {
+        author_id: envelope.author_id,
+        acl_epoch: envelope.acl_epoch,
+        kind: envelope.kind,
+        reason,
+    };
+
+    verify_envelope_for_doc(
+        &world.doc,
+        world.host_id(),
+        world.acl_state(),
+        envelope,
+        now_unix_secs,
+    )?;
+
+    if envelope.author_id == world.host_id() {
+        if envelope.kind == DiffKind::CheckpointRestore {
+            world
+                .replace_doc_from_host_restore(&envelope.diff_bytes)
+                .map_err(|e| make_event(ModerationReason::ImportFailed(e.to_string())))?;
+            return Ok(ImportOutcome::RestoredCheckpoint {
+                author_id: envelope.author_id,
+                acl_epoch: world.acl_epoch(),
+                bytes_len: envelope.diff_bytes.len(),
+            });
+        }
+
+        world
+            .doc
+            .import(&envelope.diff_bytes)
+            .map_err(|e| make_event(ModerationReason::ImportFailed(e.to_string())))?;
+        world.sync_acl_from_doc();
+
+        return Ok(ImportOutcome::Imported {
+            kind: envelope.kind,
+            author_id: envelope.author_id,
+            acl_epoch: world.acl_epoch(),
+            bytes_len: envelope.diff_bytes.len(),
+        });
+    }
+
+    // All verification checks passed — import into live LoroDoc.
     world
         .doc
         .import(&envelope.diff_bytes)

@@ -83,6 +83,7 @@ object GltfTranscoder {
 
         // 2. Pack PBR materials into GltfMaterial LLSD XML assets (deduplicated by material index).
         val materialCache = LinkedHashMap<Int, PackedMaterial>()
+
         fun getPackedMaterial(matIdx: Int?): PackedMaterial {
             val key = matIdx ?: -1
             return materialCache.getOrPut(key) {
@@ -93,32 +94,38 @@ object GltfTranscoder {
 
         // 3. Traverse scene graph and transcode each mesh node.
         val objects = mutableListOf<WorldObject>()
-        val placement = doubleArrayOf(
-            options.placementPosition.getOrElse(0) { 128.0 },
-            options.placementPosition.getOrElse(1) { 128.0 },
-            options.placementPosition.getOrElse(2) { 25.0 },
-        )
+        val placement =
+            doubleArrayOf(
+                options.placementPosition.getOrElse(0) { 128.0 },
+                options.placementPosition.getOrElse(1) { 128.0 },
+                options.placementPosition.getOrElse(2) { 25.0 },
+            )
 
-        fun visitNode(nodeIdx: Int, parentWorldYUp: DoubleArray) {
+        fun visitNode(
+            nodeIdx: Int,
+            parentWorldYUp: DoubleArray,
+        ) {
             val node = doc.nodes.getOrNull(nodeIdx) ?: return
             val localYUp = node.matrix ?: GltfCoords.mat4FromTrs(node.translation, node.rotation, node.scale)
             val worldYUp = GltfCoords.mat4Mul(parentWorldYUp, localYUp)
 
             if (node.mesh != null) {
-                val mesh = doc.meshes.getOrNull(node.mesh)
-                    ?: throw GltfImportException("node[$nodeIdx] references invalid mesh ${node.mesh}")
-                objects += transcodeMeshNode(
-                    nodeIdx = nodeIdx,
-                    node = node,
-                    mesh = mesh,
-                    worldYUp = worldYUp,
-                    doc = doc,
-                    placement = placement,
-                    deflater = deflater,
-                    getPackedMaterial = ::getPackedMaterial,
-                    assets = assets,
-                    loss = loss,
-                )
+                val mesh =
+                    doc.meshes.getOrNull(node.mesh)
+                        ?: throw GltfImportException("node[$nodeIdx] references invalid mesh ${node.mesh}")
+                objects +=
+                    transcodeMeshNode(
+                        nodeIdx = nodeIdx,
+                        node = node,
+                        mesh = mesh,
+                        worldYUp = worldYUp,
+                        doc = doc,
+                        placement = placement,
+                        deflater = deflater,
+                        getPackedMaterial = ::getPackedMaterial,
+                        assets = assets,
+                        loss = loss,
+                    )
             }
             for (childIdx in node.children) {
                 visitNode(childIdx, worldYUp)
@@ -134,7 +141,10 @@ object GltfTranscoder {
     }
 
     /** Encode SL ExtraParams binary (0x60 Mesh + 0x80 PARAMS_RENDER_MATERIAL) as Base64. */
-    fun encodeExtraParams(meshUuid: String, faceMaterials: List<Pair<Int, String>>): String {
+    fun encodeExtraParams(
+        meshUuid: String,
+        faceMaterials: List<Pair<Int, String>>,
+    ): String {
         val out = ByteBuilder()
         val paramCount = if (faceMaterials.isNotEmpty()) 2 else 1
         out.putU8(paramCount)
@@ -182,12 +192,13 @@ object GltfTranscoder {
     }
 
     /** Encode a 0x4175 GenericStreamingMessage per-face MaterialOverride LLSD binary payload. */
-    fun encodeMaterialOverride4175(override: MaterialOverride): ByteArray = LlsdBinary.encode(
-        llsdMap(
-            "te" to LlsdValue.IntVal(override.face),
-            "data" to LlsdValue.Str(override.gltfOverride.render()),
-        ),
-    )
+    fun encodeMaterialOverride4175(override: MaterialOverride): ByteArray =
+        LlsdBinary.encode(
+            llsdMap(
+                "te" to LlsdValue.IntVal(override.face),
+                "data" to LlsdValue.Str(override.gltfOverride.render()),
+            ),
+        )
 
     private data class PackedMaterial(
         val uuid: String,
@@ -257,11 +268,12 @@ object GltfTranscoder {
                 )
             }
 
-            val rawIndices = if (prim.indices != null) {
-                GlbParser.readAccessorInts(doc, prim.indices)
-            } else {
-                IntArray(vertexCount) { it }
-            }
+            val rawIndices =
+                if (prim.indices != null) {
+                    GlbParser.readAccessorInts(doc, prim.indices)
+                } else {
+                    IntArray(vertexCount) { it }
+                }
             val triIndices = triangulateMode(rawIndices, prim.mode, primLabel, loss) ?: continue
             if (triIndices.isEmpty()) continue
             if (negativeDet) flipTriangleWinding(triIndices)
@@ -276,32 +288,35 @@ object GltfTranscoder {
             }
 
             // Convert normals Y-up -> Z-up (or compute flat normals if absent).
-            val normZUp = if (prim.attributes.containsKey("NORMAL")) {
-                val rawNorm = GlbParser.readAccessorFloats(doc, prim.attributes.getValue("NORMAL"))
-                var repairedNormals = 0
-                val out = FloatArray(vertexCount * 3)
-                for (v in 0 until vertexCount) {
-                    val zup = GltfCoords.yUpToZUp(rawNorm[v * 3], rawNorm[v * 3 + 1], rawNorm[v * 3 + 2])
-                    val nx = zup[0] / max(1e-6, sx)
-                    val ny = zup[1] / max(1e-6, sy)
-                    val nz = zup[2] / max(1e-6, sz)
-                    val len = sqrt(nx * nx + ny * ny + nz * nz)
-                    if (len > 1e-6 && len.isFinite()) {
-                        out[v * 3] = (nx / len).toFloat()
-                        out[v * 3 + 1] = (ny / len).toFloat()
-                        out[v * 3 + 2] = (nz / len).toFloat()
-                    } else {
-                        repairedNormals++
-                        out[v * 3] = 0.0f; out[v * 3 + 1] = 0.0f; out[v * 3 + 2] = 1.0f
+            val normZUp =
+                if (prim.attributes.containsKey("NORMAL")) {
+                    val rawNorm = GlbParser.readAccessorFloats(doc, prim.attributes.getValue("NORMAL"))
+                    var repairedNormals = 0
+                    val out = FloatArray(vertexCount * 3)
+                    for (v in 0 until vertexCount) {
+                        val zup = GltfCoords.yUpToZUp(rawNorm[v * 3], rawNorm[v * 3 + 1], rawNorm[v * 3 + 2])
+                        val nx = zup[0] / max(1e-6, sx)
+                        val ny = zup[1] / max(1e-6, sy)
+                        val nz = zup[2] / max(1e-6, sz)
+                        val len = sqrt(nx * nx + ny * ny + nz * nz)
+                        if (len > 1e-6 && len.isFinite()) {
+                            out[v * 3] = (nx / len).toFloat()
+                            out[v * 3 + 1] = (ny / len).toFloat()
+                            out[v * 3 + 2] = (nz / len).toFloat()
+                        } else {
+                            repairedNormals++
+                            out[v * 3] = 0.0f
+                            out[v * 3 + 1] = 0.0f
+                            out[v * 3 + 2] = 1.0f
+                        }
                     }
+                    if (repairedNormals > 0) {
+                        loss += "$primLabel: repaired $repairedNormals degenerate/non-finite normal(s) to Z+ (0,0,1)"
+                    }
+                    out
+                } else {
+                    computeFlatNormals(posZUp, triIndices)
                 }
-                if (repairedNormals > 0) {
-                    loss += "$primLabel: repaired $repairedNormals degenerate/non-finite normal(s) to Z+ (0,0,1)"
-                }
-                out
-            } else {
-                computeFlatNormals(posZUp, triIndices)
-            }
 
             // Read TEXCOORD_0 and apply V-axis inversion (v_sl = 1.0 - v_gltf).
             val uvSL = FloatArray(vertexCount * 2)
@@ -317,15 +332,16 @@ object GltfTranscoder {
             val weights = readSkinWeights(doc, prim, vertexCount, primLabel, loss)
 
             val mat = getPackedMaterial(prim.material)
-            decodedPrims += DecodedPrimitive(
-                positionsZUp = posZUp,
-                normalsZUp = normZUp,
-                texCoordsSL = uvSL,
-                indices = triIndices,
-                weights = weights,
-                materialKey = prim.material ?: -1,
-                material = mat,
-            )
+            decodedPrims +=
+                DecodedPrimitive(
+                    positionsZUp = posZUp,
+                    normalsZUp = normZUp,
+                    texCoordsSL = uvSL,
+                    indices = triIndices,
+                    weights = weights,
+                    materialKey = prim.material ?: -1,
+                    material = mat,
+                )
         }
 
         if (decodedPrims.isEmpty()) return emptyList()
@@ -340,7 +356,8 @@ object GltfTranscoder {
         }
         if (partChunks.size > 1) {
             val totalDistinctMats = decodedPrims.map { it.materialKey }.toSet().size
-            loss += "mesh '${mesh.name}' has $totalDistinctMats distinct materials / ${decodedPrims.size} faces; split deterministically into ${partChunks.size} linked parts (cap ${ViewerLimits.MAX_MATERIALS_PER_PART} materials/part)"
+            loss +=
+                "mesh '${mesh.name}' has $totalDistinctMats distinct materials / ${decodedPrims.size} faces; split deterministically into ${partChunks.size} linked parts (cap ${ViewerLimits.MAX_MATERIALS_PER_PART} materials/part)"
         }
 
         val skinData = node.skin?.let { skinIdx -> buildSkinData(doc, skinIdx) }
@@ -354,16 +371,24 @@ object GltfTranscoder {
             val partName = if (partChunks.size == 1) node.name else "${node.name}_part${chunkIdx + 1}"
 
             // Compute Z-up bounding box across all primitives in this part.
-            var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var minZ = Float.POSITIVE_INFINITY
-            var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY; var maxZ = Float.NEGATIVE_INFINITY
+            var minX = Float.POSITIVE_INFINITY
+            var minY = Float.POSITIVE_INFINITY
+            var minZ = Float.POSITIVE_INFINITY
+            var maxX = Float.NEGATIVE_INFINITY
+            var maxY = Float.NEGATIVE_INFINITY
+            var maxZ = Float.NEGATIVE_INFINITY
             for (p in chunk) {
                 val vc = p.positionsZUp.size / 3
                 for (v in 0 until vc) {
                     val x = p.positionsZUp[v * 3]
                     val y = p.positionsZUp[v * 3 + 1]
                     val z = p.positionsZUp[v * 3 + 2]
-                    minX = min(minX, x); minY = min(minY, y); minZ = min(minZ, z)
-                    maxX = max(maxX, x); maxY = max(maxY, y); maxZ = max(maxZ, z)
+                    minX = min(minX, x)
+                    minY = min(minY, y)
+                    minZ = min(minZ, z)
+                    maxX = max(maxX, x)
+                    maxY = max(maxY, y)
+                    maxZ = max(maxZ, z)
                 }
             }
             val rawExtentX = (maxX - minX).toDouble()
@@ -382,10 +407,14 @@ object GltfTranscoder {
                 rawExtentY > ViewerLimits.MAX_MESH_EXTENT_SL ||
                 rawExtentZ > ViewerLimits.MAX_MESH_EXTENT_SL
             ) {
-                loss += "part '$partName' extent (${rawExtentX}, ${rawExtentY}, ${rawExtentZ}) m exceeds Second Life ${ViewerLimits.MAX_MESH_EXTENT_SL} m profile (within OpenSim ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM} m)"
+                loss +=
+                    "part '$partName' extent ($rawExtentX, $rawExtentY, $rawExtentZ) m exceeds Second Life ${ViewerLimits.MAX_MESH_EXTENT_SL} m profile (within OpenSim ${ViewerLimits.MAX_MESH_EXTENT_OPENSIM} m)"
             }
 
-            fun clampExtent(raw: Double, axis: String): Double {
+            fun clampExtent(
+                raw: Double,
+                axis: String,
+            ): Double {
                 if (raw <= ViewerLimits.MIN_PART_SIZE) {
                     val clamped = ViewerLimits.MIN_PART_SIZE + 0.001 // > MIN_PART_SIZE to satisfy strict > 0.01 check
                     loss += "part '$partName' degenerate $axis extent ($raw m) clamped to $clamped m"
@@ -400,22 +429,23 @@ object GltfTranscoder {
             val cy = ((minY + maxY) * 0.5f)
             val cz = ((minZ + maxZ) * 0.5f)
 
-            val faces = chunk.map { p ->
-                val vc = p.positionsZUp.size / 3
-                val normPos = FloatArray(vc * 3)
-                for (v in 0 until vc) {
-                    normPos[v * 3] = (((p.positionsZUp[v * 3] - cx) / extX).toFloat()).coerceIn(-0.5f, 0.5f)
-                    normPos[v * 3 + 1] = (((p.positionsZUp[v * 3 + 1] - cy) / extY).toFloat()).coerceIn(-0.5f, 0.5f)
-                    normPos[v * 3 + 2] = (((p.positionsZUp[v * 3 + 2] - cz) / extZ).toFloat()).coerceIn(-0.5f, 0.5f)
+            val faces =
+                chunk.map { p ->
+                    val vc = p.positionsZUp.size / 3
+                    val normPos = FloatArray(vc * 3)
+                    for (v in 0 until vc) {
+                        normPos[v * 3] = (((p.positionsZUp[v * 3] - cx) / extX).toFloat()).coerceIn(-0.5f, 0.5f)
+                        normPos[v * 3 + 1] = (((p.positionsZUp[v * 3 + 1] - cy) / extY).toFloat()).coerceIn(-0.5f, 0.5f)
+                        normPos[v * 3 + 2] = (((p.positionsZUp[v * 3 + 2] - cz) / extZ).toFloat()).coerceIn(-0.5f, 0.5f)
+                    }
+                    LlMeshFaceData(
+                        positions = normPos,
+                        normals = p.normalsZUp,
+                        texCoords = p.texCoordsSL,
+                        indices = p.indices,
+                        weights = p.weights,
+                    )
                 }
-                LlMeshFaceData(
-                    positions = normPos,
-                    normals = p.normalsZUp,
-                    texCoords = p.texCoordsSL,
-                    indices = p.indices,
-                    weights = p.weights,
-                )
-            }
 
             val llMeshBytes = LlMeshEncoder.encode(faces, skinData, deflater)
             checkAssetByteBudget("LLMesh '$partName'", llMeshBytes.size)
@@ -424,9 +454,10 @@ object GltfTranscoder {
 
             val faceMaterials = chunk.mapIndexed { faceIdx, p -> faceIdx to p.material.uuid }
             val extraParams = encodeExtraParams(meshUuid, faceMaterials)
-            val overrides = chunk.mapIndexedNotNull { faceIdx, p ->
-                p.material.overrideJson?.let { MaterialOverride(face = faceIdx, gltfOverride = it) }
-            }
+            val overrides =
+                chunk.mapIndexedNotNull { faceIdx, p ->
+                    p.material.overrideJson?.let { MaterialOverride(face = faceIdx, gltfOverride = it) }
+                }
 
             val refs = linkedSetOf(meshUuid)
             for (p in chunk) {
@@ -435,16 +466,18 @@ object GltfTranscoder {
             }
 
             val rotatedCenter = GltfCoords.rotateVec(worldRotZUp, doubleArrayOf(cx.toDouble(), cy.toDouble(), cz.toDouble()))
-            val partWorldPos = doubleArrayOf(
-                placement[0] + worldTransZUp[0] + rotatedCenter[0],
-                placement[1] + worldTransZUp[1] + rotatedCenter[1],
-                placement[2] + worldTransZUp[2] + rotatedCenter[2],
-            )
+            val partWorldPos =
+                doubleArrayOf(
+                    placement[0] + worldTransZUp[0] + rotatedCenter[0],
+                    placement[1] + worldTransZUp[1] + rotatedCenter[1],
+                    placement[2] + worldTransZUp[2] + rotatedCenter[2],
+                )
 
-            val objId = DeterministicUuid.v5(
-                DeterministicUuid.NAMESPACE_LINKPOINT_GLTF,
-                "object:$nodeIdx:$chunkIdx:$meshUuid",
-            )
+            val objId =
+                DeterministicUuid.v5(
+                    DeterministicUuid.NAMESPACE_LINKPOINT_GLTF,
+                    "object:$nodeIdx:$chunkIdx:$meshUuid",
+                )
 
             val isRoot = chunkIdx == 0
             val position: List<Double>
@@ -459,11 +492,12 @@ object GltfTranscoder {
                 parentId = ""
                 linkNum = if (partChunks.size > 1) 1 else 0
             } else {
-                val delta = doubleArrayOf(
-                    partWorldPos[0] - rootWorldPos[0],
-                    partWorldPos[1] - rootWorldPos[1],
-                    partWorldPos[2] - rootWorldPos[2],
-                )
+                val delta =
+                    doubleArrayOf(
+                        partWorldPos[0] - rootWorldPos[0],
+                        partWorldPos[1] - rootWorldPos[1],
+                        partWorldPos[2] - rootWorldPos[2],
+                    )
                 position = GltfCoords.rotateVec(invRootRot, delta).toList()
                 rotation = listOf(0.0, 0.0, 0.0, 1.0)
                 parentId = rootId
@@ -473,23 +507,24 @@ object GltfTranscoder {
             val distinctMats = chunk.map { it.materialKey }.toSet().size
             val maxVerts = faces.maxOf { it.vertexCount }
 
-            emitted += WorldObject(
-                id = objId,
-                name = partName,
-                position = position,
-                rotation = rotation,
-                scale = listOf(extX, extY, extZ),
-                linkNum = linkNum,
-                parentId = parentId,
-                faces = faces.size,
-                materials = distinctMats,
-                maxVerticesPerFace = maxVerts,
-                sculptTexture = meshUuid,
-                sculptType = SCULPT_TYPE_MESH,
-                extraParams = extraParams,
-                assetRefs = refs.sorted(),
-                materialOverrides = overrides,
-            )
+            emitted +=
+                WorldObject(
+                    id = objId,
+                    name = partName,
+                    position = position,
+                    rotation = rotation,
+                    scale = listOf(extX, extY, extZ),
+                    linkNum = linkNum,
+                    parentId = parentId,
+                    faces = faces.size,
+                    materials = distinctMats,
+                    maxVerticesPerFace = maxVerts,
+                    sculptTexture = meshUuid,
+                    sculptType = SCULPT_TYPE_MESH,
+                    extraParams = extraParams,
+                    assetRefs = refs.sorted(),
+                    materialOverrides = overrides,
+                )
         }
         return emitted
     }
@@ -537,21 +572,23 @@ object GltfTranscoder {
             val srcImg = tex.source ?: return null
             val uuid = imageUuids[srcImg] ?: return null
             textureUuids += uuid
-            val localIdx = imageUuidToLocalIdx.getOrPut(uuid) {
-                val i = imagesJson.size
-                imagesJson += jsonObj("uri" to uuid.json())
-                texturesJson += jsonObj("source" to i.json())
-                i
-            }
-            val transformJson = info.transform?.let { tr ->
-                usedTextureTransform = true
-                jsonObj(
-                    "offset" to tr.offset.jsonVec(),
-                    "rotation" to tr.rotation.json(),
-                    "scale" to tr.scale.jsonVec(),
-                    "texCoord" to tr.texCoord?.json(),
-                )
-            }
+            val localIdx =
+                imageUuidToLocalIdx.getOrPut(uuid) {
+                    val i = imagesJson.size
+                    imagesJson += jsonObj("uri" to uuid.json())
+                    texturesJson += jsonObj("source" to i.json())
+                    i
+                }
+            val transformJson =
+                info.transform?.let { tr ->
+                    usedTextureTransform = true
+                    jsonObj(
+                        "offset" to tr.offset.jsonVec(),
+                        "rotation" to tr.rotation.json(),
+                        "scale" to tr.scale.jsonVec(),
+                        "texCoord" to tr.texCoord?.json(),
+                    )
+                }
             return jsonObj(
                 "index" to localIdx.json(),
                 "texCoord" to info.texCoord.takeIf { it != 0 }?.json(),
@@ -559,7 +596,10 @@ object GltfTranscoder {
             )
         }
 
-        fun clampUnit(v: Double, label: String): Double {
+        fun clampUnit(
+            v: Double,
+            label: String,
+        ): Double {
             if (!v.isFinite()) {
                 loss += "material '${def.name}': non-finite $label clamped"
                 return 0.0
@@ -570,71 +610,82 @@ object GltfTranscoder {
         }
 
         // Keep baseColorFactor RGBA (linear alpha in [3]) and metallic/roughness in linear space.
-        val baseColorFactor = listOf(
-            clampUnit(def.baseColorFactor.getOrElse(0) { 1.0 }, "baseColorFactor.r"),
-            clampUnit(def.baseColorFactor.getOrElse(1) { 1.0 }, "baseColorFactor.g"),
-            clampUnit(def.baseColorFactor.getOrElse(2) { 1.0 }, "baseColorFactor.b"),
-            clampUnit(def.baseColorFactor.getOrElse(3) { 1.0 }, "baseColorFactor.a"),
-        )
+        val baseColorFactor =
+            listOf(
+                clampUnit(def.baseColorFactor.getOrElse(0) { 1.0 }, "baseColorFactor.r"),
+                clampUnit(def.baseColorFactor.getOrElse(1) { 1.0 }, "baseColorFactor.g"),
+                clampUnit(def.baseColorFactor.getOrElse(2) { 1.0 }, "baseColorFactor.b"),
+                clampUnit(def.baseColorFactor.getOrElse(3) { 1.0 }, "baseColorFactor.a"),
+            )
         val metallic = clampUnit(def.metallicFactor, "metallicFactor")
         val roughness = clampUnit(def.roughnessFactor, "roughnessFactor")
-        val emissive = listOf(
-            clampUnit(def.emissiveFactor.getOrElse(0) { 0.0 }, "emissiveFactor.r"),
-            clampUnit(def.emissiveFactor.getOrElse(1) { 0.0 }, "emissiveFactor.g"),
-            clampUnit(def.emissiveFactor.getOrElse(2) { 0.0 }, "emissiveFactor.b"),
-        )
-        val alphaMode = when (def.alphaMode.uppercase()) {
-            "OPAQUE", "MASK", "BLEND" -> def.alphaMode.uppercase()
-            else -> {
-                loss += "material '${def.name}': unknown alphaMode '${def.alphaMode}' defaulted to OPAQUE"
-                "OPAQUE"
+        val emissive =
+            listOf(
+                clampUnit(def.emissiveFactor.getOrElse(0) { 0.0 }, "emissiveFactor.r"),
+                clampUnit(def.emissiveFactor.getOrElse(1) { 0.0 }, "emissiveFactor.g"),
+                clampUnit(def.emissiveFactor.getOrElse(2) { 0.0 }, "emissiveFactor.b"),
+            )
+        val alphaMode =
+            when (def.alphaMode.uppercase()) {
+                "OPAQUE", "MASK", "BLEND" -> {
+                    def.alphaMode.uppercase()
+                }
+
+                else -> {
+                    loss += "material '${def.name}': unknown alphaMode '${def.alphaMode}' defaulted to OPAQUE"
+                    "OPAQUE"
+                }
             }
-        }
         val alphaCutoff = clampUnit(def.alphaCutoff, "alphaCutoff")
 
-        val pbrObj = jsonObj(
-            "baseColorFactor" to baseColorFactor.jsonVec(),
-            "baseColorTexture" to bindSlot(def.baseColorTexture),
-            "metallicFactor" to metallic.json(),
-            "roughnessFactor" to roughness.json(),
-            "metallicRoughnessTexture" to bindSlot(def.metallicRoughnessTexture),
-        )
+        val pbrObj =
+            jsonObj(
+                "baseColorFactor" to baseColorFactor.jsonVec(),
+                "baseColorTexture" to bindSlot(def.baseColorTexture),
+                "metallicFactor" to metallic.json(),
+                "roughnessFactor" to roughness.json(),
+                "metallicRoughnessTexture" to bindSlot(def.metallicRoughnessTexture),
+            )
 
-        val normalSlot = bindSlot(def.normalTexture)?.let { slot ->
-            val scale = def.normalTexture!!.scale
-            val safeScale = if (scale.isFinite() && scale >= 0.0) scale else 1.0
-            val signedScale = if (options.flipNormalMapY) -safeScale else safeScale
-            val fields = LinkedHashMap(slot.fields)
-            if (signedScale != 1.0) fields["scale"] = signedScale.json()
-            Json.Obj(fields)
-        }
-        val occlusionSlot = bindSlot(def.occlusionTexture)?.let { slot ->
-            val strength = clampUnit(def.occlusionTexture!!.strength, "occlusionTexture.strength")
-            val fields = LinkedHashMap(slot.fields)
-            if (strength != 1.0) fields["strength"] = strength.json()
-            Json.Obj(fields)
-        }
+        val normalSlot =
+            bindSlot(def.normalTexture)?.let { slot ->
+                val scale = def.normalTexture!!.scale
+                val safeScale = if (scale.isFinite() && scale >= 0.0) scale else 1.0
+                val signedScale = if (options.flipNormalMapY) -safeScale else safeScale
+                val fields = LinkedHashMap(slot.fields)
+                if (signedScale != 1.0) fields["scale"] = signedScale.json()
+                Json.Obj(fields)
+            }
+        val occlusionSlot =
+            bindSlot(def.occlusionTexture)?.let { slot ->
+                val strength = clampUnit(def.occlusionTexture!!.strength, "occlusionTexture.strength")
+                val fields = LinkedHashMap(slot.fields)
+                if (strength != 1.0) fields["strength"] = strength.json()
+                Json.Obj(fields)
+            }
         val emissiveSlot = bindSlot(def.emissiveTexture)
 
-        val matObj = jsonObj(
-            "name" to def.name.takeIf { it.isNotEmpty() }.json(),
-            "pbrMetallicRoughness" to pbrObj,
-            "normalTexture" to normalSlot,
-            "occlusionTexture" to occlusionSlot,
-            "emissiveTexture" to emissiveSlot,
-            "emissiveFactor" to emissive.takeIf { it.any { c -> c != 0.0 } }?.jsonVec(),
-            "alphaMode" to alphaMode.takeIf { it != "OPAQUE" }.json(),
-            "alphaCutoff" to alphaCutoff.takeIf { alphaMode == "MASK" }?.json(),
-            "doubleSided" to def.doubleSided.takeIf { it }?.json(),
-        )
+        val matObj =
+            jsonObj(
+                "name" to def.name.takeIf { it.isNotEmpty() }.json(),
+                "pbrMetallicRoughness" to pbrObj,
+                "normalTexture" to normalSlot,
+                "occlusionTexture" to occlusionSlot,
+                "emissiveTexture" to emissiveSlot,
+                "emissiveFactor" to emissive.takeIf { it.any { c -> c != 0.0 } }?.jsonVec(),
+                "alphaMode" to alphaMode.takeIf { it != "OPAQUE" }.json(),
+                "alphaCutoff" to alphaCutoff.takeIf { alphaMode == "MASK" }?.json(),
+                "doubleSided" to def.doubleSided.takeIf { it }?.json(),
+            )
 
-        val gltfDoc = jsonObj(
-            "asset" to jsonObj("version" to "2.0".json()),
-            "extensionsUsed" to if (usedTextureTransform) listOf(GlbParser.EXT_TEXTURE_TRANSFORM).jsonArr() else null,
-            "materials" to Json.Arr(listOf(matObj)),
-            "textures" to texturesJson.takeIf { it.isNotEmpty() }?.let { Json.Arr(it) },
-            "images" to imagesJson.takeIf { it.isNotEmpty() }?.let { Json.Arr(it) },
-        )
+        val gltfDoc =
+            jsonObj(
+                "asset" to jsonObj("version" to "2.0".json()),
+                "extensionsUsed" to if (usedTextureTransform) listOf(GlbParser.EXT_TEXTURE_TRANSFORM).jsonArr() else null,
+                "materials" to Json.Arr(listOf(matObj)),
+                "textures" to texturesJson.takeIf { it.isNotEmpty() }?.let { Json.Arr(it) },
+                "images" to imagesJson.takeIf { it.isNotEmpty() }?.let { Json.Arr(it) },
+            )
 
         val llsdBytes = LlsdXml.encodeGltfMaterial(gltfDoc.render())
         checkAssetByteBudget("GltfMaterial '${def.name}'", llsdBytes.size)
@@ -686,33 +737,43 @@ object GltfTranscoder {
             }
             val top = all.sortedByDescending { it.weight }.take(ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX)
             val sum = top.sumOf { it.weight.toDouble() }.toFloat()
-            val normalized = if (sum > 1e-6f) {
-                top.map { JointWeight(it.joint, it.weight / sum) }
-            } else {
-                listOf(JointWeight(0, 1.0f))
-            }
+            val normalized =
+                if (sum > 1e-6f) {
+                    top.map { JointWeight(it.joint, it.weight / sum) }
+                } else {
+                    listOf(JointWeight(0, 1.0f))
+                }
             out += normalized
         }
         if (clampedVertices > 0) {
-            loss += "$primLabel: $clampedVertices vertex(es) exceeded ${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX} joint weights; kept top ${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX} and renormalized"
+            loss +=
+                "$primLabel: $clampedVertices vertex(es) exceeded ${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX} joint weights; kept top ${ViewerLimits.MAX_JOINT_WEIGHTS_PER_VERTEX} and renormalized"
         }
         return out
     }
 
-    private fun buildSkinData(doc: GlbDocument, skinIdx: Int): LlMeshSkinData? {
+    private fun buildSkinData(
+        doc: GlbDocument,
+        skinIdx: Int,
+    ): LlMeshSkinData? {
         val skin = doc.skins.getOrNull(skinIdx) ?: return null
-        val jointNames = skin.joints.mapIndexed { i, nodeIdx ->
-            doc.nodes.getOrNull(nodeIdx)?.name?.takeIf { it.isNotEmpty() } ?: "Joint_$i"
-        }
-        val ibms = if (skin.inverseBindMatrices != null) {
-            val raw = GlbParser.readAccessorFloats(doc, skin.inverseBindMatrices)
-            List(skin.joints.size) { j ->
-                val m = DoubleArray(16) { k -> raw.getOrElse(j * 16 + k) { if (k % 5 == 0) 1.0f else 0.0f }.toDouble() }
-                GltfCoords.yUpMatrixToZUp(m)
+        val jointNames =
+            skin.joints.mapIndexed { i, nodeIdx ->
+                doc.nodes
+                    .getOrNull(nodeIdx)
+                    ?.name
+                    ?.takeIf { it.isNotEmpty() } ?: "Joint_$i"
             }
-        } else {
-            List(skin.joints.size) { GltfCoords.mat4Identity() }
-        }
+        val ibms =
+            if (skin.inverseBindMatrices != null) {
+                val raw = GlbParser.readAccessorFloats(doc, skin.inverseBindMatrices)
+                List(skin.joints.size) { j ->
+                    val m = DoubleArray(16) { k -> raw.getOrElse(j * 16 + k) { if (k % 5 == 0) 1.0f else 0.0f }.toDouble() }
+                    GltfCoords.yUpMatrixToZUp(m)
+                }
+            } else {
+                List(skin.joints.size) { GltfCoords.mat4Identity() }
+            }
         return LlMeshSkinData(
             bindShapeMatrix = GltfCoords.mat4Identity(),
             jointNames = jointNames,
@@ -727,27 +788,39 @@ object GltfTranscoder {
         loss: MutableList<String>,
     ): IntArray? {
         return when (mode) {
-            4 -> raw // TRIANGLES
+            4 -> {
+                raw
+            }
+
+            // TRIANGLES
             5 -> { // TRIANGLE_STRIP
                 if (raw.size < 3) return IntArray(0)
                 val out = IntArray((raw.size - 2) * 3)
                 for (i in 0 until raw.size - 2) {
                     if (i % 2 == 0) {
-                        out[i * 3] = raw[i]; out[i * 3 + 1] = raw[i + 1]; out[i * 3 + 2] = raw[i + 2]
+                        out[i * 3] = raw[i]
+                        out[i * 3 + 1] = raw[i + 1]
+                        out[i * 3 + 2] = raw[i + 2]
                     } else {
-                        out[i * 3] = raw[i]; out[i * 3 + 1] = raw[i + 2]; out[i * 3 + 2] = raw[i + 1]
+                        out[i * 3] = raw[i]
+                        out[i * 3 + 1] = raw[i + 2]
+                        out[i * 3 + 2] = raw[i + 1]
                     }
                 }
                 out
             }
+
             6 -> { // TRIANGLE_FAN
                 if (raw.size < 3) return IntArray(0)
                 val out = IntArray((raw.size - 2) * 3)
                 for (i in 0 until raw.size - 2) {
-                    out[i * 3] = raw[0]; out[i * 3 + 1] = raw[i + 1]; out[i * 3 + 2] = raw[i + 2]
+                    out[i * 3] = raw[0]
+                    out[i * 3 + 1] = raw[i + 1]
+                    out[i * 3 + 2] = raw[i + 2]
                 }
                 out
             }
+
             else -> {
                 loss += "$primLabel: non-triangle primitive mode $mode skipped (only TRIANGLES/STRIP/FAN supported)"
                 null
@@ -765,11 +838,16 @@ object GltfTranscoder {
         }
     }
 
-    private fun computeFlatNormals(pos: FloatArray, indices: IntArray): FloatArray {
+    private fun computeFlatNormals(
+        pos: FloatArray,
+        indices: IntArray,
+    ): FloatArray {
         val out = FloatArray(pos.size)
         var i = 0
         while (i + 2 < indices.size) {
-            val a = indices[i]; val b = indices[i + 1]; val c = indices[i + 2]
+            val a = indices[i]
+            val b = indices[i + 1]
+            val c = indices[i + 2]
             val abx = pos[b * 3] - pos[a * 3]
             val aby = pos[b * 3 + 1] - pos[a * 3 + 1]
             val abz = pos[b * 3 + 2] - pos[a * 3 + 2]
@@ -780,41 +858,53 @@ object GltfTranscoder {
             val ny = abz * acx - abx * acz
             val nz = abx * acy - aby * acx
             for (idx in intArrayOf(a, b, c)) {
-                out[idx * 3] += nx; out[idx * 3 + 1] += ny; out[idx * 3 + 2] += nz
+                out[idx * 3] += nx
+                out[idx * 3 + 1] += ny
+                out[idx * 3 + 2] += nz
             }
             i += 3
         }
         val vc = pos.size / 3
         for (v in 0 until vc) {
-            val nx = out[v * 3]; val ny = out[v * 3 + 1]; val nz = out[v * 3 + 2]
+            val nx = out[v * 3]
+            val ny = out[v * 3 + 1]
+            val nz = out[v * 3 + 2]
             val len = sqrt(nx * nx + ny * ny + nz * nz)
             if (len > 1e-6f) {
-                out[v * 3] = nx / len; out[v * 3 + 1] = ny / len; out[v * 3 + 2] = nz / len
+                out[v * 3] = nx / len
+                out[v * 3 + 1] = ny / len
+                out[v * 3 + 2] = nz / len
             } else {
-                out[v * 3] = 0.0f; out[v * 3 + 1] = 0.0f; out[v * 3 + 2] = 1.0f
+                out[v * 3] = 0.0f
+                out[v * 3 + 1] = 0.0f
+                out[v * 3 + 2] = 1.0f
             }
         }
         return out
     }
 
-    private fun defaultMaterialDef() = GltfMaterialDef(
-        name = "DefaultMaterial",
-        baseColorFactor = listOf(1.0, 1.0, 1.0, 1.0),
-        baseColorTexture = null,
-        metallicFactor = 1.0,
-        roughnessFactor = 1.0,
-        metallicRoughnessTexture = null,
-        normalTexture = null,
-        occlusionTexture = null,
-        emissiveTexture = null,
-        emissiveFactor = listOf(0.0, 0.0, 0.0),
-        alphaMode = "OPAQUE",
-        alphaCutoff = 0.5,
-        doubleSided = false,
-        unsupportedExtensions = emptyList(),
-    )
+    private fun defaultMaterialDef() =
+        GltfMaterialDef(
+            name = "DefaultMaterial",
+            baseColorFactor = listOf(1.0, 1.0, 1.0, 1.0),
+            baseColorTexture = null,
+            metallicFactor = 1.0,
+            roughnessFactor = 1.0,
+            metallicRoughnessTexture = null,
+            normalTexture = null,
+            occlusionTexture = null,
+            emissiveTexture = null,
+            emissiveFactor = listOf(0.0, 0.0, 0.0),
+            alphaMode = "OPAQUE",
+            alphaCutoff = 0.5,
+            doubleSided = false,
+            unsupportedExtensions = emptyList(),
+        )
 
-    private fun checkAssetByteBudget(label: String, size: Int) {
+    private fun checkAssetByteBudget(
+        label: String,
+        size: Int,
+    ) {
         if (size.toLong() >= ViewerLimits.MAX_ASSET_BYTES) {
             throw GltfImportException(
                 "$label is $size bytes, exceeding ViewerLimits.MAX_ASSET_BYTES (< ${ViewerLimits.MAX_ASSET_BYTES} bytes)",
