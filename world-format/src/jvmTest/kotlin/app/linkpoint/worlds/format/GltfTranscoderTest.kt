@@ -27,12 +27,13 @@ fun runGltfTranscoderTests(check: (String, Boolean, String) -> Unit) {
 
     // 2. Multi-primitive PBR .glb -> LpWorldPackage -> WorldValidator.validate.
     val pbrGlb = buildPbrMultiPrimitiveGlb()
-    val pbrRes = GltfImporter.importGlb(
-        bytes = pbrGlb,
-        title = "Synthetic PBR GLB",
-        id = "glb-pbr-1",
-        options = GltfImportOptions(license = "CC-BY-4.0"),
-    )
+    val pbrRes =
+        GltfImporter.importGlb(
+            bytes = pbrGlb,
+            title = "Synthetic PBR GLB",
+            id = "glb-pbr-1",
+            options = GltfImportOptions(license = "CC-BY-4.0"),
+        )
     val pbrPkg = pbrRes.pkg
     val pbrReport = pbrPkg.validate()
     check("glb pbr import: validates with zero errors", pbrReport.ok, pbrReport.render())
@@ -46,11 +47,19 @@ fun runGltfTranscoderTests(check: (String, Boolean, String) -> Unit) {
 
     // Every assetRef (LLMesh, GltfMaterial, textures) must exist under assets/.
     val missingRefs = obj.assetRefs.filter { !pbrPkg.entries.containsKey("assets/$it") }
-    check("glb pbr import: all assetRefs exist under assets/", missingRefs.isEmpty() && obj.assetRefs.size >= 5, "refs=${obj.assetRefs.size}, missing=$missingRefs")
+    check(
+        "glb pbr import: all assetRefs exist under assets/",
+        missingRefs.isEmpty() && obj.assetRefs.size >= 5,
+        "refs=${obj.assetRefs.size}, missing=$missingRefs",
+    )
 
     // Verify 0x80 ExtraParams material bindings and GltfMaterial LLSD envelope.
     val boundMats = GltfTranscoder.decodeRenderMaterials0x80(obj.extraParams)
-    check("glb pbr import: 0x80 ExtraParams binds 2 faces", boundMats.size == 2 && boundMats[0].first == 0 && boundMats[1].first == 1, "$boundMats")
+    check(
+        "glb pbr import: 0x80 ExtraParams binds 2 faces",
+        boundMats.size == 2 && boundMats[0].first == 0 && boundMats[1].first == 1,
+        "$boundMats",
+    )
     val mat0Bytes = pbrPkg.entries["assets/${boundMats[0].second}"]
     val mat0Text = mat0Bytes?.decodeToString() ?: ""
     check(
@@ -64,10 +73,18 @@ fun runGltfTranscoderTests(check: (String, Boolean, String) -> Unit) {
     )
 
     // Verify 0x4175 MaterialOverride emitted and encodes cleanly.
-    check("glb pbr import: 0x4175 materialOverride emitted for KHR_texture_transform", obj.materialOverrides.size == 1 && obj.materialOverrides[0].face == 0, "${obj.materialOverrides}")
+    check(
+        "glb pbr import: 0x4175 materialOverride emitted for KHR_texture_transform",
+        obj.materialOverrides.size == 1 && obj.materialOverrides[0].face == 0,
+        "${obj.materialOverrides}",
+    )
     val encoded4175 = GltfTranscoder.encodeMaterialOverride4175(obj.materialOverrides[0])
     val decoded4175 = LlsdBinary.decode(encoded4175) as LlsdValue.MapVal
-    check("glb pbr import: 0x4175 LLSD binary round-trips te=0 + data", decoded4175.int("te") == 0 && (decoded4175.str("data")?.contains("KHR_texture_transform") == true), "$decoded4175")
+    check(
+        "glb pbr import: 0x4175 LLSD binary round-trips te=0 + data",
+        decoded4175.int("te") == 0 && (decoded4175.str("data")?.contains("KHR_texture_transform") == true),
+        "$decoded4175",
+    )
 
     // Verify LpWorldPackage zip round-trip preserves GLB object + overrides + assets.
     val rereadPkg = LpWorldPackage.fromBytes(pbrPkg.toBytes())
@@ -90,10 +107,20 @@ fun runGltfTranscoderTests(check: (String, Boolean, String) -> Unit) {
     // Face 0 had glTF V = 0.0 on vertex 0 and V = 0.75 on vertex 2 -> inverted SL V = 1.0 and 0.25.
     val v0 = face0.texCoords[1]
     val v2 = face0.texCoords[5]
-    check("glb llmesh: V-axis UV inverted in binary (0.0->1.0, 0.75->0.25)", abs(v0 - 1.0f) < 1e-3f && abs(v2 - 0.25f) < 1e-3f, "v0=$v0, v2=$v2")
+    check(
+        "glb llmesh: V-axis UV inverted in binary (0.0->1.0, 0.75->0.25)",
+        abs(v0 - 1.0f) < 1e-3f && abs(v2 - 0.25f) < 1e-3f,
+        "v0=$v0, v2=$v2",
+    )
     // Face 0 had glTF normal (0, 1, 0) (Y-up) -> Z-up (0, 0, 1).
-    val n0x = face0.normals[0]; val n0y = face0.normals[1]; val n0z = face0.normals[2]
-    check("glb llmesh: normal Y-up (0,1,0) -> Z-up (0,0,1)", abs(n0x) < 1e-3f && abs(n0y) < 1e-3f && abs(n0z - 1.0f) < 1e-3f, "n=($n0x,$n0y,$n0z)")
+    val n0x = face0.normals[0]
+    val n0y = face0.normals[1]
+    val n0z = face0.normals[2]
+    check(
+        "glb llmesh: normal Y-up (0,1,0) -> Z-up (0,0,1)",
+        abs(n0x) < 1e-3f && abs(n0y) < 1e-3f && abs(n0z - 1.0f) < 1e-3f,
+        "n=($n0x,$n0y,$n0z)",
+    )
 
     // 3. Rigged mesh with > 4 joint weights per vertex (JOINTS_0/WEIGHTS_0 + JOINTS_1/WEIGHTS_1).
     val riggedGlb = buildRiggedGlbWithSixWeights()
@@ -104,10 +131,16 @@ fun runGltfTranscoderTests(check: (String, Boolean, String) -> Unit) {
         riggedRes.loss.entries.any { it.contains("joint weights") && it.contains("4") },
         riggedRes.loss.render(),
     )
-    val rigObj = riggedRes.pkg.scene.objects.single()
+    val rigObj =
+        riggedRes.pkg.scene.objects
+            .single()
     val decodedRig = LlMeshEncoder.decode(riggedRes.pkg.entries.getValue("assets/${rigObj.sculptTexture}"), JvmZlibCodec.inflater)
     check("glb rigged: skin block present with joint_names", decodedRig.skin?.arr("joint_names")?.size == 6, "${decodedRig.skin}")
-    val vert0Weights = decodedRig.highLod[0].weights?.get(0).orEmpty()
+    val vert0Weights =
+        decodedRig.highLod[0]
+            .weights
+            ?.get(0)
+            .orEmpty()
     val wSum = vert0Weights.sumOf { it.weight.toDouble() }
     check(
         "glb rigged: per-vertex weights clamped to 4 and renormalized to 1.0",
@@ -126,7 +159,13 @@ fun runGltfTranscoderTests(check: (String, Boolean, String) -> Unit) {
         rootPart.materials == 8 && childPart.materials == 2 && childPart.parentId == rootPart.id,
         "root=${rootPart.materials}, child=${childPart.materials}, parent=${childPart.parentId}",
     )
-    check("glb >8 materials: explicit loss report entry", splitRes.loss.entries.any { it.contains("split deterministically") }, splitRes.loss.render())
+    check(
+        "glb >8 materials: explicit loss report entry",
+        splitRes.loss.entries.any {
+            it.contains("split deterministically")
+        },
+        splitRes.loss.render(),
+    )
     check("glb >8 materials: resulting package passes WorldValidator", splitRes.pkg.validate().ok, splitRes.pkg.validate().render())
 
     // 5. Mesh exceeding 65,534 vertices in a single face -> rejected cleanly.
@@ -137,7 +176,11 @@ fun runGltfTranscoderTests(check: (String, Boolean, String) -> Unit) {
     // 6. Texture exceeding 2048 px -> rejected cleanly (no silent downscale).
     val bigTexGlb = buildGlbWithPngDimensions(width = 4096, height = 64)
     val bigTexErr = expectGltfError { GltfImporter.importGlb(bigTexGlb, title = "Oversized Texture") }
-    check("glb >2048px texture: rejected with clear error", bigTexErr != null && bigTexErr.contains("4096x64") && bigTexErr.contains("2048"), "$bigTexErr")
+    check(
+        "glb >2048px texture: rejected with clear error",
+        bigTexErr != null && bigTexErr.contains("4096x64") && bigTexErr.contains("2048"),
+        "$bigTexErr",
+    )
 
     // 7. Draco & KTX2/BasisU extensions -> rejected cleanly.
     val dracoGlb = buildMinimalGlbWithExtensions(extensionsRequired = listOf(GlbParser.EXT_DRACO))
@@ -167,7 +210,9 @@ fun runGltfTranscoderTests(check: (String, Boolean, String) -> Unit) {
     // 10. Higher-poly mesh (>12 tris) exercises LOD decimation across medium/low/lowest.
     val gridGlb = buildDenseGridGlb(cellsPerSide = 20)
     val gridRes = GltfImporter.importGlb(gridGlb, title = "Dense Grid", id = "glb-lod-1")
-    val gridObj = gridRes.pkg.scene.objects.single()
+    val gridObj =
+        gridRes.pkg.scene.objects
+            .single()
     val decodedGrid = LlMeshEncoder.decode(gridRes.pkg.entries.getValue("assets/${gridObj.sculptTexture}"), JvmZlibCodec.inflater)
     val highTris = decodedGrid.highLod[0].indices.size / 3
     val lowestTris = decodedGrid.lowestLod[0].indices.size / 3
@@ -179,16 +224,20 @@ fun runGltfTranscoderTests(check: (String, Boolean, String) -> Unit) {
     check("glb lod decimation: validates clean", gridRes.pkg.validate().ok, gridRes.pkg.validate().render())
 }
 
-private fun expectGltfError(block: () -> Unit): String? = try {
-    block()
-    null
-} catch (e: GltfImportException) {
-    e.message ?: e::class.simpleName
-}
+private fun expectGltfError(block: () -> Unit): String? =
+    try {
+        block()
+        null
+    } catch (e: GltfImportException) {
+        e.message ?: e::class.simpleName
+    }
 
 // --- Synthetic GLB builders (pure Kotlin, zero external files) ---
 
-private fun packGlb(json: String, bin: ByteArray): ByteArray {
+private fun packGlb(
+    json: String,
+    bin: ByteArray,
+): ByteArray {
     val jsonRaw = json.encodeToByteArray()
     val jsonPad = (4 - (jsonRaw.size % 4)) % 4
     val jsonChunkLen = jsonRaw.size + jsonPad
@@ -216,7 +265,11 @@ private fun packGlb(json: String, bin: ByteArray): ByteArray {
 }
 
 /** Minimal valid PNG header with arbitrary IHDR dimensions (enough for header parsing & asset storage). */
-private fun syntheticPng(width: Int, height: Int, tag: Int = 1): ByteArray {
+private fun syntheticPng(
+    width: Int,
+    height: Int,
+    tag: Int = 1,
+): ByteArray {
     val out = ByteBuilder(40)
     // 8-byte PNG signature
     out.putBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
@@ -227,33 +280,47 @@ private fun syntheticPng(width: Int, height: Int, tag: Int = 1): ByteArray {
     out.putI32BE(height)
     out.putU8(8) // bit depth
     out.putU8(6) // RGBA
-    out.putU8(0); out.putU8(0); out.putU8(0)
+    out.putU8(0)
+    out.putU8(0)
+    out.putU8(0)
     out.putI32BE(tag) // dummy CRC distinguishing textures
     return out.toByteArray()
 }
 
-private fun appendFloats(buf: ByteBuilder, values: FloatArray): Pair<Int, Int> {
+private fun appendFloats(
+    buf: ByteBuilder,
+    values: FloatArray,
+): Pair<Int, Int> {
     while (buf.size % 4 != 0) buf.putU8(0)
     val off = buf.size
     for (v in values) buf.putF32LE(v)
     return off to (buf.size - off)
 }
 
-private fun appendU16s(buf: ByteBuilder, values: IntArray): Pair<Int, Int> {
+private fun appendU16s(
+    buf: ByteBuilder,
+    values: IntArray,
+): Pair<Int, Int> {
     while (buf.size % 4 != 0) buf.putU8(0)
     val off = buf.size
     for (v in values) buf.putU16LE(v)
     return off to (buf.size - off)
 }
 
-private fun appendU8s(buf: ByteBuilder, values: IntArray): Pair<Int, Int> {
+private fun appendU8s(
+    buf: ByteBuilder,
+    values: IntArray,
+): Pair<Int, Int> {
     while (buf.size % 4 != 0) buf.putU8(0)
     val off = buf.size
     for (v in values) buf.putU8(v)
     return off to (buf.size - off)
 }
 
-private fun appendBytes(buf: ByteBuilder, bytes: ByteArray): Pair<Int, Int> {
+private fun appendBytes(
+    buf: ByteBuilder,
+    bytes: ByteArray,
+): Pair<Int, Int> {
     while (buf.size % 4 != 0) buf.putU8(0)
     val off = buf.size
     buf.putBytes(bytes)
@@ -263,27 +330,109 @@ private fun appendBytes(buf: ByteBuilder, bytes: ByteArray): Pair<Int, Int> {
 private fun buildPbrMultiPrimitiveGlb(): ByteArray {
     val bin = ByteBuilder()
     // Primitive 0: top quad in Y-up (y = +1)
-    val p0 = appendFloats(bin, floatArrayOf(
-        -1f, 1f, -1f,  1f, 1f, -1f,  1f, 1f, 1f,  -1f, 1f, 1f,
-    ))
-    val n0 = appendFloats(bin, floatArrayOf(
-        0f, 1f, 0f,  0f, 1f, 0f,  0f, 1f, 0f,  0f, 1f, 0f,
-    ))
-    val uv0 = appendFloats(bin, floatArrayOf(
-        0f, 0f,  1f, 0f,  1f, 0.75f,  0f, 0.75f,
-    ))
+    val p0 =
+        appendFloats(
+            bin,
+            floatArrayOf(
+                -1f,
+                1f,
+                -1f,
+                1f,
+                1f,
+                -1f,
+                1f,
+                1f,
+                1f,
+                -1f,
+                1f,
+                1f,
+            ),
+        )
+    val n0 =
+        appendFloats(
+            bin,
+            floatArrayOf(
+                0f,
+                1f,
+                0f,
+                0f,
+                1f,
+                0f,
+                0f,
+                1f,
+                0f,
+                0f,
+                1f,
+                0f,
+            ),
+        )
+    val uv0 =
+        appendFloats(
+            bin,
+            floatArrayOf(
+                0f,
+                0f,
+                1f,
+                0f,
+                1f,
+                0.75f,
+                0f,
+                0.75f,
+            ),
+        )
     val idx0 = appendU16s(bin, intArrayOf(0, 1, 2, 0, 2, 3))
 
     // Primitive 1: bottom quad in Y-up (y = -1)
-    val p1 = appendFloats(bin, floatArrayOf(
-        -1f, -1f, -1f,  1f, -1f, -1f,  1f, -1f, 1f,  -1f, -1f, 1f,
-    ))
-    val n1 = appendFloats(bin, floatArrayOf(
-        0f, -1f, 0f,  0f, -1f, 0f,  0f, -1f, 0f,  0f, -1f, 0f,
-    ))
-    val uv1 = appendFloats(bin, floatArrayOf(
-        0f, 0f,  1f, 0f,  1f, 1f,  0f, 1f,
-    ))
+    val p1 =
+        appendFloats(
+            bin,
+            floatArrayOf(
+                -1f,
+                -1f,
+                -1f,
+                1f,
+                -1f,
+                -1f,
+                1f,
+                -1f,
+                1f,
+                -1f,
+                -1f,
+                1f,
+            ),
+        )
+    val n1 =
+        appendFloats(
+            bin,
+            floatArrayOf(
+                0f,
+                -1f,
+                0f,
+                0f,
+                -1f,
+                0f,
+                0f,
+                -1f,
+                0f,
+                0f,
+                -1f,
+                0f,
+            ),
+        )
+    val uv1 =
+        appendFloats(
+            bin,
+            floatArrayOf(
+                0f,
+                0f,
+                1f,
+                0f,
+                1f,
+                1f,
+                0f,
+                1f,
+            ),
+        )
     val idx1 = appendU16s(bin, intArrayOf(0, 2, 1, 0, 3, 2))
 
     val imgAlbedo = appendBytes(bin, syntheticPng(256, 256, tag = 101))
@@ -291,188 +440,257 @@ private fun buildPbrMultiPrimitiveGlb(): ByteArray {
     val imgMr = appendBytes(bin, syntheticPng(256, 256, tag = 103))
 
     val binBytes = bin.toByteArray()
-    val json = """
-    {
-      "asset": {"version": "2.0"},
-      "extensionsUsed": ["KHR_texture_transform"],
-      "scene": 0,
-      "scenes": [{"nodes": [0]}],
-      "nodes": [{"name": "PbrCrate", "mesh": 0, "translation": [2.0, 1.0, -3.0]}],
-      "meshes": [{
-        "name": "CrateMesh",
-        "primitives": [
-          {"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0},
-          {"attributes": {"POSITION": 4, "NORMAL": 5, "TEXCOORD_0": 6}, "indices": 7, "material": 1}
-        ]
-      }],
-      "materials": [
+    val json =
+        """
         {
-          "name": "PaintedWood",
-          "pbrMetallicRoughness": {
-            "baseColorFactor": [0.9, 0.8, 0.7, 0.85],
-            "baseColorTexture": {
-              "index": 0,
-              "extensions": {"KHR_texture_transform": {"offset": [0.1, 0.2], "rotation": 0.5, "scale": [2.0, 2.0]}}
+          "asset": {"version": "2.0"},
+          "extensionsUsed": ["KHR_texture_transform"],
+          "scene": 0,
+          "scenes": [{"nodes": [0]}],
+          "nodes": [{"name": "PbrCrate", "mesh": 0, "translation": [2.0, 1.0, -3.0]}],
+          "meshes": [{
+            "name": "CrateMesh",
+            "primitives": [
+              {"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0},
+              {"attributes": {"POSITION": 4, "NORMAL": 5, "TEXCOORD_0": 6}, "indices": 7, "material": 1}
+            ]
+          }],
+          "materials": [
+            {
+              "name": "PaintedWood",
+              "pbrMetallicRoughness": {
+                "baseColorFactor": [0.9, 0.8, 0.7, 0.85],
+                "baseColorTexture": {
+                  "index": 0,
+                  "extensions": {"KHR_texture_transform": {"offset": [0.1, 0.2], "rotation": 0.5, "scale": [2.0, 2.0]}}
+                },
+                "metallicFactor": 0.1,
+                "roughnessFactor": 0.6,
+                "metallicRoughnessTexture": {"index": 2}
+              },
+              "normalTexture": {"index": 1, "scale": 1.0},
+              "alphaMode": "MASK",
+              "alphaCutoff": 0.4,
+              "doubleSided": true
             },
-            "metallicFactor": 0.1,
-            "roughnessFactor": 0.6,
-            "metallicRoughnessTexture": {"index": 2}
-          },
-          "normalTexture": {"index": 1, "scale": 1.0},
-          "alphaMode": "MASK",
-          "alphaCutoff": 0.4,
-          "doubleSided": true
-        },
-        {
-          "name": "MetalTrim",
-          "pbrMetallicRoughness": {
-            "baseColorFactor": [0.5, 0.5, 0.55, 1.0],
-            "metallicFactor": 0.9,
-            "roughnessFactor": 0.25
-          }
+            {
+              "name": "MetalTrim",
+              "pbrMetallicRoughness": {
+                "baseColorFactor": [0.5, 0.5, 0.55, 1.0],
+                "metallicFactor": 0.9,
+                "roughnessFactor": 0.25
+              }
+            }
+          ],
+          "textures": [{"source": 0}, {"source": 1}, {"source": 2}],
+          "images": [
+            {"name": "albedo", "bufferView": 8, "mimeType": "image/png"},
+            {"name": "normal", "bufferView": 9, "mimeType": "image/png"},
+            {"name": "mr", "bufferView": 10, "mimeType": "image/png"}
+          ],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": ${p0.first}, "byteLength": ${p0.second}},
+            {"buffer": 0, "byteOffset": ${n0.first}, "byteLength": ${n0.second}},
+            {"buffer": 0, "byteOffset": ${uv0.first}, "byteLength": ${uv0.second}},
+            {"buffer": 0, "byteOffset": ${idx0.first}, "byteLength": ${idx0.second}},
+            {"buffer": 0, "byteOffset": ${p1.first}, "byteLength": ${p1.second}},
+            {"buffer": 0, "byteOffset": ${n1.first}, "byteLength": ${n1.second}},
+            {"buffer": 0, "byteOffset": ${uv1.first}, "byteLength": ${uv1.second}},
+            {"buffer": 0, "byteOffset": ${idx1.first}, "byteLength": ${idx1.second}},
+            {"buffer": 0, "byteOffset": ${imgAlbedo.first}, "byteLength": ${imgAlbedo.second}},
+            {"buffer": 0, "byteOffset": ${imgNormal.first}, "byteLength": ${imgNormal.second}},
+            {"buffer": 0, "byteOffset": ${imgMr.first}, "byteLength": ${imgMr.second}}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+            {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+            {"bufferView": 4, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 5, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 6, "componentType": 5126, "count": 4, "type": "VEC2"},
+            {"bufferView": 7, "componentType": 5123, "count": 6, "type": "SCALAR"}
+          ],
+          "buffers": [{"byteLength": ${binBytes.size}}]
         }
-      ],
-      "textures": [{"source": 0}, {"source": 1}, {"source": 2}],
-      "images": [
-        {"name": "albedo", "bufferView": 8, "mimeType": "image/png"},
-        {"name": "normal", "bufferView": 9, "mimeType": "image/png"},
-        {"name": "mr", "bufferView": 10, "mimeType": "image/png"}
-      ],
-      "bufferViews": [
-        {"buffer": 0, "byteOffset": ${p0.first}, "byteLength": ${p0.second}},
-        {"buffer": 0, "byteOffset": ${n0.first}, "byteLength": ${n0.second}},
-        {"buffer": 0, "byteOffset": ${uv0.first}, "byteLength": ${uv0.second}},
-        {"buffer": 0, "byteOffset": ${idx0.first}, "byteLength": ${idx0.second}},
-        {"buffer": 0, "byteOffset": ${p1.first}, "byteLength": ${p1.second}},
-        {"buffer": 0, "byteOffset": ${n1.first}, "byteLength": ${n1.second}},
-        {"buffer": 0, "byteOffset": ${uv1.first}, "byteLength": ${uv1.second}},
-        {"buffer": 0, "byteOffset": ${idx1.first}, "byteLength": ${idx1.second}},
-        {"buffer": 0, "byteOffset": ${imgAlbedo.first}, "byteLength": ${imgAlbedo.second}},
-        {"buffer": 0, "byteOffset": ${imgNormal.first}, "byteLength": ${imgNormal.second}},
-        {"buffer": 0, "byteOffset": ${imgMr.first}, "byteLength": ${imgMr.second}}
-      ],
-      "accessors": [
-        {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
-        {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
-        {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
-        {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
-        {"bufferView": 4, "componentType": 5126, "count": 4, "type": "VEC3"},
-        {"bufferView": 5, "componentType": 5126, "count": 4, "type": "VEC3"},
-        {"bufferView": 6, "componentType": 5126, "count": 4, "type": "VEC2"},
-        {"bufferView": 7, "componentType": 5123, "count": 6, "type": "SCALAR"}
-      ],
-      "buffers": [{"byteLength": ${binBytes.size}}]
-    }
-    """.trimIndent()
+        """.trimIndent()
     return packGlb(json, binBytes)
 }
 
 private fun buildRiggedGlbWithSixWeights(): ByteArray {
     val bin = ByteBuilder()
-    val pos = appendFloats(bin, floatArrayOf(0f, 0f, 0f,  1f, 0f, 0f,  0f, 1f, 0f,  0f, 0f, 1f))
+    val pos = appendFloats(bin, floatArrayOf(0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
     val idx = appendU16s(bin, intArrayOf(0, 1, 2, 0, 2, 3))
-    val j0 = appendU8s(bin, intArrayOf(
-        0, 1, 2, 3,
-        0, 1, 2, 3,
-        0, 1, 2, 3,
-        0, 1, 2, 3,
-    ))
-    val w0 = appendFloats(bin, floatArrayOf(
-        0.30f, 0.25f, 0.20f, 0.15f,
-        0.30f, 0.25f, 0.20f, 0.15f,
-        0.30f, 0.25f, 0.20f, 0.15f,
-        0.30f, 0.25f, 0.20f, 0.15f,
-    ))
-    val j1 = appendU8s(bin, intArrayOf(
-        4, 5, 0, 0,
-        4, 5, 0, 0,
-        4, 5, 0, 0,
-        4, 5, 0, 0,
-    ))
-    val w1 = appendFloats(bin, floatArrayOf(
-        0.06f, 0.04f, 0f, 0f,
-        0.06f, 0.04f, 0f, 0f,
-        0.06f, 0.04f, 0f, 0f,
-        0.06f, 0.04f, 0f, 0f,
-    ))
+    val j0 =
+        appendU8s(
+            bin,
+            intArrayOf(
+                0,
+                1,
+                2,
+                3,
+                0,
+                1,
+                2,
+                3,
+                0,
+                1,
+                2,
+                3,
+                0,
+                1,
+                2,
+                3,
+            ),
+        )
+    val w0 =
+        appendFloats(
+            bin,
+            floatArrayOf(
+                0.30f,
+                0.25f,
+                0.20f,
+                0.15f,
+                0.30f,
+                0.25f,
+                0.20f,
+                0.15f,
+                0.30f,
+                0.25f,
+                0.20f,
+                0.15f,
+                0.30f,
+                0.25f,
+                0.20f,
+                0.15f,
+            ),
+        )
+    val j1 =
+        appendU8s(
+            bin,
+            intArrayOf(
+                4,
+                5,
+                0,
+                0,
+                4,
+                5,
+                0,
+                0,
+                4,
+                5,
+                0,
+                0,
+                4,
+                5,
+                0,
+                0,
+            ),
+        )
+    val w1 =
+        appendFloats(
+            bin,
+            floatArrayOf(
+                0.06f,
+                0.04f,
+                0f,
+                0f,
+                0.06f,
+                0.04f,
+                0f,
+                0f,
+                0.06f,
+                0.04f,
+                0f,
+                0f,
+                0.06f,
+                0.04f,
+                0f,
+                0f,
+            ),
+        )
     val ibms = FloatArray(6 * 16) { k -> if ((k % 16) % 5 == 0) 1f else 0f }
     val ibmBv = appendFloats(bin, ibms)
     val binBytes = bin.toByteArray()
 
-    val json = """
-    {
-      "asset": {"version": "2.0"},
-      "scene": 0,
-      "scenes": [{"nodes": [0]}],
-      "nodes": [
-        {"name": "RiggedChar", "mesh": 0, "skin": 0},
-        {"name": "mPelvis"}, {"name": "mTorso"}, {"name": "mChest"},
-        {"name": "mNeck"}, {"name": "mHead"}, {"name": "mShoulderLeft"}
-      ],
-      "skins": [{"joints": [1, 2, 3, 4, 5, 6], "inverseBindMatrices": 6}],
-      "meshes": [{
-        "name": "RigMesh",
-        "primitives": [{
-          "attributes": {"POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3, "JOINTS_1": 4, "WEIGHTS_1": 5},
-          "indices": 1
-        }]
-      }],
-      "bufferViews": [
-        {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
-        {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}},
-        {"buffer": 0, "byteOffset": ${j0.first}, "byteLength": ${j0.second}},
-        {"buffer": 0, "byteOffset": ${w0.first}, "byteLength": ${w0.second}},
-        {"buffer": 0, "byteOffset": ${j1.first}, "byteLength": ${j1.second}},
-        {"buffer": 0, "byteOffset": ${w1.first}, "byteLength": ${w1.second}},
-        {"buffer": 0, "byteOffset": ${ibmBv.first}, "byteLength": ${ibmBv.second}}
-      ],
-      "accessors": [
-        {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
-        {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"},
-        {"bufferView": 2, "componentType": 5121, "count": 4, "type": "VEC4"},
-        {"bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC4"},
-        {"bufferView": 4, "componentType": 5121, "count": 4, "type": "VEC4"},
-        {"bufferView": 5, "componentType": 5126, "count": 4, "type": "VEC4"},
-        {"bufferView": 6, "componentType": 5126, "count": 6, "type": "MAT4"}
-      ],
-      "buffers": [{"byteLength": ${binBytes.size}}]
-    }
-    """.trimIndent()
+    val json =
+        """
+        {
+          "asset": {"version": "2.0"},
+          "scene": 0,
+          "scenes": [{"nodes": [0]}],
+          "nodes": [
+            {"name": "RiggedChar", "mesh": 0, "skin": 0},
+            {"name": "mPelvis"}, {"name": "mTorso"}, {"name": "mChest"},
+            {"name": "mNeck"}, {"name": "mHead"}, {"name": "mShoulderLeft"}
+          ],
+          "skins": [{"joints": [1, 2, 3, 4, 5, 6], "inverseBindMatrices": 6}],
+          "meshes": [{
+            "name": "RigMesh",
+            "primitives": [{
+              "attributes": {"POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3, "JOINTS_1": 4, "WEIGHTS_1": 5},
+              "indices": 1
+            }]
+          }],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
+            {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}},
+            {"buffer": 0, "byteOffset": ${j0.first}, "byteLength": ${j0.second}},
+            {"buffer": 0, "byteOffset": ${w0.first}, "byteLength": ${w0.second}},
+            {"buffer": 0, "byteOffset": ${j1.first}, "byteLength": ${j1.second}},
+            {"buffer": 0, "byteOffset": ${w1.first}, "byteLength": ${w1.second}},
+            {"buffer": 0, "byteOffset": ${ibmBv.first}, "byteLength": ${ibmBv.second}}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"},
+            {"bufferView": 2, "componentType": 5121, "count": 4, "type": "VEC4"},
+            {"bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC4"},
+            {"bufferView": 4, "componentType": 5121, "count": 4, "type": "VEC4"},
+            {"bufferView": 5, "componentType": 5126, "count": 4, "type": "VEC4"},
+            {"bufferView": 6, "componentType": 5126, "count": 6, "type": "MAT4"}
+          ],
+          "buffers": [{"byteLength": ${binBytes.size}}]
+        }
+        """.trimIndent()
     return packGlb(json, binBytes)
 }
 
 private fun buildManyMaterialsGlb(materialCount: Int): ByteArray {
     val bin = ByteBuilder()
-    val pos = appendFloats(bin, floatArrayOf(0f, 0f, 0f,  1f, 0f, 0f,  0f, 1f, 0f,  0f, 0f, 1f))
+    val pos = appendFloats(bin, floatArrayOf(0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
     val idx = appendU16s(bin, intArrayOf(0, 1, 2, 0, 2, 3))
     val binBytes = bin.toByteArray()
 
-    val primsJson = (0 until materialCount).joinToString(",") { m ->
-        """{"attributes": {"POSITION": 0}, "indices": 1, "material": $m}"""
-    }
-    val matsJson = (0 until materialCount).joinToString(",") { m ->
-        val r = (m + 1) / (materialCount + 1.0)
-        """{"name": "Mat_$m", "pbrMetallicRoughness": {"baseColorFactor": [$r, 0.5, 0.5, 1.0]}}"""
-    }
-    val json = """
-    {
-      "asset": {"version": "2.0"},
-      "scene": 0,
-      "scenes": [{"nodes": [0]}],
-      "nodes": [{"name": "MultiMatMesh", "mesh": 0}],
-      "meshes": [{"name": "MultiMat", "primitives": [$primsJson]}],
-      "materials": [$matsJson],
-      "bufferViews": [
-        {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
-        {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
-      ],
-      "accessors": [
-        {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
-        {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}
-      ],
-      "buffers": [{"byteLength": ${binBytes.size}}]
-    }
-    """.trimIndent()
+    val primsJson =
+        (0 until materialCount).joinToString(",") { m ->
+            """{"attributes": {"POSITION": 0}, "indices": 1, "material": $m}"""
+        }
+    val matsJson =
+        (0 until materialCount).joinToString(",") { m ->
+            val r = (m + 1) / (materialCount + 1.0)
+            """{"name": "Mat_$m", "pbrMetallicRoughness": {"baseColorFactor": [$r, 0.5, 0.5, 1.0]}}"""
+        }
+    val json =
+        """
+        {
+          "asset": {"version": "2.0"},
+          "scene": 0,
+          "scenes": [{"nodes": [0]}],
+          "nodes": [{"name": "MultiMatMesh", "mesh": 0}],
+          "meshes": [{"name": "MultiMat", "primitives": [$primsJson]}],
+          "materials": [$matsJson],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
+            {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}
+          ],
+          "buffers": [{"byteLength": ${binBytes.size}}]
+        }
+        """.trimIndent()
     return packGlb(json, binBytes)
 }
 
@@ -481,39 +699,44 @@ private fun buildOversizedVertexFaceGlb(vertexCount: Int): ByteArray {
     val pos = appendFloats(bin, FloatArray(vertexCount * 3) { 0.1f })
     val idx = appendU16s(bin, intArrayOf(0, 1, 2))
     val binBytes = bin.toByteArray()
-    val json = """
-    {
-      "asset": {"version": "2.0"},
-      "scene": 0,
-      "scenes": [{"nodes": [0]}],
-      "nodes": [{"name": "Huge", "mesh": 0}],
-      "meshes": [{"name": "HugeMesh", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
-      "bufferViews": [
-        {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
-        {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
-      ],
-      "accessors": [
-        {"bufferView": 0, "componentType": 5126, "count": $vertexCount, "type": "VEC3"},
-        {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}
-      ],
-      "buffers": [{"byteLength": ${binBytes.size}}]
-    }
-    """.trimIndent()
+    val json =
+        """
+        {
+          "asset": {"version": "2.0"},
+          "scene": 0,
+          "scenes": [{"nodes": [0]}],
+          "nodes": [{"name": "Huge", "mesh": 0}],
+          "meshes": [{"name": "HugeMesh", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
+            {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": $vertexCount, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"}
+          ],
+          "buffers": [{"byteLength": ${binBytes.size}}]
+        }
+        """.trimIndent()
     return packGlb(json, binBytes)
 }
 
-private fun buildGlbWithPngDimensions(width: Int, height: Int): ByteArray {
+private fun buildGlbWithPngDimensions(
+    width: Int,
+    height: Int,
+): ByteArray {
     val bin = ByteBuilder()
     val img = appendBytes(bin, syntheticPng(width, height, tag = 777))
     val binBytes = bin.toByteArray()
-    val json = """
-    {
-      "asset": {"version": "2.0"},
-      "images": [{"name": "HugeTex", "bufferView": 0, "mimeType": "image/png"}],
-      "bufferViews": [{"buffer": 0, "byteOffset": ${img.first}, "byteLength": ${img.second}}],
-      "buffers": [{"byteLength": ${binBytes.size}}]
-    }
-    """.trimIndent()
+    val json =
+        """
+        {
+          "asset": {"version": "2.0"},
+          "images": [{"name": "HugeTex", "bufferView": 0, "mimeType": "image/png"}],
+          "bufferViews": [{"buffer": 0, "byteOffset": ${img.first}, "byteLength": ${img.second}}],
+          "buffers": [{"byteLength": ${binBytes.size}}]
+        }
+        """.trimIndent()
     return packGlb(json, binBytes)
 }
 
@@ -529,35 +752,36 @@ private fun buildMinimalGlbWithExtensions(
 
 private fun buildMorphAndOptionalExtGlb(): ByteArray {
     val bin = ByteBuilder()
-    val pos = appendFloats(bin, floatArrayOf(0f, 0f, 0f,  1f, 0f, 0f,  0f, 1f, 0f,  0f, 0f, 1f))
+    val pos = appendFloats(bin, floatArrayOf(0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
     val idx = appendU16s(bin, intArrayOf(0, 1, 2, 0, 2, 3))
     val binBytes = bin.toByteArray()
-    val json = """
-    {
-      "asset": {"version": "2.0"},
-      "extensionsUsed": ["KHR_materials_clearcoat"],
-      "scene": 0,
-      "scenes": [{"nodes": [0]}],
-      "nodes": [{"name": "MorphObj", "mesh": 0}],
-      "meshes": [{
-        "name": "MorphMesh",
-        "primitives": [{
-          "attributes": {"POSITION": 0},
-          "indices": 1,
-          "targets": [{"POSITION": 0}]
-        }]
-      }],
-      "bufferViews": [
-        {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
-        {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
-      ],
-      "accessors": [
-        {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
-        {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}
-      ],
-      "buffers": [{"byteLength": ${binBytes.size}}]
-    }
-    """.trimIndent()
+    val json =
+        """
+        {
+          "asset": {"version": "2.0"},
+          "extensionsUsed": ["KHR_materials_clearcoat"],
+          "scene": 0,
+          "scenes": [{"nodes": [0]}],
+          "nodes": [{"name": "MorphObj", "mesh": 0}],
+          "meshes": [{
+            "name": "MorphMesh",
+            "primitives": [{
+              "attributes": {"POSITION": 0},
+              "indices": 1,
+              "targets": [{"POSITION": 0}]
+            }]
+          }],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
+            {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}
+          ],
+          "buffers": [{"byteLength": ${binBytes.size}}]
+        }
+        """.trimIndent()
     return packGlb(json, binBytes)
 }
 
@@ -566,24 +790,25 @@ private fun buildScaledBoxGlb(extent: Float): ByteArray {
     val pos = appendFloats(bin, floatArrayOf(0f, 0f, 0f, extent, 0f, 0f, 0f, extent, 0f, 0f, 0f, extent))
     val idx = appendU16s(bin, intArrayOf(0, 1, 2, 0, 2, 3))
     val binBytes = bin.toByteArray()
-    val json = """
-    {
-      "asset": {"version": "2.0"},
-      "scene": 0,
-      "scenes": [{"nodes": [0]}],
-      "nodes": [{"name": "GiantObj", "mesh": 0}],
-      "meshes": [{"name": "GiantMesh", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
-      "bufferViews": [
-        {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
-        {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
-      ],
-      "accessors": [
-        {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
-        {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}
-      ],
-      "buffers": [{"byteLength": ${binBytes.size}}]
-    }
-    """.trimIndent()
+    val json =
+        """
+        {
+          "asset": {"version": "2.0"},
+          "scene": 0,
+          "scenes": [{"nodes": [0]}],
+          "nodes": [{"name": "GiantObj", "mesh": 0}],
+          "meshes": [{"name": "GiantMesh", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
+            {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}
+          ],
+          "buffers": [{"byteLength": ${binBytes.size}}]
+        }
+        """.trimIndent()
     return packGlb(json, binBytes)
 }
 
@@ -607,31 +832,36 @@ private fun buildDenseGridGlb(cellsPerSide: Int): ByteArray {
             val i1 = i0 + 1
             val i2 = i0 + vertsPerSide
             val i3 = i2 + 1
-            idxList += i0; idxList += i1; idxList += i3
-            idxList += i0; idxList += i3; idxList += i2
+            idxList += i0
+            idxList += i1
+            idxList += i3
+            idxList += i0
+            idxList += i3
+            idxList += i2
         }
     }
     val bin = ByteBuilder()
     val pos = appendFloats(bin, posArr)
     val idx = appendU16s(bin, idxList.toIntArray())
     val binBytes = bin.toByteArray()
-    val json = """
-    {
-      "asset": {"version": "2.0"},
-      "scene": 0,
-      "scenes": [{"nodes": [0]}],
-      "nodes": [{"name": "GridNode", "mesh": 0}],
-      "meshes": [{"name": "GridMesh", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
-      "bufferViews": [
-        {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
-        {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
-      ],
-      "accessors": [
-        {"bufferView": 0, "componentType": 5126, "count": ${vertsPerSide * vertsPerSide}, "type": "VEC3"},
-        {"bufferView": 1, "componentType": 5123, "count": ${idxList.size}, "type": "SCALAR"}
-      ],
-      "buffers": [{"byteLength": ${binBytes.size}}]
-    }
-    """.trimIndent()
+    val json =
+        """
+        {
+          "asset": {"version": "2.0"},
+          "scene": 0,
+          "scenes": [{"nodes": [0]}],
+          "nodes": [{"name": "GridNode", "mesh": 0}],
+          "meshes": [{"name": "GridMesh", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": ${pos.first}, "byteLength": ${pos.second}},
+            {"buffer": 0, "byteOffset": ${idx.first}, "byteLength": ${idx.second}}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": ${vertsPerSide * vertsPerSide}, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5123, "count": ${idxList.size}, "type": "SCALAR"}
+          ],
+          "buffers": [{"byteLength": ${binBytes.size}}]
+        }
+        """.trimIndent()
     return packGlb(json, binBytes)
 }
