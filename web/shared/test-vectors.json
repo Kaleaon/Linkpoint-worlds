@@ -1,0 +1,58 @@
+{
+  "now_unix": 1700000100,
+  "vectors": [
+    {
+      "expected_manifold": "sphere",
+      "expected_radius": 72,
+      "expected_status": "verified",
+      "expected_world_name": "Solstice Sphere",
+      "name": "valid_sphere",
+      "token": "eyJleHAiOjQxMDI0NDQ4MDAsImlhdCI6MTcwMDAwMDAwMCwibSI6InNwaGVyZSIsIm4iOiJTb2xzdGljZSBTcGhlcmUiLCJwayI6IjExcVlBWUt4Q3JmVlNfN1R5V1FIT2c3aGN2UGFwaU1scndJYWFQY0hVUm8iLCJyIjo3Miwic2QiOiIxMjM0NTY3ODkiLCJzaWciOiJuWGVlVVhHSFZldFAtVnM0TGx6bDl4Y2FlV2xhYnV1YkhLakZWa2czSjdBWWE4VE4yVUdUMENFYWRGRXhsbE9uM1BudXNHYWJZb21lRXJfbWd2YzdBZyIsInQiOiJscHRpY2tldDFfZXlKaElqcGJJakV5Tnk0d0xqQXVNVG8wTkRNeklsMHNJbTRpT2lKa056VmhPVGd3TVRneVlqRXdZV0kzWkRVMFltWmxaRE5qT1RZME1EY3pZVEJsWlRFM01tWXpaR0ZoTmpJek1qVmhaakF5TVdFMk9HWTNNRGMxTVRGaElpd2ljaUk2SW1oMGRIQnpPaTh2Y21Wc1lYa3ViR2x1YTNCdmFXNTBMbmR2Y214a0luMCIsInRwIjoiUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSSIsInYiOjF9"
+    },
+    {
+      "expected_manifold": "ring",
+      "expected_radius": 256,
+      "expected_status": "verified",
+      "expected_world_name": "Orbital Ring",
+      "name": "valid_ring_group",
+      "token": "eyJleHAiOjQxMDI0NDQ4MDAsImlhdCI6MTcwMDAwMDAwMCwibSI6InJpbmciLCJuIjoiT3JiaXRhbCBSaW5nIiwicGsiOiIxMXFZQVlLeENyZlZTXzdUeVdRSE9nN2hjdlBhcGlNbHJ3SWFhUGNIVVJvIiwiciI6MjU2LCJzZCI6Ijk4NzY1NDMyMSIsInNpZyI6IlhUeUxGZDhUVHdhSlBSbXlianF5ak8zWXlsMDNMXzNHWFNYQVRjTE5sVE5DaF9MRy1FaVhfRWh4RVBsLWxWYUpyY3hkdFpYaXVQTUZick9SdGl3eERRIiwidCI6ImxwdGlja2V0MV9leUpoSWpwYklqRXlOeTR3TGpBdU1UbzBORE16SWwwc0ltNGlPaUprTnpWaE9UZ3dNVGd5WWpFd1lXSTNaRFUwWW1abFpETmpPVFkwTURjellUQmxaVEUzTW1ZelpHRmhOakl6TWpWaFpqQXlNV0UyT0dZM01EYzFNVEZoSWl3aWNpSTZJbWgwZEhCek9pOHZjbVZzWVhrdWJHbHVhM0J2YVc1MExuZHZjbXhrSW4wIiwidHAiOiJKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRIiwidiI6MX0"
+    },
+    {
+      "expected_status": "invalid_signature",
+      "name": "tampered_world_name",
+      "token": "eyJleHAiOjQxMDI0NDQ4MDAsImlhdCI6MTcwMDAwMDAwMCwibSI6InNwaGVyZSIsIm4iOiJIaWphY2tlZCBXb3JsZCIsInBrIjoiMTFxWUFZS3hDcmZWU183VHlXUUhPZzdoY3ZQYXBpTWxyd0lhYVBjSFVSbyIsInIiOjcyLCJzZCI6IjEyMzQ1Njc4OSIsInNpZyI6Im5YZWVVWEdIVmV0UC1WczRMbHpsOXhjYWVXbGFidXViSEtqRlZrZzNKN0FZYThUTjJVR1QwQ0VhZEZFeGxsT24zUG51c0dhYllvbWVFcl9tZ3ZjN0FnIiwidCI6ImxwdGlja2V0MV9leUpoSWpwYklqRXlOeTR3TGpBdU1UbzBORE16SWwwc0ltNGlPaUprTnpWaE9UZ3dNVGd5WWpFd1lXSTNaRFUwWW1abFpETmpPVFkwTURjellUQmxaVEUzTW1ZelpHRmhOakl6TWpWaFpqQXlNV0UyT0dZM01EYzFNVEZoSWl3aWNpSTZJbWgwZEhCek9pOHZjbVZzWVhrdWJHbHVhM0J2YVc1MExuZHZjbXhrSW4wIiwidHAiOiJRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtJIiwidiI6MX0"
+    },
+    {
+      "expected_status": "invalid_signature",
+      "name": "mutated_signature",
+      "token": "eyJleHAiOjQxMDI0NDQ4MDAsImlhdCI6MTcwMDAwMDAwMCwibSI6InNwaGVyZSIsIm4iOiJTb2xzdGljZSBTcGhlcmUiLCJwayI6IjExcVlBWUt4Q3JmVlNfN1R5V1FIT2c3aGN2UGFwaU1scndJYWFQY0hVUm8iLCJyIjo3Miwic2QiOiIxMjM0NTY3ODkiLCJzaWciOiJZbmVlVVhHSFZldFAtVnM0TGx6bDl4Y2FlV2xhYnV1YkhLakZWa2czSjdBWWE4VE4yVUdUMENFYWRGRXhsbE9uM1BudXNHYWJZb21lRXJfbWd2YzdBZyIsInQiOiJscHRpY2tldDFfZXlKaElqcGJJakV5Tnk0d0xqQXVNVG8wTkRNeklsMHNJbTRpT2lKa056VmhPVGd3TVRneVlqRXdZV0kzWkRVMFltWmxaRE5qT1RZME1EY3pZVEJsWlRFM01tWXpaR0ZoTmpJek1qVmhaakF5TVdFMk9HWTNNRGMxTVRGaElpd2ljaUk2SW1oMGRIQnpPaTh2Y21Wc1lYa3ViR2x1YTNCdmFXNTBMbmR2Y214a0luMCIsInRwIjoiUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSSIsInYiOjF9"
+    },
+    {
+      "expected_status": "invalid_signature",
+      "name": "mismatched_pk",
+      "token": "eyJleHAiOjQxMDI0NDQ4MDAsImlhdCI6MTcwMDAwMDAwMCwibSI6InNwaGVyZSIsIm4iOiJTb2xzdGljZSBTcGhlcmUiLCJwayI6IlBVQVh3LWhEaVZxU3R3cW5UUnQtdkp5WUxNOHV4SmFNd00xVjhTcjBaZ3ciLCJyIjo3Miwic2QiOiIxMjM0NTY3ODkiLCJzaWciOiJKX3hXd2QtV3JwaWJrY29UUUxkUlNqTVhhS1YxalRwdF9UcTVreWtOemJHekpFUW5YSlQwN1J1TWJELWxmQko4OW02RE95bm1qU3lqS3pMN2hlQkpCQSIsInQiOiJscHRpY2tldDFfZXlKaElqcGJJakV5Tnk0d0xqQXVNVG8wTkRNeklsMHNJbTRpT2lKa056VmhPVGd3TVRneVlqRXdZV0kzWkRVMFltWmxaRE5qT1RZME1EY3pZVEJsWlRFM01tWXpaR0ZoTmpJek1qVmhaakF5TVdFMk9HWTNNRGMxTVRGaElpd2ljaUk2SW1oMGRIQnpPaTh2Y21Wc1lYa3ViR2x1YTNCdmFXNTBMbmR2Y214a0luMCIsInRwIjoiUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSSIsInYiOjF9"
+    },
+    {
+      "expected_status": "expired",
+      "name": "expired",
+      "token": "eyJleHAiOjE3MDAwMDAwNTAsImlhdCI6MTcwMDAwMDAwMCwibSI6InNwaGVyZSIsIm4iOiJTb2xzdGljZSBTcGhlcmUiLCJwayI6IjExcVlBWUt4Q3JmVlNfN1R5V1FIT2c3aGN2UGFwaU1scndJYWFQY0hVUm8iLCJyIjo3Miwic2QiOiIxMjM0NTY3ODkiLCJzaWciOiJXVkJTbGNrc1FxbkhvMlVRUGw4Umt4NmNCNjZIcjQ4ZVdpNkYzMlNGS1d2UkVhZEs4UnhiSDlCQnBSeEZKMlJEUm82dEpOckhKVlJJcm50RU93U2dDQSIsInQiOiJscHRpY2tldDFfZXlKaElqcGJJakV5Tnk0d0xqQXVNVG8wTkRNeklsMHNJbTRpT2lKa056VmhPVGd3TVRneVlqRXdZV0kzWkRVMFltWmxaRE5qT1RZME1EY3pZVEJsWlRFM01tWXpaR0ZoTmpJek1qVmhaakF5TVdFMk9HWTNNRGMxTVRGaElpd2ljaUk2SW1oMGRIQnpPaTh2Y21Wc1lYa3ViR2x1YTNCdmFXNTBMbmR2Y214a0luMCIsInRwIjoiUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSkNRa0pDUWtKQ1FrSSIsInYiOjF9"
+    },
+    {
+      "expected_error_code": "unsupported_version",
+      "expected_status": "malformed",
+      "name": "unsupported_version",
+      "token": "eyJ2Ijo5OX0"
+    },
+    {
+      "expected_status": "malformed",
+      "name": "malformed_encoding",
+      "token": "!!!not-base64url!!!"
+    },
+    {
+      "expected_status": "legacy",
+      "expected_world_name": "Legacy Planet",
+      "name": "legacy_unsigned",
+      "token": "eyJleHBpcmVzX2F0Ijo0MTAyNDQ0ODAwLCJob3N0X25hbWUiOiJOb3ZhIiwibW9kZSI6ImRpcmVjdCIsInRpY2tldCI6ImxwdGlja2V0MV9leUpoSWpwYklqRXlOeTR3TGpBdU1UbzBORE16SWwwc0ltNGlPaUprTnpWaE9UZ3dNVGd5WWpFd1lXSTNaRFUwWW1abFpETmpPVFkwTURjellUQmxaVEUzTW1ZelpHRmhOakl6TWpWaFpqQXlNV0UyT0dZM01EYzFNVEZoSWl3aWNpSTZJbWgwZEhCek9pOHZjbVZzWVhrdWJHbHVhM0J2YVc1MExuZHZjbXhrSW4wIiwidiI6MSwid29ybGRfbmFtZSI6IkxlZ2FjeSBQbGFuZXQifQ"
+    }
+  ]
+}

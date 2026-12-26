@@ -197,6 +197,8 @@ fun main() {
         val usageText = usage()
         check("usage omits internal A4 CLI seed jargon", "A4 CLI seed" !in usageText)
         check("usage documents --allow-errors", "--allow-errors" in usageText)
+        check("usage documents --replace", "--replace" in usageText)
+        check("usage documents --port", "--port" in usageText)
 
         val manifoldPkg = LpWorldPackage(
             manifest = WorldManifest(
@@ -212,9 +214,12 @@ fun main() {
         val hostManifold = runCatching { homeA.host(manifoldEntry.entryId, inviteCode = null) }
         val manifoldErr = hostManifold.exceptionOrNull()?.message.orEmpty()
         check(
-            "host refuses manifold world without internal jargon",
+            "host refuses manifold world without internal jargon and gives next steps",
             hostManifold.isFailure &&
                 "Manifold host" in manifoldErr &&
+                "explorer create" in manifoldErr &&
+                "--kind classic" in manifoldErr &&
+                "explorer list" in manifoldErr &&
                 "Track B" !in manifoldErr &&
                 "worlds-core" !in manifoldErr &&
                 "world-host" !in manifoldErr,
@@ -638,6 +643,150 @@ fun main() {
         check("hosting seeded starter via CLI exits 0", hostCliCode == 0, "err=$hostCliErr")
         check("hosting seeded starter prints invite link",
             "hosting 'Linkpoint Home'" in hostCliOut && "linkpoint-world://join/127.0.0.1:18805" in hostCliOut)
+        check(
+            "hosting on default loopback prints local-only warning and LAN example",
+            "this machine only" in hostCliOut &&
+                "--bind 0.0.0.0 --host <LAN-IP>" in hostCliOut,
+            "out=$hostCliOut",
+        )
+
+        // -- host --port and loopback detection --------------------------------
+        val (customPortCode, customPortOut, customPortErr) = execCli(
+            "--home", seededDir.absolutePath, "host", "Linkpoint Home", "--port", "18806", "--seconds", "0",
+        )
+        check("host --port 18806 exits 0", customPortCode == 0, "err=$customPortErr")
+        check(
+            "host --port 18806 prints port 18806 in login URI, invite link, and LAN example",
+            "http://127.0.0.1:18806/login" in customPortOut &&
+                "linkpoint-world://join/127.0.0.1:18806" in customPortOut &&
+                "--bind 0.0.0.0 --host <LAN-IP> --port 18806" in customPortOut,
+            "out=$customPortOut",
+        )
+        for (badPort in listOf("0", "65536", "-1", "abc")) {
+            val (badPortCode, _, badPortErr) = execCli(
+                "--home", seededDir.absolutePath, "host", "Linkpoint Home", "--port", badPort, "--seconds", "0",
+            )
+            check(
+                "host rejects invalid --port $badPort with exit code 2",
+                badPortCode == 2 && "--port" in badPortErr,
+                "code=$badPortCode err=$badPortErr",
+            )
+        }
+        check(
+            "isLoopbackAddress identifies 127.0.0.1, localhost, ::1, and [::1]",
+            isLoopbackAddress("127.0.0.1") &&
+                isLoopbackAddress("localhost") &&
+                isLoopbackAddress("::1") &&
+                isLoopbackAddress("[::1]") &&
+                !isLoopbackAddress("0.0.0.0") &&
+                !isLoopbackAddress("192.168.1.25"),
+        )
+        val (lanHostCode, lanHostOut, lanHostErr) = execCli(
+            "--home", seededDir.absolutePath,
+            "host", "Linkpoint Home",
+            "--bind", "0.0.0.0",
+            "--host", "192.0.2.10",
+            "--port", "18807",
+            "--seconds", "0",
+        )
+        check("host with non-loopback --bind and --host exits 0", lanHostCode == 0, "err=$lanHostErr")
+        check(
+            "host with non-loopback --bind and --host omits loopback warning",
+            "http://192.0.2.10:18807/login" in lanHostOut &&
+                "linkpoint-world://join/192.0.2.10:18807" in lanHostOut &&
+                "this machine only" !in lanHostOut,
+            "out=$lanHostOut",
+        )
+
+        // -- hosting a renamed world syncs WorldHost and InviteLink ------------
+        val renamedHome = ExplorerHome(File(tmp, "renamed-host-home"))
+        val (origCreated, _) = renamedHome.create("Original Harbor")
+        val origArchiveBefore = LpWorldPackage.fromBytes(renamedHome.packageFile(origCreated).readBytes())
+        renamedHome.rename(origCreated.entryId, "Renamed Harbor")
+        val origArchiveAfter = LpWorldPackage.fromBytes(renamedHome.packageFile(origCreated).readBytes())
+        check(
+            "rename preserves .lpworld archive immutability on disk",
+            origArchiveBefore.manifest.title == "Original Harbor" &&
+                origArchiveAfter.manifest.title == "Original Harbor",
+        )
+        val (renamedHost, renamedLink) = renamedHome.host(origCreated.entryId, inviteCode = null, port = 18808)
+        try {
+            check(
+                "hosting renamed world updates WorldHost.regionName and InviteLink",
+                renamedHost.regionName == "Renamed Harbor" &&
+                    renamedLink.worldName == "Renamed Harbor",
+                "regionName=${renamedHost.regionName} link=${renamedLink.render()}",
+            )
+            val renamedGuest = ExplorerHome(File(tmp, "renamed-guest-home"))
+            val joinedRenamed = renamedGuest.join(InviteLink.parse(renamedLink.render()))
+            check(
+                "guest joining renamed world sees updated title in catalog and gridName",
+                joinedRenamed is JoinResult.Accepted &&
+                    joinedRenamed.entry.title == "Renamed Harbor" &&
+                    "Renamed Harbor" in joinedRenamed.gridName,
+                "joined=$joinedRenamed",
+            )
+        } finally {
+            renamedHost.close()
+        }
+        val (renamedCliCode, renamedCliOut, renamedCliErr) = execCli(
+            "--home", renamedHome.root.absolutePath, "host", origCreated.entryId, "--port", "18808", "--seconds", "0",
+        )
+        check(
+            "CLI hosting renamed world prints renamed title and invite link",
+            renamedCliCode == 0 &&
+                "hosting 'Renamed Harbor'" in renamedCliOut &&
+                "name=Renamed%20Harbor" in renamedCliOut,
+            "code=$renamedCliCode out=$renamedCliOut err=$renamedCliErr",
+        )
+
+        // -- add collision refusal and --replace flag --------------------------
+        val collisionDir = File(tmp, "collision-home")
+        val firstPkgFile = File(tmp, "collide-v1.lpworld").apply {
+            writeBytes(
+                syntheticWorld().let {
+                    LpWorldPackage(
+                        manifest = it.manifest.copy(id = "collide-world", title = "Collide V1"),
+                        scene = it.scene,
+                    )
+                }.toBytes(),
+            )
+        }
+        val secondPkgFile = File(tmp, "collide-v2.lpworld").apply {
+            writeBytes(
+                syntheticWorld().let {
+                    LpWorldPackage(
+                        manifest = it.manifest.copy(id = "collide-world", title = "Collide V2"),
+                        scene = it.scene,
+                    )
+                }.toBytes(),
+            )
+        }
+        val (addFirstCode, _, addFirstErr) = execCli(
+            "--home", collisionDir.absolutePath, "--no-seed", "add", firstPkgFile.absolutePath,
+        )
+        check("add initial package exits 0", addFirstCode == 0, "err=$addFirstErr")
+        val (addCollideCode, _, addCollideErr) = execCli(
+            "--home", collisionDir.absolutePath, "--no-seed", "add", secondPkgFile.absolutePath,
+        )
+        val collisionHome = ExplorerHome(collisionDir)
+        check(
+            "add colliding world ID refused by default with --replace hint",
+            addCollideCode == 2 &&
+                "Collide V1" in addCollideErr &&
+                "--replace" in addCollideErr &&
+                collisionHome.load().find("world:collide-world")?.title == "Collide V1",
+            "code=$addCollideCode err=$addCollideErr",
+        )
+        val (addReplaceCode, _, addReplaceErr) = execCli(
+            "--home", collisionDir.absolutePath, "--no-seed", "add", "--replace", secondPkgFile.absolutePath,
+        )
+        check(
+            "add colliding world ID succeeds with --replace",
+            addReplaceCode == 0 &&
+                collisionHome.load().find("world:collide-world")?.title == "Collide V2",
+            "code=$addReplaceCode err=$addReplaceErr",
+        )
 
         val seededHome = ExplorerHome(seededDir)
         val (starterHost, starterLink) = seededHome.host("Linkpoint Home", inviteCode = null)
@@ -662,13 +811,21 @@ fun main() {
                 sandboxEntry.entryKind == EntryKind.LPWORLD_PACKAGE &&
                 sandboxEntry.verification.validationStatus == "ok" &&
                 createHome.packageFile(sandboxEntry).isFile)
-        check("create output confirms validation ok", "validation: ok" in createOut)
+        check(
+            "create output uses plain-language label and verification headline without wire tokens",
+            "[Local World]" in createOut &&
+                "lpworld_package" !in createOut &&
+                "validation: ok" !in createOut &&
+                sandboxEntry != null &&
+                sandboxEntry.verification.summaryHeadline() in createOut,
+            "out=$createOut",
+        )
 
         val (dupCode, _, _) = execCli("--home", createDir.absolutePath, "create", "My Sandbox")
         check("create duplicate title succeeds without clobbering",
             dupCode == 0 && createHome.load().entries.count { it.title == "My Sandbox" } == 2)
 
-        val (manifoldCode, _, createdManifoldErr) = execCli(
+        val (manifoldCode, manifoldOut, createdManifoldErr) = execCli(
             "--home", createDir.absolutePath, "create", "Orbit Outpost", "--kind", "manifold",
         )
         check("create manifold world exits 0", manifoldCode == 0, "err=$createdManifoldErr")
@@ -678,6 +835,17 @@ fun main() {
                 createdManifoldEntry.entryKind == EntryKind.MANIFOLD_TICKET &&
                 createdManifoldEntry.manifold?.seed?.let(WorldSeeds::isValid) == true &&
                 createHome.packageFile(createdManifoldEntry).isFile)
+        check(
+            "create manifold output uses plain-language label, headline, and Classic-only hosting note",
+            "[Manifold World]" in manifoldOut &&
+                "manifold_ticket" !in manifoldOut &&
+                "validation:" !in manifoldOut &&
+                "Classic worlds only" in manifoldOut &&
+                "Track B" !in manifoldOut &&
+                createdManifoldEntry != null &&
+                createdManifoldEntry.verification.summaryHeadline() in manifoldOut,
+            "out=$manifoldOut",
+        )
 
         val (badTplCode, _, _) = execCli(
             "--home", createDir.absolutePath, "create", "Bad", "--template", "does-not-exist",
@@ -691,7 +859,16 @@ fun main() {
 
         // -- explorer init idempotency & non-destructive restore ---------------
         val initDir = File(tmp, "init-home")
-        val (init1Code, _, _) = execCli("--home", initDir.absolutePath, "init")
+        val (init1Code, init1Out, _) = execCli("--home", initDir.absolutePath, "init")
+        check(
+            "init output uses plain-language labels and verification headlines without wire tokens",
+            "[Local World]" in init1Out &&
+                "[Live Grid]" in init1Out &&
+                "lpworld_package" !in init1Out &&
+                "live_grid" !in init1Out &&
+                "Not applicable" in init1Out,
+            "out=$init1Out",
+        )
         val initHome = ExplorerHome(initDir)
         val countAfterFirstInit = initHome.load().entries.size
         val (init2Code, init2Out, _) = execCli("--home", initDir.absolutePath, "init")

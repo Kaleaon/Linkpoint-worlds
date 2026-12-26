@@ -73,16 +73,16 @@ data class MaterializedProceduralWorld(
     val totalInstances: Long,
 )
 
-/** Bridge invoking `ProceduralEngine::generate` via `crates/linkpoint-uniffi`. */
+/** Bridge invoking `ProceduralEngine::generate` via `worlds-core` UniFFI. */
 fun interface ProceduralWorldBridge {
     fun generate(specJson: String): GeneratedProceduralWorld
 }
 
 /**
- * Default `ProceduralWorldBridge` backed by `crates/linkpoint-uniffi`:
- * 1. If UniFFI-generated Kotlin bindings (`uniffi.linkpoint_uniffi.Linkpoint_uniffiKt`) are on the
+ * Default `ProceduralWorldBridge` backed by `worlds-core`:
+ * 1. If UniFFI-generated Kotlin bindings (`uniffi.worlds_core.Worlds_coreKt`) are on the
  *    JVM classpath, invokes `generateProceduralWorldJson` directly.
- * 2. Otherwise invokes the `linkpoint-procedural` binary built from `crates/linkpoint-uniffi`,
+ * 2. Otherwise invokes the `linkpoint-procedural` binary built from `worlds-core`,
  *    keeping `world-host` and `explorer` zero-dependency on JVM while preserving `DECISIONS D11`
  *    single-implementation determinism in Rust `worlds-core`.
  */
@@ -94,7 +94,7 @@ object UniFfiProceduralBridge : ProceduralWorldBridge {
 
     private fun tryUniFfiDirect(specJson: String): GeneratedProceduralWorld? {
         val ktClass = runCatching {
-            Class.forName("uniffi.linkpoint_uniffi.Linkpoint_uniffiKt")
+            Class.forName("uniffi.worlds_core.Worlds_coreKt")
         }.getOrNull() ?: return null
         val method = runCatching {
             ktClass.getMethod("generateProceduralWorldJson", String::class.java)
@@ -203,7 +203,7 @@ object UniFfiProceduralBridge : ProceduralWorldBridge {
                 }
             }
         }
-        return listOf("cargo", "run", "--quiet", "-p", "linkpoint-uniffi", "--bin", "linkpoint-procedural")
+        return listOf("cargo", "run", "--quiet", "-p", "worlds-core", "--bin", "linkpoint-procedural")
     }
 
     private fun parseCliOutput(jsonText: String): GeneratedProceduralWorld {

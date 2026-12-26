@@ -61,13 +61,14 @@ class WorldHost(
         }
     }
 
-    val regionName: String = pkg.manifest.title.ifBlank { "Linkpoint World" }
+    val regionName: String = config.regionNameOverride?.trim()?.takeIf { it.isNotEmpty() }
+        ?: pkg.manifest.title.ifBlank { "Linkpoint World" }
     private val classic = pkg.manifest.classic
     val waterHeight: Float = (classic?.waterHeight ?: 20.0).toFloat()
 
     /**
      * When the package declares `procedural.outputs`, materialize terrain, architecture
-     * meshes, and PBR materials once via `crates/linkpoint-uniffi` and reuse the
+     * meshes, and PBR materials once via `worlds-core` UniFFI and reuse the
      * BLAKE3-keyed cache across repeated loads.
      */
     val materializedProcedural: MaterializedProceduralWorld? =
