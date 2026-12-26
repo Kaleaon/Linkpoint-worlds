@@ -1158,7 +1158,7 @@ impl SocialNode {
                 .and_then(|f| f.endpoint_ticket.clone())
                 .ok_or_else(|| {
                     SocialError::InvalidFriendCode(
-                        "paste a full lpfriend1_ friend code so this client can reach the peer over iroh".into(),
+                        "Paste a full Friend Code (starts with lpfriend1_) to connect with a new friend.".into(),
                     )
                 })?;
             (
@@ -1168,7 +1168,7 @@ impl SocialNode {
             )
         } else {
             return Err(SocialError::InvalidFriendCode(
-                "expected a friend code (lpfriend1_...) or did:key:z...".into(),
+                "Enter a valid Friend Code (starts with lpfriend1_). A bare Player ID only works for existing friends.".into(),
             ));
         };
 
@@ -1472,13 +1472,13 @@ impl SocialNode {
         approve: bool,
     ) -> Result<Option<InvitePayload>, SocialError> {
         let pending = {
-            let mut guard = self.state.write().unwrap();
-            let pos = guard
+            let guard = self.state.read().unwrap();
+            guard
                 .pending_invite_requests
                 .iter()
-                .position(|r| r.request_id == request_id)
-                .ok_or_else(|| SocialError::RequestNotFound(request_id.to_string()))?;
-            guard.pending_invite_requests.remove(pos)
+                .find(|r| r.request_id == request_id)
+                .cloned()
+                .ok_or_else(|| SocialError::RequestNotFound(request_id.to_string()))?
         };
 
         let peer_ep = did_to_endpoint_id(&pending.peer_did)?;
@@ -1513,14 +1513,29 @@ impl SocialNode {
             &self.secret_bytes,
             seq,
             SocialMessage::InviteResponse {
-                request_id: pending.request_id,
+                request_id: pending.request_id.clone(),
                 approved: approve,
                 invite_uri,
                 reason,
             },
         );
         let _ = send_social_rpc(&self.endpoint, &ticket, peer_ep, &env).await?;
+        {
+            let mut guard = self.state.write().unwrap();
+            guard
+                .pending_invite_requests
+                .retain(|r| r.request_id != request_id);
+        }
         Ok(invite_opt)
+    }
+
+    pub fn peek_received_invite(&self, request_id: &str) -> Option<ReceivedInvite> {
+        let guard = self.state.read().unwrap();
+        guard
+            .received_invites
+            .iter()
+            .find(|i| i.request_id == request_id)
+            .cloned()
     }
 
     pub fn take_received_invite(&self, request_id: &str) -> Option<ReceivedInvite> {
