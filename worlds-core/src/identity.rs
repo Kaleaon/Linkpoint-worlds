@@ -588,6 +588,10 @@ impl DidIdentity {
         IdentityEd25519Keypair::from_seed(self.root_seed)
     }
 
+    pub(crate) fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
     /// Signs a message with the DID private key.
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.signing_key.sign(message).to_bytes()

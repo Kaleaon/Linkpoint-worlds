@@ -365,22 +365,32 @@ pub struct NetHandle {
 
 impl NetHandle {
     /// Spawns the networking session on a dedicated Tokio runtime thread using
-    /// the default segregated state directory (`~/.linkpoint-worlds` or
+    /// the default `presets::N0` endpoint (relays + NAT traversal for WAN play)
+    /// and the default segregated state directory (`~/.linkpoint-worlds` or
     /// `LINKPOINT_WORLDS_STATE_DIR`).
     pub fn start(mode: NetMode) -> Self {
-        Self::start_with_state_dir(mode, default_net_state_dir())
+        Self::start_with_options(mode, default_net_state_dir(), false)
+    }
+
+    /// Spawns the networking session using a direct local-only `presets::Minimal`
+    /// endpoint (ideal for LAN and deterministic offline/CI integration tests).
+    pub fn start_local(mode: NetMode) -> Self {
+        Self::start_with_options(mode, default_net_state_dir(), true)
     }
 
     /// Spawns the networking session on a dedicated Tokio runtime thread,
     /// loading or creating the persistent Root DID and delegated device
     /// `iroh::SecretKey` inside `state_dir`.
     pub fn start_with_state_dir(mode: NetMode, state_dir: PathBuf) -> Self {
+        Self::start_with_options(mode, state_dir, false)
+    }
+
+    fn start_with_options(mode: NetMode, state_dir: PathBuf, local_only: bool) -> Self {
         let persistent_identity =
             PersistentNetIdentity::load_or_create(&state_dir, "linkpoint-worlds-bevy")
                 .expect("load or create persistent federated device identity");
         let local_root_did = persistent_identity.root_did().to_string();
         let local_endpoint_id = persistent_identity.endpoint_id().to_string();
-
         let (is_host_or_offline, world_path) = match &mode {
             NetMode::Host {
                 world_path,
@@ -468,26 +478,21 @@ impl NetHandle {
                         .build()
                         .expect("build tokio runtime");
                     rt.block_on(async move {
-                        let channels = NetSessionChannels {
+                        let args = NetRuntimeArgs {
+                            identity: thread_identity,
+                            crdt: thread_crdt,
                             event_tx: event_tx.clone(),
                             avatar_rx,
                             emote_rx,
                             chat_rx,
                             shutdown_rx,
+                            local_only,
                         };
                         let res = match mode {
                             NetMode::Host { .. } => {
-                                run_host(
-                                    thread_identity,
-                                    thread_crdt,
-                                    restore_rx.expect("host restore rx"),
-                                    channels,
-                                )
-                                .await
+                                run_host(args, restore_rx.expect("host restore rx")).await
                             }
-                            NetMode::Join { ticket } => {
-                                run_join(thread_identity, &ticket, thread_crdt, channels).await
-                            }
+                            NetMode::Join { ticket } => run_join(&ticket, args).await,
                             NetMode::Offline { .. } => Ok(()),
                         };
                         if let Err(err) = res {
@@ -820,41 +825,56 @@ async fn read_tagged_frame(recv: &mut RecvStream) -> Result<(u8, Vec<u8>)> {
     Ok((tag, buf))
 }
 
-struct NetSessionChannels {
+struct NetRuntimeArgs {
+    identity: PersistentNetIdentity,
+    crdt: WorldCrdt,
     event_tx: std::sync::mpsc::Sender<NetEvent>,
     avatar_rx: watch::Receiver<Option<(AvatarPacket, u32)>>,
     emote_rx: mpsc::UnboundedReceiver<EmotePacket>,
     chat_rx: mpsc::UnboundedReceiver<(ChatChannel, Option<u8>, String)>,
     shutdown_rx: watch::Receiver<bool>,
+    local_only: bool,
 }
 
 async fn run_host(
-    identity: PersistentNetIdentity,
-    crdt: WorldCrdt,
+    args: NetRuntimeArgs,
     mut restore_rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    channels: NetSessionChannels,
 ) -> Result<()> {
-    let NetSessionChannels {
+    let NetRuntimeArgs {
+        identity,
+        crdt,
         event_tx,
         avatar_rx,
         mut emote_rx,
         mut chat_rx,
         mut shutdown_rx,
-    } = channels;
+        local_only,
+    } = args;
     let (host_secret, _endpoint_lease) = ActiveEndpointLease::acquire(identity.device_secret_key());
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(host_secret.clone())
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await
-        .context("bind iroh host endpoint")?;
+    let endpoint = if local_only {
+        Endpoint::builder(presets::Minimal)
+            .secret_key(host_secret.clone())
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .context("bind local iroh host endpoint")?
+    } else {
+        Endpoint::builder(presets::N0)
+            .secret_key(host_secret.clone())
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .context("bind iroh host endpoint")?
+    };
 
     let _ = event_tx.send(NetEvent::LocalIdentity {
         peer_id: endpoint.id().to_string(),
     });
 
-    // Wait briefly for relay/address discovery, but proceed even in local/offline sandboxes.
-    let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
+    if !local_only {
+        // Wait briefly for relay/address discovery, but proceed even in local/offline sandboxes.
+        let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
+    }
 
     let host_id = endpoint.id().to_string();
     let ticket = EndpointTicket::new(endpoint.addr()).to_string();
@@ -1220,19 +1240,17 @@ async fn handle_host_peer(
     Ok(())
 }
 
-async fn run_join(
-    identity: PersistentNetIdentity,
-    ticket_str: &str,
-    crdt: WorldCrdt,
-    channels: NetSessionChannels,
-) -> Result<()> {
-    let NetSessionChannels {
+async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
+    let NetRuntimeArgs {
+        identity,
+        crdt,
         event_tx,
         avatar_rx,
         mut emote_rx,
         mut chat_rx,
         mut shutdown_rx,
-    } = channels;
+        local_only,
+    } = args;
     let ticket = EndpointTicket::from_str(ticket_str.trim()).context("parse EndpointTicket")?;
     let join_secret = if ticket.endpoint_addr().id == identity.device_secret_key().public() {
         // Joining a host running with the same local state_dir on the same machine:
@@ -1243,11 +1261,19 @@ async fn run_join(
         identity.device_secret_key()
     };
     let (join_secret, _endpoint_lease) = ActiveEndpointLease::acquire(join_secret);
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(join_secret)
-        .bind()
-        .await
-        .context("bind iroh join endpoint")?;
+    let endpoint = if local_only {
+        Endpoint::builder(presets::Minimal)
+            .secret_key(join_secret)
+            .bind()
+            .await
+            .context("bind local iroh join endpoint")?
+    } else {
+        Endpoint::builder(presets::N0)
+            .secret_key(join_secret)
+            .bind()
+            .await
+            .context("bind iroh join endpoint")?
+    };
 
     let _ = event_tx.send(NetEvent::LocalIdentity {
         peer_id: endpoint.id().to_string(),

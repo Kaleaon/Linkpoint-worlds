@@ -38,7 +38,7 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
 
 #[test]
 fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
-    let mut host = NetHandle::start(NetMode::Host {
+    let mut host = NetHandle::start_local(NetMode::Host {
         seed: 2026,
         radius: 36.0,
         world_path: None,
@@ -48,7 +48,7 @@ fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
     assert!(!ticket.is_empty());
 
     // Peer 1 joins via EndpointTicket.
-    let mut peer1 = NetHandle::start(NetMode::Join {
+    let mut peer1 = NetHandle::start_local(NetMode::Join {
         ticket: ticket.clone(),
     });
 
@@ -185,7 +185,7 @@ fn two_peers_sync_ten_prop_edits_avatars_and_reconnect_snapshot() {
         )
         .expect("spawn prop after peer1 disconnect");
 
-    let mut reconnecting_peer = NetHandle::start(NetMode::Join { ticket });
+    let mut reconnecting_peer = NetHandle::start_local(NetMode::Join { ticket });
     assert!(
         wait_until(Duration::from_secs(10), || {
             let _ = host.drain_events();
@@ -392,7 +392,7 @@ fn host_checkpoint_rollback_syncs_signed_restore_to_connected_peer() {
 
 #[test]
 fn peers_sync_profiles_and_exchange_ephemeral_emotes_with_zero_crdt_writes() {
-    let mut host = NetHandle::start(NetMode::Host {
+    let mut host = NetHandle::start_local(NetMode::Host {
         seed: 777,
         radius: 32.0,
         world_path: None,
@@ -400,7 +400,7 @@ fn peers_sync_profiles_and_exchange_ephemeral_emotes_with_zero_crdt_writes() {
     });
     let ticket = wait_for_ticket(&host, Duration::from_secs(10));
 
-    let mut guest = NetHandle::start(NetMode::Join { ticket });
+    let mut guest = NetHandle::start_local(NetMode::Join { ticket });
     assert!(
         wait_until(Duration::from_secs(10), || {
             let _ = host.drain_events();
@@ -517,14 +517,14 @@ fn peers_sync_profiles_and_exchange_ephemeral_emotes_with_zero_crdt_writes() {
 fn two_peers_exchange_chat_and_typing_flag_without_mutating_crdt() {
     use linkpoint_worlds::protocol::{flags, ChatChannel};
 
-    let mut host = NetHandle::start(NetMode::Host {
+    let mut host = NetHandle::start_local(NetMode::Host {
         seed: 777,
         radius: 36.0,
         world_path: None,
         no_save: true,
     });
     let ticket = wait_for_ticket(&host, Duration::from_secs(10));
-    let mut peer1 = NetHandle::start(NetMode::Join { ticket });
+    let mut peer1 = NetHandle::start_local(NetMode::Join { ticket });
 
     assert!(
         wait_until(Duration::from_secs(10), || {
