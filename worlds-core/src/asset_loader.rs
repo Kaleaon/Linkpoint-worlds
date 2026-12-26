@@ -48,6 +48,17 @@ pub enum PlaceholderKind {
     },
 }
 
+/// Known unsupported required glTF 2.0 extension category with actionable export guidance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsupportedGltfExtensionKind {
+    /// Model requires `KHR_draco_mesh_compression`.
+    DracoMeshCompression,
+    /// Model requires `KHR_mesh_quantization`.
+    MeshQuantization,
+    /// Model requires another unsupported glTF 2.0 extension.
+    Other,
+}
+
 /// Plain-language failure category surfaced to the viewer UI when an asset cannot be loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssetFailureReason {
@@ -63,6 +74,8 @@ pub enum AssetFailureReason {
     DecryptionFailed,
     /// The 3D model file is malformed or unsupported.
     UnsupportedModelFormat,
+    /// The 3D model requires an unsupported glTF 2.0 extension.
+    UnsupportedGltfExtension(UnsupportedGltfExtensionKind),
     /// Local storage could not read or save the cached item.
     LocalCacheError,
 }
@@ -86,6 +99,15 @@ impl AssetFailureReason {
                 "This item couldn't be unlocked right now. Try refreshing your access."
             }
             Self::UnsupportedModelFormat => "This 3D item uses a format that can't be displayed.",
+            Self::UnsupportedGltfExtension(UnsupportedGltfExtensionKind::DracoMeshCompression) => {
+                "This 3D model requires KHR_draco_mesh_compression, which isn't supported. Re-export the GLB with Draco mesh compression disabled."
+            }
+            Self::UnsupportedGltfExtension(UnsupportedGltfExtensionKind::MeshQuantization) => {
+                "This 3D model requires KHR_mesh_quantization, which isn't supported. Re-export the GLB with mesh quantization disabled."
+            }
+            Self::UnsupportedGltfExtension(UnsupportedGltfExtensionKind::Other) => {
+                "This 3D model requires an unsupported glTF extension. Re-export the GLB as standard glTF 2.0 with required extensions disabled."
+            }
             Self::LocalCacheError => {
                 "There was a problem saving this item on your device. Try again."
             }
@@ -100,7 +122,9 @@ impl AssetFailureReason {
             | Self::LicenseUnavailable
             | Self::DecryptionFailed
             | Self::LocalCacheError => true,
-            Self::UnverifiedCreator | Self::UnsupportedModelFormat => false,
+            Self::UnverifiedCreator
+            | Self::UnsupportedModelFormat
+            | Self::UnsupportedGltfExtension(_) => false,
         }
     }
 
@@ -121,6 +145,16 @@ impl AssetFailureReason {
             AssetError::KeyUnwrapFailed
             | AssetError::BlobDecryptionFailed
             | AssetError::EncryptionFailed => Self::DecryptionFailed,
+            AssetError::UnsupportedGltfExtension { extension, .. } => {
+                let kind = match extension.as_str() {
+                    "KHR_draco_mesh_compression" => {
+                        UnsupportedGltfExtensionKind::DracoMeshCompression
+                    }
+                    "KHR_mesh_quantization" => UnsupportedGltfExtensionKind::MeshQuantization,
+                    _ => UnsupportedGltfExtensionKind::Other,
+                };
+                Self::UnsupportedGltfExtension(kind)
+            }
             AssetError::InvalidFormat(_)
             | AssetError::MeshTooSmallForWatermark { .. }
             | AssetError::WatermarkCorrupted { .. }

@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+use std::error::Error;
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::AtomicU32;
@@ -17,7 +19,7 @@ use loro::{ExportMode, LoroDoc, LoroValue};
 use n0_future::Stream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use worlds_core::direct::{
+use worlds_core::net::direct::{
     new_host_doc, run_host_with_endpoint, run_join_with_endpoint, run_session_with_config,
     DirectConfig, DirectStatus, ALPN,
 };
@@ -26,27 +28,63 @@ use worlds_core::swarm::{
     SwarmStatus,
 };
 
+const BIND_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+
+fn is_addr_in_use(err: &(dyn Error + 'static)) -> bool {
+    let mut current: Option<&(dyn Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == ErrorKind::AddrInUse {
+                return true;
+            }
+        }
+        current = source.source();
+    }
+    false
+}
+
 /// Creates a fast, local-only `iroh::Endpoint` (no external relay or DNS required)
 /// backed by a shared `MemoryLookup`.
+///
+/// When `bind_port != 0`, retries transient `AddrInUse` errors for up to
+/// `BIND_RETRY_TIMEOUT` so host restart tests tolerate delayed OS socket teardown.
 async fn local_endpoint(
     secret_key: Option<SecretKey>,
     alpns: Vec<Vec<u8>>,
     memory_lookup: MemoryLookup,
     bind_port: u16,
 ) -> Result<Endpoint> {
-    let mut builder = Endpoint::builder(presets::Minimal)
-        .relay_mode(RelayMode::Disabled)
-        .address_lookup(memory_lookup)
-        .bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, bind_port))?;
+    let retry_addr_in_use = bind_port != 0;
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, bind_port);
+    let deadline = tokio::time::Instant::now() + BIND_RETRY_TIMEOUT;
 
-    if !alpns.is_empty() {
-        builder = builder.alpns(alpns);
-    }
-    if let Some(key) = secret_key {
-        builder = builder.secret_key(key);
-    }
+    loop {
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .address_lookup(memory_lookup.clone())
+            .bind_addr(bind_addr)?;
 
-    Ok(builder.bind().await?)
+        if !alpns.is_empty() {
+            builder = builder.alpns(alpns.clone());
+        }
+        if let Some(key) = secret_key.clone() {
+            builder = builder.secret_key(key);
+        }
+
+        match builder.bind().await {
+            Ok(endpoint) => return Ok(endpoint),
+            Err(err) if retry_addr_in_use && is_addr_in_use(&err) => {
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "bind local endpoint on {bind_addr} timed out after {BIND_RETRY_TIMEOUT:?}: {err}"
+                    );
+                }
+                tokio::time::sleep(BIND_RETRY_INTERVAL).await;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
 }
 
 /// Helper to poll a `LoroDoc`'s `"props"` map until `key == expected` or timeout.
@@ -1084,5 +1122,44 @@ async fn test_single_responder_delta_sync_and_responder_failover() -> Result<()>
     joiner2.router.shutdown().await?;
     peer_first.router.shutdown().await?;
     peer_second.router.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_local_endpoint_retries_transient_addr_in_use() -> Result<()> {
+    let occupied = std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+    let occupied_port = match occupied.local_addr()? {
+        std::net::SocketAddr::V4(v4) => v4.port(),
+        std::net::SocketAddr::V6(_) => anyhow::bail!("expected IPv4 socket addr"),
+    };
+
+    let release_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(occupied);
+    });
+
+    let ep = local_endpoint(
+        None,
+        vec![ALPN.to_vec()],
+        MemoryLookup::new(),
+        occupied_port,
+    )
+    .await?;
+    release_task.await?;
+
+    let bound_ports: Vec<u16> = ep
+        .bound_sockets()
+        .into_iter()
+        .filter_map(|addr| match addr {
+            std::net::SocketAddr::V4(v4) => Some(v4.port()),
+            std::net::SocketAddr::V6(_) => None,
+        })
+        .collect();
+    assert!(
+        bound_ports.contains(&occupied_port),
+        "expected endpoint to bind port {occupied_port}, got {bound_ports:?}"
+    );
+
+    ep.close().await;
     Ok(())
 }

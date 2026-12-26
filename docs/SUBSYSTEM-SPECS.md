@@ -10,7 +10,7 @@
 
 The B2 FFI/JNI bridge exposes `worlds-core` to every Linkpoint Viewer shell (Android, iOS/macOS, Linux/Windows desktop, Quest) through a single canonical `WorldSession` boundary matching [VIEWER-INTEGRATION.md](VIEWER-INTEGRATION.md) §5:
 
-- **Single crate (`worlds-core`)**: All bindings live inside `worlds-core` (behind feature flags `uniffi` and `c-abi`) wrapping the canonical modules already on `main`: `manifold`, `terrain`, `packet`, `world_doc`, `identity`, and `net` (`HostSession`, `PeerSession`, `LocalPlanet`, `PlanetParams`, `WorldDoc`, `Identity`, `AvatarPacket`). No duplicate `linkpoint-core` crate (D11) and no Godot/Bevy runtime (D1).
+- **Single crate (`worlds-core`)**: All bindings live inside `worlds-core` (behind feature flags `uniffi` and `c-abi`) wrapping the canonical modules already on `main`: `manifold`, `terrain`, `packet`, `world_doc`, `identity`, `acl`, `authority`, `voice`, `safety`, `report`, `backup`, `procedural`, `compat`, and `net` (`HostSession`, `PeerSession`, `LocalPlanet`, `PlanetParams`, `WorldDoc`, `Identity`, 48-byte `AvatarPacket`). `worlds-core` is the sole client core (D11; D1–D3 superseded), with legacy `linkpoint-core`, `linkpoint-uniffi`, `linkpoint-gdext`, and the standalone root Bevy/Rapier binary retired.
 - **Binding generation strategy**:
   - **Android / JVM (Kotlin)** and **iOS / macOS (Swift)**: Generated via `uniffi` (`uniffi::setup_scaffolding!` / proc-macros inside `worlds-core/src/ffi.rs`) producing idiomatic Kotlin (`app.linkpoint.worlds.core`) and Swift (`WorldsCore`) bindings.
   - **Desktop / Quest C shells**: Thin `extern "C"` ABI exported from `worlds-core/src/c_abi.rs` with a generated `worlds_core.h` header (via `cbindgen`) for C/C++ Filament shells.
