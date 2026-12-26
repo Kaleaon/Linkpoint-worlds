@@ -1,11 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/worlds-identity-wasm",
     "worlds-core",
     "worlds-identity",
     "worlds-lobby",
 ]
 default-members = [
+    "crates/worlds-identity-wasm",
     "worlds-core",
     "worlds-identity",
     "worlds-lobby",
@@ -15,6 +17,7 @@ default-members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+repository = "https://github.com/Kaleaon/Linkpoint-worlds"
 
 [workspace.dependencies]
 anyhow = "1"

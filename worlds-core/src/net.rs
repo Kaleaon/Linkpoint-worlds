@@ -28,6 +28,8 @@ use crate::safety::PeerSafetyStore;
 #[cfg(feature = "gossip")]
 use crate::session::WorldSession;
 #[cfg(feature = "extras")]
+use crate::voice::{within_voice_range, VoiceConfig, VoiceDatagram};
+#[cfg(feature = "extras")]
 use crate::world::TopicId;
 #[cfg(not(feature = "extras"))]
 pub type TopicId = [u8; 32];
@@ -42,6 +44,10 @@ pub mod direct {
 /// Bounded capacity of the remote avatar pose stream. Slow consumers drop older
 /// poses rather than blocking network receive or growing memory unboundedly.
 pub const AVATAR_CHANNEL_CAPACITY: usize = 256;
+
+/// Bounded capacity of the remote voice datagram stream. Slow consumers drop older
+/// frames rather than blocking network receive or growing memory unboundedly.
+pub const VOICE_CHANNEL_CAPACITY: usize = 256;
 
 pub const ALPN: &[u8] = b"linkpoint-worlds/1";
 
@@ -811,6 +817,34 @@ impl HostState {
         }
     }
 
+    /// Relay an ephemeral Opus voice datagram to connected peers within
+    /// `VoiceConfig::default().max_distance`, stamped with the sender's
+    /// authenticated endpoint id. Never touches `WorldDoc`.
+    #[cfg(feature = "extras")]
+    async fn relay_voice_datagram(&self, origin: &EndpointId, sequence: u32, opus_frame: &[u8]) {
+        let Some(encoded) = VoiceDatagram::encode_relayed(origin, sequence, opus_frame) else {
+            return;
+        };
+        let origin_id = origin.to_string();
+        let max_distance = VoiceConfig::default().max_distance;
+        let targets: Vec<Connection> = {
+            let peers = self.peers.lock().await;
+            let sender_pos = peers.get(&origin_id).and_then(|h| h.last_pos);
+            peers
+                .iter()
+                .filter(|(id, h)| {
+                    id.as_str() != origin_id
+                        && within_voice_range(sender_pos, h.last_pos, max_distance)
+                })
+                .map(|(_, h)| h.conn.clone())
+                .collect()
+        };
+        let bytes = bytes::Bytes::from(encoded);
+        for conn in targets {
+            let _ = conn.send_datagram(bytes.clone());
+        }
+    }
+
     /// Route an authenticated `TAG_CHAT` message to either proximity peers within range
     /// (`Whisper`, `Say`, `Shout`) or strictly to the target recipient + sender echo (`DirectMessage`).
     /// Returns `Err(status_message)` when a DM recipient is not connected.
@@ -1180,6 +1214,19 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
     let dgrams = tokio::spawn(async move {
         let mut last_tick: Option<u32> = None;
         while let Ok(bytes) = dgram_conn.read_datagram().await {
+            #[cfg(feature = "extras")]
+            if VoiceDatagram::is_voice_datagram(&bytes) {
+                if let Some(VoiceDatagram::Direct {
+                    sequence,
+                    opus_frame,
+                }) = VoiceDatagram::decode(&bytes)
+                {
+                    dgram_state
+                        .relay_voice_datagram(&peer_id, sequence, &opus_frame)
+                        .await;
+                }
+                continue;
+            }
             if let Some(pkt) = AvatarPacket::decode(&bytes) {
                 if is_newer_tick(last_tick, pkt.tick) {
                     last_tick = Some(pkt.tick);
@@ -1313,6 +1360,10 @@ pub struct PeerSession {
     avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
     avatar_rx: Mutex<broadcast::Receiver<(String, AvatarPacket)>>,
     emote_tx: broadcast::Sender<(String, [u8; EMOTE_DATAGRAM_LEN])>,
+    #[cfg(feature = "extras")]
+    voice_tx: broadcast::Sender<(String, u32, Vec<u8>)>,
+    #[cfg(feature = "extras")]
+    voice_rx: Mutex<broadcast::Receiver<(String, u32, Vec<u8>)>>,
 }
 
 impl PeerSession {
@@ -1485,12 +1536,34 @@ impl PeerSession {
             broadcast::channel::<(String, AvatarPacket)>(AVATAR_CHANNEL_CAPACITY);
         let (emote_tx, _) =
             broadcast::channel::<(String, [u8; EMOTE_DATAGRAM_LEN])>(AVATAR_CHANNEL_CAPACITY);
+        #[cfg(feature = "extras")]
+        let (voice_tx, voice_rx) =
+            broadcast::channel::<(String, u32, Vec<u8>)>(VOICE_CHANNEL_CAPACITY);
         let dgram_tx = avatar_tx.clone();
         let dgram_emote_tx = emote_tx.clone();
+        #[cfg(feature = "extras")]
+        let voice_dgram_tx = voice_tx.clone();
         let dgram_conn = conn.clone();
         tokio::spawn(async move {
             let mut last_ticks: HashMap<String, u32> = HashMap::new();
             while let Ok(bytes) = dgram_conn.read_datagram().await {
+                #[cfg(feature = "extras")]
+                if VoiceDatagram::is_voice_datagram(&bytes) {
+                    if let Some(VoiceDatagram::Relayed {
+                        origin,
+                        sequence,
+                        opus_frame,
+                    }) = VoiceDatagram::decode(&bytes)
+                    {
+                        if let Some(store) = &safety {
+                            if store.is_chat_or_voice_suppressed(origin) {
+                                continue;
+                            }
+                        }
+                        let _ = voice_dgram_tx.send((origin.to_string(), sequence, opus_frame));
+                    }
+                    continue;
+                }
                 if let Some((origin, pkt)) = decode_relayed(&bytes) {
                     if let Some(store) = &safety {
                         if store.is_blocked_key_str(&origin) {
@@ -1534,6 +1607,10 @@ impl PeerSession {
             avatar_tx,
             avatar_rx: Mutex::new(avatar_rx),
             emote_tx,
+            #[cfg(feature = "extras")]
+            voice_tx,
+            #[cfg(feature = "extras")]
+            voice_rx: Mutex::new(voice_rx),
         })
     }
 
@@ -1647,6 +1724,39 @@ impl PeerSession {
         self.conn
             .send_datagram(bytes::Bytes::copy_from_slice(&pkt.encode()))?;
         Ok(())
+    }
+
+    /// Sends an ephemeral Opus voice frame over the unreliable QUIC datagram channel.
+    /// Rejects empty or oversized (`> MAX_VOICE_OPUS_BYTES`) frames.
+    #[cfg(feature = "extras")]
+    pub fn send_voice_frame(&self, sequence: u32, opus_frame: &[u8]) -> Result<(), BoxError> {
+        let encoded = VoiceDatagram::encode_direct(sequence, opus_frame)
+            .ok_or("voice frame empty or exceeds MAX_VOICE_OPUS_BYTES")?;
+        self.conn.send_datagram(bytes::Bytes::from(encoded))?;
+        Ok(())
+    }
+
+    /// Subscribe to the bounded async stream of decoded, host-origin-stamped remote voice frames.
+    /// Slow subscribers drop older frames (`RecvError::Lagged`) rather than growing memory.
+    #[cfg(feature = "extras")]
+    pub fn subscribe_voice(&self) -> broadcast::Receiver<(String, u32, Vec<u8>)> {
+        self.voice_tx.subscribe()
+    }
+
+    /// Next relayed voice datagram: `(origin endpoint id, sequence, opus_frame)`.
+    /// Frames from muted or blocked peers (when a `PeerSafetyStore` was supplied)
+    /// are suppressed at ingress.
+    #[cfg(feature = "extras")]
+    pub async fn recv_voice(&self, window: Duration) -> Option<(String, u32, Vec<u8>)> {
+        let mut rx = self.voice_rx.lock().await;
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok(frame)) => return Some(frame),
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return None,
+            }
+        }
     }
 
     /// Subscribe to the bounded async stream of decoded, tick-ordered remote avatar poses.
