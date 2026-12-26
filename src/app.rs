@@ -5,6 +5,7 @@
 //! - Serverless `iroh` P2P session (`NetHandle`) with 32-byte `AvatarPacket` datagrams
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
 
 use bevy::app::AppExit;
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -18,6 +19,7 @@ use loro::TreeID;
 use crate::controller::{SphericalController, StepInput};
 use crate::crdt::{PeerProfile, PropKind, SceneProp};
 use crate::net::{NetEvent, NetHandle, NetMode};
+use crate::persistence::LocalCheckpointMeta;
 use crate::planet::{
     build_planet_mesh_and_collider, surface_radius_at, PlanetParams, DEFAULT_SUBDIVISIONS,
 };
@@ -215,6 +217,7 @@ pub fn run_app(mode: NetMode) {
             local_emote_timer: 0.0,
         })
         .insert_resource(NetResource(net_handle))
+        .insert_resource(PendingCheckpointSaves::default())
         .insert_resource(SyncedProps::default())
         .insert_resource(RemoteAvatars::default())
         .insert_resource(ChatUiState::default())
@@ -235,6 +238,7 @@ pub fn run_app(mode: NetMode) {
             Update,
             (
                 poll_network_events,
+                poll_checkpoint_saves_system,
                 chat_input_system,
                 rebuild_planet_if_needed,
                 player_controller_system,
@@ -258,6 +262,13 @@ pub fn run_app(mode: NetMode) {
 
 #[derive(Resource)]
 struct NetResource(NetHandle);
+
+type CheckpointSaveReceiver = std::sync::mpsc::Receiver<Result<LocalCheckpointMeta, String>>;
+
+#[derive(Resource, Default)]
+struct PendingCheckpointSaves {
+    receivers: Mutex<Vec<CheckpointSaveReceiver>>,
+}
 
 #[derive(Resource)]
 struct WorldState {
@@ -1014,6 +1025,7 @@ fn prop_editing_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     net: Res<NetResource>,
+    pending_checkpoints: Res<PendingCheckpointSaves>,
     chat_ui: Res<ChatUiState>,
     mut world_state: ResMut<WorldState>,
     player_q: Query<&Transform, With<LocalPlayer>>,
@@ -1104,22 +1116,16 @@ fn prop_editing_system(
         }
     }
 
-    // Host/Offline-only hotkey: F5 saves a manual checkpoint snapshot.
+    // Host/Offline-only hotkey: F5 saves a manual checkpoint snapshot asynchronously.
     if keys.just_pressed(KeyCode::F5) {
         if !net.0.is_host_or_offline() {
             world_state.status_line = "Host-only: cannot save checkpoint".to_string();
         } else {
-            match net.0.save_checkpoint(None, false) {
-                Ok(meta) => {
-                    world_state.status_line = format!(
-                        "Saved checkpoint '{}' ({} B)",
-                        meta.name, meta.snapshot_bytes_len
-                    );
-                }
-                Err(err) => {
-                    world_state.status_line = format!("Checkpoint save failed: {err}");
-                }
+            let rx = net.0.save_checkpoint_background(None, false);
+            if let Ok(mut guard) = pending_checkpoints.receivers.lock() {
+                guard.push(rx);
             }
+            world_state.status_line = "Saving checkpoint...".to_string();
         }
     }
 
@@ -1144,6 +1150,36 @@ fn prop_editing_system(
             }
         }
     }
+}
+
+fn poll_checkpoint_saves_system(
+    pending_checkpoints: Res<PendingCheckpointSaves>,
+    mut world_state: ResMut<WorldState>,
+) {
+    let Ok(mut receivers) = pending_checkpoints.receivers.lock() else {
+        return;
+    };
+    if receivers.is_empty() {
+        return;
+    }
+    receivers.retain(|rx| match rx.try_recv() {
+        Ok(Ok(meta)) => {
+            world_state.status_line = format!(
+                "Saved checkpoint '{}' ({} B)",
+                meta.name, meta.snapshot_bytes_len
+            );
+            false
+        }
+        Ok(Err(err)) => {
+            world_state.status_line = format!("Checkpoint save failed: {err}");
+            false
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => true,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            world_state.status_line = "Checkpoint save failed: worker disconnected".to_string();
+            false
+        }
+    });
 }
 
 fn autosave_and_exit_system(
@@ -1752,5 +1788,80 @@ mod tests {
         assert_eq!(compute_nameplate_alpha(5.0), 1.0);
         assert!(compute_nameplate_alpha(30.0) > 0.0 && compute_nameplate_alpha(30.0) < 1.0);
         assert_eq!(compute_nameplate_alpha(65.0), 0.0);
+    }
+
+    #[test]
+    fn poll_checkpoint_saves_system_updates_status_line_for_success_and_error() {
+        let mut world = World::new();
+        world.insert_resource(WorldState {
+            params: PlanetParams::default(),
+            planet_built_for: None,
+            mode_label: "OFFLINE",
+            ticket: None,
+            peer_count: 1,
+            status_line: "Saving checkpoint...".to_string(),
+            selected_kind: PropKind::Cube,
+            selected_prop: None,
+            avatar_tick: 1,
+            emote_tick: 1,
+            avatar_send_timer: Timer::from_seconds(0.05, TimerMode::Repeating),
+            crdt_dirty: false,
+            autosave_enabled: false,
+            autosave_pending: false,
+            autosave_timer: Timer::from_seconds(2.0, TimerMode::Once),
+            local_peer_id: None,
+            local_display_name: "Player (OFFLINE)".to_string(),
+            avatar_preset_idx: 0,
+            max_lod0_triangles: DEFAULT_MAX_LOD0_TRIANGLES,
+            safe_mode: false,
+            local_voice_active: false,
+            local_emote: EmoteKind::None,
+            local_emote_timer: 0.0,
+        });
+        let (tx_ok, rx_ok) = std::sync::mpsc::channel();
+        let (tx_err, rx_err) = std::sync::mpsc::channel();
+        world.insert_resource(PendingCheckpointSaves {
+            receivers: Mutex::new(vec![rx_ok, rx_err]),
+        });
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(poll_checkpoint_saves_system);
+
+        // Before either channel resolves, status_line stays pending.
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<WorldState>().status_line,
+            "Saving checkpoint..."
+        );
+
+        // Resolve success channel.
+        tx_ok
+            .send(Ok(LocalCheckpointMeta {
+                name: "manual-123".to_string(),
+                created_at_unix_secs: 123,
+                snapshot_bytes_len: 4096,
+                automatic: false,
+                file_name: "manual-123.loro".to_string(),
+            }))
+            .unwrap();
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<WorldState>().status_line,
+            "Saved checkpoint 'manual-123' (4096 B)"
+        );
+
+        // Resolve error channel.
+        tx_err.send(Err("disk full".to_string())).unwrap();
+        schedule.run(&mut world);
+        assert_eq!(
+            world.resource::<WorldState>().status_line,
+            "Checkpoint save failed: disk full"
+        );
+        assert!(world
+            .resource::<PendingCheckpointSaves>()
+            .receivers
+            .lock()
+            .unwrap()
+            .is_empty());
     }
 }

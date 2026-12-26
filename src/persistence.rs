@@ -97,6 +97,62 @@ struct StoredEntry {
     snapshot_bytes: Vec<u8>,
 }
 
+/// Pending disk persistence work produced by [`LocalCheckpointStore::commit_saved_in_memory`].
+#[derive(Debug, Clone)]
+pub struct PendingLocalCheckpointCommit {
+    pub meta: LocalCheckpointMeta,
+    storage_dir: Option<PathBuf>,
+    latest_name: Option<String>,
+    max_auto_checkpoints: usize,
+    entries: Vec<LocalCheckpointMeta>,
+    pruned_files: Vec<String>,
+}
+
+impl PendingLocalCheckpointCommit {
+    /// Atomically writes `index.json` (`write_all` + `sync_all` + `rename`) and removes
+    /// pruned automatic checkpoint blobs only after the manifest is durable on disk.
+    pub fn persist_manifest_and_prune(&self) -> Result<()> {
+        if let Some(dir) = &self.storage_dir {
+            let json = render_manifest_json(
+                self.latest_name.as_deref(),
+                self.max_auto_checkpoints,
+                &self.entries,
+            );
+            write_atomic(&dir.join(CHECKPOINT_INDEX_FILE), json.as_bytes())?;
+            for f in &self.pruned_files {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pending disk persistence work produced by [`LocalCheckpointStore::delete_in_memory`].
+#[derive(Debug, Clone)]
+pub struct PendingLocalCheckpointDelete {
+    storage_dir: Option<PathBuf>,
+    latest_name: Option<String>,
+    max_auto_checkpoints: usize,
+    entries: Vec<LocalCheckpointMeta>,
+    removed_file: String,
+}
+
+impl PendingLocalCheckpointDelete {
+    /// Atomically writes `index.json` and then removes the deleted checkpoint blob file.
+    pub fn persist_manifest_and_remove(&self) -> Result<()> {
+        if let Some(dir) = &self.storage_dir {
+            let json = render_manifest_json(
+                self.latest_name.as_deref(),
+                self.max_auto_checkpoints,
+                &self.entries,
+            );
+            write_atomic(&dir.join(CHECKPOINT_INDEX_FILE), json.as_bytes())?;
+            let _ = std::fs::remove_file(dir.join(&self.removed_file));
+        }
+        Ok(())
+    }
+}
+
 /// Disk-backed (or in-memory) checkpoint store for the Bevy client.
 #[derive(Debug, Clone)]
 pub struct LocalCheckpointStore {
@@ -171,6 +227,102 @@ impl LocalCheckpointStore {
         Ok(store)
     }
 
+    /// Returns the disk storage directory if this store is disk-backed.
+    pub fn storage_dir(&self) -> Option<&Path> {
+        self.storage_dir.as_deref()
+    }
+
+    /// Writes a checkpoint snapshot blob atomically (`write_all` + `sync_all` + `rename`)
+    /// without mutating the in-memory store or requiring callers to hold a lock on it.
+    pub fn write_blob_atomic(
+        storage_dir: Option<&Path>,
+        name: &str,
+        snapshot_bytes: &[u8],
+    ) -> Result<String> {
+        let file_name = checkpoint_blob_filename(name);
+        if let Some(dir) = storage_dir {
+            write_atomic(&dir.join(&file_name), snapshot_bytes)?;
+        }
+        Ok(file_name)
+    }
+
+    /// Computes the next unique default manual checkpoint name (`manual-<ts>[-n]`).
+    pub fn next_manual_default_name(&self, now_unix_secs: u64) -> String {
+        let mut candidate = format!("manual-{now_unix_secs}");
+        let mut suffix = 1u32;
+        while self.entries.contains_key(&candidate) {
+            candidate = format!("manual-{now_unix_secs}-{suffix}");
+            suffix += 1;
+        }
+        candidate
+    }
+
+    /// Computes the next unique automatic checkpoint name (`auto-<ts>[-n]`).
+    pub fn next_automatic_name(&self, now_unix_secs: u64) -> String {
+        let mut candidate = format!("auto-{now_unix_secs}");
+        let mut suffix = 1u32;
+        while self.entries.contains_key(&candidate) {
+            candidate = format!("auto-{now_unix_secs}-{suffix}");
+            suffix += 1;
+        }
+        candidate
+    }
+
+    /// Applies an already-persisted checkpoint blob to the in-memory index, prunes excess
+    /// automatic checkpoints in memory, and returns the deferred manifest/prune disk work.
+    pub fn commit_saved_in_memory(
+        &mut self,
+        name: impl Into<String>,
+        now_unix_secs: u64,
+        snapshot_bytes: Vec<u8>,
+        automatic: bool,
+    ) -> PendingLocalCheckpointCommit {
+        let name = name.into();
+        let file_name = checkpoint_blob_filename(&name);
+        let meta = LocalCheckpointMeta {
+            name: name.clone(),
+            created_at_unix_secs: now_unix_secs,
+            snapshot_bytes_len: snapshot_bytes.len(),
+            automatic,
+            file_name,
+        };
+
+        self.latest_name = Some(name.clone());
+        self.entries.insert(
+            name,
+            StoredEntry {
+                meta: meta.clone(),
+                snapshot_bytes,
+            },
+        );
+
+        let pruned_files = self.prune_automatic();
+        PendingLocalCheckpointCommit {
+            meta,
+            storage_dir: self.storage_dir.clone(),
+            latest_name: self.latest_name.clone(),
+            max_auto_checkpoints: self.max_auto_checkpoints,
+            entries: self.list(),
+            pruned_files,
+        }
+    }
+
+    /// Removes a checkpoint from the in-memory index and returns the deferred manifest/file
+    /// deletion work without running disk I/O while a caller's lock is held.
+    pub fn delete_in_memory(&mut self, name: &str) -> Option<PendingLocalCheckpointDelete> {
+        let removed = self.entries.remove(name)?;
+        if self.latest_name.as_deref() == Some(name) {
+            self.latest_name = self.newest_entry_name();
+        }
+        Some(PendingLocalCheckpointDelete {
+            storage_dir: self.storage_dir.clone(),
+            latest_name: self.latest_name.clone(),
+            max_auto_checkpoints: self.max_auto_checkpoints,
+            entries: self.list(),
+            removed_file: removed.meta.file_name,
+        })
+    }
+
     /// Saves a named checkpoint (manual or automatic), persists atomically, and prunes
     /// oldest automatic checkpoints beyond `max_auto_checkpoints`.
     pub fn save_checkpoint(
@@ -191,59 +343,23 @@ impl LocalCheckpointStore {
         automatic: bool,
     ) -> Result<LocalCheckpointMeta> {
         let name = name.into();
-        let file_name = checkpoint_blob_filename(&name);
-        let meta = LocalCheckpointMeta {
-            name: name.clone(),
-            created_at_unix_secs: now_unix_secs,
-            snapshot_bytes_len: snapshot_bytes.len(),
-            automatic,
-            file_name: file_name.clone(),
-        };
-
-        if let Some(dir) = &self.storage_dir {
-            write_atomic(&dir.join(&file_name), &snapshot_bytes)?;
-        }
-
-        self.latest_name = Some(name.clone());
-        self.entries.insert(
-            name,
-            StoredEntry {
-                meta: meta.clone(),
-                snapshot_bytes,
-            },
-        );
-
-        let pruned_files = self.prune_automatic();
-        self.write_manifest()?;
-        if let Some(dir) = &self.storage_dir {
-            for f in pruned_files {
-                let _ = std::fs::remove_file(dir.join(f));
-            }
-        }
-        Ok(meta)
+        Self::write_blob_atomic(self.storage_dir.as_deref(), &name, &snapshot_bytes)?;
+        let pending = self.commit_saved_in_memory(name, now_unix_secs, snapshot_bytes, automatic);
+        pending.persist_manifest_and_prune()?;
+        Ok(pending.meta)
     }
 
     /// Saves a manual checkpoint with an auto-generated unique `manual-<ts>` name.
     pub fn save_manual_default(&mut self, snapshot_bytes: Vec<u8>) -> Result<LocalCheckpointMeta> {
         let now = current_unix_secs();
-        let mut candidate = format!("manual-{now}");
-        let mut suffix = 1u32;
-        while self.entries.contains_key(&candidate) {
-            candidate = format!("manual-{now}-{suffix}");
-            suffix += 1;
-        }
+        let candidate = self.next_manual_default_name(now);
         self.save_checkpoint_at(candidate, now, snapshot_bytes, false)
     }
 
     /// Saves an automatic checkpoint with a unique `auto-<ts>` name.
     pub fn save_automatic(&mut self, snapshot_bytes: Vec<u8>) -> Result<LocalCheckpointMeta> {
         let now = current_unix_secs();
-        let mut candidate = format!("auto-{now}");
-        let mut suffix = 1u32;
-        while self.entries.contains_key(&candidate) {
-            candidate = format!("auto-{now}-{suffix}");
-            suffix += 1;
-        }
+        let candidate = self.next_automatic_name(now);
         self.save_checkpoint_at(candidate, now, snapshot_bytes, true)
     }
 
@@ -276,16 +392,10 @@ impl LocalCheckpointStore {
 
     /// Explicitly deletes a checkpoint by name.
     pub fn delete(&mut self, name: &str) -> Result<bool> {
-        let Some(removed) = self.entries.remove(name) else {
+        let Some(pending) = self.delete_in_memory(name) else {
             return Ok(false);
         };
-        if self.latest_name.as_deref() == Some(name) {
-            self.latest_name = self.newest_entry_name();
-        }
-        self.write_manifest()?;
-        if let Some(dir) = &self.storage_dir {
-            let _ = std::fs::remove_file(dir.join(removed.meta.file_name));
-        }
+        pending.persist_manifest_and_remove()?;
         Ok(true)
     }
 
@@ -323,18 +433,6 @@ impl LocalCheckpointStore {
             }
         }
         pruned
-    }
-
-    fn write_manifest(&self) -> Result<()> {
-        let Some(dir) = &self.storage_dir else {
-            return Ok(());
-        };
-        let json = render_manifest_json(
-            self.latest_name.as_deref(),
-            self.max_auto_checkpoints,
-            &self.list(),
-        );
-        write_atomic(&dir.join(CHECKPOINT_INDEX_FILE), json.as_bytes())
     }
 }
 

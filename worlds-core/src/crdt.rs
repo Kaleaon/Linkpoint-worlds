@@ -971,6 +971,149 @@ impl CheckpointStore {
             }
         }
     }
+}
+
+/// Pending disk persistence work produced by [`CheckpointStore::commit_saved_in_memory`].
+///
+/// Callers can drop any mutex protecting [`CheckpointStore`] before invoking
+/// [`Self::persist_manifest_and_prune`] so JSON serialization, `sync_all`, and pruned
+/// file deletion never block concurrent readers.
+#[derive(Debug, Clone)]
+pub struct PendingCheckpointCommit {
+    pub meta: CheckpointMeta,
+    storage_dir: Option<PathBuf>,
+    manifest: CheckpointManifest,
+    pruned_files: Vec<String>,
+}
+
+impl PendingCheckpointCommit {
+    /// Atomically writes `index.json` (`write_all` + `sync_all` + `rename`) and then deletes
+    /// any pruned automatic checkpoint blobs only after the new manifest is durable on disk.
+    pub fn persist_manifest_and_prune(&self) -> Result<(), WorldError> {
+        write_manifest_to_dir(self.storage_dir.as_deref(), &self.manifest)?;
+        if let Some(dir) = &self.storage_dir {
+            for file in &self.pruned_files {
+                let _ = std::fs::remove_file(dir.join(file));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Pending disk persistence work produced by [`CheckpointStore::delete_in_memory`].
+#[derive(Debug, Clone)]
+pub struct PendingCheckpointDelete {
+    storage_dir: Option<PathBuf>,
+    manifest: CheckpointManifest,
+    removed_file: String,
+}
+
+impl PendingCheckpointDelete {
+    /// Atomically writes `index.json` and then removes the deleted checkpoint blob file.
+    pub fn persist_manifest_and_remove(&self) -> Result<(), WorldError> {
+        write_manifest_to_dir(self.storage_dir.as_deref(), &self.manifest)?;
+        if let Some(dir) = &self.storage_dir {
+            let _ = std::fs::remove_file(dir.join(&self.removed_file));
+        }
+        Ok(())
+    }
+}
+
+fn write_manifest_to_dir(
+    storage_dir: Option<&Path>,
+    manifest: &CheckpointManifest,
+) -> Result<(), WorldError> {
+    let Some(dir) = storage_dir else {
+        return Ok(());
+    };
+    let bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| WorldError::Serialization(e.to_string()))?;
+    write_atomic(&dir.join(CHECKPOINT_INDEX_FILE), &bytes)
+        .map_err(|e| WorldError::Io(e.to_string()))?;
+    Ok(())
+}
+
+impl CheckpointStore {
+    /// Writes a checkpoint snapshot blob atomically (`write_all` + `sync_all` + `rename`)
+    /// without mutating the in-memory store or requiring callers to hold a lock on it.
+    pub fn write_blob_atomic(
+        storage_dir: Option<&Path>,
+        name: &str,
+        snapshot_bytes: &[u8],
+    ) -> Result<String, WorldError> {
+        let file_name = checkpoint_blob_filename(name);
+        if let Some(dir) = storage_dir {
+            write_atomic(&dir.join(&file_name), snapshot_bytes)
+                .map_err(|e| WorldError::Io(e.to_string()))?;
+        }
+        Ok(file_name)
+    }
+
+    /// Computes the next unique deterministic automatic checkpoint name (`auto-<ts>[-n]`).
+    pub fn next_automatic_name(&self, now_unix_secs: u64) -> String {
+        let mut candidate = format!("auto-{now_unix_secs}");
+        let mut suffix = 1u32;
+        while self.entries.contains_key(&candidate) {
+            candidate = format!("auto-{now_unix_secs}-{suffix}");
+            suffix += 1;
+        }
+        candidate
+    }
+
+    /// Applies an already-persisted checkpoint blob to the in-memory index, prunes excess
+    /// automatic checkpoints in memory, and returns the deferred manifest/prune disk work.
+    pub fn commit_saved_in_memory(
+        &mut self,
+        name: impl Into<String>,
+        acl_epoch: u64,
+        now_unix_secs: u64,
+        snapshot_bytes: Vec<u8>,
+        automatic: bool,
+    ) -> PendingCheckpointCommit {
+        let name = name.into();
+        let file_name = checkpoint_blob_filename(&name);
+        let meta = CheckpointMeta {
+            name: name.clone(),
+            created_at_unix_secs: now_unix_secs,
+            acl_epoch,
+            snapshot_bytes_len: snapshot_bytes.len(),
+            automatic,
+            file_name,
+        };
+
+        self.latest_name = Some(name.clone());
+        self.entries.insert(
+            name,
+            StoredCheckpoint {
+                meta: meta.clone(),
+                snapshot_bytes,
+            },
+        );
+
+        let pruned_files = self.prune_automatic_locked();
+        let manifest = self.build_manifest();
+        PendingCheckpointCommit {
+            meta,
+            storage_dir: self.storage_dir.clone(),
+            manifest,
+            pruned_files,
+        }
+    }
+
+    /// Removes a checkpoint from the in-memory index and returns the deferred manifest/file
+    /// deletion work without running disk I/O while a caller's lock is held.
+    pub fn delete_in_memory(&mut self, name: &str) -> Option<PendingCheckpointDelete> {
+        let removed = self.entries.remove(name)?;
+        if self.latest_name.as_deref() == Some(name) {
+            self.latest_name = self.newest_entry_name();
+        }
+        let manifest = self.build_manifest();
+        Some(PendingCheckpointDelete {
+            storage_dir: self.storage_dir.clone(),
+            manifest,
+            removed_file: removed.meta.file_name,
+        })
+    }
 
     /// Saves a checkpoint (manual or automatic), writes its blob atomically before updating
     /// `index.json`, and prunes oldest automatic checkpoints beyond `max_auto_checkpoints`.
@@ -983,37 +1126,14 @@ impl CheckpointStore {
         automatic: bool,
     ) -> Result<CheckpointMeta, WorldError> {
         let name = name.into();
-        let file_name = checkpoint_blob_filename(&name);
-        let meta = CheckpointMeta {
-            name: name.clone(),
-            created_at_unix_secs: now_unix_secs,
-            acl_epoch,
-            snapshot_bytes_len: snapshot_bytes.len(),
-            automatic,
-            file_name: file_name.clone(),
-        };
-
         // Write blob atomically BEFORE updating index.json so a crash mid-write
         // leaves the previous index and all prior checkpoints intact.
-        if let Some(dir) = &self.storage_dir {
-            write_atomic(&dir.join(&file_name), &snapshot_bytes)
-                .map_err(|e| WorldError::Io(e.to_string()))?;
-        }
+        Self::write_blob_atomic(self.storage_dir.as_deref(), &name, &snapshot_bytes)?;
 
-        self.latest_name = Some(name.clone());
-        self.entries.insert(
-            name,
-            StoredCheckpoint {
-                meta: meta.clone(),
-                snapshot_bytes,
-            },
-        );
-
-        let pruned_files = self.prune_automatic_locked();
-        self.write_manifest()?;
-        self.remove_pruned_files(&pruned_files);
-
-        Ok(meta)
+        let pending =
+            self.commit_saved_in_memory(name, acl_epoch, now_unix_secs, snapshot_bytes, automatic);
+        pending.persist_manifest_and_prune()?;
+        Ok(pending.meta)
     }
 
     /// Saves an automatic checkpoint with a deterministic timestamped name and enforces
@@ -1024,27 +1144,16 @@ impl CheckpointStore {
         now_unix_secs: u64,
         snapshot_bytes: Vec<u8>,
     ) -> Result<CheckpointMeta, WorldError> {
-        let mut candidate = format!("auto-{now_unix_secs}");
-        let mut suffix = 1u32;
-        while self.entries.contains_key(&candidate) {
-            candidate = format!("auto-{now_unix_secs}-{suffix}");
-            suffix += 1;
-        }
+        let candidate = self.next_automatic_name(now_unix_secs);
         self.save_persisted(candidate, acl_epoch, now_unix_secs, snapshot_bytes, true)
     }
 
     /// Explicitly deletes a checkpoint (manual or automatic) and updates the disk manifest.
     pub fn delete(&mut self, name: &str) -> Result<bool, WorldError> {
-        let Some(removed) = self.entries.remove(name) else {
+        let Some(pending) = self.delete_in_memory(name) else {
             return Ok(false);
         };
-        if self.latest_name.as_deref() == Some(name) {
-            self.latest_name = self.newest_entry_name();
-        }
-        self.write_manifest()?;
-        if let Some(dir) = &self.storage_dir {
-            let _ = std::fs::remove_file(dir.join(&removed.meta.file_name));
-        }
+        pending.persist_manifest_and_remove()?;
         Ok(true)
     }
 
@@ -1107,28 +1216,12 @@ impl CheckpointStore {
         pruned_files
     }
 
-    fn write_manifest(&self) -> Result<(), WorldError> {
-        let Some(dir) = &self.storage_dir else {
-            return Ok(());
-        };
-        let manifest = CheckpointManifest {
+    fn build_manifest(&self) -> CheckpointManifest {
+        CheckpointManifest {
             version: CHECKPOINT_MANIFEST_VERSION,
             latest_name: self.latest_name.clone(),
             max_auto_checkpoints: self.max_auto_checkpoints,
             entries: self.list(),
-        };
-        let bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| WorldError::Serialization(e.to_string()))?;
-        write_atomic(&dir.join(CHECKPOINT_INDEX_FILE), &bytes)
-            .map_err(|e| WorldError::Io(e.to_string()))?;
-        Ok(())
-    }
-
-    fn remove_pruned_files(&self, files: &[String]) {
-        if let Some(dir) = &self.storage_dir {
-            for file in files {
-                let _ = std::fs::remove_file(dir.join(file));
-            }
         }
     }
 }

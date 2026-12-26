@@ -21,8 +21,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::crdt::WorldCrdt;
 use crate::persistence::{
-    default_world_path, load_world_snapshot, save_world_snapshot, LocalCheckpointMeta,
-    LocalCheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS,
+    current_unix_secs, default_world_path, load_world_snapshot, save_world_snapshot,
+    LocalCheckpointMeta, LocalCheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS,
 };
 use crate::protocol::{
     decode_chat_delivery_frame, decode_chat_request_frame, encode_chat_delivery_frame,
@@ -100,6 +100,7 @@ pub struct NetHandle {
     world_path: Option<PathBuf>,
     is_host_or_offline: bool,
     checkpoints: Arc<Mutex<LocalCheckpointStore>>,
+    checkpoint_io: Arc<Mutex<()>>,
     restore_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     event_rx: Mutex<std::sync::mpsc::Receiver<NetEvent>>,
     offline_event_tx: Option<std::sync::mpsc::Sender<NetEvent>>,
@@ -238,6 +239,7 @@ impl NetHandle {
             world_path,
             is_host_or_offline,
             checkpoints,
+            checkpoint_io: Arc::new(Mutex::new(())),
             restore_tx,
             event_rx: Mutex::new(event_rx),
             offline_event_tx,
@@ -282,6 +284,9 @@ impl NetHandle {
     }
 
     /// Host/Offline-only: saves a named (or auto-named) checkpoint snapshot.
+    ///
+    /// Releases `self.checkpoints` before running `write_atomic` so concurrent readers
+    /// are never stalled on `sync_all`.
     pub fn save_checkpoint(
         &self,
         name: Option<&str>,
@@ -292,12 +297,57 @@ impl NetHandle {
             "Host-only: cannot save checkpoint while joined as a guest"
         );
         let snapshot = self.crdt.export_snapshot()?;
-        let mut store = self.checkpoints.lock().expect("checkpoints lock");
-        match name.map(str::trim).filter(|n| !n.is_empty()) {
-            Some(explicit) => store.save_checkpoint(explicit, snapshot, automatic),
-            None if automatic => store.save_automatic(snapshot),
-            None => store.save_manual_default(snapshot),
+        persist_local_checkpoint(
+            &self.checkpoints,
+            &self.checkpoint_io,
+            name,
+            automatic,
+            snapshot,
+        )
+    }
+
+    /// Host/Offline-only: exports a snapshot and persists a checkpoint on a background thread
+    /// without blocking the caller or holding `self.checkpoints` across disk I/O.
+    /// Returns a completion channel yielding the saved metadata or error message.
+    pub fn save_checkpoint_background(
+        &self,
+        name: Option<String>,
+        automatic: bool,
+    ) -> std::sync::mpsc::Receiver<Result<LocalCheckpointMeta, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if !self.is_host_or_offline {
+            let _ = tx.send(Err(
+                "Host-only: cannot save checkpoint while joined as a guest".to_string(),
+            ));
+            return rx;
         }
+        let crdt = self.crdt.clone();
+        let checkpoints = Arc::clone(&self.checkpoints);
+        let checkpoint_io = Arc::clone(&self.checkpoint_io);
+        let err_tx = tx.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("checkpoint-save".into())
+            .spawn(move || {
+                let result = crdt
+                    .export_snapshot()
+                    .and_then(|snapshot| {
+                        persist_local_checkpoint(
+                            &checkpoints,
+                            &checkpoint_io,
+                            name.as_deref(),
+                            automatic,
+                            snapshot,
+                        )
+                    })
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(result);
+            })
+        {
+            let _ = err_tx.send(Err(format!(
+                "failed to spawn checkpoint save thread: {err}"
+            )));
+        }
+        rx
     }
 
     /// Host/Offline-only: lists persisted checkpoints.
@@ -340,7 +390,7 @@ impl NetHandle {
 
     fn apply_host_restore(&self, name: String, snapshot: Vec<u8>) -> Result<String> {
         self.crdt.replace_from_snapshot(&snapshot)?;
-        let _ = self.save_snapshot_now();
+        self.trigger_background_save();
         if let Some(ref tx) = self.restore_tx {
             let _ = tx.send(snapshot);
         }
@@ -415,6 +465,37 @@ impl Drop for NetHandle {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn persist_local_checkpoint(
+    checkpoints: &Arc<Mutex<LocalCheckpointStore>>,
+    checkpoint_io: &Arc<Mutex<()>>,
+    name: Option<&str>,
+    automatic: bool,
+    snapshot: Vec<u8>,
+) -> Result<LocalCheckpointMeta> {
+    let _io_guard = checkpoint_io.lock().expect("checkpoint_io lock");
+    let now = current_unix_secs();
+    let (storage_dir, resolved_name, is_automatic) = {
+        let store = checkpoints.lock().expect("checkpoints lock");
+        let dir = store.storage_dir().map(Path::to_path_buf);
+        let (resolved, is_auto) = match name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(explicit) => (explicit.to_string(), automatic),
+            None if automatic => (store.next_automatic_name(now), true),
+            None => (store.next_manual_default_name(now), false),
+        };
+        (dir, resolved, is_auto)
+    };
+
+    LocalCheckpointStore::write_blob_atomic(storage_dir.as_deref(), &resolved_name, &snapshot)?;
+
+    let pending = {
+        let mut store = checkpoints.lock().expect("checkpoints lock");
+        store.commit_saved_in_memory(resolved_name, now, snapshot, is_automatic)
+    };
+
+    pending.persist_manifest_and_prune()?;
+    Ok(pending.meta)
 }
 
 struct PeerChannels {
@@ -1198,4 +1279,104 @@ async fn run_join(ticket_str: &str, args: NetRuntimeArgs) -> Result<()> {
     avatar_recv_task.abort();
     endpoint.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crdt::PropKind;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "lpw-net-test-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn background_checkpoint_save_completes_on_channel_and_persists_to_disk() {
+        let dir = unique_temp_dir("bg-cp");
+        let world_path = dir.join("world.loro");
+
+        let mut handle = NetHandle::start_local(NetMode::Offline {
+            seed: 42,
+            radius: 32.0,
+            world_path: Some(world_path),
+            no_save: false,
+        });
+        handle
+            .crdt
+            .spawn_prop(
+                PropKind::Cube,
+                [0.0, 33.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                PropKind::Cube.default_color(),
+            )
+            .unwrap();
+
+        let rx = handle.save_checkpoint_background(Some("bg-manual".to_string()), false);
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background save channel should complete");
+        let meta = result.expect("background save should succeed");
+        assert_eq!(meta.name, "bg-manual");
+        assert!(meta.snapshot_bytes_len > 0);
+
+        let reloaded = LocalCheckpointStore::open(&dir, DEFAULT_MAX_AUTO_CHECKPOINTS).unwrap();
+        assert!(reloaded.get("bg-manual").is_some());
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_background_checkpoint_saves_produce_valid_index_and_blobs() {
+        let dir = unique_temp_dir("concurrent-bg-cp");
+        let world_path = dir.join("world.loro");
+
+        let mut handle = NetHandle::start_local(NetMode::Offline {
+            seed: 99,
+            radius: 32.0,
+            world_path: Some(world_path),
+            no_save: false,
+        });
+
+        let mut receivers = Vec::new();
+        for i in 0..8usize {
+            let name = if i % 2 == 0 {
+                Some(format!("manual-{i}"))
+            } else {
+                None
+            };
+            receivers.push(handle.save_checkpoint_background(name, i % 2 == 1));
+        }
+
+        for rx in receivers {
+            let meta = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("save completed")
+                .expect("save succeeded");
+            assert!(meta.snapshot_bytes_len > 0);
+        }
+
+        let reloaded = LocalCheckpointStore::open(&dir, DEFAULT_MAX_AUTO_CHECKPOINTS).unwrap();
+        let list = reloaded.list();
+        assert_eq!(list.len(), 8);
+        let cp_dir = dir.join(crate::persistence::CHECKPOINTS_DIR);
+        for meta in &list {
+            let blob = cp_dir.join(&meta.file_name);
+            assert!(blob.exists(), "missing blob {}", meta.file_name);
+            assert!(!std::fs::read(&blob).unwrap().is_empty());
+        }
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

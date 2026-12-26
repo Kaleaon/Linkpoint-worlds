@@ -1449,20 +1449,22 @@ fn checkpoint_meta_to_json(meta: &CheckpointMeta) -> Value {
 }
 
 fn handle_api_checkpoints_list(state: &Arc<Mutex<LobbyState>>) -> Value {
-    let guard = state.lock().unwrap();
-    if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
-        let items: Vec<Value> = host
-            .list_checkpoints()
-            .iter()
-            .map(checkpoint_meta_to_json)
-            .collect();
-        json!({
-            "ok": true,
-            "checkpoints": items,
-        })
-    } else {
-        api_err("No hosted world is active.")
-    }
+    let host = {
+        let guard = state.lock().unwrap();
+        match &guard.session {
+            Some(ActiveSession::Hosting { host, .. }) => Arc::clone(host),
+            _ => return api_err("No hosted world is active."),
+        }
+    };
+    let items: Vec<Value> = host
+        .list_checkpoints()
+        .iter()
+        .map(checkpoint_meta_to_json)
+        .collect();
+    json!({
+        "ok": true,
+        "checkpoints": items,
+    })
 }
 
 fn handle_api_checkpoints_save(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
@@ -1479,17 +1481,19 @@ fn handle_api_checkpoints_save(state: &Arc<Mutex<LobbyState>>, body: &str) -> Va
         .get("automatic")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let guard = state.lock().unwrap();
-    if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
-        match host.save_checkpoint(name, automatic) {
-            Ok(meta) => json!({
-                "ok": true,
-                "checkpoint": checkpoint_meta_to_json(&meta),
-            }),
-            Err(e) => api_err(&e),
+    let host = {
+        let guard = state.lock().unwrap();
+        match &guard.session {
+            Some(ActiveSession::Hosting { host, .. }) => Arc::clone(host),
+            _ => return api_err("No hosted world is active."),
         }
-    } else {
-        api_err("No hosted world is active.")
+    };
+    match host.save_checkpoint(name, automatic) {
+        Ok(meta) => json!({
+            "ok": true,
+            "checkpoint": checkpoint_meta_to_json(&meta),
+        }),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -1506,19 +1510,21 @@ fn handle_api_checkpoints_restore(state: &Arc<Mutex<LobbyState>>, body: &str) ->
     else {
         return api_err("Missing required 'name' field.");
     };
-    let guard = state.lock().unwrap();
-    if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
-        match host.restore_checkpoint(name) {
-            Ok((meta, doc)) => json!({
-                "ok": true,
-                "restored": checkpoint_meta_to_json(&meta),
-                "world": doc.config.to_json(),
-                "revision": doc.revision,
-            }),
-            Err(e) => api_err(&e),
+    let host = {
+        let guard = state.lock().unwrap();
+        match &guard.session {
+            Some(ActiveSession::Hosting { host, .. }) => Arc::clone(host),
+            _ => return api_err("No hosted world is active."),
         }
-    } else {
-        api_err("No hosted world is active.")
+    };
+    match host.restore_checkpoint(name) {
+        Ok((meta, doc)) => json!({
+            "ok": true,
+            "restored": checkpoint_meta_to_json(&meta),
+            "world": doc.config.to_json(),
+            "revision": doc.revision,
+        }),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -1775,6 +1781,73 @@ mod tests {
         assert_eq!(pdl.get("preview"), Some(&Value::Null));
         assert_eq!(pdl.get("kind").and_then(Value::as_str), Some("raw_ticket"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lobby_state_lock_is_not_held_across_checkpoint_save_and_restore() {
+        let dir = unique_temp_dir("cp-nonblocking");
+        let state = Arc::new(Mutex::new(
+            LobbyState::new(
+                dir.join("state"),
+                None,
+                dir.join("history.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create lobby state"),
+        ));
+
+        let host_resp = handle_api_host(
+            &state,
+            r#"{"world_name":"NonBlocking Lobby","manifold":"sphere","radius":64}"#,
+        );
+        assert_eq!(host_resp.get("ok").and_then(Value::as_bool), Some(true));
+
+        // Populate ~512 KiB of scene data so save_checkpoint does real JSON + disk work.
+        {
+            let guard = state.lock().unwrap();
+            if let Some(ActiveSession::Hosting { host, .. }) = &guard.session {
+                let payload = "x".repeat(4096);
+                for i in 0..128 {
+                    host.upsert_scene_object(format!("obj-{i}"), payload.clone());
+                }
+            }
+        }
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let state_reader = Arc::clone(&state);
+        let reader = thread::spawn(move || {
+            let mut max_wait = Duration::ZERO;
+            let mut polls = 0usize;
+            while !done_reader.load(std::sync::atomic::Ordering::Relaxed) {
+                let start = std::time::Instant::now();
+                let _json = state_reader.lock().unwrap().state_json_string();
+                let elapsed = start.elapsed();
+                if elapsed > max_wait {
+                    max_wait = elapsed;
+                }
+                polls += 1;
+                thread::sleep(Duration::from_micros(500));
+            }
+            (polls, max_wait)
+        });
+
+        for i in 0..5 {
+            let save_resp = handle_api_checkpoints_save(&state, &format!(r#"{{"name":"cp-{i}"}}"#));
+            assert_eq!(save_resp.get("ok").and_then(Value::as_bool), Some(true));
+        }
+        let restore_resp = handle_api_checkpoints_restore(&state, r#"{"name":"cp-0"}"#);
+        assert_eq!(restore_resp.get("ok").and_then(Value::as_bool), Some(true));
+
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (polls, _max_wait) = reader.join().unwrap();
+        assert!(polls > 0);
+
+        state.lock().unwrap().clear_session();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -87,6 +87,7 @@ pub struct WorldHost {
     listen_addr: SocketAddr,
     external_ticket: Option<String>,
     shared: Arc<Mutex<HostSharedState>>,
+    checkpoint_io: Arc<Mutex<()>>,
     shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -110,6 +111,7 @@ impl WorldHost {
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             external_ticket: Some(iroh_ticket),
             shared,
+            checkpoint_io: Arc::new(Mutex::new(())),
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
         }
@@ -136,6 +138,7 @@ impl WorldHost {
             listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             external_ticket: Some(iroh_ticket),
             shared,
+            checkpoint_io: Arc::new(Mutex::new(())),
             shutdown: Arc::new(AtomicBool::new(false)),
             handle: None,
         })
@@ -202,6 +205,7 @@ impl WorldHost {
             listen_addr,
             external_ticket: None,
             shared,
+            checkpoint_io: Arc::new(Mutex::new(())),
             shutdown,
             handle: Some(handle),
         })
@@ -280,27 +284,45 @@ impl WorldHost {
         name: Option<&str>,
         automatic: bool,
     ) -> Result<CheckpointMeta, String> {
-        let mut guard = self.shared.lock().unwrap();
+        let (doc, acl_epoch, storage_dir) = {
+            let guard = self.shared.lock().unwrap();
+            (
+                guard.doc.clone(),
+                guard.doc.revision,
+                guard.checkpoints.storage_dir().map(Path::to_path_buf),
+            )
+        };
         let now = current_unix_secs();
-        let acl_epoch = guard.doc.revision;
-        let bytes = guard.doc.to_json().to_string().into_bytes();
-        match name.map(str::trim).filter(|n| !n.is_empty()) {
-            Some(explicit) => guard
-                .checkpoints
-                .save_persisted(explicit, acl_epoch, now, bytes, automatic)
-                .map_err(|e| e.to_string()),
-            None if automatic => guard
-                .checkpoints
-                .save_automatic(acl_epoch, now, bytes)
-                .map_err(|e| e.to_string()),
-            None => {
-                let default_name = format!("checkpoint-{now}");
-                guard
-                    .checkpoints
-                    .save_persisted(default_name, acl_epoch, now, bytes, false)
-                    .map_err(|e| e.to_string())
+        let bytes = doc.to_json().to_string().into_bytes();
+
+        let _io_guard = self.checkpoint_io.lock().unwrap();
+        let (resolved_name, is_automatic) = match name.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(explicit) => (explicit.to_string(), automatic),
+            None if automatic => {
+                let guard = self.shared.lock().unwrap();
+                (guard.checkpoints.next_automatic_name(now), true)
             }
-        }
+            None => (format!("checkpoint-{now}"), false),
+        };
+
+        CheckpointStore::write_blob_atomic(storage_dir.as_deref(), &resolved_name, &bytes)
+            .map_err(|e| e.to_string())?;
+
+        let pending = {
+            let mut guard = self.shared.lock().unwrap();
+            guard.checkpoints.commit_saved_in_memory(
+                resolved_name,
+                acl_epoch,
+                now,
+                bytes,
+                is_automatic,
+            )
+        };
+
+        pending
+            .persist_manifest_and_prune()
+            .map_err(|e| e.to_string())?;
+        Ok(pending.meta)
     }
 
     /// Lists all checkpoints stored for the active hosted world.
@@ -312,30 +334,37 @@ impl WorldHost {
     /// current access controls (`locked`, `topic_id`, `owner_pubkey`) and monotonically
     /// advancing `revision`.
     pub fn restore_checkpoint(&self, name: &str) -> Result<(CheckpointMeta, WorldDoc), String> {
-        let mut guard = self.shared.lock().unwrap();
-        let meta = guard
-            .checkpoints
-            .get_meta(name)
-            .cloned()
-            .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
-        let bytes = guard
-            .checkpoints
-            .get(name)
-            .ok_or_else(|| format!("checkpoint '{name}' not found"))?
-            .to_vec();
+        let (meta, bytes) = {
+            let guard = self.shared.lock().unwrap();
+            let meta = guard
+                .checkpoints
+                .get_meta(name)
+                .cloned()
+                .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
+            let bytes = guard
+                .checkpoints
+                .get(name)
+                .ok_or_else(|| format!("checkpoint '{name}' not found"))?
+                .to_vec();
+            (meta, bytes)
+        };
+
         let text = String::from_utf8(bytes)
             .map_err(|e| format!("invalid checkpoint UTF-8 payload: {e}"))?;
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| format!("invalid checkpoint JSON: {e}"))?;
         let mut restored = parse_synced_world_doc(Some(&parsed)).map_err(|e| e.to_string())?;
 
-        // Preserve current host access controls and monotonic revision across rollback.
-        restored.config.locked = guard.doc.config.locked;
-        restored.config.topic_id = guard.doc.config.topic_id;
-        restored.config.owner_pubkey = guard.doc.config.owner_pubkey;
-        restored.revision = guard.doc.revision.max(restored.revision) + 1;
+        {
+            let mut guard = self.shared.lock().unwrap();
+            // Preserve current host access controls and monotonic revision across rollback.
+            restored.config.locked = guard.doc.config.locked;
+            restored.config.topic_id = guard.doc.config.topic_id;
+            restored.config.owner_pubkey = guard.doc.config.owner_pubkey;
+            restored.revision = guard.doc.revision.max(restored.revision) + 1;
 
-        guard.doc = restored.clone();
+            guard.doc = restored.clone();
+        }
         Ok((meta, restored))
     }
 }
@@ -721,5 +750,132 @@ mod tests {
         let resp: Value =
             serde_json::from_str(resp_line.trim()).expect("host should return valid JSON response");
         assert_eq!(resp.get("status").and_then(Value::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn guest_handshake_and_list_checkpoints_do_not_block_during_slow_disk_write() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!(
+            "worlds-core-slow-io-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let kp = SigningKey::generate(&mut OsRng);
+        let pubkey = kp.verifying_key().to_bytes();
+        let cfg = WorldConfig::new_random("Responsive World", ManifoldKind::Sphere, 64.0, pubkey)
+            .unwrap();
+        let host =
+            Arc::new(WorldHost::start_with_state_dir(kp, cfg, "127.0.0.1:0", &state_dir).unwrap());
+        host.upsert_scene_object("monument", "initial");
+        let invite_uri = host.create_invite(Some(3600)).to_custom_uri();
+
+        // Hold checkpoint_io to simulate a slow write_atomic / sync_all disk write.
+        let (io_entered_tx, io_entered_rx) = std::sync::mpsc::channel();
+        let (io_release_tx, io_release_rx) = std::sync::mpsc::channel();
+        let io_lock = Arc::clone(&host.checkpoint_io);
+        let blocker = thread::spawn(move || {
+            let _guard = io_lock.lock().unwrap();
+            io_entered_tx.send(()).unwrap();
+            let _ = io_release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        io_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Start save_checkpoint on a worker thread; it clones WorldDoc and releases
+        // WorldHost::shared before waiting on checkpoint_io for disk I/O.
+        let host_for_save = Arc::clone(&host);
+        let save_handle = thread::spawn(move || host_for_save.save_checkpoint(Some("slow"), false));
+
+        // Give the save thread a moment to reach checkpoint_io.
+        thread::sleep(Duration::from_millis(20));
+
+        // Both list_checkpoints and a live guest handshake must complete immediately
+        // without blocking on the simulated slow disk write.
+        let start = std::time::Instant::now();
+        let listed = host.list_checkpoints();
+        let list_elapsed = start.elapsed();
+        assert!(listed.is_empty());
+        assert!(
+            list_elapsed < Duration::from_millis(50),
+            "list_checkpoints blocked during slow checkpoint disk I/O: {list_elapsed:?}"
+        );
+
+        let hs_start = std::time::Instant::now();
+        let synced = join_world_from_input(&invite_uri, "ResponsiveGuest").unwrap();
+        let hs_elapsed = hs_start.elapsed();
+        assert_eq!(synced.config.world_name, "Responsive World");
+        assert!(
+            hs_elapsed < Duration::from_millis(250),
+            "guest handshake blocked during slow checkpoint disk I/O: {hs_elapsed:?}"
+        );
+
+        // Release the simulated slow disk write and verify the checkpoint completes cleanly.
+        io_release_tx.send(()).unwrap();
+        blocker.join().unwrap();
+        let meta = save_handle.join().unwrap().unwrap();
+        assert_eq!(meta.name, "slow");
+        assert_eq!(host.list_checkpoints().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn concurrent_checkpoint_saves_produce_valid_index_and_synced_blobs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let state_dir = std::env::temp_dir().join(format!(
+            "worlds-core-concurrent-cp-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let kp = SigningKey::generate(&mut OsRng);
+        let pubkey = kp.verifying_key().to_bytes();
+        let cfg =
+            WorldConfig::new_random("Stress World", ManifoldKind::Sphere, 64.0, pubkey).unwrap();
+        let host =
+            Arc::new(WorldHost::start_with_state_dir(kp, cfg, "127.0.0.1:0", &state_dir).unwrap());
+
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let h = Arc::clone(&host);
+            handles.push(thread::spawn(move || {
+                for i in 0..4usize {
+                    h.upsert_scene_object(format!("obj-{t}-{i}"), format!("val-{t}-{i}"));
+                    if i % 2 == 0 {
+                        h.save_checkpoint(Some(&format!("manual-{t}-{i}")), false)
+                            .expect("manual save");
+                    } else {
+                        h.save_checkpoint(None, true).expect("auto save");
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Reload from disk and verify index.json is valid and every entry has a synced blob.
+        let reloaded = CheckpointStore::open(&state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS)
+            .expect("reload checkpoint store from disk");
+        let list = reloaded.list();
+        assert_eq!(list.len(), 16);
+        let cp_dir = state_dir.join(crate::identity::CHECKPOINTS_DIR);
+        for meta in &list {
+            let blob_path = cp_dir.join(&meta.file_name);
+            assert!(blob_path.exists(), "missing blob {}", meta.file_name);
+            let bytes = std::fs::read(&blob_path).unwrap();
+            assert!(!bytes.is_empty());
+            let parsed: Value =
+                serde_json::from_slice(&bytes).expect("blob must be valid synced JSON");
+            assert!(parsed.get("world").is_some());
+        }
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }
