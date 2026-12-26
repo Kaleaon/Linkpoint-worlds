@@ -199,6 +199,8 @@
               </label>
               <div id="invite-https-preview" class="link-preview mono"></div>
 
+              <p id="invite-mode-note" class="muted" style="font-size: 0.82rem; margin: 0 0 10px;"></p>
+
               <div class="btn-row">
                 <button id="btn-copy-invite-link" class="btn btn-primary" type="button">
                   Copy Invite Link
@@ -206,6 +208,11 @@
                 <a id="btn-open-redirect-preview" class="btn btn-secondary" href="../invite/index.html" target="_blank" rel="noopener">
                   Preview Web Landing Page
                 </a>
+              </div>
+
+              <div id="invite-copy-fallback" class="copy-fallback hidden" role="status">
+                <div>Automatic copy was blocked by your browser. Select and copy this invite link manually:</div>
+                <input id="invite-copy-fallback-input" type="text" readonly aria-label="Manual copy invite link" />
               </div>
 
               <details class="advanced-box" id="advanced-ticket-toggle">
@@ -267,6 +274,10 @@
         <div class="btn-row">
           <button id="btn-copy-phrase" class="btn btn-primary" type="button">Copy 12 Words</button>
           <button id="btn-confirm-phrase-saved" class="btn btn-secondary" type="button">I've Saved My Words</button>
+        </div>
+        <div id="phrase-copy-fallback" class="copy-fallback hidden" role="status">
+          <div>Automatic copy was blocked by your browser. Select and copy your 12 recovery words manually:</div>
+          <input id="phrase-copy-fallback-input" type="text" readonly aria-label="Manual copy recovery phrase" />
         </div>
       </div>
 
@@ -351,8 +362,8 @@
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="qr.js"></script>
-  <script src="crypto.js"></script>
   <script src="a11y.js"></script>
-  <script src="app.js"></script>
+  <script type="module" src="crypto.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>
