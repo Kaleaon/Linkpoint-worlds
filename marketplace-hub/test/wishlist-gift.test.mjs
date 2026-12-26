@@ -8,6 +8,7 @@ import { verifyLicenseReceipt } from '../src/schemas/openSchemas.mjs';
 import { MAX_GIFT_MESSAGE_LENGTH } from '../src/services/checkoutService.mjs';
 import { blake3Hex } from '../src/crypto/blake3.mjs';
 import { createTabsController } from '../src/public/components/tabs.js';
+import { renderListPreservingFocus } from '../src/public/components/list-focus.js';
 
 async function authenticateAs(base, identity) {
   const chRes = await fetch(`${base}/api/auth/challenge`, {
@@ -447,6 +448,7 @@ test('Security: gift notes with HTML payloads render strictly as plain text in c
       fetch: (url, opts) => fetch(url.startsWith('http') ? url : `${base}${url}`, opts),
       blake3Hex,
       createTabsController,
+      renderListPreservingFocus,
       announceStatus: () => {},
       announceAlert: () => {},
       AbortController,
