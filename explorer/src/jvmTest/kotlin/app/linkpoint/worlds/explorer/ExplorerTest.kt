@@ -1,5 +1,6 @@
 package app.linkpoint.worlds.explorer
 
+import app.linkpoint.worlds.directory.DirectoryClient
 import app.linkpoint.worlds.directory.DirectoryEntry
 import app.linkpoint.worlds.directory.EntryKind
 import app.linkpoint.worlds.directory.InviteLink
@@ -937,9 +938,31 @@ fun main() {
         val seededHome = ExplorerHome(seededDir)
         val (starterHost, starterLink) = seededHome.host("Linkpoint Home", inviteCode = null)
         try {
+            val discovered = DirectoryClient.fetchDirectory("http://127.0.0.1:18805").entries.single()
+            val discoveredText = formatCatalogEntry(discovered)
+            check(
+                "explorer discover renders real validation headline and readiness badge instead of Unchecked",
+                discovered.verification.validationStatus == "ok" &&
+                    discovered.platformSupport.tierBadge == PlatformTierBadge.FLIP_PHONE_READY &&
+                    "readiness : Flip-phone ready" in discoveredText &&
+                    "status    : Valid - Flip-phone ready" in discoveredText &&
+                    "Unchecked" !in discoveredText,
+                "rendered=$discoveredText",
+            )
             val guestHome = ExplorerHome(File(tmp, "starter-guest"))
             val joinStarter = guestHome.join(InviteLink.parse(starterLink.render()))
             check("guest can join hosted seeded starter world", joinStarter is JoinResult.Accepted)
+            if (joinStarter is JoinResult.Accepted) {
+                val joinedText = formatCatalogEntry(joinStarter.entry)
+                check(
+                    "explorer join entry renders real validation headline and readiness badge",
+                    joinStarter.entry.verification.validationStatus == "ok" &&
+                        joinStarter.entry.platformSupport.tierBadge == PlatformTierBadge.FLIP_PHONE_READY &&
+                        "readiness : Flip-phone ready" in joinedText &&
+                        "status    : Valid - Flip-phone ready" in joinedText,
+                    "rendered=$joinedText",
+                )
+            }
         } finally {
             starterHost.close()
         }

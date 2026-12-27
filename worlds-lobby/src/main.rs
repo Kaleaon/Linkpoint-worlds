@@ -10,6 +10,7 @@ use directory::{
     parse_directory_query, parse_query_string, proxy_map_tile, DirectoryManager,
 };
 use ed25519_dalek::SigningKey;
+use iroh::EndpointId;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::env;
@@ -28,7 +29,9 @@ use worlds_core::identity::{
 };
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::manifold::Manifold;
-use worlds_core::net::{bind_host_with_key, bind_local_with_key, HostSession, MAX_PEERS};
+use worlds_core::net::{
+    bind_host_with_key, bind_local_with_key, HostAdmissionPolicy, HostSession, MAX_PEERS,
+};
 use worlds_core::report::{
     deliver_report_http, deliver_report_https, ReportCategory, ReportTargetType, SignedAbuseReport,
 };
@@ -41,7 +44,9 @@ use worlds_core::signed_invite::{
 use worlds_core::social::{PresenceStatus, SocialNode};
 use worlds_core::terrain::PlanetParams;
 use worlds_core::transport::{join_world_from_input, WorldHost};
-use worlds_core::world::{ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS};
+use worlds_core::world::{
+    InstancePrivacy, ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS,
+};
 use worlds_core::world_doc::WorldDoc as LoroWorldDoc;
 use worlds_core::CheckpointMeta;
 
@@ -331,10 +336,20 @@ impl LobbyState {
                 ..
             }) => {
                 let config = host.current_config();
-                let peer_count = host_session
-                    .as_ref()
-                    .map(|hs| self.runtime.block_on(hs.peer_count()))
-                    .unwrap_or(0);
+                let (peers, banned_peers) = match host_session.as_ref() {
+                    Some(hs) => {
+                        let peers = self.runtime.block_on(hs.list_peers());
+                        let banned: Vec<String> = self
+                            .runtime
+                            .block_on(hs.banned_peers())
+                            .into_iter()
+                            .map(|id| id.to_string())
+                            .collect();
+                        (peers, banned)
+                    }
+                    None => (Vec::new(), Vec::new()),
+                };
+                let peer_count = peers.len();
                 let client_status = client.poll_status();
                 let checkpoints: Vec<Value> = host
                     .list_checkpoints()
@@ -345,6 +360,8 @@ impl LobbyState {
                     "role": "host",
                     "world": config.to_json(),
                     "peer_count": peer_count,
+                    "peers": peers,
+                    "banned_peers": banned_peers,
                     "client_status": client_status,
                     "checkpoints": checkpoints,
                 });
@@ -825,6 +842,18 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             let resp = handle_api_lock(&state, &body_str);
             send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
+        ("POST", "/api/privacy") => {
+            let resp = handle_api_privacy(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("POST", "/api/moderation/kick") => {
+            let resp = handle_api_moderation_kick(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("POST", "/api/moderation/ban") => {
+            let resp = handle_api_moderation_ban(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
         ("POST", "/api/leave") => {
             let (social, rt) = {
                 let mut guard = state.lock().unwrap();
@@ -986,11 +1015,32 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         .get("radius")
         .and_then(Value::as_f64)
         .unwrap_or(DEFAULT_WORLD_RADIUS_METERS);
+    let privacy =
+        match val.get("privacy").and_then(Value::as_str) {
+            Some(raw) if !raw.trim().is_empty() => match InstancePrivacy::from_str_loose(raw) {
+                Some(p) => p,
+                None => return api_err(
+                    "Invalid privacy mode. Expected public, friends_plus, friends, or invite_only.",
+                ),
+            },
+            _ => InstancePrivacy::InviteOnly,
+        };
+    let max_peers = match val.get("max_peers") {
+        Some(v) => match v.as_u64() {
+            Some(n) => n as usize,
+            None => {
+                return api_err("Invalid max_peers value. Expected an integer between 1 and 64.")
+            }
+        },
+        None => MAX_PEERS,
+    };
 
     let (cfg, secret_key, owner_id, state_dir, local_only, runtime, social) = {
         let mut guard = state.lock().unwrap();
         let owner_pubkey = guard.signing_key.verifying_key().to_bytes();
-        let cfg = match WorldConfig::new_random(name, manifold, radius, owner_pubkey) {
+        let cfg = match WorldConfig::new_random(name, manifold, radius, owner_pubkey)
+            .and_then(|c| c.with_access(privacy, max_peers))
+        {
             Ok(c) => c,
             Err(e) => return api_err(&e.to_string()),
         };
@@ -1026,11 +1076,20 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         &cfg.world_name,
         &owner_id,
     )));
+    let social_for_policy = Arc::clone(&social);
+    let admission_policy = HostAdmissionPolicy::new(cfg.privacy, cfg.max_peers)
+        .with_locked(cfg.locked)
+        .with_safety(Arc::clone(social.safety()))
+        .with_friend_checker(Arc::new(move |ep| social_for_policy.is_mutual_friend(ep)));
     let (host_session, persister) = runtime.block_on(async {
         let persister = HostedWorldPersister::spawn(state_dir, Arc::clone(&world_doc));
         let on_change = persister.on_change_callback();
-        let host_session =
-            HostSession::start(endpoint, Arc::clone(&world_doc), MAX_PEERS, Some(on_change));
+        let host_session = HostSession::start_with_policy(
+            endpoint,
+            Arc::clone(&world_doc),
+            admission_policy,
+            Some(on_change),
+        );
         host_session.set_topic_id(Some(cfg.topic_id));
         (host_session, persister)
     });
@@ -1206,6 +1265,8 @@ fn perform_join_with_metadata(
                     topic_id: invite.topic_id,
                     owner_pubkey: invite.host_pubkey,
                     locked: false,
+                    privacy: InstancePrivacy::InviteOnly,
+                    max_peers: MAX_PEERS,
                 };
                 (WorldDoc::new(cfg), invite.ticket.clone())
             }
@@ -1230,6 +1291,8 @@ fn perform_join_with_metadata(
                     topic_id: [0u8; 32],
                     owner_pubkey,
                     locked: false,
+                    privacy: InstancePrivacy::InviteOnly,
+                    max_peers: MAX_PEERS,
                 };
                 (WorldDoc::new(cfg), legacy.ticket.clone())
             }
@@ -1257,6 +1320,8 @@ fn perform_join_with_metadata(
                     topic_id: [0u8; 32],
                     owner_pubkey: ticket.node_id,
                     locked: false,
+                    privacy: InstancePrivacy::InviteOnly,
+                    max_peers: MAX_PEERS,
                 };
                 (WorldDoc::new(cfg), trimmed)
             }
@@ -1314,6 +1379,7 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> Value {
     let (resp, social, rt) = {
         let mut guard = state.lock().unwrap();
         let fallback_base = guard.https_fallback_base.clone();
+        let runtime = Arc::clone(&guard.runtime);
         if let Some(ActiveSession::Hosting {
             host,
             host_session,
@@ -1326,6 +1392,7 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> Value {
             };
             let next_topic = host.rotate_topic();
             hs.rotate_topic(next_topic);
+            runtime.block_on(hs.clear_invited_peers());
             let next_invite = host.create_invite(None);
             let cfg = host.current_config();
             let custom_uri = next_invite.to_custom_uri();
@@ -1352,7 +1419,7 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> Value {
                     "custom_uri": custom_uri,
                 }),
                 Some(Arc::clone(&guard.social)),
-                Some(Arc::clone(&guard.runtime)),
+                Some(runtime),
             )
         } else {
             (api_err("No hosted world is active."), None, None)
@@ -1397,6 +1464,149 @@ fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         rt.block_on(social.broadcast_presence());
     }
     resp
+}
+
+fn parse_peer_endpoint_id(raw: &str) -> Result<EndpointId, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Missing peer endpoint_id.".to_string());
+    }
+    if let Ok(ep) = trimmed.parse::<EndpointId>() {
+        return Ok(ep);
+    }
+    if let Ok(ep) = parse_ed25519_key(trimmed) {
+        return Ok(ep);
+    }
+    if let Ok(pk) = decode_did_key(trimmed) {
+        if let Ok(ep) = EndpointId::from_bytes(&pk) {
+            return Ok(ep);
+        }
+    }
+    Err(format!("Invalid peer identifier '{trimmed}'."))
+}
+
+fn handle_api_privacy(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
+    };
+    let Some(raw_privacy) = val.get("privacy").and_then(Value::as_str) else {
+        return api_err("Missing privacy field.");
+    };
+    let Some(privacy) = InstancePrivacy::from_str_loose(raw_privacy) else {
+        return api_err(
+            "Invalid privacy mode. Expected public, friends_plus, friends, or invite_only.",
+        );
+    };
+    let (resp, social, rt) = {
+        let mut guard = state.lock().unwrap();
+        let runtime = Arc::clone(&guard.runtime);
+        if let Some(ActiveSession::Hosting {
+            host, host_session, ..
+        }) = &mut guard.session
+        {
+            host.set_privacy(privacy);
+            if let Some(hs) = host_session.as_ref() {
+                runtime.block_on(hs.set_privacy(privacy));
+            }
+            (
+                json!({
+                    "ok": true,
+                    "privacy": privacy.as_str(),
+                }),
+                Some(Arc::clone(&guard.social)),
+                Some(runtime),
+            )
+        } else {
+            (api_err("No hosted world is active."), None, None)
+        }
+    };
+    if let (Some(social), Some(rt)) = (social, rt) {
+        rt.block_on(social.broadcast_presence());
+    }
+    resp
+}
+
+fn handle_api_moderation_kick(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
+    };
+    let raw_peer = val
+        .get("endpoint_id")
+        .or_else(|| val.get("peer_id"))
+        .or_else(|| val.get("peer_did"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let peer_id = match parse_peer_endpoint_id(raw_peer) {
+        Ok(ep) => ep,
+        Err(e) => return api_err(&e),
+    };
+    let guard = state.lock().unwrap();
+    let runtime = Arc::clone(&guard.runtime);
+    if let Some(ActiveSession::Hosting {
+        host_session: Some(hs),
+        ..
+    }) = &guard.session
+    {
+        match runtime.block_on(hs.kick_peer(peer_id)) {
+            Ok(kicked) => json!({
+                "ok": true,
+                "kicked": kicked,
+                "endpoint_id": peer_id.to_string(),
+            }),
+            Err(e) => api_err(&e.to_string()),
+        }
+    } else {
+        api_err("No active hosted world session.")
+    }
+}
+
+fn handle_api_moderation_ban(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
+    };
+    let raw_peer = val
+        .get("endpoint_id")
+        .or_else(|| val.get("peer_id"))
+        .or_else(|| val.get("peer_did"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let peer_id = match parse_peer_endpoint_id(raw_peer) {
+        Ok(ep) => ep,
+        Err(e) => return api_err(&e),
+    };
+    let banned = val.get("banned").and_then(Value::as_bool).unwrap_or(true);
+    let guard = state.lock().unwrap();
+    let runtime = Arc::clone(&guard.runtime);
+    if let Some(ActiveSession::Hosting {
+        host_session: Some(hs),
+        ..
+    }) = &guard.session
+    {
+        if banned {
+            match runtime.block_on(hs.ban_peer(peer_id)) {
+                Ok(disconnected) => json!({
+                    "ok": true,
+                    "banned": true,
+                    "disconnected": disconnected,
+                    "endpoint_id": peer_id.to_string(),
+                }),
+                Err(e) => api_err(&e.to_string()),
+            }
+        } else {
+            let unbanned = runtime.block_on(hs.unban_peer(peer_id));
+            json!({
+                "ok": true,
+                "banned": false,
+                "unbanned": unbanned,
+                "endpoint_id": peer_id.to_string(),
+            })
+        }
+    } else {
+        api_err("No active hosted world session.")
+    }
 }
 
 fn handle_api_bookmark(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
@@ -1561,8 +1771,34 @@ fn handle_api_social_invite_respond(state: &Arc<Mutex<LobbyState>>, body: &str) 
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let (social, rt, _) = social_handles(state);
+    let requester_did = if approve {
+        social
+            .snapshot()
+            .pending_invite_requests
+            .into_iter()
+            .find(|r| r.request_id == request_id)
+            .map(|r| r.peer_did)
+    } else {
+        None
+    };
     match rt.block_on(social.respond_invite_request(request_id, approve)) {
-        Ok(_) => json_ok(serde_json::json!({ "ok": true, "approved": approve })),
+        Ok(_) => {
+            if approve {
+                if let Some(did) = requester_did {
+                    if let Ok(peer_ep) = parse_peer_endpoint_id(&did) {
+                        let guard = state.lock().unwrap();
+                        if let Some(ActiveSession::Hosting {
+                            host_session: Some(hs),
+                            ..
+                        }) = &guard.session
+                        {
+                            rt.block_on(hs.allow_invited_peer(peer_ep));
+                        }
+                    }
+                }
+            }
+            json_ok(serde_json::json!({ "ok": true, "approved": approve }))
+        }
         Err(e) => json_err(&e.to_string()),
     }
 }
@@ -1673,10 +1909,11 @@ fn handle_api_social_block(state: &Arc<Mutex<LobbyState>>, body: &str) -> String
         Ok(ep) => ep,
         Err(e) => return json_err(&e),
     };
-    let (social, local_ep, safety_path) = {
+    let (social, rt, local_ep, safety_path) = {
         let guard = state.lock().unwrap();
         (
             Arc::clone(&guard.social),
+            Arc::clone(&guard.runtime),
             guard.identity.secret_key().public(),
             guard.safety_path.clone(),
         )
@@ -1695,6 +1932,16 @@ fn handle_api_social_block(state: &Arc<Mutex<LobbyState>>, body: &str) -> String
     }
     if let Err(e) = social.safety().save_to_federated_vault(&safety_path) {
         return json_err(&format!("Failed to persist safety vault: {e}"));
+    }
+    if blocked {
+        let guard = state.lock().unwrap();
+        if let Some(ActiveSession::Hosting {
+            host_session: Some(hs),
+            ..
+        }) = &guard.session
+        {
+            let _ = rt.block_on(hs.kick_peer(peer_ep));
+        }
     }
     json_ok(serde_json::json!({
         "ok": true,
