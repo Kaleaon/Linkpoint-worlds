@@ -489,6 +489,17 @@ impl WorldDoc {
         Ok(())
     }
 
+    /// Atomically replace the underlying `LoroDoc` with an already-validated
+    /// `LoroDoc` instance while preserving `owner` and `editors`.
+    pub fn replace_doc(&mut self, fresh: LoroDoc) {
+        if !self.owner.is_empty() {
+            let world_map = fresh.get_map("world");
+            let _ = world_map.insert("owner", self.owner.as_str());
+            fresh.commit();
+        }
+        self.doc = fresh;
+    }
+
     /// Granted editor ids (host-side admission state; persisted by the
     /// identity/state layer, never read back from the CRDT itself).
     pub fn editors(&self) -> Vec<String> {

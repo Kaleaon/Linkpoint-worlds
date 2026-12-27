@@ -88,6 +88,15 @@ impl ChatChannel {
             Self::DirectMessage => "DM",
         }
     }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Say => Self::Whisper,
+            Self::Whisper => Self::Shout,
+            Self::Shout => Self::DirectMessage,
+            Self::DirectMessage => Self::Say,
+        }
+    }
 }
 
 /// Errors returned while validating or decoding `TAG_CHAT` payloads.
