@@ -173,6 +173,8 @@ pub mod session_core;
 #[cfg(feature = "extras")]
 pub mod session_keys;
 #[cfg(feature = "extras")]
+pub mod settings;
+#[cfg(feature = "extras")]
 pub mod signed_invite;
 #[cfg(feature = "gossip")]
 pub mod sim;
@@ -320,6 +322,17 @@ pub use session::{
     BlockingSessionError, BlockingWorldSession, ChatFrame, DatagramChannel, InMemorySwarmHub,
     PeerRole, RenderedAvatar, SessionCreatorRpcTransport, SessionStats, SwarmMessage, VoiceFrame,
     WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
+};
+#[cfg(feature = "extras")]
+pub use settings::{
+    compute_look_delta, default_screenshots_dir, default_settings_path, gameplay_input_allowed,
+    next_screenshot_path, resolve_escape_press, ClientSettings, UiOverlayState,
+    CAMERA_BOOM_DISTANCE_STEP, DEFAULT_CAMERA_BOOM_DISTANCE, DEFAULT_FOV_DEGREES,
+    DEFAULT_KEYBOARD_LOOK_SCALE, DEFAULT_MOUSE_SENSITIVITY, FOV_DEGREES_STEP,
+    KEYBOARD_LOOK_SCALE_STEP, LOD0_TRIANGLE_PRESETS, MAX_CAMERA_BOOM_DISTANCE, MAX_FOV_DEGREES,
+    MAX_KEYBOARD_LOOK_SCALE, MAX_MAX_LOD0_TRIANGLES, MAX_MOUSE_SENSITIVITY,
+    MIN_CAMERA_BOOM_DISTANCE, MIN_FOV_DEGREES, MIN_KEYBOARD_LOOK_SCALE, MIN_MAX_LOD0_TRIANGLES,
+    MIN_MOUSE_SENSITIVITY, MOUSE_SENSITIVITY_STEP,
 };
 #[cfg(feature = "extras")]
 pub use social::{
