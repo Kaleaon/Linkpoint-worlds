@@ -76,7 +76,12 @@ pub use compat::{
     AvatarManifest, AvatarRigProfile, CompatError, IdentityMapping, InventoryReceipt,
     LicensePermissions, LinkpointIdentityClaim, WorldInviteLink, DEEP_LINK_PREFIX, SCHEMA_VERSION,
 };
-pub use net::ALPN;
+pub use net::{
+    HostAdmissionPolicy, HostSession, InstancePrivacy, ModerationError, PeerInfo, ALPN,
+    CLOSE_CODE_BANNED, CLOSE_CODE_BLOCKED, CLOSE_CODE_KICKED, CLOSE_CODE_LOCKED,
+    CLOSE_CODE_PRIVACY_DENIED, CLOSE_CODE_WORLD_FULL, DEFAULT_MAX_PEERS, MAX_MAX_PEERS, MAX_PEERS,
+    MIN_MAX_PEERS,
+};
 pub use packet::{AvatarPacket, AVATAR_PACKET_LEN};
 pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,

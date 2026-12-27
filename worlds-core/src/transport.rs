@@ -8,7 +8,10 @@ use crate::signed_invite::{
     parse_join_input, EndpointTicket, InviteError, InvitePayload, JoinInput,
     INVITE_PROTOCOL_VERSION,
 };
-use crate::world::{ManifoldKind, TopicId, WorldConfig, WorldDoc};
+use crate::world::{
+    InstancePrivacy, ManifoldKind, TopicId, WorldConfig, WorldDoc, DEFAULT_MAX_PEERS,
+    MAX_MAX_PEERS, MIN_MAX_PEERS,
+};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -267,6 +270,11 @@ impl WorldHost {
         guard.doc.config.set_locked(locked);
     }
 
+    pub fn set_privacy(&self, privacy: InstancePrivacy) {
+        let mut guard = self.shared.lock().unwrap();
+        guard.doc.config.set_privacy(privacy);
+    }
+
     /// Mutates a scene object on the active hosted world and bumps its monotonic revision.
     pub fn upsert_scene_object(&self, key: impl Into<String>, value: impl Into<String>) {
         let mut guard = self.shared.lock().unwrap();
@@ -374,6 +382,8 @@ impl WorldHost {
 
         // Preserve current host access controls and monotonic revision across rollback.
         restored.config.locked = guard.doc.config.locked;
+        restored.config.privacy = guard.doc.config.privacy;
+        restored.config.max_peers = guard.doc.config.max_peers;
         restored.config.topic_id = guard.doc.config.topic_id;
         restored.config.owner_pubkey = guard.doc.config.owner_pubkey;
         restored.revision = guard.doc.revision.max(restored.revision) + 1;
@@ -643,6 +653,16 @@ fn parse_synced_world_doc(doc_val: Option<&Value>) -> Result<WorldDoc, JoinError
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| JoinError::ProtocolMismatch("invalid owner_pubkey".into()))?;
     let locked = w.get("locked").and_then(Value::as_bool).unwrap_or(false);
+    let privacy = w
+        .get("privacy")
+        .and_then(Value::as_str)
+        .and_then(InstancePrivacy::from_str_loose)
+        .unwrap_or(InstancePrivacy::InviteOnly);
+    let max_peers = w
+        .get("max_peers")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(MIN_MAX_PEERS, MAX_MAX_PEERS))
+        .unwrap_or(DEFAULT_MAX_PEERS);
     let revision = doc.get("revision").and_then(Value::as_u64).unwrap_or(1);
 
     let mut scene_objects = std::collections::BTreeMap::new();
@@ -664,6 +684,8 @@ fn parse_synced_world_doc(doc_val: Option<&Value>) -> Result<WorldDoc, JoinError
             topic_id,
             owner_pubkey,
             locked,
+            privacy,
+            max_peers,
         },
         scene_objects,
         revision,
