@@ -955,15 +955,14 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
     } catch (err) {
       const status = errorStatus(err);
       const extraHeaders = status === 413 ? { Connection: 'close' } : {};
-      return sendJson(
-        res,
-        status,
-        {
-          error: err.message || 'Internal Server Error',
-          code: err.code || 'INTERNAL_ERROR',
-        },
-        extraHeaders,
-      );
+      const payload = {
+        error: err.message || 'Internal Server Error',
+        code: err.code || 'INTERNAL_ERROR',
+      };
+      if (err.details !== undefined) {
+        payload.details = err.details;
+      }
+      return sendJson(res, status, payload, extraHeaders);
     }
   });
 

@@ -355,6 +355,29 @@ function closeDialog(dialogEl, { skipFocusRestore = false } = {}) {
 }
 
 const fmtUsd = (cents) => `$${(cents / 100).toFixed(2)}`;
+const fmtPrice = (cents) => (cents === 0 ? 'FREE' : fmtUsd(cents));
+
+function hasOwnedActiveLicense(listingId) {
+  const myDid = state.identity?.did;
+  if (!myDid) return false;
+  return state.inventory.some(
+    (lic) => lic.listingId === listingId && lic.buyerDid === myDid && !lic.revoked,
+  );
+}
+
+function hasActiveLicenseForRecipientInInventory(listingId, recipientDid) {
+  if (!recipientDid) return false;
+  return state.inventory.some(
+    (lic) => lic.listingId === listingId && lic.buyerDid === recipientDid && !lic.revoked,
+  );
+}
+
+function isFreebieInCartForRecipient(listingId, recipientDid = state.identity?.did) {
+  if (!recipientDid) return false;
+  return state.cart.items.some(
+    (item) => item.listingId === listingId && item.priceCents === 0 && item.recipientDid === recipientDid,
+  );
+}
 
 function cleanContactLabel(label) {
   return String(label || '').replace(/\s*\(Gift Recipient\)\s*$/i, '').trim() || 'Friend';
@@ -441,6 +464,7 @@ function el(tag, options = {}, ...children) {
   if (options.className) node.className = options.className;
   if (options.text !== undefined) node.textContent = String(options.text);
   if (options.value !== undefined) node.value = String(options.value);
+  if (options.disabled !== undefined) node.disabled = Boolean(options.disabled);
   if (options.style) {
     for (const [prop, val] of Object.entries(options.style)) {
       node.style[prop] = val;
@@ -480,9 +504,18 @@ async function api(path, options = {}) {
     ...options,
     headers,
   });
-  const data = await res.json();
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    if (data.code !== undefined) err.code = data.code;
+    if (data.details !== undefined) err.details = data.details;
+    throw err;
   }
   return data;
 }
@@ -555,15 +588,17 @@ async function authenticateBrowserSession() {
   state.authRole = session.role;
 }
 
-function showToast(msg, isError = false, { announce = true } = {}) {
+function showToast(msg, isError = false, { announce = true, variant = null } = {}) {
   const toastEl = document.getElementById('toast');
   toastEl.textContent = msg;
-  toastEl.style.borderColor = isError ? '#ef4444' : '#38bdf8';
+  const resolvedVariant = variant || (isError ? 'error' : 'info');
+  toastEl.style.borderColor =
+    resolvedVariant === 'error' ? '#ef4444' : resolvedVariant === 'warning' ? '#f59e0b' : '#38bdf8';
   toastEl.classList.remove('hidden');
   clearTimeout(toastEl._timer);
   toastEl._timer = setTimeout(() => toastEl.classList.add('hidden'), 4200);
   if (announce) {
-    if (isError) {
+    if (resolvedVariant === 'error') {
       announceAlert(msg);
     } else {
       announceStatus(msg);
@@ -760,9 +795,11 @@ async function init() {
   document.getElementById('closeDemoBtn').addEventListener('click', () => closeDemoModal());
   document.getElementById('demoBuyNowBtn').addEventListener('click', async () => {
     if (state.activeDemoListingId) {
-      await addToCart(state.activeDemoListingId, null);
-      closeDemoModal({ skipFocusRestore: true });
-      switchRole('buyer', { tabId: 'cart', focus: true });
+      const added = await addToCart(state.activeDemoListingId, null);
+      if (added) {
+        closeDemoModal({ skipFocusRestore: true });
+        switchRole('buyer', { tabId: 'cart', focus: true });
+      }
     }
   });
 
@@ -879,7 +916,12 @@ async function loadCatalog({ announce = false } = {}) {
     announceStatus(summary, { debounceMs: 350 });
   }
 
+  renderCatalog();
+}
+
+function renderCatalog() {
   const grid = document.getElementById('catalogGrid');
+  if (!grid) return;
   clearChildren(grid);
 
   if (!state.listings.length) {
@@ -903,6 +945,10 @@ async function loadCatalog({ announce = false } = {}) {
       ? `Read ${l.reviewCount} ${l.reviewCount === 1 ? 'review' : 'reviews'} for ${l.title}, rated ${l.averageRating} out of 5`
       : `Read or write reviews for ${l.title}`;
     const isFree = l.priceCents === 0;
+    const isClaimedFreebie = isFree && hasOwnedActiveLicense(l.listingId);
+    const isInCartFreebie = isFree && !isClaimedFreebie && isFreebieInCartForRecipient(l.listingId);
+    const selfAddDisabled = isClaimedFreebie || isInCartFreebie;
+    const selfAddLabel = isClaimedFreebie ? 'Claimed' : isInCartFreebie ? 'In Cart' : 'Add to Cart';
     const allImages = [];
     if (l.thumbnailUrl) allImages.push(l.thumbnailUrl);
     for (const imgUrl of l.galleryImages || []) {
@@ -960,7 +1006,7 @@ async function loadCatalog({ announce = false } = {}) {
           el('h3', { className: 'listing-title', text: l.title }),
           el('span', {
             className: isFree ? 'price free' : 'price',
-            text: isFree ? 'FREE' : fmtUsd(l.priceCents),
+            text: fmtPrice(l.priceCents),
           }),
         ),
         el(
@@ -988,6 +1034,8 @@ async function loadCatalog({ announce = false } = {}) {
           'div',
           { className: 'tags', style: { marginTop: '8px' } },
           isFree ? el('span', { className: 'badge green', text: 'Free' }) : null,
+          isClaimedFreebie ? el('span', { className: 'badge green', text: 'Claimed' }) : null,
+          isInCartFreebie ? el('span', { className: 'badge', text: 'In Cart' }) : null,
           el('span', { className: 'badge', text: formatLabel }),
           el('span', { className: 'badge', text: l.maturityRating }),
           perms.map((p) => el('span', { className: 'badge purple', text: p })),
@@ -1039,7 +1087,8 @@ async function loadCatalog({ announce = false } = {}) {
         el('button', {
           className: 'btn primary',
           dataset: { add: l.listingId },
-          text: 'Add to Cart',
+          disabled: selfAddDisabled,
+          text: selfAddLabel,
           onClick: () => addToCart(l.listingId, null),
         }),
         el('button', {
@@ -1172,9 +1221,18 @@ async function openDemoModal(listingId, openerEl = document.activeElement) {
     appendChildren(detailsEl, [
       el('div', {}, el('strong', { text: 'Creator:' }), ` ${listing?.storefrontName || 'Verified Creator'}`),
       el('div', {}, el('strong', { text: 'Category:' }), ` ${listing?.category || '3D Item'}`),
-      el('div', {}, el('strong', { text: 'Price:' }), ` ${listing ? fmtUsd(listing.priceCents) : '—'}`),
+      el('div', {}, el('strong', { text: 'Price:' }), ` ${listing ? fmtPrice(listing.priceCents) : '—'}`),
       el('div', {}, el('strong', { text: 'Permissions:' }), ` ${perms}`),
     ]);
+
+    const demoBuyNowBtn = document.getElementById('demoBuyNowBtn');
+    if (demoBuyNowBtn) {
+      const isFree = listing?.priceCents === 0;
+      const isClaimed = isFree && hasOwnedActiveLicense(listingId);
+      const isInCart = isFree && !isClaimed && isFreebieInCartForRecipient(listingId);
+      demoBuyNowBtn.disabled = isClaimed || isInCart;
+      demoBuyNowBtn.textContent = isClaimed ? 'Already Claimed' : isInCart ? 'In Cart' : 'Add to Cart';
+    }
 
     const canvas = document.getElementById('demoCanvas');
     const canvasDesc = `Interactive 3D wireframe preview of ${listingTitle} (${listing?.category || '3D asset'})`;
@@ -1496,7 +1554,7 @@ function openGiftModal(listingId, openerEl = document.activeElement) {
     selectEl.appendChild(createOption(c.did, c.label));
   }
 
-  document.getElementById('giftModalItemSummary').textContent = `${listing.title} (${fmtUsd(listing.priceCents)}) — Select a recipient below.`;
+  document.getElementById('giftModalItemSummary').textContent = `${listing.title} (${fmtPrice(listing.priceCents)}) — Select a recipient below.`;
   openDialog(modal, {
     openerEl,
     initialFocusEl: selectEl,
@@ -1524,6 +1582,40 @@ async function handleConfirmGift(e) {
 }
 
 async function addToCart(listingId, giftToDid, recipientName = null) {
+  const listing =
+    state.listings.find((l) => l.listingId === listingId) ||
+    state.cart.items.find((i) => i.listingId === listingId);
+  const isFree = listing?.priceCents === 0;
+  const recipientDid = giftToDid || state.identity?.did;
+  const isSelf = !giftToDid || giftToDid === state.identity?.did;
+  const listingTitle = listing?.title || 'This free item';
+
+  if (isFree) {
+    if (isSelf && hasOwnedActiveLicense(listingId)) {
+      showToast(
+        `You have already claimed "${listingTitle}". You can still gift it to a friend.`,
+        false,
+        { variant: 'warning' },
+      );
+      return false;
+    }
+    if (isFreebieInCartForRecipient(listingId, recipientDid)) {
+      const targetName = recipientName || resolveDisplayName(giftToDid);
+      const msg = isSelf
+        ? `"${listingTitle}" is already in your cart.`
+        : `"${listingTitle}" is already in your cart for ${targetName}.`;
+      showToast(msg, false, { variant: 'warning' });
+      return false;
+    }
+    if (!isSelf && hasActiveLicenseForRecipientInInventory(listingId, recipientDid)) {
+      const targetName = recipientName || resolveDisplayName(giftToDid);
+      showToast(`${targetName} has already claimed "${listingTitle}".`, false, {
+        variant: 'warning',
+      });
+      return false;
+    }
+  }
+
   try {
     const { cart } = await api('/api/cart/items', {
       method: 'POST',
@@ -1534,14 +1626,43 @@ async function addToCart(listingId, giftToDid, recipientName = null) {
     });
     state.cart = cart;
     renderCart();
+    if (isFree && isSelf && state.listings.length) renderCatalog();
     if (giftToDid) {
       const targetName = recipientName || resolveDisplayName(giftToDid);
       showToast(`Added gift for ${targetName} to your cart!`);
     } else {
       showToast('Added item to your cart!');
     }
+    return true;
   } catch (err) {
     showToast(err.message, true);
+    return false;
+  }
+}
+
+async function removeCartItemById(cartItemId, itemTitle = 'item') {
+  try {
+    const { cart } = await api(`/api/cart/items/${encodeURIComponent(cartItemId)}`, {
+      method: 'DELETE',
+    });
+    state.cart = cart;
+    renderCart();
+    if (state.listings.length) renderCatalog();
+    const checkoutResult = document.getElementById('checkoutResult');
+    if (checkoutResult) {
+      checkoutResult.classList.add('hidden');
+      clearChildren(checkoutResult);
+    }
+    const remaining = cart.itemCount || 0;
+    const remainingText =
+      remaining === 0
+        ? 'Cart is now empty.'
+        : `${remaining} ${remaining === 1 ? 'item' : 'items'} remaining in cart.`;
+    announceStatus(`Removed ${itemTitle || 'item'} from cart. ${remainingText}`);
+    return true;
+  } catch (err) {
+    showToast(err.message, true);
+    return false;
   }
 }
 
@@ -1557,12 +1678,14 @@ async function loadCart() {
   if (isStale()) return;
   state.cart = cart;
   renderCart();
+  if (state.listings.length) renderCatalog();
 }
 
 function renderCart() {
   document.getElementById('cartCountBadge').textContent = String(state.cart.itemCount || 0);
   const listEl = document.getElementById('cartItemsList');
   const totalsEl = document.getElementById('checkoutTotals');
+  const paymentSecurityBanner = document.getElementById('paymentSecurityBanner');
   const paymentMethodField = document.getElementById('paymentMethodField');
   const checkoutBtn = document.getElementById('checkoutBtn');
   clearChildren(totalsEl);
@@ -1609,30 +1732,13 @@ function renderCart() {
             { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
             el('span', {
               className: isFree ? 'price free' : 'price',
-              text: isFree ? 'FREE' : fmtUsd(i.priceCents),
+              text: fmtPrice(i.priceCents),
             }),
             el('button', {
               className: 'btn danger',
               dataset: { removeCart: i.cartItemId },
               text: 'Remove',
-              onClick: async () => {
-                try {
-                  const { cart } = await api(
-                    `/api/cart/items/${encodeURIComponent(i.cartItemId)}`,
-                    { method: 'DELETE' },
-                  );
-                  state.cart = cart;
-                  renderCart();
-                  const remaining = cart.itemCount || 0;
-                  const remainingText =
-                    remaining === 0
-                      ? 'Cart is now empty.'
-                      : `${remaining} ${remaining === 1 ? 'item' : 'items'} remaining in cart.`;
-                  announceStatus(`Removed ${i.title || 'item'} from cart. ${remainingText}`);
-                } catch (err) {
-                  showToast(err.message, true);
-                }
-              },
+              onClick: () => removeCartItemById(i.cartItemId, i.title),
             }),
           ),
         ),
@@ -1656,30 +1762,117 @@ function renderCart() {
         el('strong', { text: '$0.00' }),
       ),
     ]);
-    if (paymentMethodField) paymentMethodField.classList.remove('hidden');
+    if (paymentSecurityBanner) paymentSecurityBanner.classList.add('hidden');
+    if (paymentMethodField) paymentMethodField.classList.add('hidden');
+    checkoutBtn.disabled = true;
     checkoutBtn.textContent = 'Complete Purchase';
     return;
   }
 
   const isFreeCart = state.cart.totalCents === 0;
+  if (paymentSecurityBanner) paymentSecurityBanner.classList.toggle('hidden', isFreeCart);
   if (paymentMethodField) paymentMethodField.classList.toggle('hidden', isFreeCart);
+  checkoutBtn.disabled = false;
   checkoutBtn.textContent = isFreeCart ? 'Claim Free Items' : 'Complete Purchase';
 
   const itemLabel = state.cart.itemCount === 1 ? '1 item' : `${state.cart.itemCount} items`;
+  const formattedTotal = fmtPrice(state.cart.totalCents);
   appendChildren(totalsEl, [
     el(
       'div',
       { className: 'row-between' },
       el('span', { text: `Subtotal (${itemLabel})` }),
-      el('span', { text: fmtUsd(state.cart.totalCents) }),
+      el('span', { className: isFreeCart ? 'price free' : undefined, text: formattedTotal }),
     ),
     el(
       'div',
       { className: 'row-between total-divider' },
       el('strong', { text: 'Total' }),
-      el('strong', { text: fmtUsd(state.cart.totalCents) }),
+      el('strong', { className: isFreeCart ? 'price free' : undefined, text: formattedTotal }),
     ),
   ]);
+}
+
+function formatCheckoutErrorPresentation(err) {
+  const rawMessage = String(err?.message || 'Unable to complete checkout').trim();
+  const normalizedMessage = rawMessage.endsWith('.') ? rawMessage : `${rawMessage}.`;
+  const details = err?.details && typeof err.details === 'object' ? err.details : null;
+
+  switch (err?.code) {
+    case 'PAYMENT_DECLINED':
+      return {
+        badgeClass: 'badge red',
+        badgeText: 'Payment Declined',
+        bodyText: `${normalizedMessage} Your cart was not charged and no items were issued.`,
+        toastText: rawMessage,
+        alertText: `Payment declined: ${normalizedMessage} Your cart was not charged and no items were issued.`,
+        action: null,
+      };
+    case 'FREEBIE_ALREADY_CLAIMED': {
+      const title = details?.listingTitle || null;
+      const fallbackBody = title
+        ? `You have already claimed "${title}". Remove it from your cart to continue.`
+        : normalizedMessage;
+      const bodyCore = rawMessage.includes('did:key') ? fallbackBody : normalizedMessage;
+      const hasCartItem =
+        Boolean(details?.cartItemId) &&
+        state.cart.items.some((item) => item.cartItemId === details.cartItemId);
+      return {
+        badgeClass: 'badge amber',
+        badgeText: 'Already Claimed',
+        bodyText: `${bodyCore} Your cart was not charged and no items were issued.`,
+        toastText: bodyCore,
+        alertText: `Already claimed: ${bodyCore} Your cart was not charged and no items were issued.`,
+        action: hasCartItem
+          ? {
+              type: 'remove-item',
+              cartItemId: details.cartItemId,
+              listingTitle: title || 'item',
+              label: title ? `Remove "${title}" from Cart` : 'Remove Conflicting Item',
+            }
+          : null,
+      };
+    }
+    case 'EMPTY_CART':
+      return {
+        badgeClass: 'badge amber',
+        badgeText: 'Cart Empty',
+        bodyText: 'Your cart is empty. Add an item from the Catalog before checking out.',
+        toastText: 'Your cart is empty. Add an item from the Catalog first.',
+        alertText: 'Cart empty: Your cart is empty. Add an item from the Catalog before checking out.',
+        action: { type: 'browse-catalog', label: 'Browse Catalog' },
+      };
+    case 'LISTING_UNLISTED': {
+      const title = details?.listingTitle || null;
+      const hasCartItem =
+        Boolean(details?.cartItemId) &&
+        state.cart.items.some((item) => item.cartItemId === details.cartItemId);
+      return {
+        badgeClass: 'badge amber',
+        badgeText: 'Item Unavailable',
+        bodyText: `${normalizedMessage} Your cart was not charged and no items were issued.`,
+        toastText: rawMessage,
+        alertText: `Item unavailable: ${normalizedMessage} Your cart was not charged and no items were issued.`,
+        action: hasCartItem
+          ? {
+              type: 'remove-item',
+              cartItemId: details.cartItemId,
+              listingTitle: title || 'item',
+              label: title ? `Remove "${title}" from Cart` : 'Remove Unavailable Item',
+            }
+          : null,
+      };
+    }
+    default:
+      return {
+        badgeClass: 'badge red',
+        badgeText: 'Checkout Unavailable',
+        bodyText: `${normalizedMessage} Your cart was not charged and no items were issued.`,
+        toastText: rawMessage,
+        alertText: `Checkout unavailable: ${normalizedMessage} Your cart was not charged and no items were issued.`,
+        action: null,
+      };
+  }
 }
 
 async function executeCheckout(paymentMethodToken, targetResultBox) {
@@ -1731,22 +1924,57 @@ async function executeCheckout(paymentMethodToken, targetResultBox) {
       state.devInspectorOpen ? loadVerifierView() : Promise.resolve(),
     ]);
   } catch (err) {
+    const presentation = formatCheckoutErrorPresentation(err);
     resultBox.classList.remove('hidden');
     clearChildren(resultBox);
+
+    let recoveryEl = null;
+    if (presentation.action?.type === 'remove-item') {
+      const { cartItemId, listingTitle, label } = presentation.action;
+      recoveryEl = el(
+        'div',
+        { className: 'row-actions', style: { marginBottom: '0' } },
+        el('button', {
+          className: 'btn danger btn-sm',
+          dataset: { recoveryRemove: cartItemId },
+          text: label,
+          onClick: async () => {
+            const removed = await removeCartItemById(cartItemId, listingTitle);
+            if (removed && resultBox !== document.getElementById('checkoutResult')) {
+              resultBox.classList.add('hidden');
+              clearChildren(resultBox);
+            }
+          },
+        }),
+      );
+    } else if (presentation.action?.type === 'browse-catalog') {
+      recoveryEl = el(
+        'div',
+        { className: 'row-actions', style: { marginBottom: '0' } },
+        el('button', {
+          className: 'btn secondary btn-sm',
+          text: presentation.action.label,
+          onClick: () => switchRole('buyer', { tabId: 'catalog', focus: true }),
+        }),
+      );
+    }
+
     appendChildren(resultBox, [
-      el('div', { className: 'badge red', text: 'Payment Declined' }),
+      el('div', { className: presentation.badgeClass, text: presentation.badgeText }),
       el('p', {
         className: 'muted',
         style: { marginTop: '8px' },
-        text: `${err.message}. Your cart was not charged and no items were issued.`,
+        text: presentation.bodyText,
       }),
+      recoveryEl,
     ]);
-    showToast(err.message, true, { announce: false });
-    announceAlert(`Payment declined: ${err.message}. Your cart was not charged and no items were issued.`);
+    showToast(presentation.toastText, true, { announce: false });
+    announceAlert(presentation.alertText);
   }
 }
 
 async function handleBuyerCheckout() {
+  if (!state.cart.items.length) return;
   const isFreeCart = state.cart.items.length > 0 && state.cart.totalCents === 0;
   if (isFreeCart) {
     await executeCheckout(null, document.getElementById('checkoutResult'));
@@ -1773,6 +2001,7 @@ async function loadOrders() {
   }
   if (isStale()) return;
   state.inventory = data.inventory;
+  if (state.listings.length) renderCatalog();
 
   const listEl = document.getElementById('inventoryList');
   renderListPreservingFocus(listEl, () => {

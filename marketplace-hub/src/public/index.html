@@ -174,10 +174,10 @@
         </div>
         <div class="card">
           <h2>Checkout</h2>
-          <div class="security-banner">
+          <div class="security-banner hidden" id="paymentSecurityBanner">
             <strong>Secure Payments:</strong> Payments are processed by our certified payment partner. Card numbers are never stored by Linkpoint Worlds.
           </div>
-          <label class="field" id="paymentMethodField">
+          <label class="field hidden" id="paymentMethodField">
             <span>Payment Method</span>
             <select id="paymentMethodSelect">
               <option value="visa_4242">Visa ending in 4242</option>
@@ -185,7 +185,7 @@
             </select>
           </label>
           <div id="checkoutTotals" class="totals-box"></div>
-          <button id="checkoutBtn" class="btn primary full">Complete Purchase</button>
+          <button id="checkoutBtn" class="btn primary full" disabled>Complete Purchase</button>
           <div id="checkoutResult" class="result-box hidden"></div>
         </div>
       </div>
