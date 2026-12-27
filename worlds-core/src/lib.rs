@@ -49,6 +49,7 @@
 uniffi::setup_scaffolding!();
 
 // Core canonical modules (always enabled, even with `default-features = false`).
+pub mod build_tools;
 pub mod chat;
 pub mod compat;
 pub mod controller;
@@ -64,7 +65,14 @@ pub use iroh;
 pub use iroh_tickets;
 pub use loro;
 
-// Canonical networking, packet, chat, compat, and world-doc re-exports.
+// Canonical networking, packet, chat, compat, build-tools, and world-doc re-exports.
+pub use build_tools::{
+    apply_rotate_drag, apply_scale_drag, apply_translate_drag, compute_duplicate_position,
+    euler_deg_to_quat, gizmo_axes_for_mode, pick_gizmo_axis, quat_to_euler_deg, ray_axis_param,
+    ray_plane_hit, snap_scalar, surface_tangent_frame, BuildToolsState, GizmoAxis, GizmoDragState,
+    GizmoMode, InspectorField, InspectorUiState, PickRay, COLOR_PALETTE, DEFAULT_SNAP_ANGLE_DEG,
+    DEFAULT_SNAP_GRID_M, DEFAULT_SNAP_SCALE_STEP,
+};
 pub use chat::{
     decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
     sanitize_chat_body, within_chat_range, ChatChannel, ChatError, ChatMessage, ChatRateLimiter,
@@ -86,7 +94,10 @@ pub use packet::{AvatarPacket, AVATAR_PACKET_LEN};
 pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
-pub use world_doc::{AdmissionError, Landmark, PeerProfile, SceneProp, WorldDoc, MAX_LANDMARKS};
+pub use world_doc::{
+    clamp_prop_scale, AdmissionError, Landmark, PeerProfile, SceneProp, WorldDoc,
+    DEFAULT_PROP_COLOR, MAX_LANDMARKS, MAX_PROP_SCALE, MIN_PROP_SCALE,
+};
 
 // Optional feature-gated subsystems.
 #[cfg(feature = "extras")]
