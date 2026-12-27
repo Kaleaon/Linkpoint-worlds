@@ -1339,6 +1339,8 @@ mod tests {
             topic_id: [0x42u8; 32],
             owner_pubkey: pubkey_a,
             locked: false,
+            privacy: crate::world::InstancePrivacy::InviteOnly,
+            max_peers: crate::world::DEFAULT_MAX_PEERS,
         };
         let valid_sphere = InvitePayload::create_signed_with_expiry(
             &sphere_world,
@@ -1358,6 +1360,8 @@ mod tests {
             topic_id: [0x24u8; 32],
             owner_pubkey: pubkey_a,
             locked: false,
+            privacy: crate::world::InstancePrivacy::InviteOnly,
+            max_peers: crate::world::DEFAULT_MAX_PEERS,
         };
         let valid_ring = InvitePayload::create_signed_with_expiry(
             &ring_world,
