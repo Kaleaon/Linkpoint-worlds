@@ -2,7 +2,9 @@ package app.linkpoint.worlds.host
 
 import app.linkpoint.worlds.format.Author
 import app.linkpoint.worlds.format.ClassicSpec
+import app.linkpoint.worlds.format.Json
 import app.linkpoint.worlds.format.LpWorldPackage
+import app.linkpoint.worlds.format.MaturityRating
 import app.linkpoint.worlds.format.OarImporter
 import app.linkpoint.worlds.format.Parcel
 import app.linkpoint.worlds.format.ProceduralBudgets
@@ -11,11 +13,15 @@ import app.linkpoint.worlds.format.ProceduralOperatorKind
 import app.linkpoint.worlds.format.ProceduralOutputs
 import app.linkpoint.worlds.format.ProceduralParam
 import app.linkpoint.worlds.format.ProceduralSpec
+import app.linkpoint.worlds.format.Severity
 import app.linkpoint.worlds.format.Spawn
+import app.linkpoint.worlds.format.ValidationIssue
+import app.linkpoint.worlds.format.ValidationReport
 import app.linkpoint.worlds.format.WorldKind
 import app.linkpoint.worlds.format.WorldManifest
 import app.linkpoint.worlds.format.WorldObject
 import app.linkpoint.worlds.format.WorldScene
+import app.linkpoint.worlds.format.WorldValidator
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -1625,6 +1631,9 @@ fun main() {
 
     runPureSimulationTests(pkg)
     runMultiClientSimulationTests(pkg)
+    runNonUuidObjectInspectionTests(original)
+    runUnboundLoginTimeoutTests(pkg)
+    runLanDirectoryStatusTests(original)
 
     println("world-host: $passed passed, $failed failed")
     if (failed > 0) kotlin.system.exitProcess(1)
@@ -1746,6 +1755,41 @@ private fun runPureSimulationTests(pkg: LpWorldPackage) {
         "pure sim: stand-up clears parentLocalId and restores world position",
         standStep.stoodUp && !avatar.isSeated && avatar.parentLocalId == 0L && avatar.position.x > 130f,
         "step=$standStep pos=${avatar.position}",
+    )
+
+    // Stationary mouse-look turn marks rotation dirty for one tick, then goes idle.
+    val stationary = AvatarState(
+        localId = 1_000_003L,
+        position = sim.clampPosition(128f, 128f, terrain.heightAt(128f, 128f) + KinematicConfig.AVATAR_HALF_HEIGHT),
+    )
+    val idleBefore = sim.stepAvatar(stationary, KinematicConfig.TICK_DT_SEC)
+    check("pure sim: idle stationary avatar returns moved=false", !idleBefore.moved)
+
+    val turnedRot = Quat.fromYaw(1.1f)
+    sim.applyAgentUpdate(stationary, turnedRot, 0, 6000L)
+    val turnTick = sim.stepAvatar(stationary, KinematicConfig.TICK_DT_SEC)
+    val afterTurnIdleTick = sim.stepAvatar(stationary, KinematicConfig.TICK_DT_SEC)
+    check(
+        "pure sim: stationary bodyRotation change returns moved=true once then moved=false",
+        turnTick.moved && !turnTick.stoodUp && !afterTurnIdleTick.moved,
+        "turnTick=$turnTick afterTurnIdleTick=$afterTurnIdleTick",
+    )
+
+    // Repeating same bodyRotation (within 1e-4f) does not emit spurious moved=true ticks.
+    sim.applyAgentUpdate(stationary, turnedRot, 0, 6100L)
+    val sameRotTick = sim.stepAvatar(stationary, KinematicConfig.TICK_DT_SEC)
+    check("pure sim: unchanged bodyRotation keeps moved=false", !sameRotTick.moved, "sameRotTick=$sameRotTick")
+
+    // Two AgentUpdates before stepAvatar (turn then repeat) still preserve dirty flag for the next tick.
+    val secondTurnRot = Quat.fromYaw(-0.6f)
+    sim.applyAgentUpdate(stationary, secondTurnRot, 0, 6200L)
+    sim.applyAgentUpdate(stationary, secondTurnRot, 0, 6210L)
+    val preservedTurnTick = sim.stepAvatar(stationary, KinematicConfig.TICK_DT_SEC)
+    val postPreservedIdle = sim.stepAvatar(stationary, KinematicConfig.TICK_DT_SEC)
+    check(
+        "pure sim: repeated same bodyRotation before tick preserves dirty turn once",
+        preservedTurnTick.moved && !postPreservedIdle.moved,
+        "preserved=$preservedTurnTick post=$postPreservedIdle",
     )
 
     // ImprovedTerseObjectUpdate round-trip quantization.
@@ -1940,6 +1984,28 @@ private fun runMultiClientSimulationTests(pkg: LpWorldPackage) {
             terseToA.any { it.localId == clientA.localId && it.position.x > spawnPos.x } &&
                 terseToB.any { it.localId == clientA.localId && it.position.x > spawnPos.x },
             "toA=${terseToA.size} toB=${terseToB.size}",
+        )
+
+        // 3b. Stationary mouse-look turn broadcasts ImprovedTerseObjectUpdate to peers once, then stops when idle.
+        val turnRot = Quat.fromYaw(1.25f)
+        val idxBeforeStationaryTurn = host.sentPacketsByRecipient.size
+        sendAs(clientA, Msg.AgentUpdate, agentUpdateBody(clientA.agent, clientA.session, turnRot, 0), reliable = false)
+        host.stepSimulation()
+        val terseTurnToB = packetsFor(clientB, Msg.ImprovedTerseObjectUpdate, idxBeforeStationaryTurn)
+            .flatMap(TerseObjectUpdateCodec::decode)
+            .filter { it.localId == clientA.localId }
+        val idxAfterStationaryTurn = host.sentPacketsByRecipient.size
+        host.stepSimulation()
+        val terseIdleToB = packetsFor(clientB, Msg.ImprovedTerseObjectUpdate, idxAfterStationaryTurn)
+            .flatMap(TerseObjectUpdateCodec::decode)
+            .filter { it.localId == clientA.localId }
+        check(
+            "multi-client: stationary mouse-look turn broadcasts ImprovedTerseObjectUpdate once and stops when idle",
+            terseTurnToB.any {
+                kotlin.math.abs(it.rotation.z - turnRot.z) < 0.02f &&
+                    kotlin.math.abs(it.rotation.w - turnRot.w) < 0.02f
+            } && terseIdleToB.isEmpty(),
+            "turnEntries=$terseTurnToB idleEntries=$terseIdleToB",
         )
 
         // 4. Client C joins after Client A moved -> Client C receives Client A at Client A's live position.
@@ -2249,4 +2315,317 @@ private fun runMultiClientSimulationTests(pkg: LpWorldPackage) {
     } finally {
         timeoutHost.close()
     }
+}
+
+private fun runNonUuidObjectInspectionTests(original: LpWorldPackage) {
+    val te = Base64.getEncoder().encodeToString(ObjectUpdateEncoder.DEFAULT_TEXTURE_ENTRY)
+    val starterObjects = listOf(
+        WorldObject(
+            id = "starter-arrival-beacon",
+            name = "Arrival Beacon",
+            position = listOf(128.0, 134.0, 27.0),
+            scale = listOf(1.2, 1.2, 3.0),
+            textureEntry = te,
+            text = "Welcome to Linkpoint Home",
+        ),
+        WorldObject(
+            id = "sandbox-deck",
+            name = "Sandbox Deck",
+            position = listOf(132.0, 128.0, 26.5),
+            scale = listOf(8.0, 8.0, 0.5),
+            textureEntry = te,
+            text = "Build freely here",
+        ),
+    )
+    val starterPkg = LpWorldPackage(
+        manifest = original.manifest.copy(title = "Starter Inspection Isle"),
+        scene = WorldScene(starterObjects, original.scene.parcels),
+        entries = original.entries,
+    )
+    val host = WorldHost(
+        starterPkg,
+        HostConfig(port = 18805, eventQueueTimeoutMs = 100, captureDiagnostics = true),
+    ).start()
+    try {
+        val base = "http://127.0.0.1:18805"
+        val (_, loginBody) = http("POST", "$base/login", loginXml("Inspect", "Tester", ""))
+        val xml = loginBody.decodeToString()
+        val agent = UUID.fromString(WorldHost.xmlMember(xml, "agent_id")!!)
+        val session = UUID.fromString(WorldHost.xmlMember(xml, "session_id")!!)
+        val circuit = WorldHost.xmlMember(xml, "circuit_code")!!.toInt()
+        val from = InetSocketAddress(InetAddress.getByName("127.0.0.30"), 18805)
+        var seq = 0
+        fun sendU(messageId: Int, body: ByteArray) {
+            host.handlePacketBytes(PacketCodec.encode(++seq, PacketFlags.RELIABLE, messageId, body), from)
+        }
+        sendU(Msg.UseCircuitCode, WireWriter().u32(circuit.toLong()).uuid(session).uuid(agent).toByteArray())
+        sendU(Msg.CompleteAgentMovement, WireWriter().uuid(agent).uuid(session).u32(circuit.toLong()).toByteArray())
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline &&
+            host.sentPackets.none { it.first == Msg.ChatFromSimulator && it.second.decodeToString().contains("Welcome to") }
+        ) Thread.sleep(20)
+
+        val expectedBeaconUuid = ObjectUpdateEncoder.fullIdFor("starter-arrival-beacon")
+        val expectedDeckUuid = ObjectUpdateEncoder.fullIdFor("sandbox-deck")
+        val primRecords = host.sentPackets
+            .filter { it.first == Msg.ObjectUpdate }
+            .flatMap { decodeObjectUpdatePacket(it.second).second }
+            .filter { it.pcode == ObjectUpdateEncoder.PCODE_PRIM }
+        val beaconRec = primRecords.firstOrNull { it.localId == 1L }
+        val deckRec = primRecords.firstOrNull { it.localId == 2L }
+        check(
+            "non-UUID starter objects emit canonical hashed fullId in ObjectUpdate",
+            beaconRec?.fullId == expectedBeaconUuid && deckRec?.fullId == expectedDeckUuid,
+            "beacon=${beaconRec?.fullId} expected=$expectedBeaconUuid deck=${deckRec?.fullId} expected=$expectedDeckUuid",
+        )
+
+        // RequestObjectPropertiesFamily for both non-UUID objects.
+        val idxBeforeFamily = host.sentPackets.size
+        sendU(
+            Msg.RequestObjectPropertiesFamily,
+            WireWriter().uuid(agent).uuid(session).u32(0L).uuid(expectedBeaconUuid).toByteArray(),
+        )
+        sendU(
+            Msg.RequestObjectPropertiesFamily,
+            WireWriter().uuid(agent).uuid(session).u32(0L).uuid(expectedDeckUuid).toByteArray(),
+        )
+        val familyReplies = host.sentPackets.drop(idxBeforeFamily)
+            .filter { it.first == Msg.ObjectPropertiesFamily }
+            .map { (_, body) ->
+                val r = WireReader(body)
+                r.u32() // flags
+                val id = r.uuid()
+                r.uuid(); r.uuid() // owner, group
+                repeat(5) { r.u32() } // perms
+                r.u32(); r.u8(); r.u32(); r.u32(); r.uuid() // category..lastOwner
+                val name = r.str1()
+                val desc = r.str1()
+                Triple(id, name, desc)
+            }
+        check(
+            "RequestObjectPropertiesFamily returns name and hover text for hashed non-UUID objects",
+            familyReplies.size == 2 &&
+                familyReplies[0] == Triple(expectedBeaconUuid, "Arrival Beacon", "Welcome to Linkpoint Home") &&
+                familyReplies[1] == Triple(expectedDeckUuid, "Sandbox Deck", "Build freely here"),
+            "replies=$familyReplies",
+        )
+
+        // ObjectSelect -> ObjectProperties returns canonical hashed fullId, name, and hover text.
+        val idxBeforeSelect = host.sentPackets.size
+        sendU(
+            Msg.ObjectSelect,
+            WireWriter().uuid(agent).uuid(session).u8(2).u32(1L).u32(2L).toByteArray(),
+        )
+        val propBody = host.sentPackets.drop(idxBeforeSelect)
+            .firstOrNull { it.first == Msg.ObjectProperties }?.second
+        val parsedProps = propBody?.let { body ->
+            val r = WireReader(body)
+            val count = r.u8()
+            List(count) {
+                val id = r.uuid()
+                r.uuid(); r.uuid(); r.uuid() // creator, owner, group
+                r.u64() // creationDate
+                repeat(5) { r.u32() } // perms
+                r.u32(); r.u8(); r.u32(); r.u8(); r.u8(); r.u8(); r.u32(); r.u16()
+                r.uuid(); r.uuid(); r.uuid(); r.uuid()
+                val name = r.str1()
+                val desc = r.str1()
+                r.str1(); r.str1() // touchName, sitName
+                r.bytes(r.u8()) // textureId
+                Triple(id, name, desc)
+            }
+        }.orEmpty()
+        check(
+            "ObjectSelect returns canonical hashed fullId, name, and hover text for non-UUID objects",
+            parsedProps.size == 2 &&
+                parsedProps[0] == Triple(expectedBeaconUuid, "Arrival Beacon", "Welcome to Linkpoint Home") &&
+                parsedProps[1] == Triple(expectedDeckUuid, "Sandbox Deck", "Build freely here"),
+            "props=$parsedProps",
+        )
+    } finally {
+        host.close()
+    }
+}
+
+private fun runUnboundLoginTimeoutTests(pkg: LpWorldPackage) {
+    val host = WorldHost(
+        pkg,
+        HostConfig(
+            port = 18805,
+            eventQueueTimeoutMs = 100,
+            captureDiagnostics = true,
+            clientTimeoutMs = 60_000L,
+            unboundLoginTimeoutMs = 150L,
+            tickRateHz = 20,
+        ),
+    ).start()
+    try {
+        val base = "http://127.0.0.1:18805"
+        var seq = 0
+
+        // Active bound peer stays online.
+        val (_, activeLoginBody) = http("POST", "$base/login", loginXml("Bound", "Peer", ""))
+        val activeXml = activeLoginBody.decodeToString()
+        val activeAgent = UUID.fromString(WorldHost.xmlMember(activeXml, "agent_id")!!)
+        val activeSession = UUID.fromString(WorldHost.xmlMember(activeXml, "session_id")!!)
+        val activeCircuit = WorldHost.xmlMember(activeXml, "circuit_code")!!.toInt()
+        val activeAddr = InetSocketAddress(InetAddress.getByName("127.0.0.40"), 18805)
+        host.handlePacketBytes(
+            PacketCodec.encode(
+                ++seq, PacketFlags.RELIABLE, Msg.UseCircuitCode,
+                WireWriter().u32(activeCircuit.toLong()).uuid(activeSession).uuid(activeAgent).toByteArray(),
+            ),
+            activeAddr,
+        )
+        host.handlePacketBytes(
+            PacketCodec.encode(
+                ++seq, PacketFlags.RELIABLE, Msg.CompleteAgentMovement,
+                WireWriter().uuid(activeAgent).uuid(activeSession).u32(activeCircuit.toLong()).toByteArray(),
+            ),
+            activeAddr,
+        )
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline &&
+            host.sentPacketsByRecipient.none {
+                it.recipientAgentId == activeAgent && it.messageId == Msg.ChatFromSimulator &&
+                    it.body.decodeToString().contains("Welcome to")
+            }
+        ) Thread.sleep(20)
+
+        // Abandoned HTTP login: never sends UDP UseCircuitCode.
+        val (_, abandonedBody) = http("POST", "$base/login", loginXml("Abandoned", "Login", ""))
+        val abandonedXml = abandonedBody.decodeToString()
+        val abandonedAgent = UUID.fromString(WorldHost.xmlMember(abandonedXml, "agent_id")!!)
+        val abandonedSeedUrl = WorldHost.xmlMember(abandonedXml, "seed_capability")!!
+
+        val (beforeStatus, beforeSeedBody) = http(
+            "POST", abandonedSeedUrl, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml",
+        )
+        val abandonedEnvUrl = llsdString(beforeSeedBody.decodeToString(), "ExtEnvironment")!!
+        check(
+            "unbound HTTP login capability works before handshake timeout",
+            beforeStatus == 200 && host.avatarPosition(abandonedAgent) != null,
+            "beforeStatus=$beforeStatus",
+        )
+
+        val idxBeforeEviction = host.sentPacketsByRecipient.size
+        // Step past unboundLoginTimeoutMs while keeping active peer well within clientTimeoutMs.
+        host.stepSimulation(nowMs = System.currentTimeMillis() + 500L)
+
+        val (afterSeedStatus, _) = http(
+            "POST", abandonedSeedUrl, "<llsd><array /></llsd>".toByteArray(), "application/llsd+xml",
+        )
+        val (afterEnvStatus, _) = http("GET", abandonedEnvUrl)
+        val peerPacketsAfter = host.sentPacketsByRecipient.drop(idxBeforeEviction)
+            .filter { it.recipientAgentId == activeAgent }
+        val spuriousKill = peerPacketsAfter.any { it.messageId == Msg.KillObject }
+        val spuriousCoarse = peerPacketsAfter.any { it.messageId == Msg.CoarseLocationUpdate }
+        check(
+            "unbound HTTP login evicted after unboundLoginTimeoutMs, caps return 403, no KillObject/CoarseLocationUpdate",
+            host.avatarPosition(abandonedAgent) == null &&
+                host.avatarPosition(activeAgent) != null &&
+                afterSeedStatus == 403 &&
+                afterEnvStatus == 403 &&
+                !spuriousKill &&
+                !spuriousCoarse,
+            "evicted=${host.avatarPosition(abandonedAgent) == null} seed=$afterSeedStatus env=$afterEnvStatus " +
+                "kill=$spuriousKill coarse=$spuriousCoarse",
+        )
+    } finally {
+        host.close()
+    }
+}
+
+private fun runLanDirectoryStatusTests(original: LpWorldPackage) {
+    // 1. Clean valid package (license + maturity + map.png) -> validationStatus=ok, validationSummary, tierBadge, platformTiers.
+    val cleanPkg = LpWorldPackage(
+        manifest = original.manifest.copy(
+            license = "CC-BY-4.0",
+            maturity = MaturityRating.G,
+        ),
+        scene = original.scene,
+        entries = original.entries + ("map.png" to byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)),
+    )
+    val okHost = WorldHost(
+        cleanPkg,
+        HostConfig(port = 18805, inviteCode = "lan-secret", eventQueueTimeoutMs = 100),
+    ).start()
+    try {
+        val base = "http://127.0.0.1:18805"
+        val (dirStatus, dirBytes) = http("GET", "$base/directory.json")
+        val dirText = dirBytes.decodeToString()
+        val dirDoc = Json.parse(dirText) as Json.Obj
+        val entry = dirDoc.arr("entries").first() as Json.Obj
+        val ver = entry.obj("verification")!!
+        val summary = ver.obj("validationSummary")
+        val platform = entry.obj("platformSupport")!!
+        val tiers = platform.arr("platformTiers")
+        check(
+            "LAN /directory.json reports ok validationStatus, validationSummary, tierBadge, platformTiers without invite code",
+            dirStatus == 200 &&
+                ver.str("validationStatus") == "ok" &&
+                summary?.bool("ok") == true &&
+                summary.num("errorCount")?.toInt() == 0 &&
+                summary.num("warningCount")?.toInt() == 0 &&
+                !summary.str("headline").isNullOrBlank() &&
+                platform.str("tierBadge") == "flip_phone_ready" &&
+                tiers.size == 3 &&
+                "lan-secret" !in dirText,
+            "ver=${ver.render()} platform=${platform.render()}",
+        )
+
+        val (joinStatus, joinBytes) = http(
+            "POST", "$base/directory/join", """{"code":"lan-secret"}""".toByteArray(), "application/json",
+        )
+        val joinText = joinBytes.decodeToString()
+        val joinEntry = (Json.parse(joinText) as Json.Obj).obj("entry")!!
+        val joinVer = joinEntry.obj("verification")!!
+        val joinPlatform = joinEntry.obj("platformSupport")!!
+        check(
+            "LAN /directory/join reports ok validationStatus and readiness badge without leaking invite code",
+            joinStatus == 200 &&
+                joinVer.str("validationStatus") == "ok" &&
+                joinPlatform.str("tierBadge") == "flip_phone_ready" &&
+                "lan-secret" !in joinText,
+            "joinVer=${joinVer.render()} joinPlatform=${joinPlatform.render()}",
+        )
+    } finally {
+        okHost.close()
+    }
+
+    // 2. Cached report with warnings -> validationStatus=warnings, warningCount=1, tierBadge preserved.
+    val warnIssues = listOf(ValidationIssue(Severity.WARNING, "test_warn", "minor warning"))
+    val warnReport = ValidationReport(
+        issues = warnIssues,
+        tierSummary = WorldValidator.classifyTiers(1024L, warnIssues),
+    )
+    val warnEntry = WorldHost(original, HostConfig(port = 18805), warnReport).directoryEntryJson()
+    val warnVer = warnEntry.obj("verification")!!
+    val warnPlatform = warnEntry.obj("platformSupport")!!
+    check(
+        "LAN directoryEntryJson reports warnings status and summary for warning report",
+        warnVer.str("validationStatus") == "warnings" &&
+            warnVer.obj("validationSummary")?.bool("ok") == true &&
+            warnVer.obj("validationSummary")?.num("warningCount")?.toInt() == 1 &&
+            warnPlatform.str("tierBadge") == "flip_phone_ready",
+        "warnVer=${warnVer.render()} warnPlatform=${warnPlatform.render()}",
+    )
+
+    // 3. Cached report with errors -> validationStatus=errors, tierBadge=needs_fixes.
+    val errIssues = listOf(ValidationIssue(Severity.ERROR, "test_err", "blocking error"))
+    val errReport = ValidationReport(
+        issues = errIssues,
+        tierSummary = WorldValidator.classifyTiers(1024L, errIssues),
+    )
+    val errEntry = WorldHost(original, HostConfig(port = 18805), errReport).directoryEntryJson()
+    val errVer = errEntry.obj("verification")!!
+    val errPlatform = errEntry.obj("platformSupport")!!
+    check(
+        "LAN directoryEntryJson reports errors status and needs_fixes tierBadge for error report",
+        errVer.str("validationStatus") == "errors" &&
+            errVer.obj("validationSummary")?.bool("ok") == false &&
+            errVer.obj("validationSummary")?.num("errorCount")?.toInt() == 1 &&
+            errPlatform.str("tierBadge") == "needs_fixes",
+        "errVer=${errVer.render()} errPlatform=${errPlatform.render()}",
+    )
 }
