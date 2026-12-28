@@ -233,8 +233,8 @@ test('Hub server serves /components/tabs.js and accessible tablist markup in ind
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.match(html, /role="tablist"[^>]*aria-label="/);
-    assert.equal((html.match(/role="tab"/g) || []).length, 5);
-    assert.equal((html.match(/role="tabpanel"/g) || []).length, 5);
+    assert.equal((html.match(/role="tab"/g) || []).length, 6);
+    assert.equal((html.match(/role="tabpanel"/g) || []).length, 6);
     assert.match(html, /<section id="tab-catalog"[^>]*role="tabpanel"[^>]*aria-labelledby="tab-btn-catalog"[^>]*tabindex="0">/);
     assert.match(html, /<h2 class="panel-heading">Marketplace Catalog<\/h2>/);
   } finally {

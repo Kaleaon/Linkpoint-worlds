@@ -601,6 +601,10 @@ impl WorldSessionHandle {
         self.core.leave();
     }
 
+    pub fn request_reconnect(&self) -> bool {
+        self.core.request_reconnect()
+    }
+
     pub fn send_move(&self, input: FfiMoveInput, dt_seconds: f64) -> FfiLocalAvatarSnapshot {
         let snap = self.core.send_move(
             MoveInput {

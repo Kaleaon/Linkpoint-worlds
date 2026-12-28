@@ -159,6 +159,7 @@ function errorStatus(err) {
     INVALID_RATING: 400,
     INVALID_DID: 400,
     INVALID_GIFT_DID: 400,
+    INVALID_GIFT_MESSAGE: 400,
     EMPTY_CART: 400,
     RAW_CARD_DATA_REJECTED: 400,
     INVALID_PAYMENT_TOKEN: 400,
@@ -742,6 +743,30 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         return sendJson(res, 200, { session, stream }, stream.headers);
       }
 
+      // Wishlist
+      if (pathname === '/api/wishlist' && method === 'GET') {
+        const buyerDid = assertDidMatchesAuth(url.searchParams.get('buyerDid'), req.auth);
+        return sendJson(res, 200, { wishlist: hub.checkoutService.getWishlist(buyerDid) });
+      }
+      if (pathname === '/api/wishlist/items' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const buyerDid = assertDidMatchesAuth(body.buyerDid, req.auth);
+        const wishlist = hub.checkoutService.addToWishlist({
+          buyerDid,
+          listingId: body.listingId,
+        });
+        return sendJson(res, 200, { wishlist });
+      }
+      const wishlistItemMatch = pathname.match(/^\/api\/wishlist\/items\/([^/]+)$/);
+      if (wishlistItemMatch && method === 'DELETE') {
+        const buyerDid = assertDidMatchesAuth(url.searchParams.get('buyerDid'), req.auth);
+        const wishlist = hub.checkoutService.removeFromWishlist({
+          buyerDid,
+          listingId: decodeURIComponent(wishlistItemMatch[1]),
+        });
+        return sendJson(res, 200, { wishlist });
+      }
+
       // Cart
       if (pathname === '/api/cart' && method === 'GET') {
         const buyerDid = assertDidMatchesAuth(url.searchParams.get('buyerDid'), req.auth);
@@ -753,7 +778,8 @@ export function createHubServer(seeded = createSeededHub(), options = {}) {
         const cart = hub.checkoutService.addToCart({
           buyerDid,
           listingId: body.listingId,
-          giftToDid: body.giftToDid || null,
+          giftToDid: body.giftToDid ?? null,
+          giftMessage: body.giftMessage ?? null,
         });
         return sendJson(res, 200, { cart });
       }
