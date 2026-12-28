@@ -212,6 +212,20 @@ impl PeerSafetyStore {
             .collect()
     }
 
+    pub fn trusted_peers(&self) -> Vec<EndpointId> {
+        self.state
+            .read()
+            .unwrap()
+            .trusted_peers
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    pub fn avatar_overrides(&self) -> HashMap<EndpointId, AvatarOverride> {
+        self.state.read().unwrap().avatar_overrides.clone()
+    }
+
     /// Enforce TPV isolation: refuse to read or write federated safety state inside
     /// Second Life credential or cache paths.
     fn assert_federated_vault_path(path: &Path) -> Result<()> {

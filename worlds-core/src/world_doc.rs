@@ -13,13 +13,47 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use loro::{
-    ExportMode, IdSpan, LoroDoc, LoroEncodeError, LoroValue, Subscription, TreeID, VersionVector,
+    CommitOptions, ExportMode, IdSpan, LoroDoc, LoroEncodeError, LoroValue, Subscription, TreeID,
+    UndoManager, VersionVector,
 };
 use tokio::sync::mpsc;
 
 use crate::manifold::Manifold;
 use crate::safety::PeerSafetyStore;
 use crate::terrain::PlanetParams;
+
+/// Minimum allowed prop scale per axis (meters) so physics colliders never receive
+/// zero or negative extents.
+pub const MIN_PROP_SCALE: f32 = 0.1;
+/// Maximum allowed prop scale per axis (meters).
+pub const MAX_PROP_SCALE: f32 = 20.0;
+/// Default RGBA tint for scene props without an explicit `"color"` metadata entry.
+pub const DEFAULT_PROP_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+/// Loro commit origin prefix for remote CRDT imports (excluded from local `UndoManager`).
+pub const REMOTE_IMPORT_ORIGIN: &str = "remote";
+/// Loro commit origin for avatar profile updates (excluded from local build `UndoManager`).
+pub const PROFILE_ORIGIN: &str = "profile";
+
+/// Clamps each axis of `scale` into `[MIN_PROP_SCALE, MAX_PROP_SCALE]`.
+pub fn clamp_prop_scale(scale: [f32; 3]) -> [f32; 3] {
+    [
+        scale[0].clamp(MIN_PROP_SCALE, MAX_PROP_SCALE),
+        scale[1].clamp(MIN_PROP_SCALE, MAX_PROP_SCALE),
+        scale[2].clamp(MIN_PROP_SCALE, MAX_PROP_SCALE),
+    ]
+}
+
+fn normalize_quaternion(rot: [f32; 4]) -> Option<[f32; 4]> {
+    if !rot.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let norm_sq = rot[0] * rot[0] + rot[1] * rot[1] + rot[2] * rot[2] + rot[3] * rot[3];
+    if !norm_sq.is_finite() || norm_sq <= 1e-12 {
+        return None;
+    }
+    let inv = norm_sq.sqrt().recip();
+    Some([rot[0] * inv, rot[1] * inv, rot[2] * inv, rot[3] * inv])
+}
 
 /// A scene prop read from `WorldDoc`'s `"scene"` LoroTree for rendering.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +63,7 @@ pub struct SceneProp {
     pub pos: [f64; 3],
     pub rot: [f32; 4],
     pub scale: [f32; 3],
+    pub color: [f32; 4],
     pub author: Option<String>,
 }
 
@@ -273,10 +308,83 @@ impl std::fmt::Display for AdmissionError {
 }
 impl std::error::Error for AdmissionError {}
 
+trait UndoBackend: Send {
+    fn begin_gesture(&mut self) -> Result<(), AdmissionError>;
+    fn end_gesture(&mut self);
+    fn undo(&mut self) -> Result<bool, AdmissionError>;
+    fn redo(&mut self) -> Result<bool, AdmissionError>;
+    fn can_undo(&self) -> bool;
+    fn can_redo(&self) -> bool;
+}
+
+struct UndoState {
+    manager: UndoManager,
+    gesture_active: bool,
+}
+
+impl UndoBackend for UndoState {
+    fn begin_gesture(&mut self) -> Result<(), AdmissionError> {
+        if !self.gesture_active {
+            self.manager
+                .group_start()
+                .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+            self.gesture_active = true;
+        }
+        Ok(())
+    }
+
+    fn end_gesture(&mut self) {
+        if self.gesture_active {
+            self.manager.group_end();
+            self.gesture_active = false;
+        }
+    }
+
+    fn undo(&mut self) -> Result<bool, AdmissionError> {
+        if self.gesture_active {
+            self.manager.group_end();
+            self.gesture_active = false;
+        }
+        self.manager
+            .undo()
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))
+    }
+
+    fn redo(&mut self) -> Result<bool, AdmissionError> {
+        if self.gesture_active {
+            self.manager.group_end();
+            self.gesture_active = false;
+        }
+        self.manager
+            .redo()
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))
+    }
+
+    fn can_undo(&self) -> bool {
+        self.manager.can_undo()
+    }
+
+    fn can_redo(&self) -> bool {
+        self.manager.can_redo()
+    }
+}
+
+fn new_undo_state(doc: &LoroDoc) -> Arc<Mutex<Box<dyn UndoBackend>>> {
+    let mut manager = UndoManager::new(doc);
+    manager.set_merge_interval(0);
+    manager.add_exclude_origin_prefix(REMOTE_IMPORT_ORIGIN);
+    manager.add_exclude_origin_prefix(PROFILE_ORIGIN);
+    Arc::new(Mutex::new(Box::new(UndoState {
+        manager,
+        gesture_active: false,
+    })))
+}
+
 pub struct WorldDoc {
     doc: LoroDoc,
     owner: String,
     editors: HashSet<String>,
+    undo: Arc<Mutex<Box<dyn UndoBackend>>>,
 }
 
 /// Persistent per-peer profile metadata stored in the CRDT `profile` map,
@@ -307,10 +415,12 @@ impl WorldDoc {
         let _ = doc.get_map("profile");
         let _ = doc.get_map("landmarks");
         doc.commit();
+        let undo = new_undo_state(&doc);
         Self {
             doc,
             owner: owner.to_string(),
             editors: HashSet::new(),
+            undo,
         }
     }
 
@@ -326,10 +436,12 @@ impl WorldDoc {
                 _ => None,
             })
             .unwrap_or_default();
+        let undo = new_undo_state(&doc);
         Self {
             doc,
             owner,
             editors: HashSet::new(),
+            undo,
         }
     }
 
@@ -373,6 +485,7 @@ impl WorldDoc {
             fresh.commit();
         }
         self.doc = fresh;
+        self.undo = new_undo_state(&self.doc);
         Ok(())
     }
 
@@ -405,7 +518,8 @@ impl WorldDoc {
         let profile = self.doc.get_map("profile");
         if let Ok(entry) = profile.ensure_mergeable_map(peer) {
             let _ = entry.insert("display_name", display_name);
-            self.doc.commit();
+            self.doc
+                .commit_with(CommitOptions::new().origin(PROFILE_ORIGIN));
         }
     }
 
@@ -438,7 +552,8 @@ impl WorldDoc {
                     let _ = entry.delete("avatar_manifest_hash");
                 }
             }
-            self.doc.commit();
+            self.doc
+                .commit_with(CommitOptions::new().origin(PROFILE_ORIGIN));
         }
     }
 
@@ -464,7 +579,8 @@ impl WorldDoc {
         let profile = self.doc.get_map("profile");
         if let Ok(entry) = profile.ensure_mergeable_map(peer) {
             let _ = entry.insert("capsule_color", pack_f32s(&color));
-            self.doc.commit();
+            self.doc
+                .commit_with(CommitOptions::new().origin(PROFILE_ORIGIN));
             true
         } else {
             false
@@ -529,7 +645,8 @@ impl WorldDoc {
         if let Some(color) = data.capsule_color {
             let _ = entry.insert("capsule_color", pack_f32s(&color));
         }
-        self.doc.commit();
+        self.doc
+            .commit_with(CommitOptions::new().origin(PROFILE_ORIGIN));
         true
     }
 
@@ -766,6 +883,197 @@ impl WorldDoc {
         }
     }
 
+    /// Read a single live [`SceneProp`] from the `"scene"` tree, returning `None` if deleted
+    /// or missing.
+    pub fn get_object(&self, node: TreeID) -> Option<SceneProp> {
+        let tree = self.doc.get_tree("scene");
+        if !tree.nodes().contains(&node) {
+            return None;
+        }
+        let meta = tree.get_meta(node).ok()?;
+        let author = read_meta_string(&meta, "owner").or_else(|| read_meta_string(&meta, "author"));
+        let asset_hash = read_meta_string(&meta, "asset_hash").unwrap_or_default();
+        let pos = read_meta_f64s::<3>(&meta, "pos")
+            .or_else(|| {
+                read_meta_f32s::<3>(&meta, "pos").map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+            })
+            .unwrap_or([0.0; 3]);
+        let rot = read_meta_f32s::<4>(&meta, "rot").unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let scale = read_meta_f32s::<3>(&meta, "scale").unwrap_or([1.0; 3]);
+        let color = read_meta_f32s::<4>(&meta, "color").unwrap_or(DEFAULT_PROP_COLOR);
+        Some(SceneProp {
+            node,
+            asset_hash,
+            pos,
+            rot,
+            scale,
+            color,
+            author,
+        })
+    }
+
+    /// Update an object's orientation quaternion (`[x, y, z, w]`). Rejects non-finite or
+    /// zero-length quaternions without mutating the document.
+    pub fn set_rotation(&self, node: TreeID, rot: [f32; 4]) -> Result<(), AdmissionError> {
+        let rot = normalize_quaternion(rot).ok_or(AdmissionError::NonFiniteTransform)?;
+        let tree = self.doc.get_tree("scene");
+        if !tree.nodes().contains(&node) {
+            return Err(AdmissionError::ImportFailed(format!(
+                "scene node {node} not found"
+            )));
+        }
+        let meta = tree
+            .get_meta(node)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let _ = meta.insert("rot", pack_f32s(&rot));
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Update an object's scale (`[x, y, z]`), clamping each axis into
+    /// `[MIN_PROP_SCALE, MAX_PROP_SCALE]`. Rejects non-finite values.
+    pub fn set_scale(&self, node: TreeID, scale: [f32; 3]) -> Result<(), AdmissionError> {
+        if !scale.iter().all(|v| v.is_finite()) {
+            return Err(AdmissionError::NonFiniteTransform);
+        }
+        let scale = clamp_prop_scale(scale);
+        let tree = self.doc.get_tree("scene");
+        if !tree.nodes().contains(&node) {
+            return Err(AdmissionError::ImportFailed(format!(
+                "scene node {node} not found"
+            )));
+        }
+        let meta = tree
+            .get_meta(node)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let _ = meta.insert("scale", pack_f32s(&scale));
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Update an object's RGBA tint (`[r, g, b, a]`), clamping channels into `[0.0, 1.0]`.
+    /// Rejects non-finite values.
+    pub fn set_color(&self, node: TreeID, color: [f32; 4]) -> Result<(), AdmissionError> {
+        if !color.iter().all(|v| v.is_finite()) {
+            return Err(AdmissionError::NonFiniteTransform);
+        }
+        let clamped = [
+            color[0].clamp(0.0, 1.0),
+            color[1].clamp(0.0, 1.0),
+            color[2].clamp(0.0, 1.0),
+            color[3].clamp(0.0, 1.0),
+        ];
+        let tree = self.doc.get_tree("scene");
+        if !tree.nodes().contains(&node) {
+            return Err(AdmissionError::ImportFailed(format!(
+                "scene node {node} not found"
+            )));
+        }
+        let meta = tree
+            .get_meta(node)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let _ = meta.insert("color", pack_f32s(&clamped));
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Atomically update an object's position, orientation quaternion, and scale in a single
+    /// CRDT commit. Rejects non-finite values or zero-length quaternions and clamps scale into
+    /// `[MIN_PROP_SCALE, MAX_PROP_SCALE]`.
+    pub fn set_transform(
+        &self,
+        node: TreeID,
+        pos: [f64; 3],
+        rot: [f32; 4],
+        scale: [f32; 3],
+    ) -> Result<(), AdmissionError> {
+        if !pos.iter().all(|v| v.is_finite()) || !scale.iter().all(|v| v.is_finite()) {
+            return Err(AdmissionError::NonFiniteTransform);
+        }
+        let rot = normalize_quaternion(rot).ok_or(AdmissionError::NonFiniteTransform)?;
+        let scale = clamp_prop_scale(scale);
+        let tree = self.doc.get_tree("scene");
+        if !tree.nodes().contains(&node) {
+            return Err(AdmissionError::ImportFailed(format!(
+                "scene node {node} not found"
+            )));
+        }
+        let meta = tree
+            .get_meta(node)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let _ = meta.insert("pos", pack_f64s(&pos));
+        let _ = meta.insert("rot", pack_f32s(&rot));
+        let _ = meta.insert("scale", pack_f32s(&scale));
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Duplicate an existing scene object at `new_pos`, copying its `asset_hash`, `rot`,
+    /// `scale`, `color`, and parent into a new node owned by `owner`.
+    pub fn duplicate_object(
+        &self,
+        node: TreeID,
+        new_pos: [f64; 3],
+        owner: &str,
+    ) -> Result<TreeID, AdmissionError> {
+        if !new_pos.iter().all(|v| v.is_finite()) {
+            return Err(AdmissionError::NonFiniteTransform);
+        }
+        let source = self
+            .get_object(node)
+            .ok_or_else(|| AdmissionError::ImportFailed(format!("scene node {node} not found")))?;
+        let tree = self.doc.get_tree("scene");
+        let parent = tree.parent(node).and_then(|p| p.tree_id());
+        let new_node = tree
+            .create(parent)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let meta = tree
+            .get_meta(new_node)
+            .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
+        let _ = meta.insert("asset_hash", source.asset_hash.as_str());
+        let _ = meta.insert("pos", pack_f64s(&new_pos));
+        let _ = meta.insert("rot", pack_f32s(&source.rot));
+        let _ = meta.insert("scale", pack_f32s(&clamp_prop_scale(source.scale)));
+        let _ = meta.insert("color", pack_f32s(&source.color));
+        let _ = meta.insert("owner", owner);
+        self.doc.commit();
+        Ok(new_node)
+    }
+
+    /// Begin a grouped undo transaction so multiple commits (e.g. a continuous gizmo drag)
+    /// collapse into a single `undo()` / `redo()` step.
+    pub fn begin_undo_gesture(&self) -> Result<(), AdmissionError> {
+        self.undo
+            .lock()
+            .expect("undo mutex poisoned")
+            .begin_gesture()
+    }
+
+    /// End the active grouped undo transaction, if one is open.
+    pub fn end_undo_gesture(&self) {
+        self.undo.lock().expect("undo mutex poisoned").end_gesture();
+    }
+
+    /// Undo the most recent local build edit (never reverting remote imports or profile edits).
+    pub fn undo(&self) -> Result<bool, AdmissionError> {
+        self.undo.lock().expect("undo mutex poisoned").undo()
+    }
+
+    /// Redo the most recently undone local build edit.
+    pub fn redo(&self) -> Result<bool, AdmissionError> {
+        self.undo.lock().expect("undo mutex poisoned").redo()
+    }
+
+    /// Returns `true` if there is at least one local build edit available to undo.
+    pub fn can_undo(&self) -> bool {
+        self.undo.lock().expect("undo mutex poisoned").can_undo()
+    }
+
+    /// Returns `true` if there is at least one undone local build edit available to redo.
+    pub fn can_redo(&self) -> bool {
+        self.undo.lock().expect("undo mutex poisoned").can_redo()
+    }
+
     /// Sparse terrain delta: chunk "cx,cy,cz" -> 12-bit local index ->
     /// (material u16 << 16) | density u16.
     ///
@@ -926,7 +1234,7 @@ impl WorldDoc {
         validate_landmarks_on_doc(&fork)?;
 
         self.doc
-            .import(bytes)
+            .import_with(bytes, REMOTE_IMPORT_ORIGIN)
             .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
         Ok(())
     }
@@ -939,7 +1247,7 @@ impl WorldDoc {
             return Err(AdmissionError::DiffTooLarge { bytes: bytes.len() });
         }
         self.doc
-            .import(bytes)
+            .import_with(bytes, REMOTE_IMPORT_ORIGIN)
             .map_err(|e| AdmissionError::ImportFailed(e.to_string()))?;
         Ok(())
     }
@@ -969,12 +1277,14 @@ impl WorldDoc {
                 .unwrap_or([0.0; 3]);
             let rot = read_meta_f32s::<4>(&meta, "rot").unwrap_or([0.0, 0.0, 0.0, 1.0]);
             let scale = read_meta_f32s::<3>(&meta, "scale").unwrap_or([1.0; 3]);
+            let color = read_meta_f32s::<4>(&meta, "color").unwrap_or(DEFAULT_PROP_COLOR);
             out.push(SceneProp {
                 node,
                 asset_hash,
                 pos,
                 rot,
                 scale,
+                color,
                 author,
             });
         }
@@ -1619,10 +1929,13 @@ mod tests {
 
         // Fresh empty LoroDoc owned by "owner-key" so importing the shallow
         // snapshot would materialize all MAX_SCENE_ENTITIES + 1 nodes if not forked.
+        let doc = LoroDoc::new();
+        let undo = new_undo_state(&doc);
         let host = WorldDoc {
-            doc: LoroDoc::new(),
+            doc,
             owner: "owner-key".to_string(),
             editors: HashSet::new(),
+            undo,
         };
         let err = host
             .import_diff("owner-key", &shallow_bytes)
@@ -1725,5 +2038,131 @@ mod tests {
         doc.save_landmark("Spawn", [0.0, 65.0, 0.0], [0.0, 0.0, 0.0, 1.0], "owner-key")
             .expect("initialize landmarks root on demand");
         assert_eq!(doc.landmark_count(), 1);
+    }
+
+    #[test]
+    fn prop_transform_recolor_duplicate_and_validation() {
+        let doc = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "Build", "host");
+        let node = doc
+            .spawn_object(
+                None,
+                "asset-cube",
+                [0.0, 32.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                "host",
+            )
+            .unwrap();
+
+        // Default color is opaque white when omitted.
+        let prop = doc.get_object(node).unwrap();
+        assert_eq!(prop.color, DEFAULT_PROP_COLOR);
+
+        // Rotate, scale (clamped), and recolor (clamped).
+        doc.set_rotation(node, [0.0, 2.0, 0.0, 2.0]).unwrap();
+        doc.set_scale(node, [0.01, 2.5, 99.0]).unwrap();
+        doc.set_color(node, [-0.5, 0.5, 1.5, 1.0]).unwrap();
+
+        let updated = doc.get_object(node).unwrap();
+        let norm_sq: f32 = updated.rot.iter().map(|v| v * v).sum();
+        assert!((norm_sq - 1.0).abs() < 1e-5);
+        assert_eq!(updated.scale, [MIN_PROP_SCALE, 2.5, MAX_PROP_SCALE]);
+        assert_eq!(updated.color, [0.0, 0.5, 1.0, 1.0]);
+
+        // Rejects NaN and zero-length quaternions without mutating.
+        assert_eq!(
+            doc.set_rotation(node, [0.0, 0.0, 0.0, 0.0]),
+            Err(AdmissionError::NonFiniteTransform)
+        );
+        assert_eq!(
+            doc.set_scale(node, [f32::NAN, 1.0, 1.0]),
+            Err(AdmissionError::NonFiniteTransform)
+        );
+        assert_eq!(
+            doc.set_color(node, [f32::INFINITY, 0.0, 0.0, 1.0]),
+            Err(AdmissionError::NonFiniteTransform)
+        );
+
+        // Atomic transform update.
+        doc.set_transform(
+            node,
+            [4.0, 32.0, -2.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [2.0, 3.0, 4.0],
+        )
+        .unwrap();
+        let transformed = doc.get_object(node).unwrap();
+        assert_eq!(transformed.pos, [4.0, 32.0, -2.0]);
+        assert_eq!(transformed.scale, [2.0, 3.0, 4.0]);
+
+        // Duplicate copies asset_hash, rot, scale, color to new_pos.
+        let dup = doc
+            .duplicate_object(node, [6.0, 32.0, -2.0], "host")
+            .unwrap();
+        let dup_prop = doc.get_object(dup).unwrap();
+        assert_eq!(dup_prop.asset_hash, "asset-cube");
+        assert_eq!(dup_prop.pos, [6.0, 32.0, -2.0]);
+        assert_eq!(dup_prop.scale, [2.0, 3.0, 4.0]);
+        assert_eq!(dup_prop.color, [0.0, 0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn local_only_gesture_undo_ignores_remote_imports_and_profile_edits() {
+        let mut host = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "Build", "host");
+        host.grant_editor("peer");
+        let node = host
+            .spawn_object(
+                None,
+                "asset-cube",
+                [0.0, 32.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                "host",
+            )
+            .unwrap();
+
+        // Sync snapshot to remote peer.
+        let peer_doc = LoroDoc::new();
+        peer_doc.import(&host.export_snapshot()).unwrap();
+        let peer = WorldDoc::from_doc(peer_doc);
+        let vv0 = peer.version_vector();
+
+        // Grouped local gesture: multiple edits collapse to one undo step.
+        host.begin_undo_gesture().unwrap();
+        host.set_position(node, [1.0, 32.0, 0.0]).unwrap();
+        host.set_position(node, [2.0, 32.0, 0.0]).unwrap();
+        host.set_color(node, [0.2, 0.6, 0.9, 1.0]).unwrap();
+        host.end_undo_gesture();
+
+        // Interleave a remote peer spawn and a local profile update.
+        let remote_node = peer
+            .spawn_object(
+                None,
+                "asset-remote",
+                [5.0, 32.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                "peer",
+            )
+            .unwrap();
+        let remote_diff = peer.export_updates_since(&vv0).unwrap();
+        host.import_diff("peer", &remote_diff).unwrap();
+        host.set_profile_name("host", "Builder");
+
+        // One undo reverts the entire local gesture, leaving remote_node and profile intact.
+        assert!(host.can_undo());
+        assert!(host.undo().unwrap());
+        let after_undo = host.get_object(node).unwrap();
+        assert_eq!(after_undo.pos, [0.0, 32.0, 0.0]);
+        assert_eq!(after_undo.color, DEFAULT_PROP_COLOR);
+        assert!(host.get_object(remote_node).is_some());
+        assert_eq!(host.profile_name("host").as_deref(), Some("Builder"));
+
+        // Redo restores the local gesture.
+        assert!(host.can_redo());
+        assert!(host.redo().unwrap());
+        let after_redo = host.get_object(node).unwrap();
+        assert_eq!(after_redo.pos, [2.0, 32.0, 0.0]);
+        assert_eq!(after_redo.color, [0.2, 0.6, 0.9, 1.0]);
     }
 }

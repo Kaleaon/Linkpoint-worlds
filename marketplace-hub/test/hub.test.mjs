@@ -993,3 +993,72 @@ test('CRL snapshot caching, LRU bound, tamper rejection with reused version, and
   assert.equal(forgedWasmRes.executed, false);
   assert.equal(forgedWasmRes.code, 'LICENSE_REVOKED');
 });
+
+test('CheckoutService: FREEBIE_ALREADY_CLAIMED omits raw listingId/DID and attaches structured details', () => {
+  const { hub, actors } = createSeededHub();
+  const freebie = hub.catalogService.searchListings({ freeOnly: true })[0];
+  assert.ok(freebie, 'Expected seeded freebie listing');
+
+  // 1. Claim once for self
+  hub.checkoutService.addToCart({ buyerDid: actors.buyerMaya.did, listingId: freebie.listingId });
+  hub.checkoutService.checkoutCart({ buyerDid: actors.buyerMaya.did });
+
+  // 2. Duplicate self-claim fails with plain language and structured details
+  const cartAfterAdd = hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: freebie.listingId,
+  });
+  const duplicateCartItemId = cartAfterAdd.items[0].cartItemId;
+
+  assert.throws(
+    () => hub.checkoutService.checkoutCart({ buyerDid: actors.buyerMaya.did }),
+    (err) => {
+      assert.equal(err.code, 'FREEBIE_ALREADY_CLAIMED');
+      assert.ok(err.message.includes(freebie.title), `Expected listing title in message: ${err.message}`);
+      assert.equal(err.message.includes('did:key'), false, `Message must not leak did:key: ${err.message}`);
+      assert.equal(
+        err.message.includes(freebie.listingId),
+        false,
+        `Message must not leak raw listingId: ${err.message}`,
+      );
+      assert.deepEqual(err.details, {
+        listingId: freebie.listingId,
+        listingTitle: freebie.title,
+        cartItemId: duplicateCartItemId,
+        isGift: false,
+      });
+      return true;
+    },
+  );
+  hub.checkoutService.clearCart(actors.buyerMaya.did);
+
+  // 3. Duplicate gift-in-cart for another recipient sets isGift: true
+  hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: freebie.listingId,
+    giftToDid: actors.friendDevon.did,
+  });
+  const secondGiftCart = hub.checkoutService.addToCart({
+    buyerDid: actors.buyerMaya.did,
+    listingId: freebie.listingId,
+    giftToDid: actors.friendDevon.did,
+  });
+  const secondGiftCartItemId = secondGiftCart.items[1].cartItemId;
+
+  assert.throws(
+    () => hub.checkoutService.checkoutCart({ buyerDid: actors.buyerMaya.did }),
+    (err) => {
+      assert.equal(err.code, 'FREEBIE_ALREADY_CLAIMED');
+      assert.ok(err.message.includes(freebie.title));
+      assert.equal(err.message.includes('did:key'), false);
+      assert.equal(err.message.includes(freebie.listingId), false);
+      assert.deepEqual(err.details, {
+        listingId: freebie.listingId,
+        listingTitle: freebie.title,
+        cartItemId: secondGiftCartItemId,
+        isGift: true,
+      });
+      return true;
+    },
+  );
+});

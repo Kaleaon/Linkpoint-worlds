@@ -36,6 +36,8 @@ data class HostConfig(
     val coarseLocationIntervalMs: Long = 1_000L,
     /** Inactivity timeout before evicting a silent client with KillObject, in ms. */
     val clientTimeoutMs: Long = 60_000L,
+    /** Handshake timeout before evicting an unbound HTTP login (no UDP UseCircuitCode), in ms. */
+    val unboundLoginTimeoutMs: Long = 30_000L,
     /** Optional display/region name override (e.g. from a renamed catalog entry). */
     val regionNameOverride: String? = null,
 ) {

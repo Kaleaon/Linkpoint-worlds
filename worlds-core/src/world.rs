@@ -7,6 +7,8 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub use crate::net::{InstancePrivacy, DEFAULT_MAX_PEERS, MAX_MAX_PEERS, MIN_MAX_PEERS};
+
 pub const DEFAULT_WORLD_RADIUS_METERS: f64 = 64.0;
 pub const MIN_WORLD_RADIUS_METERS: f64 = 16.0;
 pub const MAX_WORLD_RADIUS_METERS: f64 = 1024.0;
@@ -66,6 +68,8 @@ pub struct WorldConfig {
     pub topic_id: TopicId,
     pub owner_pubkey: [u8; 32],
     pub locked: bool,
+    pub privacy: InstancePrivacy,
+    pub max_peers: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +77,7 @@ pub enum WorldConfigError {
     EmptyTitle,
     TitleTooLong { max: usize },
     InvalidRadius { min: u32, max: u32 },
+    InvalidMaxPeers { min: usize, max: usize },
 }
 
 impl fmt::Display for WorldConfigError {
@@ -84,6 +89,9 @@ impl fmt::Display for WorldConfigError {
             }
             WorldConfigError::InvalidRadius { min, max } => {
                 write!(f, "World radius must be between {min}m and {max}m.")
+            }
+            WorldConfigError::InvalidMaxPeers { min, max } => {
+                write!(f, "Max peers must be between {min} and {max}.")
             }
         }
     }
@@ -131,7 +139,35 @@ impl WorldConfig {
             topic_id,
             owner_pubkey,
             locked: false,
+            privacy: InstancePrivacy::Friends,
+            max_peers: DEFAULT_MAX_PEERS,
         })
+    }
+
+    /// Validates and applies instance privacy mode and peer capacity (1..=64).
+    pub fn with_access(
+        mut self,
+        privacy: InstancePrivacy,
+        max_peers: usize,
+    ) -> Result<Self, WorldConfigError> {
+        self.set_max_peers(max_peers)?;
+        self.privacy = privacy;
+        Ok(self)
+    }
+
+    pub fn set_privacy(&mut self, privacy: InstancePrivacy) {
+        self.privacy = privacy;
+    }
+
+    pub fn set_max_peers(&mut self, max_peers: usize) -> Result<(), WorldConfigError> {
+        if !(MIN_MAX_PEERS..=MAX_MAX_PEERS).contains(&max_peers) {
+            return Err(WorldConfigError::InvalidMaxPeers {
+                min: MIN_MAX_PEERS,
+                max: MAX_MAX_PEERS,
+            });
+        }
+        self.max_peers = max_peers;
+        Ok(())
     }
 
     /// Rotates the world's `TopicId` to a fresh 32-byte random value, invalidating
@@ -174,6 +210,8 @@ impl WorldConfig {
             "owner_pubkey": hex::encode(self.owner_pubkey),
             "owner_fingerprint": self.owner_fingerprint(),
             "locked": self.locked,
+            "privacy": self.privacy.as_str(),
+            "max_peers": self.max_peers,
         })
     }
 }
@@ -251,5 +289,50 @@ mod tests {
             WorldConfig::new_random("Huge", ManifoldKind::Sphere, 5000.0, pubkey),
             Err(WorldConfigError::InvalidRadius { .. })
         ));
+    }
+
+    #[test]
+    fn validates_privacy_and_max_peers_bounds() {
+        let pubkey = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        let cfg = WorldConfig::new_random("Hangout", ManifoldKind::Sphere, 64.0, pubkey)
+            .unwrap()
+            .with_access(InstancePrivacy::Friends, 6)
+            .unwrap();
+        assert_eq!(cfg.privacy, InstancePrivacy::Friends);
+        assert_eq!(cfg.max_peers, 6);
+        let j = cfg.to_json();
+        assert_eq!(j.get("privacy").and_then(Value::as_str), Some("friends"));
+        assert_eq!(j.get("max_peers").and_then(Value::as_u64), Some(6));
+
+        assert_eq!(
+            WorldConfig::new_random("Zero", ManifoldKind::Sphere, 64.0, pubkey)
+                .unwrap()
+                .with_access(InstancePrivacy::Public, 0)
+                .unwrap_err(),
+            WorldConfigError::InvalidMaxPeers {
+                min: MIN_MAX_PEERS,
+                max: MAX_MAX_PEERS,
+            }
+        );
+        assert_eq!(
+            WorldConfig::new_random("TooMany", ManifoldKind::Sphere, 64.0, pubkey)
+                .unwrap()
+                .with_access(InstancePrivacy::Public, 65)
+                .unwrap_err(),
+            WorldConfigError::InvalidMaxPeers {
+                min: MIN_MAX_PEERS,
+                max: MAX_MAX_PEERS,
+            }
+        );
+
+        assert_eq!(
+            InstancePrivacy::from_str_loose("friends+"),
+            Some(InstancePrivacy::FriendsPlus)
+        );
+        assert_eq!(
+            InstancePrivacy::from_str_loose("invite_only"),
+            Some(InstancePrivacy::InviteOnly)
+        );
+        assert_eq!(InstancePrivacy::default(), InstancePrivacy::InviteOnly);
     }
 }

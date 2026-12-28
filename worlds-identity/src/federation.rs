@@ -4,13 +4,16 @@
 
 use crate::crypto::blake3::blake3_hash;
 use crate::crypto::ed25519::{ed25519_verify, Ed25519Keypair};
+pub use crate::key_log::IssuanceAnchor;
 use crate::key_log::{KeyLogError, KeyStateLog};
 use crate::vault::StoredReceipt;
 use core::fmt;
 use std::collections::HashMap;
 
 const ASSET_PROVENANCE_DOMAIN: &[u8] = b"linkpoint-worlds/asset-provenance/v1\0";
+const ASSET_PROVENANCE_RECORD_DOMAIN: &[u8] = b"linkpoint-worlds/asset-provenance-record/v1\0";
 const RECEIPT_SIGN_DOMAIN: &[u8] = b"linkpoint-worlds/purchase-receipt/v1\0";
+const RECEIPT_RECORD_DOMAIN: &[u8] = b"linkpoint-worlds/purchase-receipt-record/v1\0";
 
 /// Content-addressed blob store abstraction matching `iroh-blobs` (BLAKE3).
 pub trait BlobStore {
@@ -71,6 +74,7 @@ pub struct AssetProvenance {
     pub issued_at_seq: u64,
     pub issued_at_ts: u64,
     pub signature: [u8; 64],
+    pub anchor: Option<IssuanceAnchor>,
 }
 
 impl AssetProvenance {
@@ -100,7 +104,41 @@ impl AssetProvenance {
             issued_at_seq,
             issued_at_ts,
             signature,
+            anchor: None,
         }
+    }
+
+    /// Domain-separated BLAKE3 digest of this signed provenance manifest, used
+    /// to bind pre-revocation [`IssuanceAnchor`]s and
+    /// [`crate::key_log::KeyStateEvent::AnchorIssuance`] log entries.
+    pub fn record_hash(&self) -> [u8; 32] {
+        let msg = provenance_signing_bytes(
+            &self.creator_root_did,
+            &self.asset_hash,
+            &self.license_terms,
+            &self.creator_pubkey,
+            self.issued_at_seq,
+            self.issued_at_ts,
+        );
+        provenance_record_hash_from_msg(&msg, &self.signature)
+    }
+
+    /// Attach a Root-DID-signed pre-revocation anchor to this provenance
+    /// manifest so it remains verifiable even if `creator_pubkey` is later
+    /// revoked for compromise.
+    pub fn anchor_with_root(
+        &mut self,
+        creator_root: &Ed25519Keypair,
+        anchored_at_seq: u64,
+        anchored_at_ts: u64,
+    ) {
+        let hash = self.record_hash();
+        self.anchor = Some(IssuanceAnchor::sign(
+            creator_root,
+            hash,
+            anchored_at_seq,
+            anchored_at_ts,
+        ));
     }
 }
 
@@ -134,7 +172,42 @@ pub fn mint_purchase_receipt(
         issued_at_seq,
         issued_at_ts,
         signature,
+        anchor: None,
     }
+}
+
+/// Domain-separated BLAKE3 digest of a signed [`StoredReceipt`], used to bind
+/// pre-revocation [`IssuanceAnchor`]s and
+/// [`crate::key_log::KeyStateEvent::AnchorIssuance`] log entries.
+pub fn receipt_record_hash(receipt: &StoredReceipt) -> [u8; 32] {
+    let msg = receipt_signing_bytes(
+        &receipt.receipt_id,
+        &receipt.buyer_root_did,
+        &receipt.creator_root_did,
+        &receipt.asset_hash,
+        &receipt.creator_pubkey,
+        receipt.issued_at_seq,
+        receipt.issued_at_ts,
+    );
+    receipt_record_hash_from_msg(&msg, &receipt.signature)
+}
+
+/// Attach a Root-DID-signed pre-revocation anchor to a [`StoredReceipt`] so it
+/// remains verifiable even if the creator's signing subkey is later revoked for
+/// compromise.
+pub fn anchor_purchase_receipt(
+    receipt: &mut StoredReceipt,
+    creator_root: &Ed25519Keypair,
+    anchored_at_seq: u64,
+    anchored_at_ts: u64,
+) {
+    let hash = receipt_record_hash(receipt);
+    receipt.anchor = Some(IssuanceAnchor::sign(
+        creator_root,
+        hash,
+        anchored_at_seq,
+        anchored_at_ts,
+    ));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,7 +306,9 @@ impl FederatedWorldNode {
     }
 
     /// Verify a creator asset provenance manifest against the replicated
-    /// key-state log, preserving validity of prior assets across key rotations.
+    /// key-state log, preserving validity of prior assets across routine key
+    /// rotations and requiring a verifiable pre-revocation anchor when the
+    /// signing subkey was revoked for compromise.
     pub fn verify_asset_provenance(
         &self,
         provenance: &AssetProvenance,
@@ -243,13 +318,6 @@ impl FederatedWorldNode {
             .get(&provenance.creator_root_did)
             .ok_or(FederationError::UnknownRootDid)?;
         let view = log.view_ref();
-        if !view.is_creator_key_valid_at(
-            &provenance.creator_pubkey,
-            provenance.issued_at_seq,
-            provenance.issued_at_ts,
-        ) {
-            return Err(FederationError::CreatorKeyNotAuthorizedAtIssuance);
-        }
         let msg = provenance_signing_bytes(
             &provenance.creator_root_did,
             &provenance.asset_hash,
@@ -258,6 +326,16 @@ impl FederatedWorldNode {
             provenance.issued_at_seq,
             provenance.issued_at_ts,
         );
+        let record_hash = provenance_record_hash_from_msg(&msg, &provenance.signature);
+        if !view.is_creator_key_valid_at_with_anchor(
+            &provenance.creator_pubkey,
+            provenance.issued_at_seq,
+            provenance.issued_at_ts,
+            &record_hash,
+            provenance.anchor.as_ref(),
+        ) {
+            return Err(FederationError::CreatorKeyNotAuthorizedAtIssuance);
+        }
         if !ed25519_verify(&provenance.creator_pubkey, &msg, &provenance.signature) {
             return Err(FederationError::InvalidSignature);
         }
@@ -279,13 +357,6 @@ impl FederatedWorldNode {
             .get(&receipt.creator_root_did)
             .ok_or(FederationError::UnknownRootDid)?;
         let view = log.view_ref();
-        if !view.is_creator_key_valid_at(
-            &receipt.creator_pubkey,
-            receipt.issued_at_seq,
-            receipt.issued_at_ts,
-        ) {
-            return Err(FederationError::CreatorKeyNotAuthorizedAtIssuance);
-        }
         let msg = receipt_signing_bytes(
             &receipt.receipt_id,
             &receipt.buyer_root_did,
@@ -295,6 +366,16 @@ impl FederatedWorldNode {
             receipt.issued_at_seq,
             receipt.issued_at_ts,
         );
+        let record_hash = receipt_record_hash_from_msg(&msg, &receipt.signature);
+        if !view.is_creator_key_valid_at_with_anchor(
+            &receipt.creator_pubkey,
+            receipt.issued_at_seq,
+            receipt.issued_at_ts,
+            &record_hash,
+            receipt.anchor.as_ref(),
+        ) {
+            return Err(FederationError::CreatorKeyNotAuthorizedAtIssuance);
+        }
         if !ed25519_verify(&receipt.creator_pubkey, &msg, &receipt.signature) {
             return Err(FederationError::InvalidSignature);
         }
@@ -340,6 +421,22 @@ fn receipt_signing_bytes(
     buf.extend_from_slice(&issued_at_seq.to_le_bytes());
     buf.extend_from_slice(&issued_at_ts.to_le_bytes());
     buf
+}
+
+fn provenance_record_hash_from_msg(msg: &[u8], signature: &[u8; 64]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(ASSET_PROVENANCE_RECORD_DOMAIN.len() + msg.len() + 64);
+    buf.extend_from_slice(ASSET_PROVENANCE_RECORD_DOMAIN);
+    buf.extend_from_slice(msg);
+    buf.extend_from_slice(signature);
+    blake3_hash(&buf)
+}
+
+fn receipt_record_hash_from_msg(msg: &[u8], signature: &[u8; 64]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(RECEIPT_RECORD_DOMAIN.len() + msg.len() + 64);
+    buf.extend_from_slice(RECEIPT_RECORD_DOMAIN);
+    buf.extend_from_slice(msg);
+    buf.extend_from_slice(signature);
+    blake3_hash(&buf)
 }
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {

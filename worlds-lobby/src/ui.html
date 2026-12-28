@@ -91,16 +91,19 @@
       border: 1px solid var(--border);
       color: var(--muted);
     }
+    button.pill,
     button.pill-btn {
       padding: 5px 11px;
       border-radius: 999px;
       font-size: 12px;
       font-weight: 600;
+      line-height: inherit;
       background: var(--panel-alt);
       border: 1px solid var(--border-control);
       color: var(--text);
       cursor: pointer;
     }
+    button.pill:hover,
     button.pill-btn:hover { border-color: var(--accent); }
     .sr-only {
       position: absolute;
@@ -225,6 +228,59 @@
       grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
       gap: 12px;
       margin-top: 12px;
+    }
+    .safety-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+      gap: 18px;
+      margin-top: 12px;
+    }
+    .safety-grid > * {
+      min-width: 0;
+    }
+    .safety-panel {
+      background: rgba(7, 11, 24, 0.35);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      min-width: 0;
+    }
+    .safety-panel h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+    }
+    .safety-panel p {
+      margin: 0 0 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    select.field-select {
+      width: 100%;
+      max-width: 100%;
+      background: #0c1224;
+      border: 1px solid var(--border-control);
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: var(--text);
+      font-size: 14px;
+      font-family: inherit;
+    }
+    select.field-select:focus {
+      border-color: var(--accent);
+    }
+    select.compact-select {
+      background: #0c1224;
+      border: 1px solid var(--border-control);
+      border-radius: 8px;
+      padding: 7px 10px;
+      color: var(--text);
+      font-size: 12px;
+      font-family: inherit;
+      max-width: 100%;
+    }
+    .safety-peer-key {
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .card {
       background: var(--panel);
@@ -473,6 +529,8 @@
       padding: 0;
       border-radius: 10px;
       font-size: 13px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .alert.visible {
       margin-top: 12px;
@@ -900,7 +958,7 @@
         </div>
       </div>
       <div class="header-meta">
-        <button type="button" class="pill pill-btn" id="profile-pill" onclick="copyProfileId()" title="Copy your player ID" aria-label="Copy your player ID">Profile: loading…</button>
+        <button type="button" class="pill pill-btn" id="profile-pill" onclick="copyProfileId()" title="Copy your player ID">Profile: loading…</button>
         <span class="pill" id="presence-pill">
           <span class="status-dot online" id="local-status-dot"></span>
           <select class="status-select" id="presence-select" aria-label="Presence Status" onchange="setPresenceStatus(this.value)" style="border:none;background:transparent;padding:0 4px;">
@@ -925,7 +983,13 @@
             <div class="active-title" id="active-name">World Name</div>
             <div class="meta-grid" id="active-meta"></div>
           </div>
-          <div class="actions-row" style="margin-top:0;">
+          <div class="actions-row" style="margin-top:0; align-items:center;">
+            <select id="active-privacy-select" class="status-select" aria-label="Instance Privacy" onchange="updateActivePrivacy(this.value)" style="display:none; max-width:100%; padding:8px 10px; border-radius:10px; border:1px solid var(--border-control); background:var(--panel-alt); color:var(--text); font-size:13px;">
+              <option value="public">Public</option>
+              <option value="friends_plus">Friends+</option>
+              <option value="friends">Friends</option>
+              <option value="invite_only">Invite Only</option>
+            </select>
             <button type="button" class="btn-secondary" id="btn-reset-invite" onclick="rotateTopic()">Reset Invite Link</button>
             <button type="button" class="btn-warn" id="btn-toggle-lock" onclick="toggleLock()">Lock World</button>
             <button type="button" class="btn-danger" onclick="leaveWorld()">Leave World</button>
@@ -939,6 +1003,20 @@
         <div class="clipboard-fallback" id="clipboard-fallback">
           <div>Automatic copy was blocked. Select and press Ctrl+C (or Cmd+C) to copy your invite link:</div>
           <input type="text" id="clipboard-fallback-input" readonly />
+        </div>
+        <div id="roster-panel" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;">
+            <div>
+              <strong style="font-size:14px;">Connected Visitors</strong>
+              <div style="font-size:12px; color:var(--muted);">Manage active guests or ban disruptive visitors without resetting your invite link.</div>
+            </div>
+            <span class="pill" id="roster-count-pill">0 / 16</span>
+          </div>
+          <div id="roster-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+          <div id="banned-peers-panel" style="display:none; margin-top:10px;">
+            <div style="font-size:12px; font-weight:600; color:var(--muted); margin-bottom:6px;">Session Bans</div>
+            <div id="banned-peers-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
         </div>
         <div id="checkpoints-panel" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
           <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
@@ -1058,7 +1136,21 @@
             <div class="radius-badge" id="radius-value">64 m</div>
           </div>
 
-          <button type="button" class="btn-primary full-width" id="btn-host-world" onclick="hostWorld()">
+          <label class="field-label" for="world-privacy" style="margin-top:14px;">Instance Privacy</label>
+          <select id="world-privacy" style="width:100%; max-width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border-control); background:var(--panel-alt); color:var(--text); font-size:14px;">
+            <option value="invite_only" selected>Invite Only — only invited guests</option>
+            <option value="friends">Friends — mutual friends only</option>
+            <option value="friends_plus">Friends+ — friends &amp; their guests</option>
+            <option value="public">Public — anyone with the link</option>
+          </select>
+
+          <label class="field-label" for="world-max-peers" style="margin-top:14px;">Max Visitors</label>
+          <div class="slider-row">
+            <input type="range" id="world-max-peers" min="1" max="64" step="1" value="16" oninput="updateCapacityLabel()" />
+            <div class="radius-badge" id="max-peers-value">16</div>
+          </div>
+
+          <button type="button" class="btn-primary full-width" id="btn-host-world" onclick="hostWorld()" style="margin-top:14px;">
             Create World &amp; Copy Invite Link
           </button>
           <div class="alert" id="host-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
@@ -1128,6 +1220,83 @@
             </div>
           </div>
         </details>
+      </section>
+
+      <section class="card" id="safety-card" style="margin-bottom:22px;">
+        <div class="history-header">
+          <div>
+            <h2 style="margin-bottom:2px;">Peer Safety &amp; Abuse Reporting</h2>
+            <p class="sub" style="margin:0;">Mute, block, override avatars for any peer (including non-friends), or submit an Ed25519-signed abuse report. Stored in your federated safety vault.</p>
+          </div>
+          <div class="header-meta">
+            <span class="pill" id="safety-count-pill">0 Managed Peers</span>
+            <span class="pill" id="report-endpoint-pill">Report Endpoint: Not Configured</span>
+          </div>
+        </div>
+
+        <div class="safety-grid">
+          <div class="safety-panel">
+            <h3>Manage Any Peer</h3>
+            <p>Enter a peer's <code>did:key:z...</code>, <code>ed25519:...</code>, or raw EndpointId to mute, block, or set a per-peer avatar override.</p>
+
+            <label class="field-label" for="safety-peer-input">Peer Identity Key</label>
+            <input type="text" id="safety-peer-input" placeholder="did:key:z..., ed25519:..., or peer EndpointId" />
+
+            <label class="field-label" for="safety-override-select" style="margin-top:12px;">Avatar Override</label>
+            <select class="field-select" id="safety-override-select">
+              <option value="default">Default (follow Safe Mode)</option>
+              <option value="show_gltf">Show Full glTF Avatar</option>
+              <option value="force_capsule">Force Safe Capsule</option>
+            </select>
+
+            <div class="actions-row">
+              <button type="button" class="btn-secondary" id="btn-safety-mute" onclick="submitPeerMute(true)">Mute Peer</button>
+              <button type="button" class="btn-danger" id="btn-safety-block" onclick="submitPeerBlock(true)">Block Peer</button>
+              <button type="button" class="btn-secondary" id="btn-safety-override" onclick="submitPeerAvatarOverride()">Set Avatar Override</button>
+              <button type="button" class="btn-warn" id="btn-safety-prefill-report" onclick="prefillAbuseReport('peer', document.getElementById('safety-peer-input').value.trim())">Report Peer</button>
+            </div>
+            <div class="alert" id="safety-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
+
+            <div class="field-label" style="margin-top:16px;">Managed Safety List</div>
+            <div class="history-list" id="safety-peers-list">
+              <div class="empty-state">No muted, blocked, trusted, or overridden peers yet.</div>
+            </div>
+          </div>
+
+          <div class="safety-panel">
+            <h3>Submit Signed Abuse Report</h3>
+            <p>Reports are signed locally with your Ed25519 key and verified before delivery to the configured moderation endpoint.</p>
+
+            <label class="field-label" for="report-target-type">Target Type</label>
+            <select class="field-select" id="report-target-type">
+              <option value="peer">Peer (Player Identity Key)</option>
+              <option value="world">World (World ID or Invite)</option>
+            </select>
+
+            <label class="field-label" for="report-target-id" style="margin-top:12px;">Target ID</label>
+            <input type="text" id="report-target-id" placeholder="did:key:z..., ed25519:..., or world ID" />
+            <div class="actions-row" style="margin-top:8px;">
+              <button type="button" class="btn-secondary" id="btn-use-active-world" onclick="useActiveWorldForReport()">Use Active World</button>
+            </div>
+
+            <label class="field-label" for="report-category" style="margin-top:12px;">Category</label>
+            <select class="field-select" id="report-category">
+              <option value="harassment">Harassment</option>
+              <option value="misrated_content">Misrated Content</option>
+              <option value="malicious_asset">Malicious Asset</option>
+              <option value="spam">Spam</option>
+              <option value="other">Other</option>
+            </select>
+
+            <label class="field-label" for="report-notes" style="margin-top:12px;">Notes (Optional)</label>
+            <textarea id="report-notes" maxlength="1024" placeholder="Describe what happened (max 1024 characters)…"></textarea>
+
+            <div class="actions-row">
+              <button type="button" class="btn-danger full-width" id="btn-submit-report" onclick="submitAbuseReport()">Sign &amp; Submit Abuse Report</button>
+            </div>
+            <div class="alert" id="report-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
+          </div>
+        </div>
       </section>
 
       <section class="card">
@@ -1212,9 +1381,10 @@
     let lastDirectoryData = null;
     let pendingUnsignedEntry = null;
     let currentState = null;
-    let lastHistorySnapshotKey = null;
-    let lastSocialBannersSnapshotKey = null;
-    let lastFriendsSnapshotKey = null;
+    let currentSafetyState = null;
+    let lastSafetySnapshotKey = null;
+    const reconcileSnapshots = new WeakMap();
+    const reconcilePendingFocus = new WeakMap();
     let lastActiveMetaKey = null;
     let lastIpcModalKey = null;
     let lastCheckpointsKey = null;
@@ -1255,6 +1425,34 @@
       document.getElementById('radius-value').textContent = `${r} m`;
       const circ = Math.round(2 * Math.PI * r);
       document.getElementById('circumference-label').textContent = `(~${circ} m around)`;
+    }
+
+    function updateCapacityLabel() {
+      const cap = Number(document.getElementById('world-max-peers').value);
+      document.getElementById('max-peers-value').textContent = `${cap}`;
+    }
+
+    function formatPrivacyLabel(privacy) {
+      switch (privacy) {
+        case 'public': return 'Public';
+        case 'friends_plus': return 'Friends+';
+        case 'friends': return 'Friends';
+        case 'invite_only': return 'Invite Only';
+        default: return 'Invite Only';
+      }
+    }
+
+    function formatRoleLabel(role) {
+      switch (role) {
+        case 'owner': return 'Owner';
+        case 'editor': return 'Editor';
+        default: return 'Visitor';
+      }
+    }
+
+    function shortEndpointId(id) {
+      if (!id) return '';
+      return id.length > 18 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id;
     }
 
     function showToast(msg, isError = false) {
@@ -1668,7 +1866,15 @@
       setAlert('host-alert', '', '');
       const world_name = document.getElementById('world-title').value.trim();
       const radius = Number(document.getElementById('world-radius').value);
-      const res = await api('/api/host', { world_name, manifold: selectedManifold, radius });
+      const privacy = document.getElementById('world-privacy').value;
+      const max_peers = Number(document.getElementById('world-max-peers').value);
+      const res = await api('/api/host', {
+        world_name,
+        manifold: selectedManifold,
+        radius,
+        privacy,
+        max_peers,
+      });
       if (!res.ok) {
         setAlert('host-alert', 'error', res.error || 'Could not create world.');
         return;
@@ -1751,6 +1957,38 @@
         return;
       }
       showToast(next ? 'World locked — new visitors cannot join.' : 'World unlocked.');
+      await refreshState();
+    }
+
+    async function updateActivePrivacy(privacy) {
+      const res = await api('/api/privacy', { privacy });
+      if (!res.ok) {
+        showToast(res.error || 'Could not update instance privacy.', true);
+        return;
+      }
+      showToast(`Instance privacy set to ${formatPrivacyLabel(privacy)}.`);
+      await refreshState();
+    }
+
+    async function kickPeer(endpointId, label) {
+      const res = await api('/api/moderation/kick', { endpoint_id: endpointId });
+      if (!res.ok) {
+        showToast(res.error || 'Could not kick visitor.', true);
+        return;
+      }
+      showToast(`Kicked ${label || shortEndpointId(endpointId)}.`);
+      await refreshState();
+    }
+
+    async function banPeer(endpointId, banned, label) {
+      const res = await api('/api/moderation/ban', { endpoint_id: endpointId, banned });
+      if (!res.ok) {
+        showToast(res.error || 'Could not update session ban.', true);
+        return;
+      }
+      showToast(banned
+        ? `Banned ${label || shortEndpointId(endpointId)} for this session.`
+        : `Unbanned ${shortEndpointId(endpointId)}.`);
       await refreshState();
     }
 
@@ -2141,6 +2379,174 @@
       });
     }
 
+    async function mutePeer(peerKey, muted) {
+      setAlert('safety-alert', '', '');
+      const res = await api('/api/social/mute', { peer_key: peerKey, muted });
+      if (!res.ok) {
+        setAlert('safety-alert', 'error', res.error || 'Could not update mute status.');
+        return;
+      }
+      showToast(muted ? 'Peer muted in PeerSafetyStore.' : 'Peer unmuted.');
+      await refreshState();
+    }
+
+    async function blockPeerFromSafety(peerKey, blocked) {
+      setAlert('safety-alert', '', '');
+      const res = await api('/api/social/block', { peer_key: peerKey, blocked });
+      if (!res.ok) {
+        setAlert('safety-alert', 'error', res.error || 'Could not update block status.');
+        return;
+      }
+      showToast(blocked ? 'Peer blocked in PeerSafetyStore.' : 'Peer unblocked.');
+      await refreshState();
+    }
+
+    async function setPeerAvatarOverride(peerKey, overrideValue) {
+      setAlert('safety-alert', '', '');
+      const res = await api('/api/social/avatar-override', { peer_key: peerKey, override: overrideValue });
+      if (!res.ok) {
+        setAlert('safety-alert', 'error', res.error || 'Could not update avatar override.');
+        return;
+      }
+      showToast(`Avatar override updated (${overrideValue || 'default'}).`);
+      await refreshState();
+    }
+
+    async function submitPeerMute(muted) {
+      const peerKey = document.getElementById('safety-peer-input').value.trim();
+      if (!peerKey) {
+        setAlert('safety-alert', 'error', 'Enter a peer key (did:key:z..., ed25519:..., or EndpointId) first.');
+        return;
+      }
+      await mutePeer(peerKey, muted);
+    }
+
+    async function submitPeerBlock(blocked) {
+      const peerKey = document.getElementById('safety-peer-input').value.trim();
+      if (!peerKey) {
+        setAlert('safety-alert', 'error', 'Enter a peer key (did:key:z..., ed25519:..., or EndpointId) first.');
+        return;
+      }
+      await blockPeerFromSafety(peerKey, blocked);
+    }
+
+    async function submitPeerAvatarOverride() {
+      const peerKey = document.getElementById('safety-peer-input').value.trim();
+      const overrideValue = document.getElementById('safety-override-select').value;
+      if (!peerKey) {
+        setAlert('safety-alert', 'error', 'Enter a peer key (did:key:z..., ed25519:..., or EndpointId) first.');
+        return;
+      }
+      await setPeerAvatarOverride(peerKey, overrideValue);
+    }
+
+    function prefillAbuseReport(targetType, targetId) {
+      const typeEl = document.getElementById('report-target-type');
+      const targetEl = document.getElementById('report-target-id');
+      if (typeEl) typeEl.value = targetType === 'world' ? 'world' : 'peer';
+      if (targetEl && targetId) {
+        targetEl.value = targetId;
+        targetEl.focus();
+      }
+    }
+
+    function useActiveWorldForReport() {
+      setAlert('report-alert', '', '');
+      if (!currentState || !currentState.session || !currentState.session.world) {
+        setAlert('report-alert', 'error', 'No active world session to populate. Create or join a world first.');
+        return;
+      }
+      const w = currentState.session.world;
+      const worldTarget = w.world_seed || w.world_name || '';
+      prefillAbuseReport('world', worldTarget);
+      showToast(`Populated active world "${w.world_name}".`);
+    }
+
+    async function submitAbuseReport() {
+      setAlert('report-alert', '', '');
+      const target_type = document.getElementById('report-target-type').value;
+      const target_id = document.getElementById('report-target-id').value.trim();
+      const category = document.getElementById('report-category').value;
+      const notes = document.getElementById('report-notes').value.trim();
+      if (!target_id) {
+        setAlert('report-alert', 'error', 'Enter a target peer key or world ID before submitting.');
+        return;
+      }
+      const res = await api('/api/safety/report', { target_type, target_id, category, notes });
+      if (!res.ok) {
+        setAlert('report-alert', 'error', res.error || 'Could not deliver signed abuse report.');
+        return;
+      }
+      document.getElementById('report-notes').value = '';
+      setAlert('report-alert', 'ok', `Signed ${res.category} report for ${res.target_type} "${res.target_id}" delivered (HTTP ${res.status}).`);
+      showToast('Signed abuse report delivered.');
+    }
+
+    function formatAvatarOverrideLabel(ov) {
+      if (ov === 'show_gltf') return 'Show glTF';
+      if (ov === 'force_capsule') return 'Force Capsule';
+      return 'Default';
+    }
+
+    function renderSafety() {
+      const countEl = document.getElementById('safety-count-pill');
+      const epEl = document.getElementById('report-endpoint-pill');
+      const listEl = document.getElementById('safety-peers-list');
+      if (!listEl) return;
+
+      const safety = currentSafetyState || { peers: [], report_endpoint_configured: false };
+      const peers = Array.isArray(safety.peers) ? safety.peers : [];
+      if (countEl) {
+        countEl.textContent = `${peers.length} Managed Peer${peers.length === 1 ? '' : 's'}`;
+      }
+      if (epEl) {
+        const configured = Boolean(safety.report_endpoint_configured);
+        epEl.textContent = configured ? 'Report Endpoint: Configured' : 'Report Endpoint: Not Configured';
+        epEl.className = configured ? 'pill live' : 'pill locked';
+      }
+
+      const snapshotKey = JSON.stringify(peers);
+      if (snapshotKey === lastSafetySnapshotKey) return;
+      lastSafetySnapshotKey = snapshotKey;
+
+      if (peers.length === 0) {
+        listEl.innerHTML = '<div class="empty-state">No muted, blocked, trusted, or overridden peers yet.</div>';
+        return;
+      }
+
+      listEl.innerHTML = peers.map(p => {
+        const title = p.display_name ? escapeHtml(p.display_name) : 'Non-friend Peer';
+        const keyAttr = escapeHtml(p.peer_key);
+        const ov = p.avatar_override || 'default';
+        const badges = [];
+        if (p.muted) badges.push('<span class="pill locked">Muted</span>');
+        if (p.blocked) badges.push('<span class="pill status-busy">Blocked</span>');
+        if (p.trusted) badges.push('<span class="pill live">Trusted</span>');
+        if (p.avatar_override) badges.push(`<span class="pill">Avatar: ${escapeHtml(formatAvatarOverrideLabel(p.avatar_override))}</span>`);
+        return `
+          <div class="history-item">
+            <div class="history-info" style="min-width:0;">
+              <div class="friend-row-title">
+                <strong>${title}</strong>
+                ${badges.join('')}
+              </div>
+              <small class="safety-peer-key"><code>${escapeHtml(shortDid(p.peer_did || p.peer_key))}</code></small>
+            </div>
+            <div class="actions-row" style="margin-top:0;">
+              <button type="button" class="btn-secondary" onclick="mutePeer('${keyAttr}', ${!p.muted})">${p.muted ? 'Unmute' : 'Mute'}</button>
+              <button type="button" class="${p.blocked ? 'btn-secondary' : 'btn-danger'}" onclick="blockPeerFromSafety('${keyAttr}', ${!p.blocked})">${p.blocked ? 'Unblock' : 'Block'}</button>
+              <select class="compact-select" aria-label="Avatar override for ${title}" onchange="setPeerAvatarOverride('${keyAttr}', this.value)">
+                <option value="default"${ov === 'default' ? ' selected' : ''}>Avatar: Default</option>
+                <option value="show_gltf"${ov === 'show_gltf' ? ' selected' : ''}>Avatar: Show glTF</option>
+                <option value="force_capsule"${ov === 'force_capsule' ? ' selected' : ''}>Avatar: Force Capsule</option>
+              </select>
+              <button type="button" class="btn-warn" onclick="prefillAbuseReport('peer', '${keyAttr}')">Report</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
     async function exportFriendsVault() {
       setAlert('social-alert', '', '');
       const passphrase = document.getElementById('vault-passphrase').value;
@@ -2322,7 +2728,7 @@
         acceptTrustBtn.disabled = busy;
         acceptBtn.disabled = busy;
         declineBtn.disabled = busy;
-        acceptTrustBtn.setAttribute('aria-label', `Accept and trust ${req.display_name}`);
+        acceptTrustBtn.setAttribute('aria-label', `Accept & Trust ${req.display_name}`);
         acceptBtn.setAttribute('aria-label', `Accept friend request from ${req.display_name}`);
         declineBtn.setAttribute('aria-label', `Decline friend request from ${req.display_name}`);
       } else if (item.kind === 'invite_request') {
@@ -2347,7 +2753,7 @@
         const { joinBtn, dismissBtn } = row._buttons;
         joinBtn.disabled = busy;
         dismissBtn.disabled = busy;
-        joinBtn.setAttribute('aria-label', `Join ${inv.world_name}`);
+        joinBtn.setAttribute('aria-label', `Join World ${inv.world_name}`);
         dismissBtn.setAttribute('aria-label', `Dismiss invite to ${inv.world_name}`);
       }
     }
@@ -2357,10 +2763,16 @@
       if (!container) return;
 
       const snapshotKey = JSON.stringify({ bannerItems, inFlightList });
-      if (snapshotKey === lastSocialBannersSnapshotKey) {
-        return;
-      }
-      lastSocialBannersSnapshotKey = snapshotKey;
+      const changed = reconcileKeyedList(container, bannerItems, {
+        snapshotKey,
+        getKey: item => item.key,
+        createItem: createSocialBannerRow,
+        updateItem: updateSocialBannerRow,
+        emptyMessage: null,
+        getFallbackFocus: () => document.querySelector('#friends-list button:not([disabled])')
+          || document.getElementById('friend-code-input'),
+      });
+      if (!changed) return;
 
       // Announce only newly arrived banners once per arrival.
       const nextKeys = new Set(bannerItems.map(item => item.key));
@@ -2377,62 +2789,6 @@
         }
       }
       announceSocialEvents(newAnnouncements);
-
-      const activeEl = document.activeElement;
-      const focusedRow = (activeEl && container.contains(activeEl)) ? activeEl.closest('.request-banner') : null;
-      const focusedKey = focusedRow ? focusedRow.dataset.bannerKey : null;
-      const focusedAction = (focusedRow && activeEl && activeEl.dataset) ? activeEl.dataset.action : null;
-      const existingRows = Array.from(container.querySelectorAll(':scope > .request-banner'));
-      const focusedIndex = focusedRow ? existingRows.indexOf(focusedRow) : -1;
-
-      const existingByKey = new Map();
-      for (const row of existingRows) {
-        existingByKey.set(row.dataset.bannerKey, row);
-      }
-
-      for (const [key, row] of existingByKey.entries()) {
-        if (!nextKeys.has(key)) {
-          row.remove();
-          existingByKey.delete(key);
-        }
-      }
-
-      bannerItems.forEach((item, index) => {
-        let row = existingByKey.get(item.key);
-        if (row) {
-          updateSocialBannerRow(row, item);
-        } else {
-          row = createSocialBannerRow(item);
-        }
-        const currentAtIdx = container.children[index] || null;
-        if (currentAtIdx !== row) {
-          container.insertBefore(row, currentAtIdx);
-        }
-      });
-
-      if (focusedKey !== null) {
-        if (nextKeys.has(focusedKey)) {
-          if (activeEl && activeEl.isConnected && !activeEl.disabled && document.activeElement !== activeEl) {
-            activeEl.focus({ preventScroll: true });
-          } else if (!activeEl || !activeEl.isConnected) {
-            const keptRow = container.querySelector(`:scope > .request-banner[data-banner-key="${CSS.escape(focusedKey)}"]`);
-            const fallbackBtn = keptRow && keptRow.querySelector('button:not([disabled])');
-            if (fallbackBtn) fallbackBtn.focus({ preventScroll: true });
-          }
-        } else {
-          const remainingRows = Array.from(container.querySelectorAll(':scope > .request-banner'));
-          if (remainingRows.length > 0) {
-            const targetRow = remainingRows[Math.min(Math.max(focusedIndex, 0), remainingRows.length - 1)];
-            const targetBtn = (focusedAction && targetRow.querySelector(`button[data-action="${focusedAction}"]:not([disabled])`))
-              || targetRow.querySelector('button:not([disabled])');
-            if (targetBtn) targetBtn.focus();
-          } else {
-            const fallback = document.querySelector('#friends-list button:not([disabled])')
-              || document.getElementById('friend-code-input');
-            if (fallback) fallback.focus();
-          }
-        }
-      }
     }
 
     function createFriendRow(item) {
@@ -2611,7 +2967,7 @@
       } else if (data.joinability === 'open') {
         if (row._joinBtn.className !== 'btn-primary') row._joinBtn.className = 'btn-primary';
         if (row._joinBtn.textContent !== 'Join Friend') row._joinBtn.textContent = 'Join Friend';
-        row._joinBtn.setAttribute('aria-label', `Join ${data.display_name}`);
+        row._joinBtn.setAttribute('aria-label', `Join Friend ${data.display_name}`);
         row._joinBtn.disabled = joinBusy;
         actionChildren.push(row._joinBtn);
       } else if (data.joinability === 'request_invite') {
@@ -2645,108 +3001,23 @@
       syncChildOrder(row._actionsEl, actionChildren);
     }
 
-    function renderFriendsEmptyState(list, hadFocusedRow) {
-      let emptyEl = list.querySelector(':scope > .empty-state');
-      for (const child of Array.from(list.children)) {
-        if (child !== emptyEl) {
-          child.remove();
-        }
-      }
-      if (!emptyEl) {
-        emptyEl = document.createElement('div');
-        emptyEl.className = 'empty-state';
-        list.appendChild(emptyEl);
-      }
-      const message = 'No friends yet. Copy your Friend Code above and share it with a friend to connect.';
-      if (emptyEl.textContent !== message) {
-        emptyEl.textContent = message;
-      }
-      if (hadFocusedRow) {
-        const inputEl = document.getElementById('friend-code-input');
-        if (inputEl) inputEl.focus();
-      }
-    }
-
     function renderFriendsList(friends, outgoing, inFlightList) {
       const list = document.getElementById('friends-list');
       if (!list) return;
-
-      const snapshotKey = JSON.stringify({ friends, outgoing, inFlightList });
-      if (snapshotKey === lastFriendsSnapshotKey) {
-        return;
-      }
-      lastFriendsSnapshotKey = snapshotKey;
-
-      const activeEl = document.activeElement;
-      const focusedRow = (activeEl && list.contains(activeEl)) ? activeEl.closest('.history-item') : null;
-      const focusedKey = focusedRow ? focusedRow.dataset.friendKey : null;
-      const focusedAction = (focusedRow && activeEl && activeEl.dataset) ? activeEl.dataset.action : null;
-      const existingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
-      const focusedIndex = focusedRow ? existingRows.indexOf(focusedRow) : -1;
-
-      if (friends.length === 0 && outgoing.length === 0) {
-        renderFriendsEmptyState(list, focusedKey !== null);
-        return;
-      }
-
-      for (const emptyEl of Array.from(list.querySelectorAll(':scope > .empty-state'))) {
-        emptyEl.remove();
-      }
 
       const items = [
         ...friends.map(f => ({ key: `friend:${f.peer_did}`, kind: 'friend', data: f })),
         ...outgoing.map(out => ({ key: `outgoing:${out.peer_did}`, kind: 'outgoing', data: out })),
       ];
 
-      const existingByKey = new Map();
-      for (const row of existingRows) {
-        existingByKey.set(row.dataset.friendKey, row);
-      }
-
-      const nextKeys = new Set(items.map(item => item.key));
-      for (const [key, row] of existingByKey.entries()) {
-        if (!nextKeys.has(key)) {
-          row.remove();
-          existingByKey.delete(key);
-        }
-      }
-
-      items.forEach((item, index) => {
-        let row = existingByKey.get(item.key);
-        if (row) {
-          updateFriendRow(row, item);
-        } else {
-          row = createFriendRow(item);
-        }
-        const currentAtIdx = list.children[index] || null;
-        if (currentAtIdx !== row) {
-          list.insertBefore(row, currentAtIdx);
-        }
+      reconcileKeyedList(list, items, {
+        snapshotKey: JSON.stringify({ friends, outgoing, inFlightList }),
+        getKey: item => item.key,
+        createItem: createFriendRow,
+        updateItem: updateFriendRow,
+        emptyMessage: 'No friends yet. Copy your Friend Code above and share it with a friend to connect.',
+        getFallbackFocus: () => document.getElementById('friend-code-input'),
       });
-
-      if (focusedKey !== null) {
-        if (nextKeys.has(focusedKey)) {
-          if (activeEl && activeEl.isConnected && !activeEl.disabled && document.activeElement !== activeEl) {
-            activeEl.focus({ preventScroll: true });
-          } else if (!activeEl || !activeEl.isConnected) {
-            const keptRow = list.querySelector(`:scope > .history-item[data-friend-key="${CSS.escape(focusedKey)}"]`);
-            const fallbackBtn = keptRow && keptRow.querySelector('button:not([disabled])');
-            if (fallbackBtn) fallbackBtn.focus({ preventScroll: true });
-          }
-        } else {
-          const remainingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
-          const focusableRows = remainingRows.filter(r => r.querySelector('button:not([disabled])'));
-          if (focusableRows.length > 0) {
-            const targetRow = focusableRows[Math.min(Math.max(focusedIndex, 0), focusableRows.length - 1)];
-            const targetBtn = (focusedAction && targetRow.querySelector(`button[data-action="${focusedAction}"]:not([disabled])`))
-              || targetRow.querySelector('button:not([disabled])');
-            if (targetBtn) targetBtn.focus();
-          } else {
-            const inputEl = document.getElementById('friend-code-input');
-            if (inputEl) inputEl.focus();
-          }
-        }
-      }
     }
 
     function normalizePresenceStatus(status) {
@@ -2762,13 +3033,191 @@
       }
     }
 
-    function createActionButton(label, className, onClick) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = className;
-      btn.textContent = label;
-      btn.addEventListener('click', onClick);
-      return btn;
+    function findActionButton(row, action) {
+      if (!row) return null;
+      const buttons = Array.from(row.querySelectorAll('button:not([disabled])'));
+      if (action) {
+        const match = buttons.find(btn => btn.dataset && btn.dataset.action === action);
+        if (match) return match;
+      }
+      return buttons[0] || null;
+    }
+
+    function resolveFallbackElement(fallbackOption) {
+      const target = typeof fallbackOption === 'function' ? fallbackOption() : fallbackOption;
+      return (target && target.isConnected && typeof target.focus === 'function') ? target : null;
+    }
+
+    function reconcileKeyedList(container, items, options) {
+      if (!container) return false;
+      const {
+        getKey,
+        createItem,
+        updateItem,
+        emptyMessage = null,
+        getFallbackFocus = null,
+      } = options;
+      const snapshotKey = options.snapshotKey !== undefined
+        ? options.snapshotKey
+        : JSON.stringify({ items, emptyMessage: items.length === 0 ? emptyMessage : null });
+      if (reconcileSnapshots.get(container) === snapshotKey) {
+        return false;
+      }
+      reconcileSnapshots.set(container, snapshotKey);
+
+      const activeEl = document.activeElement;
+      const hadFocusInside = Boolean(activeEl && container.contains(activeEl));
+      const pendingFocus = reconcilePendingFocus.get(container) || null;
+      const bodyHasFocus = !activeEl || activeEl === document.body || activeEl === document.documentElement;
+      const shouldRestoreFocus = hadFocusInside || Boolean(pendingFocus && bodyHasFocus);
+      if (!hadFocusInside && !bodyHasFocus && pendingFocus) {
+        reconcilePendingFocus.delete(container);
+      }
+
+      let focusedRow = null;
+      if (hadFocusInside) {
+        let node = activeEl;
+        while (node && node !== container) {
+          if (node.parentElement === container && node.dataset && node.dataset.key !== undefined) {
+            focusedRow = node;
+            break;
+          }
+          node = node.parentElement;
+        }
+      }
+      const existingRows = Array.from(container.children).filter(
+        child => child.dataset && child.dataset.key !== undefined
+      );
+      const focusedKey = hadFocusInside
+        ? (focusedRow ? focusedRow.dataset.key : null)
+        : (shouldRestoreFocus && pendingFocus ? pendingFocus.focusedKey : null);
+      const focusedAction = hadFocusInside
+        ? ((focusedRow && activeEl && activeEl.dataset) ? (activeEl.dataset.action || null) : null)
+        : (shouldRestoreFocus && pendingFocus ? pendingFocus.focusedAction : null);
+      const focusedIndex = hadFocusInside
+        ? (focusedRow ? existingRows.indexOf(focusedRow) : -1)
+        : (shouldRestoreFocus && pendingFocus ? pendingFocus.focusedIndex : -1);
+
+      if (items.length === 0) {
+        if (emptyMessage) {
+          let emptyEl = container.querySelector(':scope > .empty-state');
+          for (const child of Array.from(container.children)) {
+            if (child !== emptyEl) {
+              child.remove();
+            }
+          }
+          if (!emptyEl) {
+            emptyEl = document.createElement('div');
+            emptyEl.className = 'empty-state';
+            container.appendChild(emptyEl);
+          }
+          if (emptyEl.textContent !== emptyMessage) {
+            emptyEl.textContent = emptyMessage;
+          }
+        } else {
+          for (const child of Array.from(container.children)) {
+            child.remove();
+          }
+        }
+        if (shouldRestoreFocus) {
+          reconcilePendingFocus.delete(container);
+          const fallback = resolveFallbackElement(getFallbackFocus);
+          if (fallback) {
+            fallback.focus({ preventScroll: true });
+          }
+        }
+        return true;
+      }
+
+      for (const child of Array.from(container.children)) {
+        if (!child.dataset || child.dataset.key === undefined) {
+          child.remove();
+        }
+      }
+
+      const existingByKey = new Map();
+      for (const row of existingRows) {
+        existingByKey.set(row.dataset.key, row);
+      }
+
+      const nextKeys = new Set(items.map(item => String(getKey(item))));
+      for (const [key, row] of existingByKey.entries()) {
+        if (!nextKeys.has(key)) {
+          row.remove();
+          existingByKey.delete(key);
+        }
+      }
+
+      items.forEach((item, index) => {
+        const key = String(getKey(item));
+        let row = existingByKey.get(key);
+        if (row) {
+          updateItem(row, item);
+        } else {
+          row = createItem(item);
+          row.dataset.key = key;
+          existingByKey.set(key, row);
+        }
+        const currentAtIdx = container.children[index] || null;
+        if (currentAtIdx !== row) {
+          container.insertBefore(row, currentAtIdx);
+        }
+      });
+
+      if (shouldRestoreFocus) {
+        if (focusedKey !== null && nextKeys.has(focusedKey)) {
+          if (hadFocusInside && activeEl && activeEl.isConnected && container.contains(activeEl)) {
+            if (activeEl.disabled) {
+              reconcilePendingFocus.set(container, { focusedKey, focusedAction, focusedIndex });
+            } else {
+              reconcilePendingFocus.delete(container);
+              if (document.activeElement !== activeEl) {
+                activeEl.focus({ preventScroll: true });
+              }
+            }
+          } else {
+            const survivingRow = existingByKey.get(focusedKey);
+            const targetBtn = findActionButton(survivingRow, focusedAction);
+            if (targetBtn) {
+              reconcilePendingFocus.delete(container);
+              targetBtn.focus({ preventScroll: true });
+            } else if (survivingRow && survivingRow.querySelector('button[disabled]')) {
+              reconcilePendingFocus.set(container, { focusedKey, focusedAction, focusedIndex });
+            } else {
+              reconcilePendingFocus.delete(container);
+              const fallback = resolveFallbackElement(getFallbackFocus);
+              if (fallback) fallback.focus({ preventScroll: true });
+            }
+          }
+        } else {
+          reconcilePendingFocus.delete(container);
+          const remainingRows = Array.from(container.children).filter(
+            child => child.dataset && child.dataset.key !== undefined
+          );
+          let targetBtn = null;
+          if (remainingRows.length > 0) {
+            const clampedIdx = Math.min(Math.max(focusedIndex, 0), remainingRows.length - 1);
+            targetBtn = findActionButton(remainingRows[clampedIdx], focusedAction);
+            if (!targetBtn) {
+              for (let offset = 1; offset < remainingRows.length && !targetBtn; offset++) {
+                if (clampedIdx + offset < remainingRows.length) {
+                  targetBtn = findActionButton(remainingRows[clampedIdx + offset], focusedAction);
+                }
+                if (!targetBtn && clampedIdx - offset >= 0) {
+                  targetBtn = findActionButton(remainingRows[clampedIdx - offset], focusedAction);
+                }
+              }
+            }
+          }
+          if (targetBtn) {
+            targetBtn.focus({ preventScroll: true });
+          } else {
+            const fallback = resolveFallbackElement(getFallbackFocus);
+            if (fallback) fallback.focus({ preventScroll: true });
+          }
+        }
+      }
+      return true;
     }
 
     function renderSocial() {
@@ -2927,7 +3376,7 @@
       if (row._bookmarkBtn.getAttribute('aria-pressed') !== bookmarkPressed) {
         row._bookmarkBtn.setAttribute('aria-pressed', bookmarkPressed);
       }
-      const bookmarkLabel = `Bookmark ${worldName}`;
+      const bookmarkLabel = bookmarked ? `Bookmarked ${worldName}` : `Bookmark ${worldName}`;
       if (row._bookmarkBtn.getAttribute('aria-label') !== bookmarkLabel) {
         row._bookmarkBtn.setAttribute('aria-label', bookmarkLabel);
       }
@@ -2938,116 +3387,28 @@
       }
     }
 
-    function renderHistoryEmptyState(list, message, hadFocusedRow) {
-      let emptyEl = list.querySelector(':scope > .empty-state');
-      for (const child of Array.from(list.children)) {
-        if (child !== emptyEl) {
-          child.remove();
-        }
-      }
-      if (!emptyEl) {
-        emptyEl = document.createElement('div');
-        emptyEl.className = 'empty-state';
-        list.appendChild(emptyEl);
-      }
-      if (emptyEl.textContent !== message) {
-        emptyEl.textContent = message;
-      }
-      if (hadFocusedRow) {
-        const activeTab = getActiveHistoryTab();
-        if (activeTab) activeTab.focus();
-      }
-    }
-
     function renderHistory() {
       const list = document.getElementById('history-list');
       const history = (currentState && Array.isArray(currentState.history)) ? currentState.history : [];
-      const snapshotKey = JSON.stringify({ filter: historyFilter, history });
-      if (snapshotKey === lastHistorySnapshotKey) {
-        return;
-      }
-      lastHistorySnapshotKey = snapshotKey;
-
-      const activeEl = document.activeElement;
-      const focusedRow = (activeEl && list.contains(activeEl)) ? activeEl.closest('.history-item') : null;
-      const focusedId = focusedRow ? focusedRow.dataset.worldId : null;
-      const focusedAction = (focusedRow && activeEl && activeEl.dataset) ? activeEl.dataset.action : null;
-      const existingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
-      const focusedIndex = focusedRow ? existingRows.indexOf(focusedRow) : -1;
-
-      if (history.length === 0) {
-        renderHistoryEmptyState(
-          list,
-          'No worlds visited yet. Create or join a world above to save it here.',
-          focusedId !== null
-        );
-        return;
-      }
-
       const items = historyFilter === 'bookmarked'
         ? history.filter(h => h.bookmarked)
         : history;
+      const emptyMessage = history.length === 0
+        ? 'No worlds visited yet. Create or join a world above to save it here.'
+        : 'No bookmarked worlds yet. Click ☆ on any recent world to bookmark it.';
 
-      if (items.length === 0) {
-        renderHistoryEmptyState(
-          list,
-          'No bookmarked worlds yet. Click ☆ on any recent world to bookmark it.',
-          focusedId !== null
-        );
-        return;
-      }
-
-      for (const emptyEl of Array.from(list.querySelectorAll(':scope > .empty-state'))) {
-        emptyEl.remove();
-      }
-
-      const existingById = new Map();
-      for (const row of existingRows) {
-        existingById.set(row.dataset.worldId, row);
-      }
-
-      const nextIds = new Set(items.map(item => String(item.id)));
-      for (const [id, row] of existingById.entries()) {
-        if (!nextIds.has(id)) {
-          row.remove();
-          existingById.delete(id);
-        }
-      }
-
-      items.forEach((item, index) => {
-        const id = String(item.id);
-        let row = existingById.get(id);
-        if (row) {
-          updateHistoryRow(row, item);
-        } else {
-          row = createHistoryRow(item);
-        }
-        const currentAtIdx = list.children[index] || null;
-        if (currentAtIdx !== row) {
-          list.insertBefore(row, currentAtIdx);
-        }
+      reconcileKeyedList(list, items, {
+        snapshotKey: JSON.stringify({
+          filter: historyFilter,
+          emptyMessage: items.length === 0 ? emptyMessage : null,
+          items,
+        }),
+        getKey: item => String(item.id),
+        createItem: createHistoryRow,
+        updateItem: updateHistoryRow,
+        emptyMessage,
+        getFallbackFocus: getActiveHistoryTab,
       });
-
-      if (focusedId !== null) {
-        if (nextIds.has(focusedId)) {
-          if (activeEl && activeEl.isConnected && document.activeElement !== activeEl) {
-            activeEl.focus({ preventScroll: true });
-          }
-        } else {
-          const remainingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
-          if (remainingRows.length > 0) {
-            const targetRow = remainingRows[Math.min(Math.max(focusedIndex, 0), remainingRows.length - 1)];
-            const targetBtn = (focusedAction && targetRow.querySelector(`button[data-action="${focusedAction}"]`))
-              || targetRow.querySelector('button');
-            if (targetBtn) {
-              targetBtn.focus();
-            }
-          } else {
-            const activeTab = getActiveHistoryTab();
-            if (activeTab) activeTab.focus();
-          }
-        }
-      }
     }
 
     function renderState() {
@@ -3056,6 +3417,10 @@
       const profileText = currentState.display_name || 'Player';
       if (profileEl.textContent !== profileText) {
         profileEl.textContent = profileText;
+      }
+      const profileAriaLabel = `${profileText} — Copy your player ID`;
+      if (profileEl.getAttribute('aria-label') !== profileAriaLabel) {
+        profileEl.setAttribute('aria-label', profileAriaLabel);
       }
       const diagIdentityEl = document.getElementById('diag-identity');
       const diagIdentityText = currentState.did || currentState.identity_fingerprint || 'unknown';
@@ -3078,6 +3443,9 @@
           manifold: w.manifold,
           radius: w.radius,
           locked: Boolean(w.locked),
+          privacy: w.privacy || 'invite_only',
+          peer_count: s.peer_count || 0,
+          max_peers: w.max_peers || 16,
         });
         if (activeMetaKey !== lastActiveMetaKey) {
           lastActiveMetaKey = activeMetaKey;
@@ -3086,6 +3454,10 @@
             `<span class="pill">${escapeHtml(formatShape(w.manifold))}</span>`,
             `<span class="pill">${w.radius} m radius</span>`,
           ];
+          if (s.role === 'host') {
+            meta.push(`<span class="pill">${escapeHtml(formatPrivacyLabel(w.privacy || 'invite_only'))}</span>`);
+            meta.push(`<span class="pill">${s.peer_count || 0} / ${w.max_peers || 16} visitors</span>`);
+          }
           if (w.locked) {
             meta.push('<span class="pill locked">Locked</span>');
           }
@@ -3093,12 +3465,71 @@
         }
 
         const isHost = s.role === 'host';
+        const privacySel = document.getElementById('active-privacy-select');
+        if (privacySel) {
+          privacySel.style.display = isHost ? 'inline-block' : 'none';
+          if (isHost && document.activeElement !== privacySel) {
+            privacySel.value = w.privacy || 'invite_only';
+          }
+        }
         document.getElementById('btn-reset-invite').style.display = isHost ? 'inline-block' : 'none';
         const lockBtn = document.getElementById('btn-toggle-lock');
         lockBtn.style.display = isHost ? 'inline-block' : 'none';
         const lockLabel = w.locked ? 'Unlock World' : 'Lock World';
         if (lockBtn.textContent !== lockLabel) {
           lockBtn.textContent = lockLabel;
+        }
+
+        const rosterPanel = document.getElementById('roster-panel');
+        const rosterList = document.getElementById('roster-list');
+        const rosterCountPill = document.getElementById('roster-count-pill');
+        const bannedPanel = document.getElementById('banned-peers-panel');
+        const bannedList = document.getElementById('banned-peers-list');
+        if (isHost) {
+          rosterPanel.style.display = 'block';
+          const peers = Array.isArray(s.peers) ? s.peers : [];
+          const maxPeers = w.max_peers || 16;
+          rosterCountPill.textContent = `${peers.length} / ${maxPeers}`;
+          if (peers.length === 0) {
+            rosterList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No visitors connected yet. Share your invite link above.</div>';
+          } else {
+            rosterList.innerHTML = peers.map(p => {
+              const displayName = p.display_name || shortEndpointId(p.endpoint_id);
+              const safeId = escapeHtml(p.endpoint_id);
+              const safeName = escapeHtml(displayName);
+              return `
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
+                  <div style="min-width:0; overflow-wrap:anywhere;">
+                    <strong style="font-size:13px;">${safeName}</strong>
+                    <span class="pill" style="margin-left:6px;">${escapeHtml(formatRoleLabel(p.role))}</span>
+                    <div style="font-size:11px; color:var(--muted); margin-top:2px;"><code>${escapeHtml(shortEndpointId(p.endpoint_id))}</code></div>
+                  </div>
+                  <div class="actions-row" style="margin-top:0;">
+                    <button type="button" class="btn-warn" onclick="kickPeer('${safeId}', '${safeName}')">Kick</button>
+                    <button type="button" class="btn-danger" onclick="banPeer('${safeId}', true, '${safeName}')">Ban</button>
+                  </div>
+                </div>
+              `;
+            }).join('');
+          }
+          const bannedPeers = Array.isArray(s.banned_peers) ? s.banned_peers : [];
+          if (bannedPeers.length > 0) {
+            bannedPanel.style.display = 'block';
+            bannedList.innerHTML = bannedPeers.map(ep => {
+              const safeEp = escapeHtml(ep);
+              return `
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; background:rgba(7,11,24,0.4); border:1px solid var(--border); border-radius:8px;">
+                  <code style="font-size:12px; min-width:0; overflow-wrap:anywhere;">${escapeHtml(shortEndpointId(ep))}</code>
+                  <button type="button" class="btn-secondary" onclick="banPeer('${safeEp}', false)">Unban</button>
+                </div>
+              `;
+            }).join('');
+          } else {
+            bannedPanel.style.display = 'none';
+            bannedList.innerHTML = '';
+          }
+        } else {
+          rosterPanel.style.display = 'none';
         }
 
         const linkRow = document.getElementById('invite-link-row');
@@ -3205,6 +3636,7 @@
       }
 
       renderSocial();
+      renderSafety();
       renderHistory();
     }
 
@@ -3300,11 +3732,20 @@
 
     async function refreshState() {
       currentState = await api('/api/state');
+      try {
+        const safetyRes = await fetch('/api/safety/peers');
+        if (safetyRes.ok) {
+          currentSafetyState = await safetyRes.json();
+        }
+      } catch (_) {
+        // Ignore when /api/safety/peers is unavailable in minimal mock servers.
+      }
       renderState();
     }
 
     initKeyboardAndDialogHandlers();
     updateRadiusLabel();
+    updateCapacityLabel();
     refreshState();
     fetchDirectory();
     setInterval(refreshState, 1500);
