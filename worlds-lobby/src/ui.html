@@ -105,6 +105,59 @@
     }
     button.pill:hover,
     button.pill-btn:hover { border-color: var(--accent); }
+    button.pill.profile-pill-btn {
+      cursor: pointer;
+      font-family: inherit;
+      color: var(--text);
+      border-color: rgba(79, 140, 255, 0.45);
+      background: rgba(79, 140, 255, 0.12);
+      max-width: 100%;
+    }
+    button.pill.profile-pill-btn:hover {
+      border-color: var(--accent);
+      background: rgba(79, 140, 255, 0.22);
+    }
+    .profile-did-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      margin-top: 6px;
+    }
+    .profile-did-row code {
+      flex: 1 1 160px;
+      min-width: 0;
+      font-size: 11px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .char-count {
+      display: flex;
+      justify-content: flex-end;
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+    select#profile-avatar-preset {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 14px;
+      outline: none;
+    }
+    select#profile-avatar-preset:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(79, 140, 255, 0.2);
+    }
     .sr-only {
       position: absolute;
       width: 1px;
@@ -958,7 +1011,7 @@
         </div>
       </div>
       <div class="header-meta">
-        <button type="button" class="pill pill-btn" id="profile-pill" onclick="copyProfileId()" title="Copy your player ID">Profile: loading…</button>
+        <button type="button" class="pill pill-btn profile-pill-btn" id="profile-pill" onclick="openProfileModal()" title="Click to edit your player profile" aria-haspopup="dialog">Profile: loading…</button>
         <span class="pill" id="presence-pill">
           <span class="status-dot online" id="local-status-dot"></span>
           <select class="status-select" id="presence-select" aria-label="Presence Status" onchange="setPresenceStatus(this.value)" style="border:none;background:transparent;padding:0 4px;">
@@ -1326,6 +1379,44 @@
     </main>
   </div>
 
+  <dialog class="modal-dialog" id="profile-modal" aria-labelledby="profile-modal-title" aria-describedby="profile-modal-desc">
+    <div class="modal">
+      <h3 id="profile-modal-title" tabindex="-1">Edit Player Profile</h3>
+      <p id="profile-modal-desc" class="sub" style="margin:0 0 14px;">Your display name, bio, and default avatar are saved locally and used across friends and 3D worlds.</p>
+      <div style="display:grid; gap:12px;">
+        <div>
+          <label class="field-label" for="profile-display-name">Display Name</label>
+          <input type="text" id="profile-display-name" maxlength="64" placeholder="Enter your display name" />
+        </div>
+        <div>
+          <label class="field-label" for="profile-bio">Bio</label>
+          <textarea id="profile-bio" rows="3" maxlength="280" placeholder="Tell friends a bit about yourself…" oninput="updateBioCounter()"></textarea>
+          <div class="char-count" id="profile-bio-count">0 / 280</div>
+        </div>
+        <div>
+          <label class="field-label" for="profile-avatar-preset">Default Avatar</label>
+          <select id="profile-avatar-preset">
+            <option value="0">Capsule (Cyan)</option>
+            <option value="1">Explorer glTF (14.5k tris)</option>
+            <option value="2">Showcase VRM (65k tris)</option>
+          </select>
+        </div>
+        <div>
+          <span class="field-label">Player DID</span>
+          <div class="profile-did-row">
+            <code id="profile-modal-did">loading…</code>
+            <button type="button" class="btn-secondary" id="btn-copy-did" onclick="copyProfileDid()">Copy DID</button>
+          </div>
+        </div>
+      </div>
+      <div class="alert" id="profile-alert" role="alert"></div>
+      <div class="actions-row" style="justify-content:flex-end; margin-top:16px;">
+        <button type="button" class="btn-secondary" id="btn-profile-cancel" onclick="closeProfileModal()">Cancel</button>
+        <button type="button" class="btn-primary" id="btn-profile-save" onclick="saveProfile()">Save Profile</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog class="modal-dialog" id="unsigned-join-modal" aria-labelledby="unsigned-modal-title" aria-describedby="unsigned-modal-desc">
     <div class="modal">
       <h3 id="unsigned-modal-title" tabindex="-1">Join Unsigned World?</h3>
@@ -1389,6 +1480,7 @@
     let lastIpcModalKey = null;
     let lastCheckpointsKey = null;
     let ipcModalReturnFocusEl = null;
+    let profileModalReturnFocusEl = null;
     let socialConfirmReturnFocusEl = null;
     let pendingSocialConfirm = null;
     const seenSocialBannerKeys = new Set();
@@ -1924,12 +2016,98 @@
       previewEl.classList.add('visible');
     }
 
+    function updateBioCounter() {
+      const bioEl = document.getElementById('profile-bio');
+      const countEl = document.getElementById('profile-bio-count');
+      if (bioEl && countEl) {
+        countEl.textContent = `${bioEl.value.length} / 280`;
+      }
+    }
+
+    function openProfileModal() {
+      const modal = document.getElementById('profile-modal');
+      if (!modal) return;
+      profileModalReturnFocusEl = document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : document.getElementById('profile-pill');
+      const nameEl = document.getElementById('profile-display-name');
+      const bioEl = document.getElementById('profile-bio');
+      const avatarEl = document.getElementById('profile-avatar-preset');
+      const didEl = document.getElementById('profile-modal-did');
+      if (nameEl) nameEl.value = (currentState && currentState.display_name) || '';
+      if (bioEl) bioEl.value = (currentState && currentState.bio) || '';
+      if (avatarEl) {
+        const idx = currentState && typeof currentState.default_avatar_preset_idx === 'number'
+          ? currentState.default_avatar_preset_idx
+          : 0;
+        avatarEl.value = String(idx);
+      }
+      if (didEl) {
+        didEl.textContent = (currentState && (currentState.did || currentState.identity_fingerprint)) || 'unknown';
+      }
+      updateBioCounter();
+      setAlert('profile-alert', '', '');
+      if (!modal.open) {
+        modal.showModal();
+      }
+      if (nameEl) {
+        nameEl.focus();
+        nameEl.select();
+      }
+    }
+
+    function closeProfileModal() {
+      const modal = document.getElementById('profile-modal');
+      if (modal && modal.open) {
+        modal.close();
+      }
+      if (profileModalReturnFocusEl && profileModalReturnFocusEl.isConnected) {
+        profileModalReturnFocusEl.focus();
+      }
+      profileModalReturnFocusEl = null;
+    }
+
+    function copyProfileDid() {
+      const did = currentState && currentState.did
+        ? currentState.did
+        : (currentState && currentState.identity_fingerprint ? currentState.identity_fingerprint : '');
+      copyText(did, 'Player DID copied!');
+    }
+
+    async function saveProfile() {
+      setAlert('profile-alert', '', '');
+      const nameEl = document.getElementById('profile-display-name');
+      const bioEl = document.getElementById('profile-bio');
+      const avatarEl = document.getElementById('profile-avatar-preset');
+      const display_name = nameEl ? nameEl.value.trim() : '';
+      const bio = bioEl ? bioEl.value.trim() : '';
+      const default_avatar_preset_idx = avatarEl ? Number(avatarEl.value) : 0;
+
+      if (!display_name) {
+        setAlert('profile-alert', 'error', 'Display name must not be empty.');
+        return;
+      }
+
+      const res = await api('/api/profile', {
+        display_name,
+        bio,
+        default_avatar_preset_idx,
+      });
+      if (!res.ok) {
+        setAlert('profile-alert', 'error', res.error || 'Could not save profile.');
+        return;
+      }
+      closeProfileModal();
+      showToast('Profile saved!');
+      await refreshState();
+    }
+
     async function joinWorld(overrideInput) {
       setAlert('join-alert', '', '');
       const input = overrideInput !== undefined
         ? overrideInput
         : document.getElementById('join-input').value.trim();
-      const res = await api('/api/join', { input, guest_name: 'Explorer' });
+      const res = await api('/api/join', { input });
       if (!res.ok) {
         setAlert('join-alert', 'error', res.error || 'Could not join world.');
         return;
@@ -3418,7 +3596,7 @@
       if (profileEl.textContent !== profileText) {
         profileEl.textContent = profileText;
       }
-      const profileAriaLabel = `${profileText} — Copy your player ID`;
+      const profileAriaLabel = `${profileText} — Edit player profile`;
       if (profileEl.getAttribute('aria-label') !== profileAriaLabel) {
         profileEl.setAttribute('aria-label', profileAriaLabel);
       }
@@ -3685,6 +3863,35 @@
           } else if (e.key === 'End') {
             e.preventDefault();
             setHistoryFilter('bookmarked', true);
+          }
+        });
+      }
+
+      const profileModal = document.getElementById('profile-modal');
+      if (profileModal) {
+        profileModal.addEventListener('cancel', (e) => {
+          e.preventDefault();
+          closeProfileModal();
+        });
+        profileModal.addEventListener('click', (e) => {
+          if (e.target === profileModal) {
+            closeProfileModal();
+          }
+        });
+        profileModal.addEventListener('keydown', (e) => {
+          if (e.key !== 'Tab' || !profileModal.open) return;
+          const focusables = Array.from(
+            profileModal.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+          ).filter(el => el.offsetParent !== null);
+          if (focusables.length === 0) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !profileModal.contains(document.activeElement))) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
           }
         });
       }
