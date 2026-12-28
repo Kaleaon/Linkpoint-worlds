@@ -492,15 +492,29 @@ async fn spawn_settled_3_peer_mesh(
     keys.sort_by_key(|k| k.public());
     let host_id = keys[host_idx].public();
 
-    let make_world = |idx: usize, key: SecretKey| {
+    let host_crdt =
+        AuthorizedWorldCrdt::new_host(keys[host_idx].clone(), 42, 64.0).expect("new host");
+    host_crdt
+        .doc
+        .import(initial_snapshot)
+        .expect("import seed snapshot into host");
+    let settled_snapshot = host_crdt
+        .doc
+        .export(ExportMode::Snapshot)
+        .expect("export settled host snapshot");
+    let mut host_crdt = Some(host_crdt);
+
+    let mut make_world = |idx: usize, key: SecretKey| {
         let crdt = if idx == host_idx {
-            AuthorizedWorldCrdt::new_host(key, 42, 64.0).expect("new host")
+            host_crdt.take().expect("host crdt taken once")
         } else {
-            AuthorizedWorldCrdt::new_joiner(key, host_id).expect("new joiner")
+            let joiner = AuthorizedWorldCrdt::new_joiner(key, host_id).expect("new joiner");
+            joiner
+                .doc
+                .import(&settled_snapshot)
+                .expect("import settled snapshot into existing peer");
+            joiner
         };
-        crdt.doc
-            .import(initial_snapshot)
-            .expect("import seed snapshot");
         Arc::new(Mutex::new(crdt))
     };
 

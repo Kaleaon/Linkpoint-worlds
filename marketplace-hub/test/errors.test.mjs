@@ -38,4 +38,28 @@ test('codedError sets statusCode when provided', () => {
   assert.equal(err.message, 'Authenticated DID does not match requested identity');
   assert.equal(err.statusCode, 403);
   assert.equal(Object.hasOwn(err, 'statusCode'), true);
+  assert.equal('details' in err, false);
+});
+
+test('codedError omits details when undefined and attaches structured details when provided', () => {
+  const withoutDetails = codedError('EMPTY_CART', 'Cannot checkout an empty cart', 400, undefined);
+  assert.equal('details' in withoutDetails, false);
+  assert.equal(Object.hasOwn(withoutDetails, 'details'), false);
+
+  const details = {
+    listingId: 'lst_123',
+    listingTitle: 'Starter Visor',
+    cartItemId: 'ci_abc',
+    isGift: false,
+  };
+  const withDetails = codedError(
+    'FREEBIE_ALREADY_CLAIMED',
+    'You have already claimed "Starter Visor".',
+    undefined,
+    details,
+  );
+  assert.equal(withDetails.code, 'FREEBIE_ALREADY_CLAIMED');
+  assert.equal('statusCode' in withDetails, false);
+  assert.deepEqual(withDetails.details, details);
+  assert.equal(Object.hasOwn(withDetails, 'details'), true);
 });

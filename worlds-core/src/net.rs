@@ -8,10 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId, SecretKey, Signature};
 use iroh_tickets::endpoint::EndpointTicket;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
@@ -34,6 +36,61 @@ use crate::world::TopicId;
 #[cfg(not(feature = "extras"))]
 pub type TopicId = [u8; 32];
 use crate::world_doc::WorldDoc;
+
+pub const MIN_MAX_PEERS: usize = 1;
+pub const MAX_MAX_PEERS: usize = 64;
+pub const DEFAULT_MAX_PEERS: usize = 16;
+
+/// Instance access privacy tier (VRChat-aligned hosting privacy controls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstancePrivacy {
+    Public,
+    FriendsPlus,
+    Friends,
+    #[default]
+    InviteOnly,
+}
+
+impl InstancePrivacy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            InstancePrivacy::Public => "public",
+            InstancePrivacy::FriendsPlus => "friends_plus",
+            InstancePrivacy::Friends => "friends",
+            InstancePrivacy::InviteOnly => "invite_only",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            InstancePrivacy::Public => "Public",
+            InstancePrivacy::FriendsPlus => "Friends+",
+            InstancePrivacy::Friends => "Friends",
+            InstancePrivacy::InviteOnly => "Invite Only",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "public" | "open" => Some(InstancePrivacy::Public),
+            "friends_plus" | "friends+" | "friendsplus" | "friends-plus" => {
+                Some(InstancePrivacy::FriendsPlus)
+            }
+            "friends" | "friends_only" | "friends-only" => Some(InstancePrivacy::Friends),
+            "invite_only" | "invite-only" | "inviteonly" | "invite" | "private" => {
+                Some(InstancePrivacy::InviteOnly)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for InstancePrivacy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Hardened 1-to-1 P2P host/join lifecycle re-exported under canonical `net`.
 #[cfg(feature = "extras")]
@@ -388,10 +445,16 @@ async fn host_handshake_with_access(
     };
 
     // Enforce live lock and active topic_id policy after reading optional TAG_AUTH.
+    let is_invited = state
+        .policy
+        .lock()
+        .await
+        .invited_peers
+        .contains(&conn.remote_id());
     let rejection: Option<(u32, &'static [u8], &'static str)> = {
         let policy = state.access.lock().unwrap_or_else(|e| e.into_inner());
         let is_allowed_peer =
-            peer == state.host_id.to_string() || policy.allowed_peers.contains(peer);
+            peer == state.host_id.to_string() || policy.allowed_peers.contains(peer) || is_invited;
         let has_approved_token = auth
             .as_ref()
             .and_then(|a| a.token.as_deref())
@@ -713,11 +776,100 @@ pub async fn join_with_endpoint(
 /// hosted `WorldDoc` and the world mutex has been released.
 pub type OnWorldChanged = Arc<dyn Fn() + Send + Sync>;
 
+/// Predicate checking whether a QUIC-authenticated `EndpointId` belongs to a
+/// confirmed mutual friend of the host.
+pub type FriendChecker = Arc<dyn Fn(EndpointId) -> bool + Send + Sync>;
+
+/// Explicit QUIC application close codes for host admission and moderation.
+pub const CLOSE_CODE_WORLD_FULL: u32 = 1;
+pub const CLOSE_CODE_BANNED: u32 = 2;
+pub const CLOSE_CODE_BLOCKED: u32 = 3;
+pub const CLOSE_CODE_LOCKED: u32 = 4;
+pub const CLOSE_CODE_PRIVACY_DENIED: u32 = 5;
+pub const CLOSE_CODE_KICKED: u32 = 6;
+
+/// Connected peer entry returned by [`HostSession::list_peers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub endpoint_id: String,
+    pub display_name: Option<String>,
+    pub role: String,
+    pub connected_at_ms: u64,
+}
+
+/// Errors returned by host moderation methods (`kick_peer`, `ban_peer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModerationError {
+    CannotModerateSelf,
+}
+
+impl fmt::Display for ModerationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ModerationError::CannotModerateSelf => {
+                write!(f, "Host cannot kick or ban their own local EndpointId.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ModerationError {}
+
+/// Shared host-side admission policy enforced on every incoming QUIC connection
+/// in `handle_peer` before `host_handshake` sends any world snapshot.
+#[derive(Clone)]
+pub struct HostAdmissionPolicy {
+    pub privacy: InstancePrivacy,
+    pub max_peers: usize,
+    pub locked: bool,
+    pub safety: Option<Arc<PeerSafetyStore>>,
+    pub friend_checker: Option<FriendChecker>,
+    pub banned_peers: HashSet<EndpointId>,
+    pub invited_peers: HashSet<EndpointId>,
+}
+
+impl HostAdmissionPolicy {
+    pub fn new(privacy: InstancePrivacy, max_peers: usize) -> Self {
+        Self {
+            privacy,
+            max_peers: max_peers.clamp(MIN_MAX_PEERS, MAX_MAX_PEERS),
+            locked: false,
+            safety: None,
+            friend_checker: None,
+            banned_peers: HashSet::new(),
+            invited_peers: HashSet::new(),
+        }
+    }
+
+    pub fn with_safety(mut self, safety: Arc<PeerSafetyStore>) -> Self {
+        self.safety = Some(safety);
+        self
+    }
+
+    pub fn with_friend_checker(mut self, checker: FriendChecker) -> Self {
+        self.friend_checker = Some(checker);
+        self
+    }
+
+    pub fn with_locked(mut self, locked: bool) -> Self {
+        self.locked = locked;
+        self
+    }
+
+    fn is_friend(&self, peer_id: EndpointId) -> bool {
+        self.friend_checker
+            .as_ref()
+            .map(|check| check(peer_id))
+            .unwrap_or(false)
+    }
+}
+
 struct PeerHandle {
     endpoint_id: EndpointId,
     conn: Connection,
     send: Arc<Mutex<SendStream>>,
     last_pos: Option<[f32; 3]>,
+    connected_at_ms: u64,
 }
 
 fn now_utc_ms() -> u64 {
@@ -747,8 +899,9 @@ struct HostState {
     host_id: EndpointId,
     world: Arc<Mutex<WorldDoc>>,
     peers: Mutex<HashMap<String, PeerHandle>>,
+    pending_peers: Mutex<usize>,
+    policy: Mutex<HostAdmissionPolicy>,
     host_pos: Mutex<Option<[f32; 3]>>,
-    max_peers: usize,
     on_change: Option<OnWorldChanged>,
     avatar_tx: broadcast::Sender<(String, AvatarPacket)>,
     emote_tx: broadcast::Sender<(String, [u8; EMOTE_DATAGRAM_LEN])>,
@@ -922,12 +1075,32 @@ pub struct HostSession {
 }
 
 impl HostSession {
+    /// Start a multi-peer host session with default `Public` privacy and `max_peers` capacity.
     pub fn start(
         endpoint: Endpoint,
         world: Arc<Mutex<WorldDoc>>,
         max_peers: usize,
         on_change: Option<OnWorldChanged>,
     ) -> Self {
+        Self::start_with_policy(
+            endpoint,
+            world,
+            HostAdmissionPolicy::new(InstancePrivacy::Public, max_peers),
+            on_change,
+        )
+    }
+
+    /// Start a multi-peer host session enforcing the supplied [`HostAdmissionPolicy`]
+    /// (privacy mode, capacity, `PeerSafetyStore` block list, session ban set, and lock state)
+    /// on every incoming QUIC-authenticated peer before `host_handshake`.
+    pub fn start_with_policy(
+        endpoint: Endpoint,
+        world: Arc<Mutex<WorldDoc>>,
+        mut policy: HostAdmissionPolicy,
+        on_change: Option<OnWorldChanged>,
+    ) -> Self {
+        policy.max_peers = policy.max_peers.clamp(MIN_MAX_PEERS, MAX_MAX_PEERS);
+        let initial_locked = policy.locked;
         let (avatar_tx, _) = broadcast::channel::<(String, AvatarPacket)>(AVATAR_CHANNEL_CAPACITY);
         let (emote_tx, _) =
             broadcast::channel::<(String, [u8; EMOTE_DATAGRAM_LEN])>(AVATAR_CHANNEL_CAPACITY);
@@ -937,14 +1110,18 @@ impl HostSession {
             host_id: endpoint.id(),
             world,
             peers: Mutex::new(HashMap::new()),
+            pending_peers: Mutex::new(0),
+            policy: Mutex::new(policy),
             host_pos: Mutex::new(None),
-            max_peers,
             on_change,
             avatar_tx,
             emote_tx,
             chat_tx,
             event_tx,
-            access: std::sync::Mutex::new(HostAccessPolicy::default()),
+            access: std::sync::Mutex::new(HostAccessPolicy {
+                locked: initial_locked,
+                ..HostAccessPolicy::default()
+            }),
         });
         let accept_ep = endpoint.clone();
         let accept_state = state.clone();
@@ -965,12 +1142,138 @@ impl HostSession {
         }
     }
 
+    pub fn local_endpoint_id(&self) -> EndpointId {
+        self.state.host_id
+    }
+
     pub fn ticket(&self) -> String {
         ticket_for(&self.endpoint)
     }
 
     pub async fn peer_count(&self) -> usize {
         self.state.peers.lock().await.len()
+    }
+
+    /// Return the live roster of connected visitors with their authenticated
+    /// `EndpointId`, `WorldDoc::profile_name`, and role (`owner` / `editor` / `visitor`).
+    pub async fn list_peers(&self) -> Vec<PeerInfo> {
+        let handles: Vec<(String, u64)> = {
+            let peers = self.state.peers.lock().await;
+            peers
+                .iter()
+                .map(|(id, h)| (id.clone(), h.connected_at_ms))
+                .collect()
+        };
+        let world = self.state.world.lock().await;
+        let mut list: Vec<PeerInfo> = handles
+            .into_iter()
+            .map(|(endpoint_id, connected_at_ms)| {
+                let display_name = world.profile_name(&endpoint_id);
+                let role = if endpoint_id == world.owner() {
+                    "owner"
+                } else if world.can_write(&endpoint_id) {
+                    "editor"
+                } else {
+                    "visitor"
+                }
+                .to_string();
+                PeerInfo {
+                    endpoint_id,
+                    display_name,
+                    role,
+                    connected_at_ms,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            a.connected_at_ms
+                .cmp(&b.connected_at_ms)
+                .then_with(|| a.endpoint_id.cmp(&b.endpoint_id))
+        });
+        list
+    }
+
+    /// Immediately disconnect `peer_id` without affecting other visitors.
+    /// Returns `Ok(true)` if the peer was connected and disconnected, or `Ok(false)` if not connected.
+    pub async fn kick_peer(&self, peer_id: EndpointId) -> Result<bool, ModerationError> {
+        if peer_id == self.state.host_id {
+            return Err(ModerationError::CannotModerateSelf);
+        }
+        let key = peer_id.to_string();
+        let removed = self.state.peers.lock().await.remove(&key);
+        if let Some(handle) = removed {
+            handle
+                .conn
+                .close(CLOSE_CODE_KICKED.into(), b"kicked by host");
+            let _ = self.state.event_tx.send(HostEvent::PeerLeft(key));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Add `peer_id` to the per-session ban set and immediately disconnect them if connected.
+    /// Returns `Ok(true)` if the peer was currently connected and disconnected.
+    pub async fn ban_peer(&self, peer_id: EndpointId) -> Result<bool, ModerationError> {
+        if peer_id == self.state.host_id {
+            return Err(ModerationError::CannotModerateSelf);
+        }
+        {
+            let mut policy = self.state.policy.lock().await;
+            policy.banned_peers.insert(peer_id);
+            policy.invited_peers.remove(&peer_id);
+        }
+        let key = peer_id.to_string();
+        let removed = self.state.peers.lock().await.remove(&key);
+        if let Some(handle) = removed {
+            handle
+                .conn
+                .close(CLOSE_CODE_BANNED.into(), b"banned from session");
+            let _ = self.state.event_tx.send(HostEvent::PeerLeft(key));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Remove `peer_id` from the per-session ban set. Returns `true` if they were banned.
+    pub async fn unban_peer(&self, peer_id: EndpointId) -> bool {
+        self.state.policy.lock().await.banned_peers.remove(&peer_id)
+    }
+
+    /// Return all `EndpointId`s currently banned for this session.
+    pub async fn banned_peers(&self) -> Vec<EndpointId> {
+        let mut peers: Vec<EndpointId> = self
+            .state
+            .policy
+            .lock()
+            .await
+            .banned_peers
+            .iter()
+            .copied()
+            .collect();
+        peers.sort_by_key(|id| id.to_string());
+        peers
+    }
+
+    /// Update the live [`InstancePrivacy`] admission rule for future joins.
+    pub async fn set_privacy(&self, privacy: InstancePrivacy) {
+        self.state.policy.lock().await.privacy = privacy;
+    }
+
+    pub async fn privacy(&self) -> InstancePrivacy {
+        self.state.policy.lock().await.privacy
+    }
+
+    /// Explicitly allow a peer (e.g. after host approves an invite request) to join
+    /// even when the instance is `InviteOnly` or locked.
+    pub async fn allow_invited_peer(&self, peer_id: EndpointId) {
+        self.state.policy.lock().await.invited_peers.insert(peer_id);
+    }
+
+    /// Clear all per-session explicit invite allowances (e.g. on topic rotation).
+    pub async fn clear_invited_peers(&self) {
+        self.state.policy.lock().await.invited_peers.clear();
     }
 
     /// Subscribe to validated 48-byte avatar datagrams received from connected guests.
@@ -1178,33 +1481,96 @@ impl HostSession {
 async fn handle_peer(conn: Connection, state: Arc<HostState>) {
     let peer_id = conn.remote_id();
     let peer = peer_id.to_string();
-    if state.peers.lock().await.len() >= state.max_peers {
-        conn.close(1u32.into(), b"world full");
+
+    // Enforce all admission checks against the QUIC-authenticated EndpointId
+    // BEFORE calling host_handshake (so rejected peers never receive a world snapshot).
+    let reject_reason: Option<(u32, &'static [u8])> = {
+        let policy = state.policy.lock().await;
+        let peers = state.peers.lock().await;
+        let mut pending = state.pending_peers.lock().await;
+        let (access_locked, access_allowed_peer, has_approved_tokens) = {
+            let access = state.access.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                access.locked,
+                access.allowed_peers.contains(&peer),
+                !access.approved_tokens.is_empty(),
+            )
+        };
+
+        let is_self = peer_id == state.host_id;
+        let is_privileged = is_self || access_allowed_peer;
+        let is_invited = policy.invited_peers.contains(&peer_id);
+
+        if !is_privileged && policy.banned_peers.contains(&peer_id) {
+            Some((CLOSE_CODE_BANNED, b"banned from session"))
+        } else if !is_privileged
+            && policy
+                .safety
+                .as_ref()
+                .map(|s| s.is_blocked(peer_id))
+                .unwrap_or(false)
+        {
+            Some((CLOSE_CODE_BLOCKED, b"blocked by host"))
+        } else if !is_privileged && access_locked && !is_invited && !has_approved_tokens {
+            Some((CLOSE_CODE_LOCKED, b"world locked"))
+        } else if !is_privileged {
+            let privacy_allowed = match policy.privacy {
+                InstancePrivacy::Public => true,
+                InstancePrivacy::Friends => policy.is_friend(peer_id),
+                InstancePrivacy::FriendsPlus => {
+                    policy.is_friend(peer_id)
+                        || is_invited
+                        || peers.values().any(|h| policy.is_friend(h.endpoint_id))
+                }
+                InstancePrivacy::InviteOnly => is_invited,
+            };
+            if !privacy_allowed {
+                let reason: &'static [u8] = match policy.privacy {
+                    InstancePrivacy::Friends | InstancePrivacy::FriendsPlus => b"friends only",
+                    InstancePrivacy::InviteOnly => b"invite only",
+                    InstancePrivacy::Public => b"admission denied",
+                };
+                Some((CLOSE_CODE_PRIVACY_DENIED, reason))
+            } else if peers.len() + *pending >= policy.max_peers {
+                Some((CLOSE_CODE_WORLD_FULL, b"world full"))
+            } else {
+                *pending += 1;
+                None
+            }
+        } else if peers.len() + *pending >= policy.max_peers {
+            Some((CLOSE_CODE_WORLD_FULL, b"world full"))
+        } else {
+            *pending += 1;
+            None
+        }
+    };
+
+    if let Some((code, reason)) = reject_reason {
+        conn.close(code.into(), reason);
         return;
     }
-    // Fast-path reject when locked and no explicit host-approved tokens exist.
-    {
-        let policy = state.access.lock().unwrap_or_else(|e| e.into_inner());
-        let is_allowed_peer =
-            peer == state.host_id.to_string() || policy.allowed_peers.contains(&peer);
-        if policy.locked && !is_allowed_peer && policy.approved_tokens.is_empty() {
-            conn.close(2u32.into(), b"world locked");
-            return;
-        }
-    }
     let Ok((send, mut recv)) = host_handshake_with_access(&conn, &state, &peer).await else {
+        let mut pending = state.pending_peers.lock().await;
+        *pending = pending.saturating_sub(1);
         return;
     };
     let send = Arc::new(Mutex::new(send));
-    state.peers.lock().await.insert(
-        peer.clone(),
-        PeerHandle {
-            endpoint_id: peer_id,
-            conn: conn.clone(),
-            send: send.clone(),
-            last_pos: None,
-        },
-    );
+    let conn_stable_id = conn.stable_id();
+    {
+        let mut peers = state.peers.lock().await;
+        let mut pending = state.pending_peers.lock().await;
+        *pending = pending.saturating_sub(1);
+        peers.insert(
+            peer.clone(),
+            PeerHandle {
+                endpoint_id: peer_id,
+                conn: conn.clone(),
+                send: send.clone(),
+                last_pos: None,
+                connected_at_ms: now_utc_ms(),
+            },
+        );
+    }
     let _ = state.event_tx.send(HostEvent::PeerJoined(peer.clone()));
 
     // Avatar & emote datagrams: validate finite/quaternion norm and monotonic tick,
@@ -1329,8 +1695,22 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
             _ => break,
         }
     }
-    state.peers.lock().await.remove(&peer);
-    let _ = state.event_tx.send(HostEvent::PeerLeft(peer));
+    let removed_self = {
+        let mut peers = state.peers.lock().await;
+        if peers
+            .get(&peer)
+            .map(|h| h.conn.stable_id() == conn_stable_id)
+            .unwrap_or(false)
+        {
+            peers.remove(&peer);
+            true
+        } else {
+            false
+        }
+    };
+    if removed_self {
+        let _ = state.event_tx.send(HostEvent::PeerLeft(peer));
+    }
     dgrams.abort();
     conn.close(0u32.into(), b"bye");
 }

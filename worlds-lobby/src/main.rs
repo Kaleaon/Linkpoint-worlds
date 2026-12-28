@@ -10,32 +10,43 @@ use directory::{
     parse_directory_query, parse_query_string, proxy_map_tile, DirectoryManager,
 };
 use ed25519_dalek::SigningKey;
+use iroh::EndpointId;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use worlds_core::history::{SavedWorldEntry, WorldHistoryStore};
 use worlds_core::identity::{
-    sanitize_profile_text, HostedWorldPersister, Identity, PersistentDeviceIdentity, PlayerProfile,
-    MAX_PROFILE_BIO_LEN, PROFILE_JSON_FILE, SAFETY_FILE,
+    decode_did_key, encode_did_key, sanitize_profile_text, HostedWorldPersister, Identity,
+    PersistentDeviceIdentity, PlayerProfile, MAX_PROFILE_BIO_LEN, PROFILE_JSON_FILE, SAFETY_FILE,
 };
 use worlds_core::ipc::{default_ipc_socket_path, try_forward_uri, IpcServer};
 use worlds_core::manifold::Manifold;
-use worlds_core::net::{bind_host_with_key, bind_local_with_key, HostSession, MAX_PEERS};
-use worlds_core::safety::PeerSafetyStore;
+use worlds_core::net::{
+    bind_host_with_key, bind_local_with_key, HostAdmissionPolicy, HostSession, MAX_PEERS,
+};
+use worlds_core::report::{
+    deliver_report_http, deliver_report_https, ReportCategory, ReportTargetType, SignedAbuseReport,
+};
+use worlds_core::safety::{
+    format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
+};
 use worlds_core::signed_invite::{
     parse_join_input, InvitePayload, JoinInput, DEFAULT_HTTPS_FALLBACK_BASE, RAW_TICKET_PREFIX,
 };
 use worlds_core::social::{PresenceStatus, SocialNode, MAX_SOCIAL_NAME_LEN};
 use worlds_core::terrain::PlanetParams;
 use worlds_core::transport::{join_world_from_input, WorldHost};
-use worlds_core::world::{ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS};
+use worlds_core::world::{
+    InstancePrivacy, ManifoldKind, WorldConfig, WorldDoc, DEFAULT_WORLD_RADIUS_METERS,
+};
 use worlds_core::world_doc::WorldDoc as LoroWorldDoc;
 use worlds_core::CheckpointMeta;
 
@@ -43,6 +54,8 @@ const MAX_AVATAR_PRESET_IDX: usize = 2;
 
 const LOBBY_UI_HTML: &str = include_str!("ui.html");
 const INVITE_FALLBACK_HTML: &str = include_str!("../../web/invite/index.html");
+const NO_REPORT_ENDPOINT_ERROR: &str =
+    "No moderation report endpoint is configured. Pass --report-endpoint <URL> or set LINKPOINT_REPORT_ENDPOINT to submit signed abuse reports.";
 const SHARED_INVITE_VERIFIER_JS: &str = include_str!("../../web/shared/invite-verifier.js");
 const SHARED_CLIPBOARD_JS: &str = include_str!("../../web/shared/clipboard.js");
 const CLIENT_BINARY_NAME: &str = if cfg!(windows) {
@@ -153,6 +166,8 @@ struct LobbyState {
     profile: PlayerProfile,
     https_fallback_base: String,
     state_dir: PathBuf,
+    safety_path: PathBuf,
+    report_endpoint: Option<String>,
     client_bin: Option<PathBuf>,
     launch_client: bool,
     local_social: bool,
@@ -220,6 +235,8 @@ impl LobbyState {
             profile,
             https_fallback_base,
             state_dir,
+            safety_path,
+            report_endpoint: None,
             client_bin,
             launch_client,
             local_social,
@@ -230,6 +247,22 @@ impl LobbyState {
             directory,
             social: Arc::new(social),
         })
+    }
+
+    fn with_report_endpoint(mut self, report_endpoint: Option<String>) -> Self {
+        self.report_endpoint = report_endpoint
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    fn append_client_safety_args(&self, args: &mut Vec<String>) {
+        args.push("--safety-vault".to_string());
+        args.push(self.safety_path.to_string_lossy().to_string());
+        if let Some(ref endpoint) = self.report_endpoint {
+            args.push("--report-endpoint".to_string());
+            args.push(endpoint.clone());
+        }
     }
 
     fn clear_session(&mut self) {
@@ -308,10 +341,20 @@ impl LobbyState {
                 ..
             }) => {
                 let config = host.current_config();
-                let peer_count = host_session
-                    .as_ref()
-                    .map(|hs| self.runtime.block_on(hs.peer_count()))
-                    .unwrap_or(0);
+                let (peers, banned_peers) = match host_session.as_ref() {
+                    Some(hs) => {
+                        let peers = self.runtime.block_on(hs.list_peers());
+                        let banned: Vec<String> = self
+                            .runtime
+                            .block_on(hs.banned_peers())
+                            .into_iter()
+                            .map(|id| id.to_string())
+                            .collect();
+                        (peers, banned)
+                    }
+                    None => (Vec::new(), Vec::new()),
+                };
+                let peer_count = peers.len();
                 let client_status = client.poll_status();
                 let checkpoints: Vec<Value> = host
                     .list_checkpoints()
@@ -322,6 +365,8 @@ impl LobbyState {
                     "role": "host",
                     "world": config.to_json(),
                     "peer_count": peer_count,
+                    "peers": peers,
+                    "banned_peers": banned_peers,
                     "client_status": client_status,
                     "checkpoints": checkpoints,
                 });
@@ -409,6 +454,7 @@ struct CliOptions {
     client_bin: Option<PathBuf>,
     launch_client: bool,
     local_social: bool,
+    report_endpoint: Option<String>,
 }
 
 /// Returns a persistent, user-scoped OS application data directory (never `env::temp_dir()`).
@@ -473,12 +519,18 @@ where
     let mut client_bin: Option<PathBuf> = None;
     let mut launch_client = true;
     let mut local_social = false;
+    let mut report_endpoint: Option<String> = None;
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "register-uri" => register_uri_mode = true,
             "--local-social" => local_social = true,
+            "--report-endpoint" => {
+                if let Some(u) = args.next() {
+                    report_endpoint = Some(u);
+                }
+            }
             "--port" => {
                 if let Some(p) = args.next().and_then(|s| s.parse::<u16>().ok()) {
                     port = p;
@@ -536,6 +588,10 @@ where
 
     let history_file =
         history_file_override.unwrap_or_else(|| state_dir.join("linkpoint-worlds-history.json"));
+    let report_endpoint = report_endpoint
+        .or_else(|| env::var("LINKPOINT_REPORT_ENDPOINT").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     CliOptions {
         port,
@@ -549,6 +605,7 @@ where
         client_bin,
         launch_client,
         local_social,
+        report_endpoint,
     }
 }
 
@@ -664,7 +721,7 @@ fn main() {
         opts.launch_client,
         opts.local_social,
     ) {
-        Ok(s) => s,
+        Ok(s) => s.with_report_endpoint(opts.report_endpoint),
         Err(e) => {
             eprintln!("Failed to initialize Linkpoint Worlds lobby: {e}");
             std::process::exit(1);
@@ -796,6 +853,18 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             let resp = handle_api_lock(&state, &body_str);
             send_http(&mut stream, 200, "application/json", &resp.to_string());
         }
+        ("POST", "/api/privacy") => {
+            let resp = handle_api_privacy(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("POST", "/api/moderation/kick") => {
+            let resp = handle_api_moderation_kick(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
+        ("POST", "/api/moderation/ban") => {
+            let resp = handle_api_moderation_ban(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp.to_string());
+        }
         ("POST", "/api/leave") => {
             let (social, rt) = {
                 let mut guard = state.lock().unwrap();
@@ -883,8 +952,24 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<LobbyState>>) {
             let resp = handle_api_social_block(&state, &body_str);
             send_http(&mut stream, 200, "application/json", &resp);
         }
+        ("POST", "/api/social/mute") => {
+            let resp = handle_api_social_mute(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/social/avatar-override") => {
+            let resp = handle_api_social_avatar_override(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
         ("POST", "/api/social/trust") => {
             let resp = handle_api_social_trust(&state, &body_str);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("GET", "/api/safety/peers") => {
+            let resp = handle_api_safety_peers(&state);
+            send_http(&mut stream, 200, "application/json", &resp);
+        }
+        ("POST", "/api/safety/report") => {
+            let resp = handle_api_safety_report(&state, &body_str);
             send_http(&mut stream, 200, "application/json", &resp);
         }
         ("POST", "/api/social/vault/export") => {
@@ -1045,11 +1130,32 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         .get("radius")
         .and_then(Value::as_f64)
         .unwrap_or(DEFAULT_WORLD_RADIUS_METERS);
+    let privacy =
+        match val.get("privacy").and_then(Value::as_str) {
+            Some(raw) if !raw.trim().is_empty() => match InstancePrivacy::from_str_loose(raw) {
+                Some(p) => p,
+                None => return api_err(
+                    "Invalid privacy mode. Expected public, friends_plus, friends, or invite_only.",
+                ),
+            },
+            _ => InstancePrivacy::InviteOnly,
+        };
+    let max_peers = match val.get("max_peers") {
+        Some(v) => match v.as_u64() {
+            Some(n) => n as usize,
+            None => {
+                return api_err("Invalid max_peers value. Expected an integer between 1 and 64.")
+            }
+        },
+        None => MAX_PEERS,
+    };
 
     let (cfg, secret_key, owner_id, state_dir, local_only, runtime, social) = {
         let mut guard = state.lock().unwrap();
         let owner_pubkey = guard.signing_key.verifying_key().to_bytes();
-        let cfg = match WorldConfig::new_random(name, manifold, radius, owner_pubkey) {
+        let cfg = match WorldConfig::new_random(name, manifold, radius, owner_pubkey)
+            .and_then(|c| c.with_access(privacy, max_peers))
+        {
             Ok(c) => c,
             Err(e) => return api_err(&e.to_string()),
         };
@@ -1085,11 +1191,20 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         &cfg.world_name,
         &owner_id,
     )));
+    let social_for_policy = Arc::clone(&social);
+    let admission_policy = HostAdmissionPolicy::new(cfg.privacy, cfg.max_peers)
+        .with_locked(cfg.locked)
+        .with_safety(Arc::clone(social.safety()))
+        .with_friend_checker(Arc::new(move |ep| social_for_policy.is_mutual_friend(ep)));
     let (host_session, persister) = runtime.block_on(async {
         let persister = HostedWorldPersister::spawn(state_dir, Arc::clone(&world_doc));
         let on_change = persister.on_change_callback();
-        let host_session =
-            HostSession::start(endpoint, Arc::clone(&world_doc), MAX_PEERS, Some(on_change));
+        let host_session = HostSession::start_with_policy(
+            endpoint,
+            Arc::clone(&world_doc),
+            admission_policy,
+            Some(on_change),
+        );
         host_session.set_topic_id(Some(cfg.topic_id));
         (host_session, persister)
     });
@@ -1116,7 +1231,8 @@ fn handle_api_host(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         let custom_uri = invite.to_custom_uri();
         let raw_ticket = invite.ticket.clone();
 
-        let client_args = build_join_client_args(&raw_ticket, &guard.state_dir, &guard.profile);
+        let mut client_args = build_join_client_args(&raw_ticket, &guard.state_dir, &guard.profile);
+        guard.append_client_safety_args(&mut client_args);
         let mut client = ManagedClient::spawn(
             guard.client_bin.as_deref(),
             guard.launch_client,
@@ -1264,6 +1380,8 @@ fn perform_join_with_metadata(
                     topic_id: invite.topic_id,
                     owner_pubkey: invite.host_pubkey,
                     locked: false,
+                    privacy: InstancePrivacy::InviteOnly,
+                    max_peers: MAX_PEERS,
                 };
                 (WorldDoc::new(cfg), invite.ticket.clone())
             }
@@ -1288,6 +1406,8 @@ fn perform_join_with_metadata(
                     topic_id: [0u8; 32],
                     owner_pubkey,
                     locked: false,
+                    privacy: InstancePrivacy::InviteOnly,
+                    max_peers: MAX_PEERS,
                 };
                 (WorldDoc::new(cfg), legacy.ticket.clone())
             }
@@ -1315,6 +1435,8 @@ fn perform_join_with_metadata(
                     topic_id: [0u8; 32],
                     owner_pubkey: ticket.node_id,
                     locked: false,
+                    privacy: InstancePrivacy::InviteOnly,
+                    max_peers: MAX_PEERS,
                 };
                 (WorldDoc::new(cfg), trimmed)
             }
@@ -1326,7 +1448,8 @@ fn perform_join_with_metadata(
         let mut guard = state.lock().unwrap();
         guard.clear_session();
 
-        let client_args = build_join_client_args(&ticket_str, &guard.state_dir, &guard.profile);
+        let mut client_args = build_join_client_args(&ticket_str, &guard.state_dir, &guard.profile);
+        guard.append_client_safety_args(&mut client_args);
         let mut client = ManagedClient::spawn(
             guard.client_bin.as_deref(),
             guard.launch_client,
@@ -1371,6 +1494,7 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> Value {
     let (resp, social, rt) = {
         let mut guard = state.lock().unwrap();
         let fallback_base = guard.https_fallback_base.clone();
+        let runtime = Arc::clone(&guard.runtime);
         if let Some(ActiveSession::Hosting {
             host,
             host_session,
@@ -1383,6 +1507,7 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> Value {
             };
             let next_topic = host.rotate_topic();
             hs.rotate_topic(next_topic);
+            runtime.block_on(hs.clear_invited_peers());
             let next_invite = host.create_invite(None);
             let cfg = host.current_config();
             let custom_uri = next_invite.to_custom_uri();
@@ -1409,7 +1534,7 @@ fn handle_api_rotate_topic(state: &Arc<Mutex<LobbyState>>) -> Value {
                     "custom_uri": custom_uri,
                 }),
                 Some(Arc::clone(&guard.social)),
-                Some(Arc::clone(&guard.runtime)),
+                Some(runtime),
             )
         } else {
             (api_err("No hosted world is active."), None, None)
@@ -1454,6 +1579,149 @@ fn handle_api_lock(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
         rt.block_on(social.broadcast_presence());
     }
     resp
+}
+
+fn parse_peer_endpoint_id(raw: &str) -> Result<EndpointId, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Missing peer endpoint_id.".to_string());
+    }
+    if let Ok(ep) = trimmed.parse::<EndpointId>() {
+        return Ok(ep);
+    }
+    if let Ok(ep) = parse_ed25519_key(trimmed) {
+        return Ok(ep);
+    }
+    if let Ok(pk) = decode_did_key(trimmed) {
+        if let Ok(ep) = EndpointId::from_bytes(&pk) {
+            return Ok(ep);
+        }
+    }
+    Err(format!("Invalid peer identifier '{trimmed}'."))
+}
+
+fn handle_api_privacy(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
+    };
+    let Some(raw_privacy) = val.get("privacy").and_then(Value::as_str) else {
+        return api_err("Missing privacy field.");
+    };
+    let Some(privacy) = InstancePrivacy::from_str_loose(raw_privacy) else {
+        return api_err(
+            "Invalid privacy mode. Expected public, friends_plus, friends, or invite_only.",
+        );
+    };
+    let (resp, social, rt) = {
+        let mut guard = state.lock().unwrap();
+        let runtime = Arc::clone(&guard.runtime);
+        if let Some(ActiveSession::Hosting {
+            host, host_session, ..
+        }) = &mut guard.session
+        {
+            host.set_privacy(privacy);
+            if let Some(hs) = host_session.as_ref() {
+                runtime.block_on(hs.set_privacy(privacy));
+            }
+            (
+                json!({
+                    "ok": true,
+                    "privacy": privacy.as_str(),
+                }),
+                Some(Arc::clone(&guard.social)),
+                Some(runtime),
+            )
+        } else {
+            (api_err("No hosted world is active."), None, None)
+        }
+    };
+    if let (Some(social), Some(rt)) = (social, rt) {
+        rt.block_on(social.broadcast_presence());
+    }
+    resp
+}
+
+fn handle_api_moderation_kick(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
+    };
+    let raw_peer = val
+        .get("endpoint_id")
+        .or_else(|| val.get("peer_id"))
+        .or_else(|| val.get("peer_did"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let peer_id = match parse_peer_endpoint_id(raw_peer) {
+        Ok(ep) => ep,
+        Err(e) => return api_err(&e),
+    };
+    let guard = state.lock().unwrap();
+    let runtime = Arc::clone(&guard.runtime);
+    if let Some(ActiveSession::Hosting {
+        host_session: Some(hs),
+        ..
+    }) = &guard.session
+    {
+        match runtime.block_on(hs.kick_peer(peer_id)) {
+            Ok(kicked) => json!({
+                "ok": true,
+                "kicked": kicked,
+                "endpoint_id": peer_id.to_string(),
+            }),
+            Err(e) => api_err(&e.to_string()),
+        }
+    } else {
+        api_err("No active hosted world session.")
+    }
+}
+
+fn handle_api_moderation_ban(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
+    let val: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return api_err(&format!("Invalid request: {e}")),
+    };
+    let raw_peer = val
+        .get("endpoint_id")
+        .or_else(|| val.get("peer_id"))
+        .or_else(|| val.get("peer_did"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let peer_id = match parse_peer_endpoint_id(raw_peer) {
+        Ok(ep) => ep,
+        Err(e) => return api_err(&e),
+    };
+    let banned = val.get("banned").and_then(Value::as_bool).unwrap_or(true);
+    let guard = state.lock().unwrap();
+    let runtime = Arc::clone(&guard.runtime);
+    if let Some(ActiveSession::Hosting {
+        host_session: Some(hs),
+        ..
+    }) = &guard.session
+    {
+        if banned {
+            match runtime.block_on(hs.ban_peer(peer_id)) {
+                Ok(disconnected) => json!({
+                    "ok": true,
+                    "banned": true,
+                    "disconnected": disconnected,
+                    "endpoint_id": peer_id.to_string(),
+                }),
+                Err(e) => api_err(&e.to_string()),
+            }
+        } else {
+            let unbanned = runtime.block_on(hs.unban_peer(peer_id));
+            json!({
+                "ok": true,
+                "banned": false,
+                "unbanned": unbanned,
+                "endpoint_id": peer_id.to_string(),
+            })
+        }
+    } else {
+        api_err("No active hosted world session.")
+    }
 }
 
 fn handle_api_bookmark(state: &Arc<Mutex<LobbyState>>, body: &str) -> Value {
@@ -1618,8 +1886,34 @@ fn handle_api_social_invite_respond(state: &Arc<Mutex<LobbyState>>, body: &str) 
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let (social, rt, _) = social_handles(state);
+    let requester_did = if approve {
+        social
+            .snapshot()
+            .pending_invite_requests
+            .into_iter()
+            .find(|r| r.request_id == request_id)
+            .map(|r| r.peer_did)
+    } else {
+        None
+    };
     match rt.block_on(social.respond_invite_request(request_id, approve)) {
-        Ok(_) => json_ok(serde_json::json!({ "ok": true, "approved": approve })),
+        Ok(_) => {
+            if approve {
+                if let Some(did) = requester_did {
+                    if let Ok(peer_ep) = parse_peer_endpoint_id(&did) {
+                        let guard = state.lock().unwrap();
+                        if let Some(ActiveSession::Hosting {
+                            host_session: Some(hs),
+                            ..
+                        }) = &guard.session
+                        {
+                            rt.block_on(hs.allow_invited_peer(peer_ep));
+                        }
+                    }
+                }
+            }
+            json_ok(serde_json::json!({ "ok": true, "approved": approve }))
+        }
         Err(e) => json_err(&e.to_string()),
     }
 }
@@ -1650,21 +1944,405 @@ fn handle_api_social_dismiss_received_invite(state: &Arc<Mutex<LobbyState>>, bod
     json_ok(serde_json::json!({ "ok": dismissed }))
 }
 
+fn parse_peer_key(raw: &str) -> Result<iroh::EndpointId, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Missing peer key (expected did:key:z..., ed25519:..., or EndpointId).".into());
+    }
+    if let Ok(ep) = parse_ed25519_key(trimmed) {
+        return Ok(ep);
+    }
+    if let Ok(pk) = decode_did_key(trimmed) {
+        return iroh::EndpointId::from_bytes(&pk)
+            .map_err(|e| format!("Invalid Ed25519 key in DID: {e}"));
+    }
+    trimmed.parse::<iroh::EndpointId>().map_err(|_| {
+        format!("Invalid peer key '{trimmed}' (expected did:key:z..., ed25519:..., or EndpointId)")
+    })
+}
+
+fn extract_peer_key_field(val: &Value) -> &str {
+    val.get("peer_key")
+        .or_else(|| val.get("peer_did"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+fn avatar_override_to_wire(ov: Option<AvatarOverride>) -> Value {
+    match ov {
+        Some(AvatarOverride::ShowGltf) => Value::String("show_gltf".into()),
+        Some(AvatarOverride::ForceCapsule) => Value::String("force_capsule".into()),
+        None => Value::Null,
+    }
+}
+
+fn render_mode_to_wire(mode: AvatarRenderMode) -> &'static str {
+    match mode {
+        AvatarRenderMode::Hidden => "hidden",
+        AvatarRenderMode::SafeCapsule => "safe_capsule",
+        AvatarRenderMode::GltfAvatar => "gltf_avatar",
+    }
+}
+
+fn parse_report_target_type(raw: &str) -> Result<ReportTargetType, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "peer" => Ok(ReportTargetType::Peer),
+        "world" => Ok(ReportTargetType::World),
+        other => Err(format!(
+            "Invalid target_type '{other}' (expected 'peer' or 'world')"
+        )),
+    }
+}
+
+fn parse_report_category(raw: &str) -> Result<ReportCategory, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "harassment" => Ok(ReportCategory::Harassment),
+        "misrated_content" => Ok(ReportCategory::MisratedContent),
+        "malicious_asset" => Ok(ReportCategory::MaliciousAsset),
+        "spam" => Ok(ReportCategory::Spam),
+        "other" => Ok(ReportCategory::Other),
+        other => Err(format!(
+            "Invalid category '{other}' (expected harassment, misrated_content, malicious_asset, spam, or other)"
+        )),
+    }
+}
+
+fn now_utc_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1)
+}
+
 fn handle_api_social_block(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
         return json_err("Invalid JSON");
     };
-    let peer_did = val.get("peer_did").and_then(|v| v.as_str()).unwrap_or("");
+    let peer_input = extract_peer_key_field(&val);
     let blocked = val.get("blocked").and_then(|v| v.as_bool()).unwrap_or(true);
-    let (social, _, _) = social_handles(state);
-    let res = if blocked {
-        social.block_peer(peer_did)
-    } else {
-        social.unblock_peer(peer_did)
+    let peer_ep = match parse_peer_key(peer_input) {
+        Ok(ep) => ep,
+        Err(e) => return json_err(&e),
     };
-    match res {
-        Ok(()) => json_ok(serde_json::json!({ "ok": true, "blocked": blocked })),
-        Err(e) => json_err(&e.to_string()),
+    let (social, rt, local_ep, safety_path) = {
+        let guard = state.lock().unwrap();
+        (
+            Arc::clone(&guard.social),
+            Arc::clone(&guard.runtime),
+            guard.identity.secret_key().public(),
+            guard.safety_path.clone(),
+        )
+    };
+    if blocked && peer_ep == local_ep {
+        return json_err("Cannot block your own player identity key.");
+    }
+    let canonical_did = encode_did_key(peer_ep.as_bytes());
+    let res = if blocked {
+        social.block_peer(&canonical_did)
+    } else {
+        social.unblock_peer(&canonical_did)
+    };
+    if let Err(e) = res {
+        return json_err(&e.to_string());
+    }
+    if let Err(e) = social.safety().save_to_federated_vault(&safety_path) {
+        return json_err(&format!("Failed to persist safety vault: {e}"));
+    }
+    if blocked {
+        let guard = state.lock().unwrap();
+        if let Some(ActiveSession::Hosting {
+            host_session: Some(hs),
+            ..
+        }) = &guard.session
+        {
+            let _ = rt.block_on(hs.kick_peer(peer_ep));
+        }
+    }
+    json_ok(serde_json::json!({
+        "ok": true,
+        "peer_key": format_ed25519_key(peer_ep),
+        "peer_did": canonical_did,
+        "blocked": blocked
+    }))
+}
+
+fn handle_api_social_mute(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let peer_input = extract_peer_key_field(&val);
+    let muted = val.get("muted").and_then(|v| v.as_bool()).unwrap_or(true);
+    let peer_ep = match parse_peer_key(peer_input) {
+        Ok(ep) => ep,
+        Err(e) => return json_err(&e),
+    };
+    let (social, safety_path) = {
+        let guard = state.lock().unwrap();
+        (Arc::clone(&guard.social), guard.safety_path.clone())
+    };
+    let safety = social.safety();
+    if muted {
+        safety.mute_peer(peer_ep);
+    } else {
+        safety.unmute_peer(peer_ep);
+    }
+    if let Err(e) = safety.save_to_federated_vault(&safety_path) {
+        return json_err(&format!("Failed to persist safety vault: {e}"));
+    }
+    json_ok(serde_json::json!({
+        "ok": true,
+        "peer_key": format_ed25519_key(peer_ep),
+        "peer_did": encode_did_key(peer_ep.as_bytes()),
+        "muted": muted
+    }))
+}
+
+fn handle_api_social_avatar_override(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let peer_input = extract_peer_key_field(&val);
+    let peer_ep = match parse_peer_key(peer_input) {
+        Ok(ep) => ep,
+        Err(e) => return json_err(&e),
+    };
+    let override_val = match val.get("override") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" | "default" | "none" => None,
+            "show_gltf" => Some(AvatarOverride::ShowGltf),
+            "force_capsule" => Some(AvatarOverride::ForceCapsule),
+            other => {
+                return json_err(&format!(
+                    "Invalid avatar override '{other}' (expected 'show_gltf', 'force_capsule', or 'default')"
+                ));
+            }
+        },
+        _ => return json_err("Field 'override' must be a string or null."),
+    };
+
+    let (social, safety_path) = {
+        let guard = state.lock().unwrap();
+        (Arc::clone(&guard.social), guard.safety_path.clone())
+    };
+    let safety = social.safety();
+    safety.set_avatar_override(peer_ep, override_val);
+    if let Err(e) = safety.save_to_federated_vault(&safety_path) {
+        return json_err(&format!("Failed to persist safety vault: {e}"));
+    }
+    json_ok(serde_json::json!({
+        "ok": true,
+        "peer_key": format_ed25519_key(peer_ep),
+        "peer_did": encode_did_key(peer_ep.as_bytes()),
+        "override": avatar_override_to_wire(override_val),
+        "render_mode": render_mode_to_wire(safety.resolve_avatar_render_mode(peer_ep))
+    }))
+}
+
+fn handle_api_safety_peers(state: &Arc<Mutex<LobbyState>>) -> String {
+    let (social, report_endpoint_configured) = {
+        let guard = state.lock().unwrap();
+        (
+            Arc::clone(&guard.social),
+            guard
+                .report_endpoint
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        )
+    };
+    let safety = social.safety();
+    let snap = social.snapshot();
+
+    let mut muted_keys: Vec<String> = safety
+        .muted_peers()
+        .into_iter()
+        .map(format_ed25519_key)
+        .collect();
+    let mut blocked_keys: Vec<String> = safety
+        .blocked_peers()
+        .into_iter()
+        .map(format_ed25519_key)
+        .collect();
+    let mut trusted_keys: Vec<String> = safety
+        .trusted_peers()
+        .into_iter()
+        .map(format_ed25519_key)
+        .collect();
+    muted_keys.sort();
+    blocked_keys.sort();
+    trusted_keys.sort();
+
+    let overrides_map = safety.avatar_overrides();
+    let mut all_keys: BTreeSet<String> = BTreeSet::new();
+    for k in &muted_keys {
+        all_keys.insert(k.clone());
+    }
+    for k in &blocked_keys {
+        all_keys.insert(k.clone());
+    }
+    for k in &trusted_keys {
+        all_keys.insert(k.clone());
+    }
+    let mut overrides_json = serde_json::Map::new();
+    for (ep, ov) in &overrides_map {
+        let k = format_ed25519_key(*ep);
+        all_keys.insert(k.clone());
+        overrides_json.insert(k, avatar_override_to_wire(Some(*ov)));
+    }
+
+    let mut peers = Vec::with_capacity(all_keys.len());
+    for peer_key in all_keys {
+        let Ok(ep) = parse_ed25519_key(&peer_key) else {
+            continue;
+        };
+        let peer_did = encode_did_key(ep.as_bytes());
+        let friend = snap.friends.iter().find(|f| f.peer_did == peer_did);
+        peers.push(json!({
+            "peer_key": peer_key,
+            "peer_did": peer_did,
+            "display_name": friend.map(|f| f.display_name.clone()),
+            "is_friend": friend.is_some(),
+            "muted": safety.is_muted(ep),
+            "blocked": safety.is_blocked(ep),
+            "trusted": safety.is_trusted(ep),
+            "avatar_override": avatar_override_to_wire(safety.avatar_override(ep)),
+            "render_mode": render_mode_to_wire(safety.resolve_avatar_render_mode(ep)),
+        }));
+    }
+
+    json_ok(json!({
+        "ok": true,
+        "safe_mode": safety.is_safe_mode(),
+        "report_endpoint_configured": report_endpoint_configured,
+        "muted_peers": muted_keys,
+        "blocked_peers": blocked_keys,
+        "trusted_peers": trusted_keys,
+        "avatar_overrides": overrides_json,
+        "peers": peers,
+    }))
+}
+
+async fn deliver_lobby_report(
+    endpoint: &str,
+    report: &SignedAbuseReport,
+    timeout: Duration,
+) -> Result<u16, String> {
+    report
+        .verify()
+        .map_err(|e| format!("Signed abuse report verification failed: {e}"))?;
+    if let Some(rest) = endpoint.strip_prefix("http://") {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        if let Ok(addr) = authority.parse::<SocketAddr>() {
+            return deliver_report_http(addr, path, report, timeout)
+                .await
+                .map_err(|e| format!("Failed to deliver abuse report: {e}"));
+        }
+    }
+    deliver_report_https(endpoint, report, timeout)
+        .await
+        .map_err(|e| format!("Failed to deliver abuse report: {e}"))
+}
+
+fn handle_api_safety_report(state: &Arc<Mutex<LobbyState>>, body: &str) -> String {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return json_err("Invalid JSON");
+    };
+    let target_type_str = val
+        .get("target_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("peer");
+    let target_type = match parse_report_target_type(target_type_str) {
+        Ok(t) => t,
+        Err(e) => return json_err(&e),
+    };
+    let raw_target_id = val
+        .get("target_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_target_id.is_empty() {
+        return json_err("Missing required 'target_id' field.");
+    }
+    let category_str = val
+        .get("category")
+        .and_then(|v| v.as_str())
+        .unwrap_or("other");
+    let category = match parse_report_category(category_str) {
+        Ok(c) => c,
+        Err(e) => return json_err(&e),
+    };
+    let notes = val
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+
+    let (secret_key, local_ep, report_endpoint, rt) = {
+        let guard = state.lock().unwrap();
+        let sk = guard.identity.secret_key();
+        let ep = sk.public();
+        (
+            sk,
+            ep,
+            guard.report_endpoint.clone(),
+            Arc::clone(&guard.runtime),
+        )
+    };
+
+    let target_id = if target_type == ReportTargetType::Peer {
+        match parse_peer_key(raw_target_id) {
+            Ok(ep) => {
+                if ep == local_ep {
+                    return json_err("Cannot report your own player identity key.");
+                }
+                format_ed25519_key(ep)
+            }
+            Err(e) => return json_err(&e),
+        }
+    } else {
+        raw_target_id.to_string()
+    };
+
+    let Some(endpoint) = report_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_err(NO_REPORT_ENDPOINT_ERROR);
+    };
+
+    let report = match SignedAbuseReport::sign(
+        &secret_key,
+        target_type,
+        &target_id,
+        category,
+        notes,
+        now_utc_ms(),
+    ) {
+        Ok(r) => r,
+        Err(e) => return json_err(&format!("Failed to sign abuse report: {e}")),
+    };
+    if let Err(e) = report.verify() {
+        return json_err(&format!("Signed abuse report verification failed: {e}"));
+    }
+
+    match rt.block_on(deliver_lobby_report(
+        endpoint,
+        &report,
+        Duration::from_secs(10),
+    )) {
+        Ok(status) => json_ok(json!({
+            "ok": true,
+            "status": status,
+            "reporter_key": report.reporter_key,
+            "target_type": report.target_type.wire_name(),
+            "target_id": report.target_id,
+            "category": report.category.wire_name(),
+        })),
+        Err(e) => json_err(&e),
     }
 }
 
@@ -2468,6 +3146,230 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(2)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safety_mute_block_override_and_peers_listing_persist_for_non_friends() {
+        let dir = unique_temp_dir("safety-routes");
+        let state_dir = dir.join("state");
+        let history_path = dir.join("history.json");
+
+        let state = Arc::new(Mutex::new(
+            LobbyState::new(
+                state_dir.clone(),
+                None,
+                history_path.clone(),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create lobby state"),
+        ));
+
+        let local_key = format_ed25519_key(state.lock().unwrap().identity.secret_key().public());
+        let stranger_ep = iroh::SecretKey::generate().public();
+        let stranger_key = format_ed25519_key(stranger_ep);
+
+        // Self-block must be rejected.
+        let self_block: Value = serde_json::from_str(&handle_api_social_block(
+            &state,
+            &json!({ "peer_key": local_key, "blocked": true }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(self_block.get("ok").and_then(Value::as_bool), Some(false));
+
+        // Mute, block, and set avatar override on a non-friend peer key.
+        let mute_resp: Value = serde_json::from_str(&handle_api_social_mute(
+            &state,
+            &json!({ "peer_key": stranger_key, "muted": true }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(mute_resp.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(mute_resp.get("muted").and_then(Value::as_bool), Some(true));
+
+        let ov_resp: Value = serde_json::from_str(&handle_api_social_avatar_override(
+            &state,
+            &json!({ "peer_key": stranger_key, "override": "force_capsule" }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(ov_resp.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            ov_resp.get("override").and_then(Value::as_str),
+            Some("force_capsule")
+        );
+
+        let block_resp: Value = serde_json::from_str(&handle_api_social_block(
+            &state,
+            &json!({ "peer_key": stranger_key, "blocked": true }).to_string(),
+        ))
+        .unwrap();
+        assert_eq!(block_resp.get("ok").and_then(Value::as_bool), Some(true));
+
+        // GET /api/safety/peers returns the non-friend entry with all states.
+        let list_resp: Value = serde_json::from_str(&handle_api_safety_peers(&state)).unwrap();
+        assert_eq!(list_resp.get("ok").and_then(Value::as_bool), Some(true));
+        let peers = list_resp
+            .get("peers")
+            .and_then(Value::as_array)
+            .expect("peers array");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].get("muted").and_then(Value::as_bool), Some(true));
+        assert_eq!(peers[0].get("blocked").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            peers[0].get("is_friend").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            peers[0].get("avatar_override").and_then(Value::as_str),
+            Some("force_capsule")
+        );
+
+        // Reload lobby state from disk and verify federated vault persistence.
+        drop(state);
+        let reloaded = Arc::new(Mutex::new(
+            LobbyState::new(
+                state_dir,
+                None,
+                history_path,
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("reload lobby state"),
+        ));
+        let reloaded_list: Value =
+            serde_json::from_str(&handle_api_safety_peers(&reloaded)).unwrap();
+        let reloaded_peers = reloaded_list
+            .get("peers")
+            .and_then(Value::as_array)
+            .expect("reloaded peers");
+        assert_eq!(reloaded_peers.len(), 1);
+        assert_eq!(
+            reloaded_peers[0].get("muted").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            reloaded_peers[0].get("blocked").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            reloaded_peers[0]
+                .get("avatar_override")
+                .and_then(Value::as_str),
+            Some("force_capsule")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safety_report_handler_validates_guards_and_delivers_signed_report() {
+        let dir = unique_temp_dir("safety-report");
+        let state_no_ep = Arc::new(Mutex::new(
+            LobbyState::new(
+                dir.join("state-no-ep"),
+                None,
+                dir.join("history-no-ep.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create lobby without endpoint"),
+        ));
+
+        let local_key =
+            format_ed25519_key(state_no_ep.lock().unwrap().identity.secret_key().public());
+        let stranger_key = format_ed25519_key(iroh::SecretKey::generate().public());
+
+        // Self-report must be rejected.
+        let self_rep: Value = serde_json::from_str(&handle_api_safety_report(
+            &state_no_ep,
+            &json!({
+                "target_type": "peer",
+                "target_id": local_key,
+                "category": "harassment",
+                "notes": "self"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(self_rep.get("ok").and_then(Value::as_bool), Some(false));
+
+        // Missing endpoint must return an actionable error.
+        let missing_ep: Value = serde_json::from_str(&handle_api_safety_report(
+            &state_no_ep,
+            &json!({
+                "target_type": "peer",
+                "target_id": stranger_key,
+                "category": "spam",
+                "notes": "chat flood"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(missing_ep.get("ok").and_then(Value::as_bool), Some(false));
+        assert!(missing_ep
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("LINKPOINT_REPORT_ENDPOINT"));
+
+        // Local mock moderation endpoint verifies delivered Ed25519 SignedAbuseReport.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = stream.write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let _ = stream.flush();
+            raw
+        });
+
+        let state_with_ep = Arc::new(Mutex::new(
+            LobbyState::new(
+                dir.join("state-with-ep"),
+                None,
+                dir.join("history-with-ep.json"),
+                DEFAULT_HTTPS_FALLBACK_BASE.to_string(),
+                None,
+                false,
+                true,
+            )
+            .expect("create lobby with endpoint")
+            .with_report_endpoint(Some(format!("http://{addr}/api/reports"))),
+        ));
+
+        let delivered: Value = serde_json::from_str(&handle_api_safety_report(
+            &state_with_ep,
+            &json!({
+                "target_type": "world",
+                "target_id": "world:aurora-42",
+                "category": "misrated_content",
+                "notes": "adult content in general world"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(delivered.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(delivered.get("status").and_then(Value::as_u64), Some(201));
+
+        let raw_req = server_thread.join().unwrap();
+        let body = raw_req.split("\r\n\r\n").nth(1).expect("HTTP request body");
+        let parsed = SignedAbuseReport::from_json_str(body).expect("parse SignedAbuseReport");
+        parsed.verify().expect("valid Ed25519 signature");
+        assert_eq!(parsed.target_type, ReportTargetType::World);
+        assert_eq!(parsed.target_id, "world:aurora-42");
+        assert_eq!(parsed.category, ReportCategory::MisratedContent);
+        assert_eq!(parsed.notes, "adult content in general world");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
