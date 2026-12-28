@@ -4,6 +4,9 @@ import { renderListPreservingFocus } from './components/list-focus.js';
 import { announceStatus, announceAlert } from './announcer.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const BROWSER_DID_STORAGE_KEY = 'linkpoint_hub_browser_did_v1';
+const CUSTOM_GIFT_OPTION_VALUE = '__custom__';
+const MAX_GIFT_MESSAGE_LENGTH = 280;
 
 const PAYMENT_METHOD_TOKENS = {
   visa_4242: 'pm_tok_visa_4242',
@@ -57,14 +60,50 @@ function canonicalJson(value) {
   return '{' + keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',') + '}';
 }
 
-async function generateBrowserDidIdentity() {
-  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
-  const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
+async function didFromPublicKey(publicKey) {
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', publicKey));
   const multicodec = new Uint8Array(2 + rawPub.length);
   multicodec[0] = 0xed;
   multicodec[1] = 0x01;
   multicodec.set(rawPub, 2);
-  const did = `did:key:z${base58Encode(multicodec)}`;
+  return `did:key:z${base58Encode(multicodec)}`;
+}
+
+async function generateBrowserDidIdentity() {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const storedRaw = localStorage.getItem(BROWSER_DID_STORAGE_KEY);
+      if (storedRaw) {
+        const stored = JSON.parse(storedRaw);
+        if (stored?.privateJwk && stored?.publicJwk) {
+          const [privateKey, publicKey] = await Promise.all([
+            crypto.subtle.importKey('jwk', stored.privateJwk, { name: 'Ed25519' }, true, ['sign']),
+            crypto.subtle.importKey('jwk', stored.publicJwk, { name: 'Ed25519' }, true, ['verify']),
+          ]);
+          const did = await didFromPublicKey(publicKey);
+          return { did, keyPair: { privateKey, publicKey } };
+        }
+      }
+    } catch {
+      // Fall through to fresh key generation if storage is unavailable or corrupted
+    }
+  }
+
+  const keyPair = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+  const did = await didFromPublicKey(keyPair.publicKey);
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const [privateJwk, publicJwk] = await Promise.all([
+        crypto.subtle.exportKey('jwk', keyPair.privateKey),
+        crypto.subtle.exportKey('jwk', keyPair.publicKey),
+      ]);
+      localStorage.setItem(BROWSER_DID_STORAGE_KEY, JSON.stringify({ did, privateJwk, publicJwk }));
+    } catch {
+      // Ignore storage quota / privacy mode failures
+    }
+  }
+
   return { did, keyPair };
 }
 
@@ -217,6 +256,7 @@ const state = {
   editingListingId: null,
   versioningListingId: null,
   lastCatalogCount: null,
+  wishlist: { items: [], itemCount: 0 },
   cart: { items: [], totalCents: 0, itemCount: 0 },
   inventory: [],
   demoAnimId: null,
@@ -412,7 +452,10 @@ function resolveDisplayName(did) {
   }
   const creator = (state.bootstrap?.actors?.creators || []).find((c) => c.did === did);
   if (creator) return creator.label;
-  return 'Marketplace Member';
+  if (typeof did === 'string' && did.length > 24) {
+    return `${did.slice(0, 16)}…${did.slice(-6)}`;
+  }
+  return String(did);
 }
 
 function renderCodeBlock(data, ariaLabel) {
@@ -645,6 +688,7 @@ function hideRolePanels(role) {
 function handleTabActivated(role, tabId) {
   state.activeTabByRole[role] = tabId;
   if (!state.authToken) return;
+  if (tabId === 'wishlist') loadWishlist();
   if (tabId === 'cart') loadCart();
   if (tabId === 'orders') loadOrders();
   if (tabId === 'creator-publish') loadCreatorListings();
@@ -796,7 +840,7 @@ async function init() {
   document.getElementById('demoBuyNowBtn').addEventListener('click', async () => {
     if (state.activeDemoListingId) {
       const added = await addToCart(state.activeDemoListingId, null);
-      if (added) {
+      if (added?.ok) {
         closeDemoModal({ skipFocusRestore: true });
         switchRole('buyer', { tabId: 'cart', focus: true });
       }
@@ -817,6 +861,8 @@ async function init() {
   // Gift Modal
   document.getElementById('closeGiftBtn').addEventListener('click', () => closeGiftModal());
   document.getElementById('cancelGiftBtn').addEventListener('click', () => closeGiftModal());
+  document.getElementById('giftRecipientSelect')?.addEventListener('change', updateGiftRecipientVisibility);
+  document.getElementById('giftMessageInput')?.addEventListener('input', updateGiftMessageCounter);
   document.getElementById('giftForm').addEventListener('submit', handleConfirmGift);
 
   // Creator Studio
@@ -860,7 +906,8 @@ async function init() {
   document.getElementById('runVerifyBtn').addEventListener('click', handleWorldVerify);
 
   updateLiveFeePreview();
-  await Promise.all([loadCatalog(), loadCart(), loadOrders()]);
+  await Promise.all([loadWishlist(), loadCart(), loadOrders()]);
+  await loadCatalog();
 
   // Open Developer Inspector automatically when ?dev=1 is present
   const urlParams = new URLSearchParams(window.location.search);
@@ -1092,10 +1139,208 @@ function renderCatalog() {
           onClick: () => addToCart(l.listingId, null),
         }),
         el('button', {
+          className: isWishlisted(l.listingId) ? 'btn secondary' : 'btn',
+          dataset: { wishlistToggle: l.listingId },
+          attrs: { 'aria-pressed': String(isWishlisted(l.listingId)) },
+          text: isWishlisted(l.listingId) ? 'Saved' : 'Save',
+          onClick: () => toggleWishlist(l.listingId, l.title),
+        }),
+        el('button', {
           className: 'btn',
           dataset: { gift: l.listingId },
           text: 'Gift',
           onClick: (event) => openGiftModal(l.listingId, event.currentTarget),
+        }),
+      ),
+    );
+    grid.appendChild(card);
+  }
+}
+
+function isWishlisted(listingId) {
+  return (state.wishlist?.items || []).some((item) => item.listingId === listingId);
+}
+
+function syncCatalogWishlistButtons() {
+  const grid = document.getElementById('catalogGrid');
+  if (!grid || typeof grid.querySelectorAll !== 'function') return;
+  grid.querySelectorAll('[data-wishlist-toggle]').forEach((btn) => {
+    const saved = isWishlisted(btn.dataset.wishlistToggle);
+    btn.className = saved ? 'btn secondary' : 'btn';
+    btn.setAttribute('aria-pressed', String(saved));
+    btn.textContent = saved ? 'Saved' : 'Save';
+  });
+}
+
+async function loadWishlist() {
+  const { signal, isStale } = beginPanelLoad('wishlist');
+  let wishlist;
+  try {
+    ({ wishlist } = await api('/api/wishlist', { signal }));
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    throw err;
+  }
+  if (isStale()) return;
+  state.wishlist = wishlist;
+  renderWishlist();
+  syncCatalogWishlistButtons();
+}
+
+async function toggleWishlist(listingId, title = 'item') {
+  const currentlySaved = isWishlisted(listingId);
+  try {
+    const { wishlist } = currentlySaved
+      ? await api(`/api/wishlist/items/${encodeURIComponent(listingId)}`, { method: 'DELETE' })
+      : await api('/api/wishlist/items', {
+          method: 'POST',
+          body: JSON.stringify({ listingId }),
+        });
+    state.wishlist = wishlist;
+    renderWishlist();
+    syncCatalogWishlistButtons();
+    showToast(
+      currentlySaved
+        ? `Removed "${title}" from your wishlist.`
+        : `Saved "${title}" to your wishlist!`,
+    );
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function saveCartItemForLater(cartItem) {
+  try {
+    const { wishlist } = await api('/api/wishlist/items', {
+      method: 'POST',
+      body: JSON.stringify({ listingId: cartItem.listingId }),
+    });
+    const { cart } = await api(
+      `/api/cart/items/${encodeURIComponent(cartItem.cartItemId)}`,
+      { method: 'DELETE' },
+    );
+    state.wishlist = wishlist;
+    state.cart = cart;
+    renderWishlist();
+    renderCart();
+    syncCatalogWishlistButtons();
+    showToast(`Saved "${cartItem.title || 'item'}" for later in your wishlist.`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function moveWishlistItemToCart(item) {
+  try {
+    const { cart } = await api('/api/cart/items', {
+      method: 'POST',
+      body: JSON.stringify({ listingId: item.listingId, giftToDid: null }),
+    });
+    const { wishlist } = await api(
+      `/api/wishlist/items/${encodeURIComponent(item.listingId)}`,
+      { method: 'DELETE' },
+    );
+    state.cart = cart;
+    state.wishlist = wishlist;
+    renderCart();
+    renderWishlist();
+    syncCatalogWishlistButtons();
+    showToast(`Moved "${item.title}" to your cart!`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function renderWishlist() {
+  const badge = document.getElementById('wishlistCountBadge');
+  if (badge) badge.textContent = String(state.wishlist?.itemCount || 0);
+  const grid = document.getElementById('wishlistGrid');
+  if (!grid) return;
+  clearChildren(grid);
+
+  const items = state.wishlist?.items || [];
+  if (!items.length) {
+    grid.appendChild(
+      el('div', {
+        className: 'card muted',
+        text: 'Your wishlist is empty. Click Save on any catalog item to bookmark it for later.',
+      }),
+    );
+    return;
+  }
+
+  for (const item of items) {
+    const isUnlisted = item.unlisted || item.status === 'unlisted';
+    const isFree = item.priceCents === 0;
+    const perms = [
+      item.permissions?.copy ? 'Copy' : 'No-Copy',
+      item.permissions?.modify ? 'Modify' : 'No-Mod',
+      item.permissions?.transfer ? 'Transfer' : 'No-Trans',
+    ];
+
+    const card = el(
+      'article',
+      {
+        className: `listing-card${isUnlisted ? ' unlisted' : ''}`,
+        dataset: { wishlistItem: item.listingId },
+      },
+      el(
+        'div',
+        {},
+        el(
+          'div',
+          { className: 'listing-header' },
+          el('h3', { className: 'listing-title', text: item.title }),
+          el('span', {
+            className: isFree ? 'price free' : 'price',
+            text: isFree ? 'FREE' : fmtUsd(item.priceCents),
+          }),
+        ),
+        el(
+          'p',
+          { className: 'muted' },
+          'By ',
+          el('strong', { text: item.storefrontName }),
+          ` • ${item.category}`,
+        ),
+        el('p', { className: 'muted', text: item.description }),
+        isUnlisted
+          ? el('p', {
+              className: 'muted',
+              text: 'This item has been unlisted by the creator and is currently unavailable to purchase.',
+            })
+          : null,
+        el(
+          'div',
+          { className: 'tags', style: { marginTop: '8px' } },
+          isUnlisted ? el('span', { className: 'badge amber', text: 'Unlisted' }) : null,
+          isFree ? el('span', { className: 'badge green', text: 'Free' }) : null,
+          el('span', { className: 'badge', text: item.maturityRating }),
+          perms.map((p) => el('span', { className: 'badge purple', text: p })),
+        ),
+      ),
+      el(
+        'div',
+        { className: 'card-actions' },
+        el('button', {
+          className: 'btn primary',
+          disabled: isUnlisted,
+          dataset: { wishlistMoveCart: item.listingId },
+          text: 'Move to Cart',
+          onClick: () => moveWishlistItemToCart(item),
+        }),
+        el('button', {
+          className: 'btn',
+          disabled: isUnlisted,
+          dataset: { wishlistGift: item.listingId },
+          text: 'Gift',
+          onClick: (event) => openGiftModal(item.listingId, event.currentTarget),
+        }),
+        el('button', {
+          className: 'btn danger',
+          dataset: { wishlistRemove: item.listingId },
+          text: 'Remove',
+          onClick: () => toggleWishlist(item.listingId, item.title),
         }),
       ),
     );
@@ -1347,6 +1592,41 @@ function closeDemoModal({ skipFocusRestore = false } = {}) {
   closeDialog(document.getElementById('demoModal'), { skipFocusRestore });
 }
 
+function setGiftModalError(message = '') {
+  const errEl = document.getElementById('giftModalError');
+  if (!errEl) return;
+  if (message) {
+    errEl.textContent = message;
+    errEl.classList.remove('hidden');
+  } else {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+}
+
+function updateGiftRecipientVisibility() {
+  const selectEl = document.getElementById('giftRecipientSelect');
+  const customField = document.getElementById('giftCustomDidField');
+  const customInput = document.getElementById('giftCustomDidInput');
+  if (!selectEl || !customField || !customInput) return;
+  const isCustom = selectEl.value === CUSTOM_GIFT_OPTION_VALUE;
+  customField.classList.toggle('hidden', !isCustom);
+  customInput.required = isCustom;
+  setGiftModalError('');
+  if (isCustom) {
+    customInput.focus();
+  }
+}
+
+function updateGiftMessageCounter() {
+  const inputEl = document.getElementById('giftMessageInput');
+  const counterEl = document.getElementById('giftMessageCounter');
+  if (!inputEl || !counterEl) return;
+  const len = inputEl.value.trim().length;
+  counterEl.textContent = `${len} / ${MAX_GIFT_MESSAGE_LENGTH} characters`;
+  counterEl.classList.toggle('over-limit', len > MAX_GIFT_MESSAGE_LENGTH);
+}
+
 function formatStarIcons(rating) {
   const clamped = Math.max(0, Math.min(5, Math.round(Number(rating) || 0)));
   return '★'.repeat(clamped) + '☆'.repeat(5 - clamped);
@@ -1542,7 +1822,9 @@ function closeReviewsModal({ skipFocusRestore = false } = {}) {
 }
 
 function openGiftModal(listingId, openerEl = document.activeElement) {
-  const listing = state.listings.find((l) => l.listingId === listingId);
+  const listing =
+    state.listings.find((l) => l.listingId === listingId) ||
+    (state.wishlist?.items || []).find((l) => l.listingId === listingId);
   const modal = document.getElementById('giftModal');
   if (!listing || !modal) return;
   state.activeGiftListingId = listingId;
@@ -1553,15 +1835,27 @@ function openGiftModal(listingId, openerEl = document.activeElement) {
   for (const c of contacts) {
     selectEl.appendChild(createOption(c.did, c.label));
   }
+  selectEl.appendChild(createOption(CUSTOM_GIFT_OPTION_VALUE, 'Enter custom resident ID...'));
 
-  document.getElementById('giftModalItemSummary').textContent = `${listing.title} (${fmtPrice(listing.priceCents)}) — Select a recipient below.`;
+  const customInput = document.getElementById('giftCustomDidInput');
+  if (customInput) customInput.value = '';
+  const msgInput = document.getElementById('giftMessageInput');
+  if (msgInput) msgInput.value = '';
+  setGiftModalError('');
+  updateGiftRecipientVisibility();
+  updateGiftMessageCounter();
+
+  document.getElementById('giftModalItemSummary').textContent = `${listing.title} (${fmtPrice(listing.priceCents)}) — Select a recipient or enter a custom resident ID below.`;
   openDialog(modal, {
     openerEl,
     initialFocusEl: selectEl,
     fallbackFocus: () =>
-      findByDataset('catalogGrid', 'gift', listingId) || document.getElementById('searchQuery'),
+      findByDataset('catalogGrid', 'gift', listingId) ||
+      findByDataset('wishlistGrid', 'wishlistGift', listingId) ||
+      document.getElementById('searchQuery'),
     onClose: () => {
       state.activeGiftListingId = null;
+      setGiftModalError('');
     },
   });
 }
@@ -1574,16 +1868,32 @@ async function handleConfirmGift(e) {
   e.preventDefault();
   if (!state.activeGiftListingId) return;
   const selectEl = document.getElementById('giftRecipientSelect');
-  const recipientDid = selectEl.value;
-  const recipientName = selectEl.options[selectEl.selectedIndex]?.textContent || 'your friend';
+  const isCustom = selectEl.value === CUSTOM_GIFT_OPTION_VALUE;
+  const customInput = document.getElementById('giftCustomDidInput');
+  const recipientDid = isCustom ? (customInput?.value || '').trim() : selectEl.value;
+  if (!recipientDid) {
+    setGiftModalError('Please enter a valid recipient ID.');
+    return;
+  }
+  const recipientName = isCustom
+    ? resolveDisplayName(recipientDid)
+    : selectEl.options[selectEl.selectedIndex]?.textContent || 'your friend';
+  const giftMessage = document.getElementById('giftMessageInput')?.value ?? '';
   const listingId = state.activeGiftListingId;
-  closeGiftModal();
-  await addToCart(listingId, recipientDid, recipientName);
+
+  setGiftModalError('');
+  const result = await addToCart(listingId, recipientDid, recipientName, giftMessage);
+  if (result.ok) {
+    closeGiftModal();
+  } else {
+    setGiftModalError(result.error);
+  }
 }
 
-async function addToCart(listingId, giftToDid, recipientName = null) {
+async function addToCart(listingId, giftToDid, recipientName = null, giftMessage = null) {
   const listing =
     state.listings.find((l) => l.listingId === listingId) ||
+    (state.wishlist?.items || []).find((l) => l.listingId === listingId) ||
     state.cart.items.find((i) => i.listingId === listingId);
   const isFree = listing?.priceCents === 0;
   const recipientDid = giftToDid || state.identity?.did;
@@ -1592,12 +1902,9 @@ async function addToCart(listingId, giftToDid, recipientName = null) {
 
   if (isFree) {
     if (isSelf && hasOwnedActiveLicense(listingId)) {
-      showToast(
-        `You have already claimed "${listingTitle}". You can still gift it to a friend.`,
-        false,
-        { variant: 'warning' },
-      );
-      return false;
+      const msg = `You have already claimed "${listingTitle}". You can still gift it to a friend.`;
+      showToast(msg, false, { variant: 'warning' });
+      return { ok: false, error: msg };
     }
     if (isFreebieInCartForRecipient(listingId, recipientDid)) {
       const targetName = recipientName || resolveDisplayName(giftToDid);
@@ -1605,24 +1912,26 @@ async function addToCart(listingId, giftToDid, recipientName = null) {
         ? `"${listingTitle}" is already in your cart.`
         : `"${listingTitle}" is already in your cart for ${targetName}.`;
       showToast(msg, false, { variant: 'warning' });
-      return false;
+      return { ok: false, error: msg };
     }
     if (!isSelf && hasActiveLicenseForRecipientInInventory(listingId, recipientDid)) {
       const targetName = recipientName || resolveDisplayName(giftToDid);
-      showToast(`${targetName} has already claimed "${listingTitle}".`, false, {
-        variant: 'warning',
-      });
-      return false;
+      const msg = `${targetName} has already claimed "${listingTitle}".`;
+      showToast(msg, false, { variant: 'warning' });
+      return { ok: false, error: msg };
     }
   }
-
   try {
+    const payload = {
+      listingId,
+      giftToDid,
+    };
+    if (giftMessage !== null && giftMessage !== undefined && giftMessage !== '') {
+      payload.giftMessage = giftMessage;
+    }
     const { cart } = await api('/api/cart/items', {
       method: 'POST',
-      body: JSON.stringify({
-        listingId,
-        giftToDid,
-      }),
+      body: JSON.stringify(payload),
     });
     state.cart = cart;
     renderCart();
@@ -1633,10 +1942,10 @@ async function addToCart(listingId, giftToDid, recipientName = null) {
     } else {
       showToast('Added item to your cart!');
     }
-    return true;
+    return { ok: true, cart };
   } catch (err) {
     showToast(err.message, true);
-    return false;
+    return { ok: false, error: err.message };
   }
 }
 
@@ -1726,13 +2035,22 @@ function renderCart() {
               i.giftToDid ? [' ', el('span', { className: 'badge purple', text: 'Gift' })] : null,
               isFree ? [' ', el('span', { className: 'badge green', text: 'Free' })] : null,
             ),
+            i.giftMessage
+              ? el('div', { className: 'gift-note-preview' }, el('strong', { text: 'Gift note: ' }), i.giftMessage)
+              : null,
           ),
           el(
             'div',
-            { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+            { className: 'cart-row-actions' },
             el('span', {
               className: isFree ? 'price free' : 'price',
               text: fmtPrice(i.priceCents),
+            }),
+            el('button', {
+              className: 'btn',
+              dataset: { saveForLater: i.cartItemId },
+              text: 'Save for Later',
+              onClick: () => saveCartItemForLater(i),
             }),
             el('button', {
               className: 'btn danger',
@@ -2071,7 +2389,13 @@ async function loadOrders() {
               { className: 'muted' },
               `Order ${lic.orderId} • Owner: `,
               el('strong', { text: resolveDisplayName(lic.buyerDid) }),
+              lic.isGift
+                ? [' • From: ', el('strong', { text: resolveDisplayName(lic.purchaserDid) })]
+                : null,
             ),
+            lic.giftMessage
+              ? el('p', { className: 'gift-note-box' }, el('strong', { text: 'Gift note: ' }), lic.giftMessage)
+              : null,
           ),
           el(
             'div',
@@ -2442,7 +2766,7 @@ async function handleSaveListingEdit(e) {
         demoEnabled: document.getElementById('editDemo').checked,
       }),
     });
-    await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
+    await Promise.all([loadCreatorListings(), loadCatalog(), loadWishlist(), loadOrders()]);
     closeEditListingModal();
     showToast('Listing updated!');
   } catch (err) {
@@ -2457,7 +2781,7 @@ async function handleToggleListingStatus(listingId, nextStatus) {
       body: JSON.stringify({ status: nextStatus }),
     });
     showToast(nextStatus === 'unlisted' ? 'Listing unlisted from public catalog.' : 'Listing relisted in public catalog.');
-    await Promise.all([loadCreatorListings(), loadCatalog(), loadOrders()]);
+    await Promise.all([loadCreatorListings(), loadCatalog(), loadWishlist(), loadOrders()]);
   } catch (err) {
     showToast(err.message, true);
   }
