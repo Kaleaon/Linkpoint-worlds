@@ -9,8 +9,9 @@ use worlds_identity::crypto::argon2id::Argon2idParams;
 use worlds_identity::crypto::blake3::blake3_hash;
 use worlds_identity::crypto::ed25519::Ed25519Keypair;
 use worlds_identity::federation::{
-    mint_purchase_receipt, publish_key_log, AssetProvenance, BlobStore, FederatedWorldNode,
-    FederationError, InMemoryBlobStore,
+    anchor_purchase_receipt, mint_purchase_receipt, publish_key_log, receipt_record_hash,
+    AssetProvenance, BlobStore, FederatedWorldNode, FederationError, InMemoryBlobStore,
+    IssuanceAnchor,
 };
 use worlds_identity::key_log::{
     CreatorKeyGrant, DeviceGrant, DevicePlatform, KeyLogError, KeyStateEvent, KeyStateLog,
@@ -486,8 +487,9 @@ fn ac4_creator_key_rotation_preserves_prior_and_new_provenance() {
         )
         .unwrap();
 
-    // Creator publishes Asset #1 and mints a purchase receipt with Key v1 (at seq 1)
-    let asset_v1 = AssetProvenance::sign(
+    // Creator publishes Asset #1 and mints purchase receipts with Key v1 (at seq 1),
+    // anchoring them with the Root DID before any compromise occurs.
+    let mut asset_v1 = AssetProvenance::sign(
         creator_did.clone(),
         b"glb-crystal-tower-v1",
         "CC-BY-4.0-Commercial".to_string(),
@@ -495,7 +497,9 @@ fn ac4_creator_key_rotation_preserves_prior_and_new_provenance() {
         creator_log.head_seq(),
         1_797_003_020,
     );
-    let receipt_v1 = mint_purchase_receipt(
+    asset_v1.anchor_with_root(&creator_root, creator_log.head_seq(), 1_797_003_021);
+
+    let mut receipt_v1 = mint_purchase_receipt(
         "rcpt-creator-01".to_string(),
         buyer_did.clone(),
         creator_did.clone(),
@@ -504,8 +508,35 @@ fn ac4_creator_key_rotation_preserves_prior_and_new_provenance() {
         creator_log.head_seq(),
         1_797_003_025,
     );
+    anchor_purchase_receipt(
+        &mut receipt_v1,
+        &creator_root,
+        creator_log.head_seq(),
+        1_797_003_026,
+    );
 
-    // Desktop compromise suspected! Creator uses Root DID to rotate v1 -> v2 (at seq 2)
+    // Also mint a receipt without an embedded anchor, anchored instead in the
+    // creator's Root-signed key-state log so restored vaults can resolve it.
+    let receipt_v1_log_anchored = mint_purchase_receipt(
+        "rcpt-creator-01-log".to_string(),
+        buyer_did.clone(),
+        creator_did.clone(),
+        asset_v1.asset_hash,
+        &creator_key_v1,
+        creator_log.head_seq(),
+        1_797_003_030,
+    );
+    creator_log
+        .append_signed(
+            &creator_root,
+            KeyStateEvent::AnchorIssuance {
+                record_hash: receipt_record_hash(&receipt_v1_log_anchored),
+            },
+            1_797_003_035,
+        )
+        .unwrap();
+
+    // Desktop compromise suspected! Creator uses Root DID to rotate v1 -> v2 (at seq 3)
     creator_log
         .append_signed(
             &creator_root,
@@ -521,7 +552,7 @@ fn ac4_creator_key_rotation_preserves_prior_and_new_provenance() {
         )
         .unwrap();
 
-    // Creator publishes Asset #2 and mints a purchase receipt with Key v2 (at seq 2)
+    // Creator publishes Asset #2 and mints a purchase receipt with Key v2 (at seq 3)
     let asset_v2 = AssetProvenance::sign(
         creator_did.clone(),
         b"glb-crystal-tower-v2",
@@ -550,6 +581,41 @@ fn ac4_creator_key_rotation_preserves_prior_and_new_provenance() {
         1_797_003_120,
     );
 
+    // Attacker tries to BACKDATE a forged asset and receipt into Key v1's prior
+    // validity window (issued_at_seq = 1, issued_at_ts < revocation_ts)
+    let backdated_provenance = AssetProvenance::sign(
+        creator_did.clone(),
+        b"asset-forged-marker",
+        "Forged-License".to_string(),
+        &creator_key_v1,
+        1,
+        1_797_003_050,
+    );
+    let backdated_receipt = mint_purchase_receipt(
+        "rcpt-forged-marker".to_string(),
+        buyer_did.clone(),
+        creator_did.clone(),
+        blake3_hash(b"asset-forged-marker"),
+        &creator_key_v1,
+        1,
+        1_797_003_050,
+    );
+
+    // Attacker tries to forge an anchor using the compromised subkey itself
+    let mut forged_anchor_provenance = backdated_provenance.clone();
+    forged_anchor_provenance.anchor = Some(IssuanceAnchor::sign(
+        &creator_key_v1,
+        forged_anchor_provenance.record_hash(),
+        1,
+        1_797_003_051,
+    ));
+
+    // Attacker tries to transplant a legitimate Root-signed anchor onto a forged record
+    let mut transplanted_anchor_provenance = backdated_provenance.clone();
+    transplanted_anchor_provenance.anchor = asset_v1.anchor.clone();
+    let mut transplanted_anchor_receipt = backdated_receipt.clone();
+    transplanted_anchor_receipt.anchor = receipt_v1.anchor.clone();
+
     // Marketplace syncs the rotated key-state log
     let ann = publish_key_log(&mut blob_store, &creator_log);
     let mut marketplace = FederatedWorldNode::new();
@@ -557,11 +623,14 @@ fn ac4_creator_key_rotation_preserves_prior_and_new_provenance() {
         .sync_from_announcement(&ann, &blob_store)
         .unwrap();
 
-    // Both prior (v1) AND new (v2) assets & receipts validate under the same Root DID
+    // Anchored prior (v1) AND new (v2) assets & receipts validate under the same Root DID
     assert!(marketplace.verify_asset_provenance(&asset_v1).is_ok());
     assert!(marketplace.verify_asset_provenance(&asset_v2).is_ok());
     assert!(marketplace
         .verify_purchase_receipt(&receipt_v1, &buyer_did)
+        .is_ok());
+    assert!(marketplace
+        .verify_purchase_receipt(&receipt_v1_log_anchored, &buyer_did)
         .is_ok());
     assert!(marketplace
         .verify_purchase_receipt(&receipt_v2, &buyer_did)
@@ -570,6 +639,226 @@ fn ac4_creator_key_rotation_preserves_prior_and_new_provenance() {
     // Counterfeit asset signed with revoked Key v1 after rotation is REJECTED
     assert_eq!(
         marketplace.verify_asset_provenance(&forged_after_revocation),
+        Err(FederationError::CreatorKeyNotAuthorizedAtIssuance)
+    );
+
+    // Backdated unanchored provenance and receipt from compromise-revoked Key v1 are REJECTED
+    assert_eq!(
+        marketplace.verify_asset_provenance(&backdated_provenance),
+        Err(FederationError::CreatorKeyNotAuthorizedAtIssuance)
+    );
+    assert_eq!(
+        marketplace.verify_purchase_receipt(&backdated_receipt, &buyer_did),
+        Err(FederationError::CreatorKeyNotAuthorizedAtIssuance)
+    );
+
+    // Forged-signature and transplanted anchors are REJECTED
+    assert_eq!(
+        marketplace.verify_asset_provenance(&forged_anchor_provenance),
+        Err(FederationError::CreatorKeyNotAuthorizedAtIssuance)
+    );
+    assert_eq!(
+        marketplace.verify_asset_provenance(&transplanted_anchor_provenance),
+        Err(FederationError::CreatorKeyNotAuthorizedAtIssuance)
+    );
+    assert_eq!(
+        marketplace.verify_purchase_receipt(&transplanted_anchor_receipt, &buyer_did),
+        Err(FederationError::CreatorKeyNotAuthorizedAtIssuance)
+    );
+
+    // Buyer vault backup/restore preserves both embedded-anchored and log-anchored
+    // receipts across the creator's SuspectedCompromise rotation.
+    let buyer_root = Ed25519Keypair::generate().unwrap();
+    let buyer_vault_did = buyer_root.to_did_key();
+    let mut vault_rcpt_embedded = mint_purchase_receipt(
+        "rcpt-vault-embedded".to_string(),
+        buyer_vault_did.clone(),
+        creator_did.clone(),
+        asset_v1.asset_hash,
+        &creator_key_v1,
+        1,
+        1_797_003_025,
+    );
+    anchor_purchase_receipt(&mut vault_rcpt_embedded, &creator_root, 1, 1_797_003_026);
+    let vault_payload = VaultPayload::from_root_keypair(
+        &buyer_root,
+        AvatarProfile {
+            display_name: "BuyerVault".to_string(),
+            avatar_asset_hash: [0x44; 32],
+        },
+        vec![],
+        vec![vault_rcpt_embedded.clone()],
+        [0; 32],
+        true,
+        1_797_003_040,
+    );
+    let sealed_buyer_vault = EncryptedVault::seal_with_passphrase(
+        &vault_payload,
+        "buyer-vault-passphrase!",
+        Argon2idParams::TEST_FAST,
+    )
+    .unwrap();
+    let restored_buyer_vault = EncryptedVault::from_bytes(&sealed_buyer_vault.to_bytes())
+        .unwrap()
+        .unlock(VaultUnlockCredential::Passphrase("buyer-vault-passphrase!"))
+        .unwrap();
+    assert_eq!(restored_buyer_vault.receipts, vec![vault_rcpt_embedded]);
+    assert!(marketplace
+        .verify_purchase_receipt(&restored_buyer_vault.receipts[0], &buyer_vault_did)
+        .is_ok());
+
+    // Routine ScheduledRotation and DeviceRetired rotations continue accepting
+    // prior unanchored assets & receipts within [authorized_at, revoked_at).
+    for routine_reason in [
+        RevocationReason::ScheduledRotation,
+        RevocationReason::DeviceRetired,
+    ] {
+        let r_root = Ed25519Keypair::generate().unwrap();
+        let r_did = r_root.to_did_key();
+        let r_k1 = Ed25519Keypair::generate().unwrap();
+        let r_k2 = Ed25519Keypair::generate().unwrap();
+        let mut r_log = KeyStateLog::create_genesis(
+            &r_root,
+            DeviceGrant {
+                endpoint_id: Ed25519Keypair::generate().unwrap().public_key(),
+                label: "Routine-Host".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            1_797_004_000,
+        );
+        r_log
+            .append_signed(
+                &r_root,
+                KeyStateEvent::AuthorizeCreatorKey {
+                    creator_key: CreatorKeyGrant {
+                        signing_pubkey: r_k1.public_key(),
+                        label: "Routine-v1".to_string(),
+                    },
+                },
+                1_797_004_010,
+            )
+            .unwrap();
+        let unanchored_asset = AssetProvenance::sign(
+            r_did.clone(),
+            b"routine-asset-v1",
+            "CC-BY-4.0".to_string(),
+            &r_k1,
+            1,
+            1_797_004_020,
+        );
+        let unanchored_receipt = mint_purchase_receipt(
+            "rcpt-routine-01".to_string(),
+            buyer_did.clone(),
+            r_did.clone(),
+            unanchored_asset.asset_hash,
+            &r_k1,
+            1,
+            1_797_004_025,
+        );
+        r_log
+            .append_signed(
+                &r_root,
+                KeyStateEvent::RotateCreatorKey {
+                    old_pubkey: r_k1.public_key(),
+                    new_key: CreatorKeyGrant {
+                        signing_pubkey: r_k2.public_key(),
+                        label: "Routine-v2".to_string(),
+                    },
+                    reason: routine_reason,
+                },
+                1_797_004_100,
+            )
+            .unwrap();
+        let r_ann = publish_key_log(&mut blob_store, &r_log);
+        marketplace
+            .sync_from_announcement(&r_ann, &blob_store)
+            .unwrap();
+        assert!(marketplace
+            .verify_asset_provenance(&unanchored_asset)
+            .is_ok());
+        assert!(marketplace
+            .verify_purchase_receipt(&unanchored_receipt, &buyer_did)
+            .is_ok());
+        let after_routine = AssetProvenance::sign(
+            r_did,
+            b"routine-asset-after-revocation",
+            "CC-BY-4.0".to_string(),
+            &r_k1,
+            2,
+            1_797_004_110,
+        );
+        assert_eq!(
+            marketplace.verify_asset_provenance(&after_routine),
+            Err(FederationError::CreatorKeyNotAuthorizedAtIssuance)
+        );
+    }
+
+    // LostOrStolen rotation enforces the same compromise anchoring requirement.
+    let stolen_root = Ed25519Keypair::generate().unwrap();
+    let stolen_did = stolen_root.to_did_key();
+    let stolen_k1 = Ed25519Keypair::generate().unwrap();
+    let stolen_k2 = Ed25519Keypair::generate().unwrap();
+    let mut stolen_log = KeyStateLog::create_genesis(
+        &stolen_root,
+        DeviceGrant {
+            endpoint_id: Ed25519Keypair::generate().unwrap().public_key(),
+            label: "Stolen-Host".to_string(),
+            platform: DevicePlatform::Desktop,
+        },
+        1_797_005_000,
+    );
+    stolen_log
+        .append_signed(
+            &stolen_root,
+            KeyStateEvent::AuthorizeCreatorKey {
+                creator_key: CreatorKeyGrant {
+                    signing_pubkey: stolen_k1.public_key(),
+                    label: "Stolen-v1".to_string(),
+                },
+            },
+            1_797_005_010,
+        )
+        .unwrap();
+    let mut stolen_anchored_asset = AssetProvenance::sign(
+        stolen_did.clone(),
+        b"stolen-pre-rotation-asset",
+        "CC-BY-4.0".to_string(),
+        &stolen_k1,
+        1,
+        1_797_005_020,
+    );
+    stolen_anchored_asset.anchor_with_root(&stolen_root, 1, 1_797_005_021);
+    let stolen_backdated_asset = AssetProvenance::sign(
+        stolen_did,
+        b"stolen-forged-backdated",
+        "Fake".to_string(),
+        &stolen_k1,
+        1,
+        1_797_005_030,
+    );
+    stolen_log
+        .append_signed(
+            &stolen_root,
+            KeyStateEvent::RotateCreatorKey {
+                old_pubkey: stolen_k1.public_key(),
+                new_key: CreatorKeyGrant {
+                    signing_pubkey: stolen_k2.public_key(),
+                    label: "Stolen-v2".to_string(),
+                },
+                reason: RevocationReason::LostOrStolen,
+            },
+            1_797_005_100,
+        )
+        .unwrap();
+    let stolen_ann = publish_key_log(&mut blob_store, &stolen_log);
+    marketplace
+        .sync_from_announcement(&stolen_ann, &blob_store)
+        .unwrap();
+    assert!(marketplace
+        .verify_asset_provenance(&stolen_anchored_asset)
+        .is_ok());
+    assert_eq!(
+        marketplace.verify_asset_provenance(&stolen_backdated_asset),
         Err(FederationError::CreatorKeyNotAuthorizedAtIssuance)
     );
 }
