@@ -229,6 +229,59 @@
       gap: 12px;
       margin-top: 12px;
     }
+    .safety-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+      gap: 18px;
+      margin-top: 12px;
+    }
+    .safety-grid > * {
+      min-width: 0;
+    }
+    .safety-panel {
+      background: rgba(7, 11, 24, 0.35);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      min-width: 0;
+    }
+    .safety-panel h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+    }
+    .safety-panel p {
+      margin: 0 0 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    select.field-select {
+      width: 100%;
+      max-width: 100%;
+      background: #0c1224;
+      border: 1px solid var(--border-control);
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: var(--text);
+      font-size: 14px;
+      font-family: inherit;
+    }
+    select.field-select:focus {
+      border-color: var(--accent);
+    }
+    select.compact-select {
+      background: #0c1224;
+      border: 1px solid var(--border-control);
+      border-radius: 8px;
+      padding: 7px 10px;
+      color: var(--text);
+      font-size: 12px;
+      font-family: inherit;
+      max-width: 100%;
+    }
+    .safety-peer-key {
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -476,6 +529,8 @@
       padding: 0;
       border-radius: 10px;
       font-size: 13px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .alert.visible {
       margin-top: 12px;
@@ -1167,6 +1222,83 @@
         </details>
       </section>
 
+      <section class="card" id="safety-card" style="margin-bottom:22px;">
+        <div class="history-header">
+          <div>
+            <h2 style="margin-bottom:2px;">Peer Safety &amp; Abuse Reporting</h2>
+            <p class="sub" style="margin:0;">Mute, block, override avatars for any peer (including non-friends), or submit an Ed25519-signed abuse report. Stored in your federated safety vault.</p>
+          </div>
+          <div class="header-meta">
+            <span class="pill" id="safety-count-pill">0 Managed Peers</span>
+            <span class="pill" id="report-endpoint-pill">Report Endpoint: Not Configured</span>
+          </div>
+        </div>
+
+        <div class="safety-grid">
+          <div class="safety-panel">
+            <h3>Manage Any Peer</h3>
+            <p>Enter a peer's <code>did:key:z...</code>, <code>ed25519:...</code>, or raw EndpointId to mute, block, or set a per-peer avatar override.</p>
+
+            <label class="field-label" for="safety-peer-input">Peer Identity Key</label>
+            <input type="text" id="safety-peer-input" placeholder="did:key:z..., ed25519:..., or peer EndpointId" />
+
+            <label class="field-label" for="safety-override-select" style="margin-top:12px;">Avatar Override</label>
+            <select class="field-select" id="safety-override-select">
+              <option value="default">Default (follow Safe Mode)</option>
+              <option value="show_gltf">Show Full glTF Avatar</option>
+              <option value="force_capsule">Force Safe Capsule</option>
+            </select>
+
+            <div class="actions-row">
+              <button type="button" class="btn-secondary" id="btn-safety-mute" onclick="submitPeerMute(true)">Mute Peer</button>
+              <button type="button" class="btn-danger" id="btn-safety-block" onclick="submitPeerBlock(true)">Block Peer</button>
+              <button type="button" class="btn-secondary" id="btn-safety-override" onclick="submitPeerAvatarOverride()">Set Avatar Override</button>
+              <button type="button" class="btn-warn" id="btn-safety-prefill-report" onclick="prefillAbuseReport('peer', document.getElementById('safety-peer-input').value.trim())">Report Peer</button>
+            </div>
+            <div class="alert" id="safety-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
+
+            <div class="field-label" style="margin-top:16px;">Managed Safety List</div>
+            <div class="history-list" id="safety-peers-list">
+              <div class="empty-state">No muted, blocked, trusted, or overridden peers yet.</div>
+            </div>
+          </div>
+
+          <div class="safety-panel">
+            <h3>Submit Signed Abuse Report</h3>
+            <p>Reports are signed locally with your Ed25519 key and verified before delivery to the configured moderation endpoint.</p>
+
+            <label class="field-label" for="report-target-type">Target Type</label>
+            <select class="field-select" id="report-target-type">
+              <option value="peer">Peer (Player Identity Key)</option>
+              <option value="world">World (World ID or Invite)</option>
+            </select>
+
+            <label class="field-label" for="report-target-id" style="margin-top:12px;">Target ID</label>
+            <input type="text" id="report-target-id" placeholder="did:key:z..., ed25519:..., or world ID" />
+            <div class="actions-row" style="margin-top:8px;">
+              <button type="button" class="btn-secondary" id="btn-use-active-world" onclick="useActiveWorldForReport()">Use Active World</button>
+            </div>
+
+            <label class="field-label" for="report-category" style="margin-top:12px;">Category</label>
+            <select class="field-select" id="report-category">
+              <option value="harassment">Harassment</option>
+              <option value="misrated_content">Misrated Content</option>
+              <option value="malicious_asset">Malicious Asset</option>
+              <option value="spam">Spam</option>
+              <option value="other">Other</option>
+            </select>
+
+            <label class="field-label" for="report-notes" style="margin-top:12px;">Notes (Optional)</label>
+            <textarea id="report-notes" maxlength="1024" placeholder="Describe what happened (max 1024 characters)…"></textarea>
+
+            <div class="actions-row">
+              <button type="button" class="btn-danger full-width" id="btn-submit-report" onclick="submitAbuseReport()">Sign &amp; Submit Abuse Report</button>
+            </div>
+            <div class="alert" id="report-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
+          </div>
+        </div>
+      </section>
+
       <section class="card">
         <div class="history-header">
           <div>
@@ -1249,6 +1381,8 @@
     let lastDirectoryData = null;
     let pendingUnsignedEntry = null;
     let currentState = null;
+    let currentSafetyState = null;
+    let lastSafetySnapshotKey = null;
     const reconcileSnapshots = new WeakMap();
     const reconcilePendingFocus = new WeakMap();
     let lastActiveMetaKey = null;
@@ -2243,6 +2377,174 @@
         showToast(trusted ? 'Marked as a trusted friend.' : 'Removed from trusted friends.');
         await refreshState();
       });
+    }
+
+    async function mutePeer(peerKey, muted) {
+      setAlert('safety-alert', '', '');
+      const res = await api('/api/social/mute', { peer_key: peerKey, muted });
+      if (!res.ok) {
+        setAlert('safety-alert', 'error', res.error || 'Could not update mute status.');
+        return;
+      }
+      showToast(muted ? 'Peer muted in PeerSafetyStore.' : 'Peer unmuted.');
+      await refreshState();
+    }
+
+    async function blockPeerFromSafety(peerKey, blocked) {
+      setAlert('safety-alert', '', '');
+      const res = await api('/api/social/block', { peer_key: peerKey, blocked });
+      if (!res.ok) {
+        setAlert('safety-alert', 'error', res.error || 'Could not update block status.');
+        return;
+      }
+      showToast(blocked ? 'Peer blocked in PeerSafetyStore.' : 'Peer unblocked.');
+      await refreshState();
+    }
+
+    async function setPeerAvatarOverride(peerKey, overrideValue) {
+      setAlert('safety-alert', '', '');
+      const res = await api('/api/social/avatar-override', { peer_key: peerKey, override: overrideValue });
+      if (!res.ok) {
+        setAlert('safety-alert', 'error', res.error || 'Could not update avatar override.');
+        return;
+      }
+      showToast(`Avatar override updated (${overrideValue || 'default'}).`);
+      await refreshState();
+    }
+
+    async function submitPeerMute(muted) {
+      const peerKey = document.getElementById('safety-peer-input').value.trim();
+      if (!peerKey) {
+        setAlert('safety-alert', 'error', 'Enter a peer key (did:key:z..., ed25519:..., or EndpointId) first.');
+        return;
+      }
+      await mutePeer(peerKey, muted);
+    }
+
+    async function submitPeerBlock(blocked) {
+      const peerKey = document.getElementById('safety-peer-input').value.trim();
+      if (!peerKey) {
+        setAlert('safety-alert', 'error', 'Enter a peer key (did:key:z..., ed25519:..., or EndpointId) first.');
+        return;
+      }
+      await blockPeerFromSafety(peerKey, blocked);
+    }
+
+    async function submitPeerAvatarOverride() {
+      const peerKey = document.getElementById('safety-peer-input').value.trim();
+      const overrideValue = document.getElementById('safety-override-select').value;
+      if (!peerKey) {
+        setAlert('safety-alert', 'error', 'Enter a peer key (did:key:z..., ed25519:..., or EndpointId) first.');
+        return;
+      }
+      await setPeerAvatarOverride(peerKey, overrideValue);
+    }
+
+    function prefillAbuseReport(targetType, targetId) {
+      const typeEl = document.getElementById('report-target-type');
+      const targetEl = document.getElementById('report-target-id');
+      if (typeEl) typeEl.value = targetType === 'world' ? 'world' : 'peer';
+      if (targetEl && targetId) {
+        targetEl.value = targetId;
+        targetEl.focus();
+      }
+    }
+
+    function useActiveWorldForReport() {
+      setAlert('report-alert', '', '');
+      if (!currentState || !currentState.session || !currentState.session.world) {
+        setAlert('report-alert', 'error', 'No active world session to populate. Create or join a world first.');
+        return;
+      }
+      const w = currentState.session.world;
+      const worldTarget = w.world_seed || w.world_name || '';
+      prefillAbuseReport('world', worldTarget);
+      showToast(`Populated active world "${w.world_name}".`);
+    }
+
+    async function submitAbuseReport() {
+      setAlert('report-alert', '', '');
+      const target_type = document.getElementById('report-target-type').value;
+      const target_id = document.getElementById('report-target-id').value.trim();
+      const category = document.getElementById('report-category').value;
+      const notes = document.getElementById('report-notes').value.trim();
+      if (!target_id) {
+        setAlert('report-alert', 'error', 'Enter a target peer key or world ID before submitting.');
+        return;
+      }
+      const res = await api('/api/safety/report', { target_type, target_id, category, notes });
+      if (!res.ok) {
+        setAlert('report-alert', 'error', res.error || 'Could not deliver signed abuse report.');
+        return;
+      }
+      document.getElementById('report-notes').value = '';
+      setAlert('report-alert', 'ok', `Signed ${res.category} report for ${res.target_type} "${res.target_id}" delivered (HTTP ${res.status}).`);
+      showToast('Signed abuse report delivered.');
+    }
+
+    function formatAvatarOverrideLabel(ov) {
+      if (ov === 'show_gltf') return 'Show glTF';
+      if (ov === 'force_capsule') return 'Force Capsule';
+      return 'Default';
+    }
+
+    function renderSafety() {
+      const countEl = document.getElementById('safety-count-pill');
+      const epEl = document.getElementById('report-endpoint-pill');
+      const listEl = document.getElementById('safety-peers-list');
+      if (!listEl) return;
+
+      const safety = currentSafetyState || { peers: [], report_endpoint_configured: false };
+      const peers = Array.isArray(safety.peers) ? safety.peers : [];
+      if (countEl) {
+        countEl.textContent = `${peers.length} Managed Peer${peers.length === 1 ? '' : 's'}`;
+      }
+      if (epEl) {
+        const configured = Boolean(safety.report_endpoint_configured);
+        epEl.textContent = configured ? 'Report Endpoint: Configured' : 'Report Endpoint: Not Configured';
+        epEl.className = configured ? 'pill live' : 'pill locked';
+      }
+
+      const snapshotKey = JSON.stringify(peers);
+      if (snapshotKey === lastSafetySnapshotKey) return;
+      lastSafetySnapshotKey = snapshotKey;
+
+      if (peers.length === 0) {
+        listEl.innerHTML = '<div class="empty-state">No muted, blocked, trusted, or overridden peers yet.</div>';
+        return;
+      }
+
+      listEl.innerHTML = peers.map(p => {
+        const title = p.display_name ? escapeHtml(p.display_name) : 'Non-friend Peer';
+        const keyAttr = escapeHtml(p.peer_key);
+        const ov = p.avatar_override || 'default';
+        const badges = [];
+        if (p.muted) badges.push('<span class="pill locked">Muted</span>');
+        if (p.blocked) badges.push('<span class="pill status-busy">Blocked</span>');
+        if (p.trusted) badges.push('<span class="pill live">Trusted</span>');
+        if (p.avatar_override) badges.push(`<span class="pill">Avatar: ${escapeHtml(formatAvatarOverrideLabel(p.avatar_override))}</span>`);
+        return `
+          <div class="history-item">
+            <div class="history-info" style="min-width:0;">
+              <div class="friend-row-title">
+                <strong>${title}</strong>
+                ${badges.join('')}
+              </div>
+              <small class="safety-peer-key"><code>${escapeHtml(shortDid(p.peer_did || p.peer_key))}</code></small>
+            </div>
+            <div class="actions-row" style="margin-top:0;">
+              <button type="button" class="btn-secondary" onclick="mutePeer('${keyAttr}', ${!p.muted})">${p.muted ? 'Unmute' : 'Mute'}</button>
+              <button type="button" class="${p.blocked ? 'btn-secondary' : 'btn-danger'}" onclick="blockPeerFromSafety('${keyAttr}', ${!p.blocked})">${p.blocked ? 'Unblock' : 'Block'}</button>
+              <select class="compact-select" aria-label="Avatar override for ${title}" onchange="setPeerAvatarOverride('${keyAttr}', this.value)">
+                <option value="default"${ov === 'default' ? ' selected' : ''}>Avatar: Default</option>
+                <option value="show_gltf"${ov === 'show_gltf' ? ' selected' : ''}>Avatar: Show glTF</option>
+                <option value="force_capsule"${ov === 'force_capsule' ? ' selected' : ''}>Avatar: Force Capsule</option>
+              </select>
+              <button type="button" class="btn-warn" onclick="prefillAbuseReport('peer', '${keyAttr}')">Report</button>
+            </div>
+          </div>
+        `;
+      }).join('');
     }
 
     async function exportFriendsVault() {
@@ -3334,6 +3636,7 @@
       }
 
       renderSocial();
+      renderSafety();
       renderHistory();
     }
 
@@ -3429,6 +3732,14 @@
 
     async function refreshState() {
       currentState = await api('/api/state');
+      try {
+        const safetyRes = await fetch('/api/safety/peers');
+        if (safetyRes.ok) {
+          currentSafetyState = await safetyRes.json();
+        }
+      } catch (_) {
+        // Ignore when /api/safety/peers is unavailable in minimal mock servers.
+      }
       renderState();
     }
 
