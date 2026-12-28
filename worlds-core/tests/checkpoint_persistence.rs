@@ -16,7 +16,6 @@ use iroh_relay::server::{
 use iroh_relay::{RelayConfig, RelayMap};
 use tokio::sync::Mutex;
 use worlds_core::acl::Role;
-use worlds_core::crdt::{AuthorizedWorldCrdt, CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 use worlds_core::envelope::{DiffKind, SignedDiffEnvelope};
 use worlds_core::identity::{
     load_hosted_world, save_hosted_world, Identity, CHECKPOINTS_DIR, CHECKPOINT_INDEX_FILE,
@@ -27,6 +26,7 @@ use worlds_core::net::{bind_relay_with_key, HostSession, PeerSession, MAX_PEERS}
 use worlds_core::terrain::PlanetParams;
 use worlds_core::verify::{verify_and_import_envelope, ImportOutcome, ModerationReason};
 use worlds_core::world_doc::WorldDoc;
+use worlds_core::{AuthorizedWorldCrdt, CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 
 const NOW: u64 = 1_750_000_000;
 
@@ -116,21 +116,27 @@ fn checkpoint_store_disk_round_trip_and_auto_retention_preserves_manual() {
             "auto-4"
         ]
     );
-    assert_eq!(reloaded.get("release-v1"), Some(b"manual-v1".as_slice()));
     assert_eq!(
-        reloaded.get("before/grief..test"),
+        reloaded.get("release-v1").as_deref(),
+        Some(b"manual-v1".as_slice())
+    );
+    assert_eq!(
+        reloaded.get("before/grief..test").as_deref(),
         Some(b"manual-v2".as_slice())
     );
     assert_eq!(reloaded.get("auto-0"), None);
     assert_eq!(reloaded.get("auto-1"), None);
-    assert_eq!(reloaded.get("auto-4"), Some(b"auto-blob-4".as_slice()));
+    assert_eq!(
+        reloaded.get("auto-4").as_deref(),
+        Some(b"auto-blob-4".as_slice())
+    );
 
     // Explicit deletion removes a manual checkpoint from disk as well.
     assert!(reloaded.delete("release-v1").unwrap());
     let reloaded_again = CheckpointStore::open(&state_dir, 3).unwrap();
     assert_eq!(reloaded_again.get("release-v1"), None);
     assert_eq!(
-        reloaded_again.get("before/grief..test"),
+        reloaded_again.get("before/grief..test").as_deref(),
         Some(b"manual-v2".as_slice())
     );
 
@@ -518,4 +524,143 @@ async fn live_host_session_checkpoint_restore_syncs_connected_peer_and_keeps_rev
     host_session.shutdown().await;
     let _ = std::fs::remove_dir_all(&host_dir);
     let _ = std::fs::remove_dir_all(&peer_dir);
+}
+
+#[test]
+fn disk_backed_checkpoint_store_loads_blobs_lazily_and_handles_external_deletion() {
+    let state_dir = temp_state_dir("lazy-open");
+    let blob_size = 1024 * 1024;
+    let payload_a = vec![0x11u8; blob_size];
+    let payload_b = vec![0x22u8; blob_size];
+
+    let mut store = CheckpointStore::open(&state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS).unwrap();
+    store
+        .save_persisted("large-a", 1, NOW, payload_a.clone(), false)
+        .unwrap();
+    store.save("large-b", 2, NOW + 1, payload_b.clone());
+    assert_eq!(
+        store.resident_blob_bytes(),
+        0,
+        "disk-backed save_persisted and save must release snapshot buffers after persistence"
+    );
+
+    // Reopen from disk: metadata is populated from filesystem stats without reading blobs into RAM.
+    let reopened = CheckpointStore::open(&state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS).unwrap();
+    assert_eq!(
+        reopened.resident_blob_bytes(),
+        0,
+        "disk-backed open must not retain snapshot blobs in RAM"
+    );
+    let entries = reopened.list();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].snapshot_bytes_len, blob_size);
+    assert_eq!(entries[1].snapshot_bytes_len, blob_size);
+
+    // On-demand load returns exact bytes without retaining them in RAM.
+    assert_eq!(reopened.load("large-a").unwrap(), Some(payload_a));
+    assert_eq!(
+        reopened.get("large-b").as_deref(),
+        Some(payload_b.as_slice())
+    );
+    assert_eq!(reopened.resident_blob_bytes(), 0);
+
+    // Deleting a .loro blob externally after open must return a clear I/O error on load/restore
+    // without panicking.
+    let blob_b_path = state_dir.join(CHECKPOINTS_DIR).join(&entries[1].file_name);
+    std::fs::remove_file(&blob_b_path).unwrap();
+    let err = reopened.load("large-b").unwrap_err();
+    assert!(
+        matches!(err, worlds_core::WorldError::Io(_)),
+        "expected WorldError::Io for externally deleted blob, got: {err:?}"
+    );
+    assert_eq!(reopened.get("large-b"), None);
+
+    // AuthorizedWorldCrdt::restore_checkpoint also surfaces the error cleanly without panicking.
+    let mut host = AuthorizedWorldCrdt::new_host(SecretKey::generate(), 7, 64.0).unwrap();
+    host.attach_checkpoint_store(reopened);
+    let restore_err = host.restore_checkpoint("large-b").unwrap_err();
+    assert!(
+        matches!(restore_err, worlds_core::WorldError::Io(_)),
+        "expected WorldError::Io on restore of deleted blob, got: {restore_err:?}"
+    );
+
+    // If a manifest entry points to a directory rather than a regular file, open() skips it.
+    std::fs::create_dir_all(&blob_b_path).unwrap();
+    let skipped_dir_store =
+        CheckpointStore::open(&state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS).unwrap();
+    let remaining: Vec<String> = skipped_dir_store
+        .list()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    assert_eq!(remaining, vec!["large-a".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn in_memory_checkpoint_store_retains_blobs_and_restores_without_disk() {
+    let mut store = CheckpointStore::default();
+    store.save("mem-cp", 1, NOW, b"in-memory-snapshot".to_vec());
+    assert_eq!(store.resident_blob_bytes(), b"in-memory-snapshot".len());
+    assert_eq!(
+        store.get("mem-cp").as_deref(),
+        Some(b"in-memory-snapshot".as_slice())
+    );
+    assert_eq!(
+        store.load("mem-cp").unwrap(),
+        Some(b"in-memory-snapshot".to_vec())
+    );
+}
+
+#[test]
+fn save_manual_default_latest_checkpoint_and_legacy_manifest_without_acl_epoch() {
+    let state_dir = temp_state_dir("manual-legacy");
+    let mut store = CheckpointStore::open(&state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS).unwrap();
+    assert!(store.latest_checkpoint().is_none());
+
+    let first = store
+        .save_manual_default(0, NOW, b"snap-1".to_vec())
+        .unwrap();
+    assert_eq!(first.name, format!("manual-{NOW}"));
+    assert!(!first.automatic);
+
+    let second = store
+        .save_manual_default(0, NOW, b"snap-2".to_vec())
+        .unwrap();
+    assert_eq!(second.name, format!("manual-{NOW}-1"));
+    assert!(!second.automatic);
+
+    assert_eq!(
+        store.latest_checkpoint(),
+        Some((second.name.clone(), b"snap-2".to_vec()))
+    );
+
+    // Overwrite index.json with a legacy manifest omitting `acl_epoch` and using a custom file_name.
+    let cp_dir = state_dir.join(CHECKPOINTS_DIR);
+    let legacy_blob = b"legacy-blob-bytes";
+    std::fs::write(cp_dir.join("old-fnv-12345678.loro"), legacy_blob).unwrap();
+    let legacy_json = format!(
+        r#"{{
+  "version": 1,
+  "latest_name": "old-manual",
+  "max_auto_checkpoints": 20,
+  "entries": [
+    {{"name": "old-manual", "created_at_unix_secs": 1700000001, "snapshot_bytes_len": {}, "automatic": false, "file_name": "old-fnv-12345678.loro"}}
+  ]
+}}"#,
+        legacy_blob.len()
+    );
+    std::fs::write(cp_dir.join(CHECKPOINT_INDEX_FILE), legacy_json).unwrap();
+
+    let reloaded = CheckpointStore::open(&state_dir, DEFAULT_MAX_AUTO_CHECKPOINTS).unwrap();
+    let meta = reloaded.get_meta("old-manual").expect("legacy meta");
+    assert_eq!(meta.acl_epoch, 0);
+    assert_eq!(meta.file_name, "old-fnv-12345678.loro");
+    assert_eq!(
+        reloaded.latest_checkpoint(),
+        Some(("old-manual".to_string(), legacy_blob.to_vec()))
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

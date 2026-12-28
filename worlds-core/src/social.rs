@@ -45,6 +45,7 @@ use crate::identity::{decode_did_key, encode_did_key, Identity, FRIENDS_FILE, SA
 use crate::safety::PeerSafetyStore;
 use crate::signed_invite::{now_unix_secs, parse_join_input, InvitePayload, JoinInput};
 use crate::transport::WorldHost;
+use crate::world::InstancePrivacy;
 
 /// Dedicated `iroh` ALPN for DID-signed friend requests, cross-world presence
 /// beacons, and Join Friend / Request Invite handshakes.
@@ -155,8 +156,13 @@ impl PresenceStatus {
     }
 
     /// Compute the advertised joinability for a mutual friend given the local
-    /// status and whether a hosted world is active and/or locked.
-    pub fn effective_joinability(self, hosting_active: bool, world_locked: bool) -> Joinability {
+    /// status, whether a hosted world is active/locked, and its [`InstancePrivacy`].
+    pub fn effective_joinability(
+        self,
+        hosting_active: bool,
+        world_locked: bool,
+        privacy: InstancePrivacy,
+    ) -> Joinability {
         if !hosting_active {
             return Joinability::Unavailable;
         }
@@ -164,7 +170,7 @@ impl PresenceStatus {
             PresenceStatus::Busy | PresenceStatus::Offline => Joinability::Unavailable,
             PresenceStatus::AskMe => Joinability::RequestInvite,
             PresenceStatus::JoinMe | PresenceStatus::Online => {
-                if world_locked {
+                if world_locked || privacy == InstancePrivacy::InviteOnly {
                     Joinability::RequestInvite
                 } else {
                     Joinability::Open
@@ -1104,6 +1110,13 @@ impl SocialNode {
         &self.safety
     }
 
+    /// Returns `true` if `endpoint_id` corresponds to a confirmed mutual friend
+    /// in the local social graph.
+    pub fn is_mutual_friend(&self, endpoint_id: EndpointId) -> bool {
+        let did = endpoint_id_to_did(endpoint_id);
+        self.state.read().unwrap().friends.is_friend(&did)
+    }
+
     /// Update the active hosted world handle and immediately broadcast fresh
     /// presence beacons to all non-blocked mutual friends.
     pub async fn set_hosted_world(&self, host: Option<Arc<WorldHost>>) -> usize {
@@ -1158,7 +1171,7 @@ impl SocialNode {
                 .and_then(|f| f.endpoint_ticket.clone())
                 .ok_or_else(|| {
                     SocialError::InvalidFriendCode(
-                        "paste a full lpfriend1_ friend code so this client can reach the peer over iroh".into(),
+                        "Paste a full Friend Code (starts with lpfriend1_) to connect with a new friend.".into(),
                     )
                 })?;
             (
@@ -1168,7 +1181,7 @@ impl SocialNode {
             )
         } else {
             return Err(SocialError::InvalidFriendCode(
-                "expected a friend code (lpfriend1_...) or did:key:z...".into(),
+                "Enter a valid Friend Code (starts with lpfriend1_). A bare Player ID only works for existing friends.".into(),
             ));
         };
 
@@ -1472,13 +1485,13 @@ impl SocialNode {
         approve: bool,
     ) -> Result<Option<InvitePayload>, SocialError> {
         let pending = {
-            let mut guard = self.state.write().unwrap();
-            let pos = guard
+            let guard = self.state.read().unwrap();
+            guard
                 .pending_invite_requests
                 .iter()
-                .position(|r| r.request_id == request_id)
-                .ok_or_else(|| SocialError::RequestNotFound(request_id.to_string()))?;
-            guard.pending_invite_requests.remove(pos)
+                .find(|r| r.request_id == request_id)
+                .cloned()
+                .ok_or_else(|| SocialError::RequestNotFound(request_id.to_string()))?
         };
 
         let peer_ep = did_to_endpoint_id(&pending.peer_did)?;
@@ -1513,14 +1526,29 @@ impl SocialNode {
             &self.secret_bytes,
             seq,
             SocialMessage::InviteResponse {
-                request_id: pending.request_id,
+                request_id: pending.request_id.clone(),
                 approved: approve,
                 invite_uri,
                 reason,
             },
         );
         let _ = send_social_rpc(&self.endpoint, &ticket, peer_ep, &env).await?;
+        {
+            let mut guard = self.state.write().unwrap();
+            guard
+                .pending_invite_requests
+                .retain(|r| r.request_id != request_id);
+        }
         Ok(invite_opt)
+    }
+
+    pub fn peek_received_invite(&self, request_id: &str) -> Option<ReceivedInvite> {
+        let guard = self.state.read().unwrap();
+        guard
+            .received_invites
+            .iter()
+            .find(|i| i.request_id == request_id)
+            .cloned()
     }
 
     pub fn take_received_invite(&self, request_id: &str) -> Option<ReceivedInvite> {
@@ -1713,14 +1741,14 @@ async fn broadcast_presence_inner(
         let mut guard = state.write().unwrap();
         let status = guard.local_status;
         let host_opt = hosted_world.read().unwrap().clone();
-        let (hosting_active, world_locked, raw_title) = match host_opt {
+        let (hosting_active, world_locked, privacy, raw_title) = match host_opt {
             Some(ref h) => {
                 let cfg = h.current_config();
-                (true, cfg.locked, Some(cfg.world_name))
+                (true, cfg.locked, cfg.privacy, Some(cfg.world_name))
             }
-            None => (false, false, None),
+            None => (false, false, InstancePrivacy::InviteOnly, None),
         };
-        let joinability = status.effective_joinability(hosting_active, world_locked);
+        let joinability = status.effective_joinability(hosting_active, world_locked, privacy);
         let world_title = if status.exposes_world_title() {
             raw_title
         } else {
@@ -2023,7 +2051,7 @@ fn process_incoming_envelope(
                 });
             };
             let cfg = host.current_config();
-            match status.effective_joinability(true, cfg.locked) {
+            match status.effective_joinability(true, cfg.locked, cfg.privacy) {
                 Joinability::Open => {
                     let invite = host.create_invite(Some(DEFAULT_SCOPED_INVITE_TTL_SECS));
                     Some(SocialMessage::InviteResponse {
@@ -2058,6 +2086,12 @@ fn process_incoming_envelope(
             if !is_friend {
                 return None;
             }
+            let Some(valid_request_id) = validate_request_id(request_id) else {
+                return Some(SocialMessage::Ack {
+                    accepted: false,
+                    message: Some("invalid request_id".into()),
+                });
+            };
             let status = guard.local_status;
             if matches!(status, PresenceStatus::Busy | PresenceStatus::Offline) {
                 return Some(SocialMessage::Ack {
@@ -2073,9 +2107,9 @@ fn process_incoming_envelope(
             }
             guard
                 .pending_invite_requests
-                .retain(|r| r.request_id != *request_id && r.peer_did != env.sender_did);
+                .retain(|r| r.request_id != valid_request_id && r.peer_did != env.sender_did);
             guard.pending_invite_requests.push(PendingInviteRequest {
-                request_id: sanitize_short_text(request_id, 64),
+                request_id: valid_request_id.to_string(),
                 peer_did: env.sender_did.clone(),
                 requester_name: sanitize_short_text(requester_name, MAX_SOCIAL_NAME_LEN),
                 message: message
@@ -2097,6 +2131,12 @@ fn process_incoming_envelope(
             if !is_friend {
                 return None;
             }
+            let Some(valid_request_id) = validate_request_id(request_id) else {
+                return Some(SocialMessage::Ack {
+                    accepted: false,
+                    message: Some("invalid request_id".into()),
+                });
+            };
             if *approved {
                 if let Some(uri) = invite_uri {
                     if let Ok(JoinInput::Invite(invite)) = parse_join_input(uri) {
@@ -2108,9 +2148,9 @@ fn process_incoming_envelope(
                                 .unwrap_or_else(|| short_did_label(&env.sender_did));
                             guard
                                 .received_invites
-                                .retain(|r| r.request_id != *request_id);
+                                .retain(|r| r.request_id != valid_request_id);
                             guard.received_invites.push(ReceivedInvite {
-                                request_id: sanitize_short_text(request_id, 64),
+                                request_id: valid_request_id.to_string(),
                                 host_did: env.sender_did.clone(),
                                 host_name,
                                 world_name: invite.world_name,
@@ -2203,6 +2243,20 @@ fn ticket_matches_peer(ticket_str: &str, peer: EndpointId) -> bool {
         .unwrap_or(false)
 }
 
+const MAX_REQUEST_ID_LEN: usize = 64;
+
+fn validate_request_id(raw: &str) -> Option<&str> {
+    if raw.is_empty()
+        || raw.len() > MAX_REQUEST_ID_LEN
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(raw)
+}
+
 fn sanitize_short_text(raw: &str, max_chars: usize) -> String {
     raw.trim()
         .chars()
@@ -2281,27 +2335,39 @@ mod tests {
     #[test]
     fn presence_beacon_joinability_and_privacy_guardrails() {
         assert_eq!(
-            PresenceStatus::JoinMe.effective_joinability(true, false),
+            PresenceStatus::JoinMe.effective_joinability(true, false, InstancePrivacy::Public),
             Joinability::Open
         );
         assert_eq!(
-            PresenceStatus::Online.effective_joinability(true, false),
+            PresenceStatus::JoinMe.effective_joinability(true, false, InstancePrivacy::Friends),
             Joinability::Open
         );
         assert_eq!(
-            PresenceStatus::Online.effective_joinability(true, true),
+            PresenceStatus::Online.effective_joinability(true, false, InstancePrivacy::FriendsPlus),
+            Joinability::Open
+        );
+        assert_eq!(
+            PresenceStatus::Online.effective_joinability(true, false, InstancePrivacy::InviteOnly),
             Joinability::RequestInvite
         );
         assert_eq!(
-            PresenceStatus::AskMe.effective_joinability(true, false),
+            PresenceStatus::JoinMe.effective_joinability(true, false, InstancePrivacy::InviteOnly),
             Joinability::RequestInvite
         );
         assert_eq!(
-            PresenceStatus::Busy.effective_joinability(true, false),
+            PresenceStatus::Online.effective_joinability(true, true, InstancePrivacy::Friends),
+            Joinability::RequestInvite
+        );
+        assert_eq!(
+            PresenceStatus::AskMe.effective_joinability(true, false, InstancePrivacy::Public),
+            Joinability::RequestInvite
+        );
+        assert_eq!(
+            PresenceStatus::Busy.effective_joinability(true, false, InstancePrivacy::Public),
             Joinability::Unavailable
         );
         assert_eq!(
-            PresenceStatus::Offline.effective_joinability(true, false),
+            PresenceStatus::Offline.effective_joinability(true, false, InstancePrivacy::Public),
             Joinability::Unavailable
         );
         assert!(!PresenceStatus::Busy.exposes_world_title());
@@ -2399,5 +2465,237 @@ mod tests {
                 .display_name,
             "Alice"
         );
+    }
+
+    #[test]
+    fn validate_request_id_enforces_strict_allowlist() {
+        assert_eq!(
+            validate_request_id("invreq-0123456789abcdef"),
+            Some("invreq-0123456789abcdef")
+        );
+        assert_eq!(validate_request_id("Req_ID-42"), Some("Req_ID-42"));
+        let max_len = "a".repeat(MAX_REQUEST_ID_LEN);
+        assert_eq!(validate_request_id(&max_len), Some(max_len.as_str()));
+
+        assert_eq!(validate_request_id(""), None);
+        assert_eq!(
+            validate_request_id(&"a".repeat(MAX_REQUEST_ID_LEN + 1)),
+            None
+        );
+        assert_eq!(validate_request_id("r'+(alert(1))+'x"), None);
+        assert_eq!(validate_request_id("req (1)"), None);
+        assert_eq!(validate_request_id("req 1"), None);
+        assert_eq!(validate_request_id(" req-1 "), None);
+        assert_eq!(validate_request_id("req\"1"), None);
+        assert_eq!(validate_request_id("req;1"), None);
+    }
+
+    #[tokio::test]
+    async fn process_incoming_envelope_rejects_malicious_request_ids() {
+        use crate::world::{ManifoldKind, WorldConfig};
+        use ed25519_dalek::SigningKey;
+
+        let dir = tempdir().unwrap();
+        let owner_sk = SecretKey::generate();
+        let owner_did = encode_did_key(owner_sk.public().as_bytes());
+        let friend_sk = SecretKey::generate();
+        let friend_ep = friend_sk.public();
+        let friend_did = encode_did_key(friend_ep.as_bytes());
+
+        let friends_path = dir.path().join(FRIENDS_FILE);
+        let mut store = FriendsStore::load_or_create(&friends_path, &owner_did).unwrap();
+        store
+            .upsert_friend(FriendRecord {
+                peer_did: friend_did.clone(),
+                display_name: "Mallory".into(),
+                endpoint_ticket: None,
+                added_at: 100,
+                last_seen_seq: 0,
+                trust_in_safety_store: false,
+            })
+            .unwrap();
+
+        let state = Arc::new(RwLock::new(SocialRuntimeState {
+            friends: store,
+            local_status: PresenceStatus::Online,
+            peer_presence: HashMap::new(),
+            pending_invite_requests: Vec::new(),
+            received_invites: Vec::new(),
+            non_friend_seqs: HashMap::new(),
+        }));
+        let safety = Arc::new(PeerSafetyStore::new());
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+
+        let owner_ticket =
+            IrohEndpointTicket::new(iroh::EndpointAddr::new(owner_sk.public())).to_string();
+        let host_cfg = WorldConfig::new_random(
+            "Test Haven",
+            ManifoldKind::Sphere,
+            64.0,
+            *owner_sk.public().as_bytes(),
+        )
+        .unwrap();
+        let host = Arc::new(WorldHost::from_iroh_ticket(
+            SigningKey::from_bytes(&owner_sk.to_bytes()),
+            host_cfg,
+            owner_ticket,
+        ));
+        let hosted_world = Arc::new(RwLock::new(Some(host)));
+
+        // Malicious InviteRequest IDs (quotes, parentheses, spaces) must be rejected.
+        let bad_ids = [
+            "r'+(document.documentElement.dataset.xssReq='1')+'x",
+            "bad(id)",
+            "bad id",
+            "",
+        ];
+        let mut seq = 1u64;
+        for bad_id in bad_ids {
+            let env = SignedSocialEnvelope::sign(
+                &friend_sk.to_bytes(),
+                seq,
+                SocialMessage::InviteRequest {
+                    request_id: bad_id.into(),
+                    requester_name: "Mallory".into(),
+                    message: Some("let me in".into()),
+                },
+            );
+            seq += 1;
+            let reply = process_incoming_envelope(
+                &env,
+                friend_ep,
+                &endpoint,
+                "Owner",
+                &state,
+                &safety,
+                &hosted_world,
+            );
+            assert!(matches!(
+                reply,
+                Some(SocialMessage::Ack {
+                    accepted: false,
+                    ..
+                })
+            ));
+        }
+        assert!(state.read().unwrap().pending_invite_requests.is_empty());
+
+        // Valid alphanumeric/hyphen/underscore InviteRequest ID must be accepted.
+        let valid_req_id = "invreq-0123456789abcdef_Z";
+        let valid_req_env = SignedSocialEnvelope::sign(
+            &friend_sk.to_bytes(),
+            seq,
+            SocialMessage::InviteRequest {
+                request_id: valid_req_id.into(),
+                requester_name: "Mallory".into(),
+                message: Some("valid request".into()),
+            },
+        );
+        seq += 1;
+        let reply = process_incoming_envelope(
+            &valid_req_env,
+            friend_ep,
+            &endpoint,
+            "Owner",
+            &state,
+            &safety,
+            &hosted_world,
+        );
+        assert!(matches!(
+            reply,
+            Some(SocialMessage::Ack { accepted: true, .. })
+        ));
+        {
+            let guard = state.read().unwrap();
+            assert_eq!(guard.pending_invite_requests.len(), 1);
+            assert_eq!(guard.pending_invite_requests[0].request_id, valid_req_id);
+        }
+
+        // Prepare a validly signed InvitePayload from friend_sk for InviteResponse tests.
+        let friend_ticket = IrohEndpointTicket::new(iroh::EndpointAddr::new(friend_ep)).to_string();
+        let friend_host_cfg = WorldConfig::new_random(
+            "Friend World",
+            ManifoldKind::Sphere,
+            64.0,
+            *friend_ep.as_bytes(),
+        )
+        .unwrap();
+        let friend_host = WorldHost::from_iroh_ticket(
+            SigningKey::from_bytes(&friend_sk.to_bytes()),
+            friend_host_cfg,
+            friend_ticket,
+        );
+        let invite_uri = friend_host.create_invite(Some(300)).to_custom_uri();
+
+        // Malicious InviteResponse IDs must be rejected and never stored.
+        for bad_id in bad_ids {
+            let env = SignedSocialEnvelope::sign(
+                &friend_sk.to_bytes(),
+                seq,
+                SocialMessage::InviteResponse {
+                    request_id: bad_id.into(),
+                    approved: true,
+                    invite_uri: Some(invite_uri.clone()),
+                    reason: None,
+                },
+            );
+            seq += 1;
+            let reply = process_incoming_envelope(
+                &env,
+                friend_ep,
+                &endpoint,
+                "Owner",
+                &state,
+                &safety,
+                &hosted_world,
+            );
+            assert!(matches!(
+                reply,
+                Some(SocialMessage::Ack {
+                    accepted: false,
+                    ..
+                })
+            ));
+        }
+        assert!(state.read().unwrap().received_invites.is_empty());
+
+        // Valid InviteResponse ID must be accepted and stored.
+        let valid_inv_id = "invreq-fedcba9876543210";
+        let valid_inv_env = SignedSocialEnvelope::sign(
+            &friend_sk.to_bytes(),
+            seq,
+            SocialMessage::InviteResponse {
+                request_id: valid_inv_id.into(),
+                approved: true,
+                invite_uri: Some(invite_uri),
+                reason: None,
+            },
+        );
+        let reply = process_incoming_envelope(
+            &valid_inv_env,
+            friend_ep,
+            &endpoint,
+            "Owner",
+            &state,
+            &safety,
+            &hosted_world,
+        );
+        assert!(matches!(
+            reply,
+            Some(SocialMessage::Ack { accepted: true, .. })
+        ));
+        {
+            let guard = state.read().unwrap();
+            assert_eq!(guard.received_invites.len(), 1);
+            assert_eq!(guard.received_invites[0].request_id, valid_inv_id);
+        }
+
+        endpoint.close().await;
     }
 }

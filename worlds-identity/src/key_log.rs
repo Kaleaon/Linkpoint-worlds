@@ -22,6 +22,7 @@ use core::fmt;
 use std::collections::{HashMap, HashSet};
 
 const LOG_SIGNING_DOMAIN: &[u8] = b"linkpoint-worlds/key-state-log/v1\0";
+const ISSUANCE_ANCHOR_DOMAIN: &[u8] = b"linkpoint-worlds/issuance-anchor/v1\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DevicePlatform {
@@ -64,6 +65,17 @@ pub enum RevocationReason {
 }
 
 impl RevocationReason {
+    /// Returns `true` when the key was revoked due to suspected compromise or
+    /// theft, meaning unanchored signatures from this key can no longer be
+    /// trusted because an attacker could backdate new signatures into the key's
+    /// prior validity window.
+    pub fn is_compromise(self) -> bool {
+        matches!(
+            self,
+            RevocationReason::SuspectedCompromise | RevocationReason::LostOrStolen
+        )
+    }
+
     fn to_u8(self) -> u8 {
         match self {
             RevocationReason::LostOrStolen => 1,
@@ -120,6 +132,11 @@ pub enum KeyStateEvent {
         new_key: CreatorKeyGrant,
         reason: RevocationReason,
     },
+    /// Root-signed pre-revocation commitment anchoring a specific asset
+    /// provenance or purchase receipt digest in the key-state log.
+    AnchorIssuance {
+        record_hash: [u8; 32],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +192,10 @@ impl KeyStateEntry {
                 buf.extend_from_slice(old_pubkey);
                 encode_creator_grant(&mut buf, new_key);
                 buf.push(reason.to_u8());
+            }
+            KeyStateEvent::AnchorIssuance { record_hash } => {
+                buf.push(6);
+                buf.extend_from_slice(record_hash);
             }
         }
         buf
@@ -234,6 +255,10 @@ impl KeyStateEntry {
                     new_key,
                     reason,
                 }
+            }
+            6 => {
+                let record_hash: [u8; 32] = c.read_array()?;
+                KeyStateEvent::AnchorIssuance { record_hash }
             }
             _ => return Err(KeyLogError::MalformedEntry),
         };
@@ -296,6 +321,77 @@ impl fmt::Display for KeyLogError {
 
 impl std::error::Error for KeyLogError {}
 
+/// Root-DID-signed pre-revocation anchor binding a specific asset provenance
+/// manifest or purchase receipt digest to a log sequence and timestamp.
+///
+/// Because only the creator's Root DID private key can produce
+/// `root_signature`, a compromised creator signing subkey cannot forge an
+/// anchor for backdated records after revocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuanceAnchor {
+    pub record_hash: [u8; 32],
+    pub anchored_at_seq: u64,
+    pub anchored_at_ts: u64,
+    pub root_signature: [u8; 64],
+}
+
+impl IssuanceAnchor {
+    /// Sign a pre-revocation anchor for `record_hash` using the creator's Root
+    /// DID keypair.
+    pub fn sign(
+        creator_root: &Ed25519Keypair,
+        record_hash: [u8; 32],
+        anchored_at_seq: u64,
+        anchored_at_ts: u64,
+    ) -> Self {
+        let root_did = creator_root.to_did_key();
+        let msg =
+            issuance_anchor_signing_bytes(&root_did, &record_hash, anchored_at_seq, anchored_at_ts);
+        let root_signature = creator_root.sign(&msg);
+        Self {
+            record_hash,
+            anchored_at_seq,
+            anchored_at_ts,
+            root_signature,
+        }
+    }
+
+    /// Verify that this anchor binds `expected_record_hash` and carries a valid
+    /// Root DID signature for `root_did` / `root_pubkey`.
+    pub fn verify(
+        &self,
+        root_did: &str,
+        root_pubkey: &[u8; 32],
+        expected_record_hash: &[u8; 32],
+    ) -> bool {
+        if &self.record_hash != expected_record_hash {
+            return false;
+        }
+        let msg = issuance_anchor_signing_bytes(
+            root_did,
+            &self.record_hash,
+            self.anchored_at_seq,
+            self.anchored_at_ts,
+        );
+        ed25519_verify(root_pubkey, &msg, &self.root_signature)
+    }
+}
+
+fn issuance_anchor_signing_bytes(
+    root_did: &str,
+    record_hash: &[u8; 32],
+    anchored_at_seq: u64,
+    anchored_at_ts: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(ISSUANCE_ANCHOR_DOMAIN);
+    write_str(&mut buf, root_did);
+    buf.extend_from_slice(record_hash);
+    buf.extend_from_slice(&anchored_at_seq.to_le_bytes());
+    buf.extend_from_slice(&anchored_at_ts.to_le_bytes());
+    buf
+}
+
 /// Validity window for a creator signing subkey.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreatorKeyWindow {
@@ -304,6 +400,7 @@ pub struct CreatorKeyWindow {
     pub authorized_at_ts: u64,
     pub revoked_at_seq: Option<u64>,
     pub revoked_at_ts: Option<u64>,
+    pub revocation_reason: Option<RevocationReason>,
 }
 
 /// Projected state derived by replaying a verified [`KeyStateLog`].
@@ -316,6 +413,7 @@ pub struct KeyStateView {
     pub active_devices: HashMap<[u8; 32], DeviceGrant>,
     pub revoked_devices: HashSet<[u8; 32]>,
     pub creator_keys: HashMap<[u8; 32], CreatorKeyWindow>,
+    pub anchored_records: HashMap<[u8; 32], (u64, u64)>,
 }
 
 impl KeyStateView {
@@ -329,32 +427,99 @@ impl KeyStateView {
             .is_some_and(|w| w.revoked_at_seq.is_none())
     }
 
-    /// Check whether `creator_pubkey` was authorized to sign assets/receipts at
-    /// `issued_at_seq` and `issued_at_ts`. Allows historical assets signed before
-    /// a rotation to remain valid while rejecting anything signed after revocation.
+    fn creator_key_window_at(
+        &self,
+        creator_pubkey: &[u8; 32],
+        issued_at_seq: u64,
+        issued_at_ts: u64,
+    ) -> Option<&CreatorKeyWindow> {
+        let window = self.creator_keys.get(creator_pubkey)?;
+        if issued_at_seq < window.authorized_at_seq || issued_at_ts < window.authorized_at_ts {
+            return None;
+        }
+        if let Some(rev_seq) = window.revoked_at_seq {
+            if issued_at_seq >= rev_seq {
+                return None;
+            }
+        }
+        if let Some(rev_ts) = window.revoked_at_ts {
+            if issued_at_ts >= rev_ts {
+                return None;
+            }
+        }
+        Some(window)
+    }
+
+    /// Check whether `creator_pubkey` was authorized to sign unanchored
+    /// assets/receipts at `issued_at_seq` and `issued_at_ts`.
+    ///
+    /// Routine rotations (`ScheduledRotation`, `DeviceRetired`) allow unanchored
+    /// historical records within `[authorized_at, revoked_at)`. Compromise
+    /// revocations (`SuspectedCompromise`, `LostOrStolen`) fail this check and
+    /// require a verifiable pre-revocation anchor via
+    /// [`Self::is_creator_key_valid_at_with_anchor`].
     pub fn is_creator_key_valid_at(
         &self,
         creator_pubkey: &[u8; 32],
         issued_at_seq: u64,
         issued_at_ts: u64,
     ) -> bool {
-        let Some(window) = self.creator_keys.get(creator_pubkey) else {
+        let Some(window) = self.creator_key_window_at(creator_pubkey, issued_at_seq, issued_at_ts)
+        else {
             return false;
         };
-        if issued_at_seq < window.authorized_at_seq || issued_at_ts < window.authorized_at_ts {
+        !window
+            .revocation_reason
+            .is_some_and(RevocationReason::is_compromise)
+    }
+
+    /// Check whether `creator_pubkey` was authorized to sign a record with
+    /// digest `record_hash` at `issued_at_seq` and `issued_at_ts`, verifying a
+    /// pre-revocation anchor whenever the key was revoked for compromise.
+    pub fn is_creator_key_valid_at_with_anchor(
+        &self,
+        creator_pubkey: &[u8; 32],
+        issued_at_seq: u64,
+        issued_at_ts: u64,
+        record_hash: &[u8; 32],
+        anchor: Option<&IssuanceAnchor>,
+    ) -> bool {
+        let Some(window) = self.creator_key_window_at(creator_pubkey, issued_at_seq, issued_at_ts)
+        else {
             return false;
+        };
+        if !window
+            .revocation_reason
+            .is_some_and(RevocationReason::is_compromise)
+        {
+            return true;
         }
-        if let Some(rev_seq) = window.revoked_at_seq {
-            if issued_at_seq >= rev_seq {
-                return false;
+        let (Some(rev_seq), Some(rev_ts)) = (window.revoked_at_seq, window.revoked_at_ts) else {
+            return false;
+        };
+
+        if let Some(embedded) = anchor {
+            if embedded.anchored_at_seq >= issued_at_seq
+                && embedded.anchored_at_ts >= issued_at_ts
+                && embedded.anchored_at_seq <= rev_seq
+                && embedded.anchored_at_ts <= rev_ts
+                && embedded.verify(&self.root_did, &self.root_pubkey, record_hash)
+            {
+                return true;
             }
         }
-        if let Some(rev_ts) = window.revoked_at_ts {
-            if issued_at_ts >= rev_ts {
-                return false;
+
+        if let Some(&(log_seq, log_ts)) = self.anchored_records.get(record_hash) {
+            if log_seq >= issued_at_seq
+                && log_ts >= issued_at_ts
+                && log_seq < rev_seq
+                && log_ts <= rev_ts
+            {
+                return true;
             }
         }
-        true
+
+        false
     }
 }
 
@@ -410,6 +575,7 @@ impl KeyStateLog {
             active_devices,
             revoked_devices: HashSet::new(),
             creator_keys: HashMap::new(),
+            anchored_records: HashMap::new(),
         };
 
         Self {
@@ -662,13 +828,14 @@ impl KeyStateLog {
                         authorized_at_ts: entry.timestamp,
                         revoked_at_seq: None,
                         revoked_at_ts: None,
+                        revocation_reason: None,
                     },
                 );
             }
             KeyStateEvent::RotateCreatorKey {
                 old_pubkey,
                 new_key,
-                ..
+                reason,
             } => {
                 let Some(old_window) = view.creator_keys.get(old_pubkey) else {
                     return Err(KeyLogError::UnknownKeyToRotate);
@@ -691,6 +858,7 @@ impl KeyStateLog {
                     .expect("old_pubkey verified active above");
                 old_window.revoked_at_seq = Some(entry.seq);
                 old_window.revoked_at_ts = Some(entry.timestamp);
+                old_window.revocation_reason = Some(*reason);
                 view.creator_keys.insert(
                     new_key.signing_pubkey,
                     CreatorKeyWindow {
@@ -699,8 +867,14 @@ impl KeyStateLog {
                         authorized_at_ts: entry.timestamp,
                         revoked_at_seq: None,
                         revoked_at_ts: None,
+                        revocation_reason: None,
                     },
                 );
+            }
+            KeyStateEvent::AnchorIssuance { record_hash } => {
+                view.anchored_records
+                    .entry(*record_hash)
+                    .or_insert((entry.seq, entry.timestamp));
             }
         }
 
@@ -752,6 +926,7 @@ impl KeyStateLog {
             active_devices,
             revoked_devices: HashSet::new(),
             creator_keys: HashMap::new(),
+            anchored_records: HashMap::new(),
         };
 
         let mut entry_hashes = Vec::with_capacity(entries.len());
@@ -1492,5 +1667,170 @@ mod tests {
             main_log.clone().merge_from_bytes(&fork_genesis.to_bytes()),
             Err(KeyLogError::EquivocationDetected { seq: 0 })
         );
+    }
+
+    #[test]
+    fn compromise_revocation_tracks_reason_and_requires_pre_revocation_anchor() {
+        let root = Ed25519Keypair::from_seed([90u8; 32]);
+        let dev = Ed25519Keypair::from_seed([91u8; 32]);
+        let k1 = Ed25519Keypair::from_seed([92u8; 32]);
+        let k2 = Ed25519Keypair::from_seed([93u8; 32]);
+
+        let mut log = KeyStateLog::create_genesis(
+            &root,
+            DeviceGrant {
+                endpoint_id: dev.public_key(),
+                label: "Desktop".to_string(),
+                platform: DevicePlatform::Desktop,
+            },
+            1000,
+        );
+        log.append_signed(
+            &root,
+            KeyStateEvent::AuthorizeCreatorKey {
+                creator_key: CreatorKeyGrant {
+                    signing_pubkey: k1.public_key(),
+                    label: "K1".to_string(),
+                },
+            },
+            1010,
+        )
+        .unwrap();
+
+        let log_anchored_hash = blake3_hash(b"record-anchored-in-log");
+        let embedded_anchored_hash = blake3_hash(b"record-anchored-embedded");
+        let unanchored_hash = blake3_hash(b"record-unanchored");
+
+        // Subkey cannot append AnchorIssuance entries.
+        assert_eq!(
+            log.append_signed(
+                &k1,
+                KeyStateEvent::AnchorIssuance {
+                    record_hash: log_anchored_hash,
+                },
+                1025,
+            ),
+            Err(KeyLogError::InvalidRootSignature)
+        );
+
+        // Root DID anchors record in log at seq=2, ts=1025.
+        log.append_signed(
+            &root,
+            KeyStateEvent::AnchorIssuance {
+                record_hash: log_anchored_hash,
+            },
+            1025,
+        )
+        .unwrap();
+
+        // Rotate K1 -> K2 for SuspectedCompromise at seq=3, ts=1100.
+        log.append_signed(
+            &root,
+            KeyStateEvent::RotateCreatorKey {
+                old_pubkey: k1.public_key(),
+                new_key: CreatorKeyGrant {
+                    signing_pubkey: k2.public_key(),
+                    label: "K2".to_string(),
+                },
+                reason: RevocationReason::SuspectedCompromise,
+            },
+            1100,
+        )
+        .unwrap();
+
+        // Post-revocation AnchorIssuance at seq=4 must NOT validate K1.
+        let post_rev_hash = blake3_hash(b"record-anchored-too-late");
+        log.append_signed(
+            &root,
+            KeyStateEvent::AnchorIssuance {
+                record_hash: post_rev_hash,
+            },
+            1110,
+        )
+        .unwrap();
+
+        // Roundtrip through LPKL v1 bytes and verify cached view matches replay.
+        let decoded = KeyStateLog::from_bytes(&log.to_bytes()).unwrap();
+        assert_eq!(decoded.view(), log.view());
+        assert_matches_fresh_replay(&decoded);
+
+        let view = decoded.view_ref();
+        assert_eq!(
+            view.creator_keys[&k1.public_key()].revocation_reason,
+            Some(RevocationReason::SuspectedCompromise)
+        );
+        assert_eq!(view.creator_keys[&k2.public_key()].revocation_reason, None);
+
+        // Unanchored checks fail for compromise-revoked K1 even within [1, 3).
+        assert!(!view.is_creator_key_valid_at(&k1.public_key(), 1, 1020));
+        assert!(!view.is_creator_key_valid_at_with_anchor(
+            &k1.public_key(),
+            1,
+            1020,
+            &unanchored_hash,
+            None,
+        ));
+
+        // Log-anchored pre-revocation record succeeds.
+        assert!(view.is_creator_key_valid_at_with_anchor(
+            &k1.public_key(),
+            1,
+            1020,
+            &log_anchored_hash,
+            None,
+        ));
+        // Log-anchored record whose claimed issuance is AFTER the anchor fails.
+        assert!(!view.is_creator_key_valid_at_with_anchor(
+            &k1.public_key(),
+            1,
+            1030,
+            &log_anchored_hash,
+            None,
+        ));
+        // Post-revocation log anchor fails.
+        assert!(!view.is_creator_key_valid_at_with_anchor(
+            &k1.public_key(),
+            1,
+            1020,
+            &post_rev_hash,
+            None,
+        ));
+
+        // Embedded Root-signed anchor within [issued_at, revoked_at] succeeds.
+        let valid_anchor = IssuanceAnchor::sign(&root, embedded_anchored_hash, 1, 1021);
+        assert!(view.is_creator_key_valid_at_with_anchor(
+            &k1.public_key(),
+            1,
+            1020,
+            &embedded_anchored_hash,
+            Some(&valid_anchor),
+        ));
+        // Embedded anchor dated after revocation fails.
+        let late_anchor = IssuanceAnchor::sign(&root, embedded_anchored_hash, 4, 1101);
+        assert!(!view.is_creator_key_valid_at_with_anchor(
+            &k1.public_key(),
+            1,
+            1020,
+            &embedded_anchored_hash,
+            Some(&late_anchor),
+        ));
+        // Embedded anchor dated earlier than issuance fails.
+        let early_anchor = IssuanceAnchor::sign(&root, embedded_anchored_hash, 1, 1019);
+        assert!(!view.is_creator_key_valid_at_with_anchor(
+            &k1.public_key(),
+            1,
+            1020,
+            &embedded_anchored_hash,
+            Some(&early_anchor),
+        ));
+        // Embedded anchor signed by compromised subkey fails.
+        let forged_anchor = IssuanceAnchor::sign(&k1, embedded_anchored_hash, 1, 1021);
+        assert!(!view.is_creator_key_valid_at_with_anchor(
+            &k1.public_key(),
+            1,
+            1020,
+            &embedded_anchored_hash,
+            Some(&forged_anchor),
+        ));
     }
 }

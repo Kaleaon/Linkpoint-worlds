@@ -8,7 +8,10 @@ use crate::signed_invite::{
     parse_join_input, EndpointTicket, InviteError, InvitePayload, JoinInput,
     INVITE_PROTOCOL_VERSION,
 };
-use crate::world::{ManifoldKind, TopicId, WorldConfig, WorldDoc};
+use crate::world::{
+    InstancePrivacy, ManifoldKind, TopicId, WorldConfig, WorldDoc, DEFAULT_MAX_PEERS,
+    MAX_MAX_PEERS, MIN_MAX_PEERS,
+};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -267,6 +270,11 @@ impl WorldHost {
         guard.doc.config.set_locked(locked);
     }
 
+    pub fn set_privacy(&self, privacy: InstancePrivacy) {
+        let mut guard = self.shared.lock().unwrap();
+        guard.doc.config.set_privacy(privacy);
+    }
+
     /// Mutates a scene object on the active hosted world and bumps its monotonic revision.
     pub fn upsert_scene_object(&self, key: impl Into<String>, value: impl Into<String>) {
         let mut guard = self.shared.lock().unwrap();
@@ -280,27 +288,70 @@ impl WorldHost {
         name: Option<&str>,
         automatic: bool,
     ) -> Result<CheckpointMeta, String> {
+        let bytes = {
+            let guard = self.shared.lock().unwrap();
+            guard.doc.to_json().to_string().into_bytes()
+        };
+        self.save_checkpoint_bytes(name, automatic, bytes)
+    }
+
+    /// Saves raw snapshot bytes (such as a live `LoroWorldDoc` snapshot from
+    /// `HostSession`) into the host's disk-backed [`CheckpointStore`].
+    pub fn save_checkpoint_bytes(
+        &self,
+        name: Option<&str>,
+        automatic: bool,
+        snapshot_bytes: Vec<u8>,
+    ) -> Result<CheckpointMeta, String> {
         let mut guard = self.shared.lock().unwrap();
         let now = current_unix_secs();
         let acl_epoch = guard.doc.revision;
-        let bytes = guard.doc.to_json().to_string().into_bytes();
         match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(explicit) => guard
                 .checkpoints
-                .save_persisted(explicit, acl_epoch, now, bytes, automatic)
+                .save_persisted(explicit, acl_epoch, now, snapshot_bytes, automatic)
                 .map_err(|e| e.to_string()),
             None if automatic => guard
                 .checkpoints
-                .save_automatic(acl_epoch, now, bytes)
+                .save_automatic(acl_epoch, now, snapshot_bytes)
                 .map_err(|e| e.to_string()),
             None => {
                 let default_name = format!("checkpoint-{now}");
                 guard
                     .checkpoints
-                    .save_persisted(default_name, acl_epoch, now, bytes, false)
+                    .save_persisted(default_name, acl_epoch, now, snapshot_bytes, false)
                     .map_err(|e| e.to_string())
             }
         }
+    }
+
+    /// Loads raw checkpoint snapshot bytes and metadata without mutating `WorldHost` state,
+    /// returning `(meta, snapshot_bytes, next_revision)`.
+    pub fn get_checkpoint_bytes(
+        &self,
+        name: &str,
+    ) -> Result<(CheckpointMeta, Vec<u8>, u64), String> {
+        let guard = self.shared.lock().unwrap();
+        let meta = guard
+            .checkpoints
+            .get_meta(name)
+            .cloned()
+            .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
+        let bytes = guard
+            .checkpoints
+            .load(name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
+        let next_revision = guard.doc.revision.max(meta.acl_epoch) + 1;
+        Ok((meta, bytes, next_revision))
+    }
+
+    /// Advances `WorldHost`'s monotonic revision after a live `HostSession` checkpoint
+    /// restore succeeds, preserving current `locked`, `topic_id`, and `owner_pubkey`.
+    pub fn record_checkpoint_restore_revision(&self, next_revision: u64) -> u64 {
+        let mut guard = self.shared.lock().unwrap();
+        guard.doc.revision = guard.doc.revision.max(next_revision);
+        guard.doc.revision
     }
 
     /// Lists all checkpoints stored for the active hosted world.
@@ -320,9 +371,9 @@ impl WorldHost {
             .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
         let bytes = guard
             .checkpoints
-            .get(name)
-            .ok_or_else(|| format!("checkpoint '{name}' not found"))?
-            .to_vec();
+            .load(name)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
         let text = String::from_utf8(bytes)
             .map_err(|e| format!("invalid checkpoint UTF-8 payload: {e}"))?;
         let parsed: Value =
@@ -331,6 +382,8 @@ impl WorldHost {
 
         // Preserve current host access controls and monotonic revision across rollback.
         restored.config.locked = guard.doc.config.locked;
+        restored.config.privacy = guard.doc.config.privacy;
+        restored.config.max_peers = guard.doc.config.max_peers;
         restored.config.topic_id = guard.doc.config.topic_id;
         restored.config.owner_pubkey = guard.doc.config.owner_pubkey;
         restored.revision = guard.doc.revision.max(restored.revision) + 1;
@@ -600,6 +653,16 @@ fn parse_synced_world_doc(doc_val: Option<&Value>) -> Result<WorldDoc, JoinError
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| JoinError::ProtocolMismatch("invalid owner_pubkey".into()))?;
     let locked = w.get("locked").and_then(Value::as_bool).unwrap_or(false);
+    let privacy = w
+        .get("privacy")
+        .and_then(Value::as_str)
+        .and_then(InstancePrivacy::from_str_loose)
+        .unwrap_or(InstancePrivacy::InviteOnly);
+    let max_peers = w
+        .get("max_peers")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(MIN_MAX_PEERS, MAX_MAX_PEERS))
+        .unwrap_or(DEFAULT_MAX_PEERS);
     let revision = doc.get("revision").and_then(Value::as_u64).unwrap_or(1);
 
     let mut scene_objects = std::collections::BTreeMap::new();
@@ -621,6 +684,8 @@ fn parse_synced_world_doc(doc_val: Option<&Value>) -> Result<WorldDoc, JoinError
             topic_id,
             owner_pubkey,
             locked,
+            privacy,
+            max_peers,
         },
         scene_objects,
         revision,

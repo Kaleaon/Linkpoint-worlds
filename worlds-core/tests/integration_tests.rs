@@ -5,12 +5,12 @@ use bytes::Bytes;
 use loro::{ExportMode, LoroDoc, TreeID};
 use tokio::sync::{mpsc, Mutex};
 
+use worlds_core::acl::permissions::Role;
 use worlds_core::backup::{
-    encrypt_with_passkey_prf, export_recovery_kit_file_with_iterations, export_recovery_phrase,
-    PlayerAssetState,
+    encrypt_with_passkey_prf, export_recovery_phrase, export_vault_with_passphrase_params,
+    Argon2idParams, PlayerAssetState,
 };
 use worlds_core::identity::{KeychainStore, MemoryKeychain, FEDERATED_KEYCHAIN_NAMESPACE};
-use worlds_core::permissions::Role;
 use worlds_core::protocol::{AvatarFrame, AvatarPacket, SignedDiffEnvelope};
 use worlds_core::session::{LocalSimulatedTransport, OnboardingPhase, WorldClient};
 use worlds_core::signed_invite::{
@@ -1179,24 +1179,22 @@ async fn dual_channel_avatar_traffic_bypasses_crdt_and_signing() {
 
     let vv_before = authority.lock().await.crdt.doc.oplog_vv();
 
+    let peer_ep_id = iroh::EndpointId::from_bytes(&peer_kp.public_key_bytes()).unwrap();
+
     // Send 10 legitimate ephemeral AvatarFrames (no intent signing, no CRDT writes).
     for tick in 1..=10u32 {
-        let frame = AvatarFrame {
-            origin: peer_kp.public_key_bytes(),
-            pos: [tick as f32, 64.0, 0.0],
-            rot: [0.0, 0.0, 0.0, 1.0],
-            tick,
-        };
+        let frame = AvatarFrame::new(
+            peer_ep_id,
+            AvatarPacket::from_pose([tick as f32, 64.0, 0.0], [0.0, 0.0, 0.0, 1.0], tick),
+        );
         hub.broadcast(peer_kp.public_key_bytes(), frame.encode());
     }
 
     // Send a spoofed AvatarFrame where origin != sender_id (must be ignored per ARCHITECTURE D5).
-    let spoofed = AvatarFrame {
-        origin: peer_kp.public_key_bytes(),
-        pos: [999.0, 0.0, 0.0],
-        rot: [0.0, 0.0, 0.0, 1.0],
-        tick: 999,
-    };
+    let spoofed = AvatarFrame::new(
+        peer_ep_id,
+        AvatarPacket::from_pose([999.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], 999),
+    );
     hub.broadcast(spoofer_kp.public_key_bytes(), spoofed.encode());
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1207,18 +1205,18 @@ async fn dual_channel_avatar_traffic_bypasses_crdt_and_signing() {
     // WorldCrdt version vector is completely unchanged by avatar traffic!
     assert_eq!(authority.lock().await.crdt.doc.oplog_vv(), vv_before);
 
-    // Also verify AvatarPacket 32-byte round-trip.
-    let pkt = AvatarPacket {
-        pos: [1.5, 64.25, -3.75],
-        rot: [
+    // Also verify AvatarPacket 48-byte round-trip.
+    let pkt = AvatarPacket::from_pose(
+        [1.5, 64.25, -3.75],
+        [
             0.0,
             std::f32::consts::FRAC_1_SQRT_2,
             0.0,
             std::f32::consts::FRAC_1_SQRT_2,
         ],
-        tick: 42,
-    };
-    assert_eq!(AvatarPacket::from_bytes(&pkt.to_bytes()), Some(pkt));
+        42,
+    );
+    assert_eq!(AvatarPacket::decode(&pkt.encode()), Some(pkt));
 }
 
 #[test]
@@ -1440,17 +1438,19 @@ fn acceptance_5_offline_local_recovery_kit_phrase_and_encrypted_file_restore() {
     let original_did = client_a.identity().did().to_string();
     let original_pubkey = client_a.identity().public_key_bytes();
 
-    // Export both offline recovery kit options: 12-word phrase & passphrase-encrypted file.
+    // Export both offline recovery options: 24-word BIP-39 phrase & lpvault/v1 encrypted vault.
     let phrase = export_recovery_phrase(client_a.identity()).unwrap();
-    let kit_file = export_recovery_kit_file_with_iterations(
+    assert_eq!(phrase.split_whitespace().count(), 24);
+    let vault_bytes = export_vault_with_passphrase_params(
         client_a.identity(),
         "blue-nebula-2026!",
-        1_000,
+        "Traveler",
+        Argon2idParams::TEST_FAST,
         1_800_000_000,
     )
     .unwrap();
 
-    // Restore on Device B via 12-word recovery phrase.
+    // Restore on Device B via 24-word BIP-39 recovery phrase.
     let device_b_keychain = Arc::new(MemoryKeychain::new());
     let mut client_b = WorldClient::launch(device_b_keychain, "Traveler").unwrap();
     let restored_b = client_b
@@ -1468,11 +1468,11 @@ fn acceptance_5_offline_local_recovery_kit_phrase_and_encrypted_file_restore() {
     assert_eq!(client_b.identity().did(), original_did);
     assert_eq!(client_b.identity().public_key_bytes(), original_pubkey);
 
-    // Restore on Device C via passphrase-encrypted .lpkey.json recovery kit file.
+    // Restore on Device C via passphrase-encrypted lpvault/v1 vault.
     let device_c_keychain = Arc::new(MemoryKeychain::new());
     let mut client_c = WorldClient::launch(device_c_keychain, "Traveler").unwrap();
     let restored_c = client_c
-        .restore_with_recovery_kit(&kit_file, "blue-nebula-2026!", |_| None)
+        .restore_with_vault(&vault_bytes, "blue-nebula-2026!", |_| None)
         .unwrap();
     assert!(restored_c.proof_verified);
     assert_eq!(client_c.identity().did(), original_did);

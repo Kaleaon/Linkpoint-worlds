@@ -36,8 +36,107 @@ impl ProceduralLimits {
     pub const DEFAULT_MAX_INSTANCES: usize = 4_096;
     pub const DEFAULT_MAX_OPERATORS: usize = 128;
 
-    const MAX_EROSION_ITERATIONS: usize = 100_000;
-    const MAX_TERRAIN_RESOLUTION: u32 = 512;
+    pub const MIN_TERRAIN_RESOLUTION: u32 = 2;
+    pub const MAX_EROSION_ITERATIONS: usize = 100_000;
+    pub const MAX_TERRAIN_RESOLUTION: u32 = 512;
+}
+
+/// Canonical specification for one implemented procedural operator
+/// (mirrored in `docs/procedural-operator-registry.json` and `world-format/.../Procedural.kt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProceduralOperatorSpec {
+    pub op: &'static str,
+    pub kind: ProceduralOperatorKind,
+    pub required_input_kinds: &'static [ProceduralOperatorKind],
+    pub optional_input_kinds: &'static [ProceduralOperatorKind],
+}
+
+/// Canonical registry of all 9 procedural operators implemented in `worlds-core`.
+pub const OPERATOR_REGISTRY: &[ProceduralOperatorSpec] = &[
+    ProceduralOperatorSpec {
+        op: "fbm_heightfield",
+        kind: ProceduralOperatorKind::Terrain,
+        required_input_kinds: &[],
+        optional_input_kinds: &[],
+    },
+    ProceduralOperatorSpec {
+        op: "ridged_multifractal",
+        kind: ProceduralOperatorKind::Terrain,
+        required_input_kinds: &[],
+        optional_input_kinds: &[ProceduralOperatorKind::Terrain],
+    },
+    ProceduralOperatorSpec {
+        op: "hydraulic_erosion",
+        kind: ProceduralOperatorKind::Terrain,
+        required_input_kinds: &[ProceduralOperatorKind::Terrain],
+        optional_input_kinds: &[ProceduralOperatorKind::Terrain],
+    },
+    ProceduralOperatorSpec {
+        op: "terrace_clamp",
+        kind: ProceduralOperatorKind::Terrain,
+        required_input_kinds: &[ProceduralOperatorKind::Terrain],
+        optional_input_kinds: &[ProceduralOperatorKind::Terrain],
+    },
+    ProceduralOperatorSpec {
+        op: "cellular_stone",
+        kind: ProceduralOperatorKind::Material,
+        required_input_kinds: &[],
+        optional_input_kinds: &[],
+    },
+    ProceduralOperatorSpec {
+        op: "weathered_timber",
+        kind: ProceduralOperatorKind::Material,
+        required_input_kinds: &[],
+        optional_input_kinds: &[],
+    },
+    ProceduralOperatorSpec {
+        op: "brushed_metal",
+        kind: ProceduralOperatorKind::Material,
+        required_input_kinds: &[],
+        optional_input_kinds: &[],
+    },
+    ProceduralOperatorSpec {
+        op: "modular_bastion",
+        kind: ProceduralOperatorKind::Architecture,
+        required_input_kinds: &[],
+        optional_input_kinds: &[
+            ProceduralOperatorKind::Terrain,
+            ProceduralOperatorKind::Material,
+        ],
+    },
+    ProceduralOperatorSpec {
+        op: "column_arcade",
+        kind: ProceduralOperatorKind::Architecture,
+        required_input_kinds: &[],
+        optional_input_kinds: &[
+            ProceduralOperatorKind::Terrain,
+            ProceduralOperatorKind::Material,
+        ],
+    },
+];
+
+/// Looks up an operator by `(kind, op)` in [`OPERATOR_REGISTRY`].
+pub fn lookup_operator(
+    kind: ProceduralOperatorKind,
+    op: &str,
+) -> Option<&'static ProceduralOperatorSpec> {
+    OPERATOR_REGISTRY
+        .iter()
+        .find(|spec| spec.kind == kind && spec.op == op)
+}
+
+/// Looks up an operator by `op` name regardless of `kind`.
+pub fn lookup_operator_by_name(op: &str) -> Option<&'static ProceduralOperatorSpec> {
+    OPERATOR_REGISTRY.iter().find(|spec| spec.op == op)
+}
+
+fn supported_ops_csv(kind: ProceduralOperatorKind) -> String {
+    OPERATOR_REGISTRY
+        .iter()
+        .filter(|s| s.kind == kind)
+        .map(|s| format!("'{}'", s.op))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Category of a procedural generator operator node.
@@ -271,6 +370,61 @@ impl ProceduralSpec {
     pub fn validate(&self) -> Result<Vec<usize>, ProceduralError> {
         validate_and_sort(self)
     }
+
+    /// Collects all schema, operator registry, input-kind, budget, parameter-cap,
+    /// DAG, and output-binding issues in one diagnostic report with plain-language
+    /// remediation guidance instead of stopping on the first error.
+    pub fn validate_report(&self) -> ProceduralValidationReport {
+        collect_validation_report(self)
+    }
+}
+
+/// One diagnostic issue produced by [`ProceduralSpec::validate_report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProceduralValidationIssue {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub message: String,
+    pub remediation: String,
+}
+
+/// Multi-issue validation report collecting all procedural recipe violations
+/// with plain-language remediation steps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProceduralValidationReport {
+    pub issues: Vec<ProceduralValidationIssue>,
+}
+
+impl ProceduralValidationReport {
+    /// Returns `true` when zero validation issues were found.
+    pub fn is_ok(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    /// Renders all collected issues and their remediation steps as readable text.
+    pub fn render(&self) -> String {
+        if self.issues.is_empty() {
+            return "ok (0 issues)".to_string();
+        }
+        self.issues
+            .iter()
+            .map(|issue| {
+                let target = issue
+                    .node_id
+                    .as_deref()
+                    .map(|id| format!(" [{id}]"))
+                    .unwrap_or_default();
+                format!(
+                    "[{}]{}: {} Fix: {}",
+                    issue.code, target, issue.message, issue.remediation
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 /// Errors produced when parsing, validating, or executing a procedural recipe.
@@ -425,39 +579,51 @@ fn validate_budgets(spec: &ProceduralSpec) -> Result<(), ProceduralError> {
             cap: ProceduralLimits::MAX_OPERATORS,
         });
     }
-    let Some(b) = spec.budgets.as_ref() else {
-        return Ok(());
-    };
-    check_budget_range(
-        "maxVertices",
-        b.max_vertices,
-        ProceduralLimits::MAX_VERTICES,
-    )?;
-    check_budget_range(
-        "maxTextureResolution",
-        b.max_texture_resolution,
-        ProceduralLimits::MAX_TEXTURE_RESOLUTION,
-    )?;
-    check_budget_range(
-        "maxInstances",
-        b.max_instances,
-        ProceduralLimits::MAX_INSTANCES,
-    )?;
-    check_budget_range(
-        "maxOperators",
-        b.max_operators,
-        ProceduralLimits::MAX_OPERATORS,
-    )?;
-    if let Some(max_ops) = b.max_operators {
-        if spec.operators.len() > max_ops {
-            return Err(ProceduralError::InvalidBudget {
-                field: "maxOperators",
-                message: format!(
-                    "operator count {} exceeds declared budgets.maxOperators ({max_ops})",
-                    spec.operators.len()
-                ),
-            });
-        }
+    if let Some(b) = spec.budgets.as_ref() {
+        check_budget_range(
+            "maxVertices",
+            b.max_vertices,
+            ProceduralLimits::MAX_VERTICES,
+        )?;
+        check_budget_range(
+            "maxTextureResolution",
+            b.max_texture_resolution,
+            ProceduralLimits::MAX_TEXTURE_RESOLUTION,
+        )?;
+        check_budget_range(
+            "maxInstances",
+            b.max_instances,
+            ProceduralLimits::MAX_INSTANCES,
+        )?;
+        check_budget_range(
+            "maxOperators",
+            b.max_operators,
+            ProceduralLimits::MAX_OPERATORS,
+        )?;
+    }
+    let effective_max_ops = spec
+        .budgets
+        .as_ref()
+        .and_then(|b| b.max_operators)
+        .unwrap_or(ProceduralLimits::DEFAULT_MAX_OPERATORS);
+    if spec.operators.len() > effective_max_ops {
+        let source = if spec
+            .budgets
+            .as_ref()
+            .and_then(|b| b.max_operators)
+            .is_some()
+        {
+            "declared budgets.maxOperators"
+        } else {
+            "default maxOperators"
+        };
+        return Err(ProceduralError::InvalidBudget {
+            field: "maxOperators",
+            message: format!(
+                "operator count {} exceeds {source} ({effective_max_ops})",
+                spec.operators.len()
+            ),
+        });
     }
     Ok(())
 }
@@ -733,6 +899,789 @@ fn topological_sort_kahn(
     }
 
     Ok(order)
+}
+
+fn push_issue(
+    issues: &mut Vec<ProceduralValidationIssue>,
+    code: &str,
+    node_id: Option<String>,
+    message: impl Into<String>,
+    remediation: impl Into<String>,
+) {
+    issues.push(ProceduralValidationIssue {
+        code: code.to_string(),
+        node_id,
+        message: message.into(),
+        remediation: remediation.into(),
+    });
+}
+
+fn collect_validation_report(spec: &ProceduralSpec) -> ProceduralValidationReport {
+    let mut issues = Vec::new();
+
+    if spec.version != ProceduralLimits::CURRENT_VERSION {
+        push_issue(
+            &mut issues,
+            "procedural-version",
+            None,
+            format!(
+                "Unsupported procedural.version {} (expected {}).",
+                spec.version,
+                ProceduralLimits::CURRENT_VERSION
+            ),
+            format!(
+                "Set procedural.version to {} in world.json.",
+                ProceduralLimits::CURRENT_VERSION
+            ),
+        );
+    }
+
+    if parse_u64_seed(&spec.seed).is_err() {
+        push_issue(
+            &mut issues,
+            "procedural-seed",
+            None,
+            format!(
+                "Procedural seed '{}' is not a valid unsigned 64-bit decimal integer.",
+                spec.seed
+            ),
+            "Set procedural.seed to a decimal integer string between 0 and 18446744073709551615.",
+        );
+    }
+
+    collect_budget_issues(spec, &mut issues);
+
+    let effective_max_texture_res = spec
+        .budgets
+        .as_ref()
+        .and_then(|b| b.max_texture_resolution)
+        .unwrap_or(ProceduralLimits::DEFAULT_MAX_TEXTURE_RESOLUTION)
+        .clamp(1, ProceduralLimits::MAX_TEXTURE_RESOLUTION);
+
+    let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(spec.operators.len());
+    for (idx, op) in spec.operators.iter().enumerate() {
+        let label = if op.id.is_empty() {
+            format!("operators[{idx}]")
+        } else {
+            op.id.clone()
+        };
+        if !is_valid_id(&op.id) {
+            push_issue(
+                &mut issues,
+                "procedural-id",
+                Some(label.clone()),
+                format!("Procedural operator at index {idx} has invalid id '{}'.", op.id),
+                format!(
+                    "Use a unique ASCII identifier starting with a letter or digit (letters, digits, '_', '-') up to {} characters.",
+                    ProceduralLimits::MAX_ID_LENGTH
+                ),
+            );
+        } else if index_by_id.insert(op.id.as_str(), idx).is_some() {
+            push_issue(
+                &mut issues,
+                "procedural-id",
+                Some(op.id.clone()),
+                format!("Duplicate procedural operator id '{}'.", op.id),
+                "Assign a unique id to every node in procedural.operators.",
+            );
+        }
+
+        let supported = supported_ops_csv(op.kind);
+        let registered = lookup_operator_by_name(&op.op);
+        if !is_valid_op_name(&op.op) {
+            push_issue(
+                &mut issues,
+                "procedural-op",
+                Some(label.clone()),
+                format!(
+                    "Procedural operator '{label}' has invalid operation name '{}'.",
+                    op.op
+                ),
+                format!(
+                    "Set op to one of the supported '{}' operators: {supported}.",
+                    op.kind
+                ),
+            );
+        } else if let Some(reg) = registered {
+            if reg.kind != op.kind {
+                push_issue(
+                    &mut issues,
+                    "procedural-op",
+                    Some(label.clone()),
+                    format!(
+                        "Procedural operator '{label}' uses '{}' (a '{}' operator) on a node declared as '{}'.",
+                        op.op, reg.kind, op.kind
+                    ),
+                    format!(
+                        "Change '{label}' kind to '{}' or choose a supported '{}' operator ({supported}).",
+                        reg.kind, op.kind
+                    ),
+                );
+            }
+        } else {
+            push_issue(
+                &mut issues,
+                "procedural-op",
+                Some(label.clone()),
+                format!(
+                    "Procedural operator '{label}' uses unsupported op '{}' for kind '{}'.",
+                    op.op, op.kind
+                ),
+                format!(
+                    "Replace '{}' with a supported '{}' operator ({supported}).",
+                    op.op, op.kind
+                ),
+            );
+        }
+
+        if op.inputs.len() > ProceduralLimits::MAX_INPUTS_PER_OPERATOR {
+            push_issue(
+                &mut issues,
+                "procedural-input",
+                Some(label.clone()),
+                format!(
+                    "Procedural operator '{label}' declares {} inputs, exceeding the limit of {}.",
+                    op.inputs.len(),
+                    ProceduralLimits::MAX_INPUTS_PER_OPERATOR
+                ),
+                format!(
+                    "Reduce the number of upstream inputs on '{label}' to {} or fewer.",
+                    ProceduralLimits::MAX_INPUTS_PER_OPERATOR
+                ),
+            );
+        }
+
+        collect_param_issues(
+            op,
+            &label,
+            registered,
+            effective_max_texture_res,
+            &mut issues,
+        );
+    }
+
+    collect_input_and_cycle_issues(spec, &index_by_id, &mut issues);
+    collect_output_issues(spec, &index_by_id, &mut issues);
+
+    ProceduralValidationReport { issues }
+}
+
+fn collect_budget_issues(spec: &ProceduralSpec, issues: &mut Vec<ProceduralValidationIssue>) {
+    if let Some(b) = spec.budgets.as_ref() {
+        for (field, val, cap) in [
+            (
+                "maxVertices",
+                b.max_vertices,
+                ProceduralLimits::MAX_VERTICES,
+            ),
+            (
+                "maxTextureResolution",
+                b.max_texture_resolution,
+                ProceduralLimits::MAX_TEXTURE_RESOLUTION,
+            ),
+            (
+                "maxInstances",
+                b.max_instances,
+                ProceduralLimits::MAX_INSTANCES,
+            ),
+            (
+                "maxOperators",
+                b.max_operators,
+                ProceduralLimits::MAX_OPERATORS,
+            ),
+        ] {
+            if let Some(v) = val {
+                if v == 0 || v > cap {
+                    push_issue(
+                        issues,
+                        "procedural-budget",
+                        None,
+                        format!(
+                            "Procedural budget '{field}' ({v}) is outside the supported safety range (1..={cap})."
+                        ),
+                        format!("Set procedural.budgets.{field} to a positive integer at most {cap}."),
+                    );
+                }
+            }
+        }
+    }
+
+    let declared_max_ops = spec.budgets.as_ref().and_then(|b| b.max_operators);
+    let effective_max_ops = declared_max_ops.unwrap_or(ProceduralLimits::DEFAULT_MAX_OPERATORS);
+    if effective_max_ops > 0 && spec.operators.len() > effective_max_ops {
+        if declared_max_ops.is_some() {
+            push_issue(
+                issues,
+                "procedural-budget",
+                None,
+                format!(
+                    "The procedural graph has {} operators, exceeding its declared budgets.maxOperators of {effective_max_ops}.",
+                    spec.operators.len()
+                ),
+                format!(
+                    "Reduce the operator count to {effective_max_ops} or fewer, or raise procedural.budgets.maxOperators (up to {}).",
+                    ProceduralLimits::MAX_OPERATORS
+                ),
+            );
+        } else {
+            push_issue(
+                issues,
+                "procedural-budget",
+                None,
+                format!(
+                    "The procedural graph has {} operators, exceeding the default maxOperators budget of {}.",
+                    spec.operators.len(),
+                    ProceduralLimits::DEFAULT_MAX_OPERATORS
+                ),
+                format!(
+                    "Reduce the operator count to {} or fewer, or set procedural.budgets.maxOperators explicitly (up to {}).",
+                    ProceduralLimits::DEFAULT_MAX_OPERATORS,
+                    ProceduralLimits::MAX_OPERATORS
+                ),
+            );
+        }
+    }
+
+    if spec.operators.len() > ProceduralLimits::MAX_OPERATORS {
+        push_issue(
+            issues,
+            "procedural-operators",
+            None,
+            format!(
+                "The procedural graph has {} operators, exceeding the hard cap of {}.",
+                spec.operators.len(),
+                ProceduralLimits::MAX_OPERATORS
+            ),
+            format!(
+                "Simplify the procedural recipe to {} operators or fewer.",
+                ProceduralLimits::MAX_OPERATORS
+            ),
+        );
+    }
+}
+
+fn collect_param_issues(
+    op: &ProceduralOperator,
+    label: &str,
+    registered: Option<&ProceduralOperatorSpec>,
+    effective_max_texture_res: usize,
+    issues: &mut Vec<ProceduralValidationIssue>,
+) {
+    if op.params.len() > ProceduralLimits::MAX_PARAMS_PER_OPERATOR {
+        push_issue(
+            issues,
+            "procedural-param",
+            Some(label.to_string()),
+            format!(
+                "Procedural operator '{label}' declares {} parameters, exceeding the cap of {}.",
+                op.params.len(),
+                ProceduralLimits::MAX_PARAMS_PER_OPERATOR
+            ),
+            format!(
+                "Keep parameters per operator at or below {}.",
+                ProceduralLimits::MAX_PARAMS_PER_OPERATOR
+            ),
+        );
+    }
+
+    for (key, val) in &op.params {
+        if !is_valid_param_key(key) {
+            push_issue(
+                issues,
+                "procedural-param",
+                Some(label.to_string()),
+                format!("Procedural operator '{label}' has invalid parameter name '{key}'."),
+                format!(
+                    "Use non-blank ASCII parameter names starting with a letter or '_' (up to {} characters).",
+                    ProceduralLimits::MAX_ID_LENGTH
+                ),
+            );
+        }
+        match val {
+            ProceduralParam::Num(n) if !n.is_finite() => {
+                push_issue(
+                    issues,
+                    "procedural-param",
+                    Some(label.to_string()),
+                    format!("Procedural operator '{label}' parameter '{key}' is not finite ({n})."),
+                    "Replace NaN or Infinity with a finite numeric value.",
+                );
+            }
+            ProceduralParam::Vec(vs) => {
+                if vs.is_empty() || vs.len() > ProceduralLimits::MAX_VEC_LENGTH {
+                    push_issue(
+                        issues,
+                        "procedural-param",
+                        Some(label.to_string()),
+                        format!(
+                            "Procedural operator '{label}' vector parameter '{key}' has invalid length {} (expected 1..={}).",
+                            vs.len(),
+                            ProceduralLimits::MAX_VEC_LENGTH
+                        ),
+                        format!(
+                            "Provide between 1 and {} finite numbers for '{key}'.",
+                            ProceduralLimits::MAX_VEC_LENGTH
+                        ),
+                    );
+                } else if vs.iter().any(|v| !v.is_finite()) {
+                    push_issue(
+                        issues,
+                        "procedural-param",
+                        Some(label.to_string()),
+                        format!(
+                            "Procedural operator '{label}' vector parameter '{key}' contains NaN or Infinity."
+                        ),
+                        format!("Use only finite numbers in vector parameter '{key}'."),
+                    );
+                }
+            }
+            ProceduralParam::Str(s) => {
+                if s.len() > ProceduralLimits::MAX_STRING_PARAM_LENGTH {
+                    push_issue(
+                        issues,
+                        "procedural-param",
+                        Some(label.to_string()),
+                        format!(
+                            "Procedural operator '{label}' string parameter '{key}' length {} exceeds cap {}.",
+                            s.len(),
+                            ProceduralLimits::MAX_STRING_PARAM_LENGTH
+                        ),
+                        format!(
+                            "Shorten '{key}' to at most {} characters.",
+                            ProceduralLimits::MAX_STRING_PARAM_LENGTH
+                        ),
+                    );
+                } else if s.chars().any(char::is_control) {
+                    push_issue(
+                        issues,
+                        "procedural-param",
+                        Some(label.to_string()),
+                        format!(
+                            "Procedural operator '{label}' string parameter '{key}' contains disallowed control characters."
+                        ),
+                        format!("Remove control characters from '{key}'."),
+                    );
+                }
+            }
+            ProceduralParam::Num(_) | ProceduralParam::Bool(_) => {}
+        }
+    }
+
+    if let Some(reg) = registered.filter(|r| r.kind == op.kind) {
+        match reg.op {
+            "fbm_heightfield" | "ridged_multifractal" => {
+                if let Some(raw_res) = op.params.get("resolution") {
+                    match raw_res {
+                        ProceduralParam::Num(n) if n.is_finite() => {
+                            let res = n.round();
+                            if *n < 0.0
+                                || res < f64::from(ProceduralLimits::MIN_TERRAIN_RESOLUTION)
+                                || res > f64::from(ProceduralLimits::MAX_TERRAIN_RESOLUTION)
+                            {
+                                push_issue(
+                                    issues,
+                                    "procedural-param",
+                                    Some(label.to_string()),
+                                    format!(
+                                        "Terrain operator '{label}' ({}) requests resolution {n}, outside {}..={}.",
+                                        reg.op,
+                                        ProceduralLimits::MIN_TERRAIN_RESOLUTION,
+                                        ProceduralLimits::MAX_TERRAIN_RESOLUTION
+                                    ),
+                                    format!(
+                                        "Set params.resolution on '{label}' to an integer between {} and {}.",
+                                        ProceduralLimits::MIN_TERRAIN_RESOLUTION,
+                                        ProceduralLimits::MAX_TERRAIN_RESOLUTION
+                                    ),
+                                );
+                            }
+                        }
+                        ProceduralParam::Num(_) => {}
+                        _ => push_issue(
+                            issues,
+                            "procedural-param",
+                            Some(label.to_string()),
+                            format!(
+                                "Terrain operator '{label}' ({}) has a non-numeric 'resolution' parameter.",
+                                reg.op
+                            ),
+                            format!(
+                                "Set params.resolution on '{label}' to an integer between {} and {}.",
+                                ProceduralLimits::MIN_TERRAIN_RESOLUTION,
+                                ProceduralLimits::MAX_TERRAIN_RESOLUTION
+                            ),
+                        ),
+                    }
+                }
+            }
+            "hydraulic_erosion" => {
+                if let Some(raw_iter) = op.params.get("iterations") {
+                    match raw_iter {
+                        ProceduralParam::Num(n) if n.is_finite() => {
+                            if *n < 0.0 || n.round() > ProceduralLimits::MAX_EROSION_ITERATIONS as f64 {
+                                push_issue(
+                                    issues,
+                                    "procedural-param",
+                                    Some(label.to_string()),
+                                    format!(
+                                        "Hydraulic erosion operator '{label}' requests {n} iterations, exceeding the {} limit.",
+                                        ProceduralLimits::MAX_EROSION_ITERATIONS
+                                    ),
+                                    format!(
+                                        "Set params.iterations on '{label}' to a non-negative integer at most {}.",
+                                        ProceduralLimits::MAX_EROSION_ITERATIONS
+                                    ),
+                                );
+                            }
+                        }
+                        ProceduralParam::Num(_) => {}
+                        _ => push_issue(
+                            issues,
+                            "procedural-param",
+                            Some(label.to_string()),
+                            format!(
+                                "Hydraulic erosion operator '{label}' has a non-numeric 'iterations' parameter."
+                            ),
+                            format!(
+                                "Set params.iterations on '{label}' to a non-negative integer at most {}.",
+                                ProceduralLimits::MAX_EROSION_ITERATIONS
+                            ),
+                        ),
+                    }
+                }
+            }
+            "cellular_stone" | "weathered_timber" | "brushed_metal" => {
+                if let Some(raw_res) = op.params.get("resolution") {
+                    match raw_res {
+                        ProceduralParam::Num(n) if n.is_finite() => {
+                            let res = n.round();
+                            if *n < 0.0 || res < 1.0 || res > effective_max_texture_res as f64 {
+                                push_issue(
+                                    issues,
+                                    "procedural-param",
+                                    Some(label.to_string()),
+                                    format!(
+                                        "Material operator '{label}' ({}) requests texture resolution {n}, outside the effective budget 1..={effective_max_texture_res}.",
+                                        reg.op
+                                    ),
+                                    format!(
+                                        "Set params.resolution on '{label}' to an integer between 1 and {effective_max_texture_res}, or raise procedural.budgets.maxTextureResolution (up to {}).",
+                                        ProceduralLimits::MAX_TEXTURE_RESOLUTION
+                                    ),
+                                );
+                            }
+                        }
+                        ProceduralParam::Num(_) => {}
+                        _ => push_issue(
+                            issues,
+                            "procedural-param",
+                            Some(label.to_string()),
+                            format!(
+                                "Material operator '{label}' ({}) has a non-numeric 'resolution' parameter.",
+                                reg.op
+                            ),
+                            format!(
+                                "Set params.resolution on '{label}' to an integer between 1 and {effective_max_texture_res}."
+                            ),
+                        ),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_input_and_cycle_issues(
+    spec: &ProceduralSpec,
+    index_by_id: &HashMap<&str, usize>,
+    issues: &mut Vec<ProceduralValidationIssue>,
+) {
+    let n = spec.operators.len();
+    let mut in_degree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (idx, op) in spec.operators.iter().enumerate() {
+        let label = if op.id.is_empty() {
+            format!("operators[{idx}]")
+        } else {
+            op.id.clone()
+        };
+        let mut seen_deps = HashSet::with_capacity(op.inputs.len());
+        for input_id in &op.inputs {
+            if input_id.is_empty() {
+                push_issue(
+                    issues,
+                    "procedural-input",
+                    Some(label.clone()),
+                    format!("Procedural operator '{label}' has an empty input reference."),
+                    "Reference a declared operator id in procedural.operators.",
+                );
+            } else if !op.id.is_empty() && input_id == &op.id {
+                push_issue(
+                    issues,
+                    "procedural-cycle",
+                    Some(op.id.clone()),
+                    format!(
+                        "Procedural operator '{}' references itself as an input.",
+                        op.id
+                    ),
+                    "Remove the self-reference so procedural.operators forms an acyclic DAG.",
+                );
+            } else if let Some(&dep_idx) = index_by_id.get(input_id.as_str()) {
+                if seen_deps.insert(dep_idx) {
+                    dependents[dep_idx].push(idx);
+                    in_degree[idx] += 1;
+                }
+            } else {
+                push_issue(
+                    issues,
+                    "procedural-input",
+                    Some(label.clone()),
+                    format!(
+                        "Procedural operator '{label}' references missing input node '{input_id}'."
+                    ),
+                    format!(
+                        "Declare operator '{input_id}' in procedural.operators or fix the input reference on '{label}'."
+                    ),
+                );
+            }
+        }
+
+        if let Some(reg) = lookup_operator(op.kind, &op.op) {
+            if let Some(&expected_kind) = reg.required_input_kinds.first() {
+                match op.inputs.first() {
+                    None => push_issue(
+                        issues,
+                        "procedural-input",
+                        Some(label.clone()),
+                        format!(
+                            "Operator '{label}' ({}) requires an upstream '{expected_kind}' input.",
+                            op.op
+                        ),
+                        format!(
+                            "Add a declared '{expected_kind}' operator id as the first entry in inputs for '{label}'."
+                        ),
+                    ),
+                    Some(first_id) => {
+                        if let Some(&dep_idx) = index_by_id.get(first_id.as_str()) {
+                            let actual_kind = spec.operators[dep_idx].kind;
+                            if actual_kind != expected_kind {
+                                push_issue(
+                                    issues,
+                                    "procedural-input",
+                                    Some(label.clone()),
+                                    format!(
+                                        "Operator '{label}' ({}) expects a '{expected_kind}' input first, but '{first_id}' has kind '{actual_kind}'.",
+                                        op.op
+                                    ),
+                                    format!(
+                                        "Point the first input of '{label}' to a declared '{expected_kind}' operator id."
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if op.op == "ridged_multifractal" {
+                if let Some(first_id) = op.inputs.first() {
+                    if let Some(&dep_idx) = index_by_id.get(first_id.as_str()) {
+                        let actual_kind = spec.operators[dep_idx].kind;
+                        if actual_kind != ProceduralOperatorKind::Terrain {
+                            push_issue(
+                                issues,
+                                "procedural-input",
+                                Some(label.clone()),
+                                format!(
+                                    "Operator '{label}' (ridged_multifractal) only accepts an upstream 'terrain' input, not '{actual_kind}'."
+                                ),
+                                format!(
+                                    "Point the first input of '{label}' to a 'terrain' operator id or leave inputs empty."
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(idx));
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(Reverse(u)) = ready.pop() {
+        visited += 1;
+        for &v in &dependents[u] {
+            in_degree[v] -= 1;
+            if in_degree[v] == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+    if visited != n {
+        let cyclic: Vec<&str> = in_degree
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &deg)| (deg > 0).then_some(spec.operators[i].id.as_str()))
+            .collect();
+        push_issue(
+            issues,
+            "procedural-cycle",
+            None,
+            format!(
+                "The procedural operator graph contains a circular dependency involving: {}.",
+                cyclic.join(", ")
+            ),
+            "Break the cycle so procedural.operators forms a directed acyclic graph (DAG).",
+        );
+    }
+}
+
+fn collect_output_issues(
+    spec: &ProceduralSpec,
+    index_by_id: &HashMap<&str, usize>,
+    issues: &mut Vec<ProceduralValidationIssue>,
+) {
+    if let Some(ref terrain_id) = spec.outputs.terrain_heightmap {
+        match index_by_id.get(terrain_id.as_str()) {
+            None => push_issue(
+                issues,
+                "procedural-output",
+                Some(terrain_id.clone()),
+                format!(
+                    "Procedural terrainHeightmap output references missing operator '{terrain_id}'."
+                ),
+                "Point procedural.outputs.terrainHeightmap to a declared 'terrain' operator id.",
+            ),
+            Some(&idx) if spec.operators[idx].kind != ProceduralOperatorKind::Terrain => {
+                let actual = spec.operators[idx].kind;
+                push_issue(
+                    issues,
+                    "procedural-output",
+                    Some(terrain_id.clone()),
+                    format!(
+                        "Procedural terrainHeightmap output references '{terrain_id}' of kind '{actual}' (expected 'terrain')."
+                    ),
+                    "Bind procedural.outputs.terrainHeightmap to a node with kind 'terrain'.",
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    if spec.outputs.architecture_meshes.len() > ProceduralLimits::MAX_OUTPUT_MESHES {
+        push_issue(
+            issues,
+            "procedural-output",
+            None,
+            format!(
+                "Too many procedural architecture mesh outputs ({} > {}).",
+                spec.outputs.architecture_meshes.len(),
+                ProceduralLimits::MAX_OUTPUT_MESHES
+            ),
+            format!(
+                "Reduce procedural.outputs.architectureMeshes to at most {} entries.",
+                ProceduralLimits::MAX_OUTPUT_MESHES
+            ),
+        );
+    }
+
+    let mut seen_meshes = HashSet::with_capacity(spec.outputs.architecture_meshes.len());
+    for mesh_id in &spec.outputs.architecture_meshes {
+        if !seen_meshes.insert(mesh_id.as_str()) {
+            push_issue(
+                issues,
+                "procedural-output",
+                Some(mesh_id.clone()),
+                format!("Procedural architecture mesh output '{mesh_id}' is listed more than once."),
+                "List each architecture output node id at most once in procedural.outputs.architectureMeshes.",
+            );
+            continue;
+        }
+        match index_by_id.get(mesh_id.as_str()) {
+            None => push_issue(
+                issues,
+                "procedural-output",
+                Some(mesh_id.clone()),
+                format!(
+                    "Procedural architectureMeshes output references missing operator '{mesh_id}'."
+                ),
+                "Point each entry in procedural.outputs.architectureMeshes to a declared 'architecture' operator id.",
+            ),
+            Some(&idx) if spec.operators[idx].kind != ProceduralOperatorKind::Architecture => {
+                let actual = spec.operators[idx].kind;
+                push_issue(
+                    issues,
+                    "procedural-output",
+                    Some(mesh_id.clone()),
+                    format!(
+                        "Procedural architecture output '{mesh_id}' has kind '{actual}' (expected 'architecture')."
+                    ),
+                    "Bind procedural.outputs.architectureMeshes entries only to 'architecture' operators.",
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    if spec.outputs.materials.len() > ProceduralLimits::MAX_OUTPUT_MATERIALS {
+        push_issue(
+            issues,
+            "procedural-output",
+            None,
+            format!(
+                "Too many procedural material outputs ({} > {}).",
+                spec.outputs.materials.len(),
+                ProceduralLimits::MAX_OUTPUT_MATERIALS
+            ),
+            format!(
+                "Reduce procedural.outputs.materials to at most {} entries.",
+                ProceduralLimits::MAX_OUTPUT_MATERIALS
+            ),
+        );
+    }
+
+    for (slot, mat_id) in &spec.outputs.materials {
+        if !is_valid_id(slot) {
+            push_issue(
+                issues,
+                "procedural-output",
+                Some(slot.clone()),
+                format!("Procedural material output slot '{slot}' has an invalid name."),
+                "Use an ASCII identifier starting with a letter or digit for material slot names.",
+            );
+        }
+        match index_by_id.get(mat_id.as_str()) {
+            None => push_issue(
+                issues,
+                "procedural-output",
+                Some(mat_id.clone()),
+                format!(
+                    "Procedural material output slot '{slot}' references missing operator '{mat_id}'."
+                ),
+                format!(
+                    "Point procedural.outputs.materials['{slot}'] to a declared 'material' operator id."
+                ),
+            ),
+            Some(&idx) if spec.operators[idx].kind != ProceduralOperatorKind::Material => {
+                let actual = spec.operators[idx].kind;
+                push_issue(
+                    issues,
+                    "procedural-output",
+                    Some(mat_id.clone()),
+                    format!(
+                        "Procedural material output slot '{slot}' references '{mat_id}' of kind '{actual}' (expected 'material')."
+                    ),
+                    "Bind procedural.outputs.materials values only to 'material' operators.",
+                );
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,6 +2046,22 @@ impl NodeValue {
 pub struct ProceduralEngine;
 
 impl ProceduralEngine {
+    /// Parses a JSON procedural recipe and returns a multi-issue validation report
+    /// with plain-language remediation steps.
+    pub fn validate_json(json: &str) -> ProceduralValidationReport {
+        match ProceduralSpec::from_json_str(json) {
+            Ok(spec) => spec.validate_report(),
+            Err(err) => ProceduralValidationReport {
+                issues: vec![ProceduralValidationIssue {
+                    code: "procedural-json".to_string(),
+                    node_id: None,
+                    message: format!("Failed to parse procedural JSON: {err}"),
+                    remediation: "Fix the JSON syntax and ensure procedural fields match docs/WORLD-FORMAT.md Section 11.".to_string(),
+                }],
+            },
+        }
+    }
+
     /// Parses, validates, and evaluates a JSON procedural recipe string.
     pub fn generate_from_json(json: &str) -> Result<GeneratedWorld, ProceduralError> {
         let spec = ProceduralSpec::from_json_str(json)?;
