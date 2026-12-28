@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -785,6 +786,7 @@ const CHECKPOINT_MANIFEST_VERSION: u32 = 1;
 pub struct CheckpointMeta {
     pub name: String,
     pub created_at_unix_secs: u64,
+    #[serde(default)]
     pub acl_epoch: u64,
     pub snapshot_bytes_len: usize,
     #[serde(default)]
@@ -804,7 +806,9 @@ struct CheckpointManifest {
 #[derive(Debug, Clone)]
 struct StoredCheckpoint {
     meta: CheckpointMeta,
-    snapshot_bytes: Vec<u8>,
+    /// Snapshot bytes retained in RAM only for in-memory stores (`storage_dir` is `None`)
+    /// or when `save()` falls back to memory after a disk write error.
+    snapshot_bytes: Option<Vec<u8>>,
 }
 
 /// Sanitizes an arbitrary checkpoint name into a safe, collision-free `.loro` filename
@@ -888,18 +892,22 @@ impl CheckpointStore {
             let safe_file = Path::new(&meta.file_name)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| checkpoint_blob_filename(&meta.name));
             meta.file_name = safe_file;
             let blob_path = checkpoints_dir.join(&meta.file_name);
-            if let Ok(snapshot_bytes) = std::fs::read(&blob_path) {
-                meta.snapshot_bytes_len = snapshot_bytes.len();
-                store.entries.insert(
-                    meta.name.clone(),
-                    StoredCheckpoint {
-                        meta,
-                        snapshot_bytes,
-                    },
-                );
+            if let Ok(file_meta) = std::fs::metadata(&blob_path) {
+                if file_meta.is_file() {
+                    meta.snapshot_bytes_len =
+                        usize::try_from(file_meta.len()).unwrap_or(usize::MAX);
+                    store.entries.insert(
+                        meta.name.clone(),
+                        StoredCheckpoint {
+                            meta,
+                            snapshot_bytes: None,
+                        },
+                    );
+                }
             }
         }
 
@@ -941,34 +949,39 @@ impl CheckpointStore {
         snapshot_bytes: Vec<u8>,
     ) -> CheckpointMeta {
         let name = name.into();
-        match self.save_persisted(
-            name.clone(),
-            acl_epoch,
-            now_unix_secs,
-            snapshot_bytes.clone(),
-            false,
-        ) {
-            Ok(meta) => meta,
-            Err(_) => {
-                let file_name = checkpoint_blob_filename(&name);
-                let meta = CheckpointMeta {
-                    name: name.clone(),
-                    created_at_unix_secs: now_unix_secs,
-                    acl_epoch,
-                    snapshot_bytes_len: snapshot_bytes.len(),
-                    automatic: false,
-                    file_name,
-                };
-                self.latest_name = Some(name.clone());
-                self.entries.insert(
-                    name,
-                    StoredCheckpoint {
-                        meta: meta.clone(),
-                        snapshot_bytes,
-                    },
-                );
-                meta
+        if self.storage_dir.is_some() {
+            match self.save_persisted_disk(
+                name.clone(),
+                acl_epoch,
+                now_unix_secs,
+                &snapshot_bytes,
+                false,
+            ) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    let file_name = checkpoint_blob_filename(&name);
+                    let meta = CheckpointMeta {
+                        name: name.clone(),
+                        created_at_unix_secs: now_unix_secs,
+                        acl_epoch,
+                        snapshot_bytes_len: snapshot_bytes.len(),
+                        automatic: false,
+                        file_name,
+                    };
+                    self.latest_name = Some(name.clone());
+                    self.entries.insert(
+                        name,
+                        StoredCheckpoint {
+                            meta: meta.clone(),
+                            snapshot_bytes: Some(snapshot_bytes),
+                        },
+                    );
+                    meta
+                }
             }
+        } else {
+            self.save_persisted(name, acl_epoch, now_unix_secs, snapshot_bytes, false)
+                .expect("in-memory checkpoint save cannot fail")
         }
     }
 
@@ -983,6 +996,39 @@ impl CheckpointStore {
         automatic: bool,
     ) -> Result<CheckpointMeta, WorldError> {
         let name = name.into();
+        if self.storage_dir.is_some() {
+            self.save_persisted_disk(name, acl_epoch, now_unix_secs, &snapshot_bytes, automatic)
+        } else {
+            let file_name = checkpoint_blob_filename(&name);
+            let meta = CheckpointMeta {
+                name: name.clone(),
+                created_at_unix_secs: now_unix_secs,
+                acl_epoch,
+                snapshot_bytes_len: snapshot_bytes.len(),
+                automatic,
+                file_name,
+            };
+            self.latest_name = Some(name.clone());
+            self.entries.insert(
+                name,
+                StoredCheckpoint {
+                    meta: meta.clone(),
+                    snapshot_bytes: Some(snapshot_bytes),
+                },
+            );
+            let _ = self.prune_automatic_locked();
+            Ok(meta)
+        }
+    }
+
+    fn save_persisted_disk(
+        &mut self,
+        name: String,
+        acl_epoch: u64,
+        now_unix_secs: u64,
+        snapshot_bytes: &[u8],
+        automatic: bool,
+    ) -> Result<CheckpointMeta, WorldError> {
         let file_name = checkpoint_blob_filename(&name);
         let meta = CheckpointMeta {
             name: name.clone(),
@@ -996,7 +1042,7 @@ impl CheckpointStore {
         // Write blob atomically BEFORE updating index.json so a crash mid-write
         // leaves the previous index and all prior checkpoints intact.
         if let Some(dir) = &self.storage_dir {
-            write_atomic(&dir.join(&file_name), &snapshot_bytes)
+            write_atomic(&dir.join(&file_name), snapshot_bytes)
                 .map_err(|e| WorldError::Io(e.to_string()))?;
         }
 
@@ -1005,7 +1051,7 @@ impl CheckpointStore {
             name,
             StoredCheckpoint {
                 meta: meta.clone(),
-                snapshot_bytes,
+                snapshot_bytes: None,
             },
         );
 
@@ -1014,6 +1060,22 @@ impl CheckpointStore {
         self.remove_pruned_files(&pruned_files);
 
         Ok(meta)
+    }
+
+    /// Saves a manual checkpoint with a deterministic timestamped `manual-<ts>` name.
+    pub fn save_manual_default(
+        &mut self,
+        acl_epoch: u64,
+        now_unix_secs: u64,
+        snapshot_bytes: Vec<u8>,
+    ) -> Result<CheckpointMeta, WorldError> {
+        let mut candidate = format!("manual-{now_unix_secs}");
+        let mut suffix = 1u32;
+        while self.entries.contains_key(&candidate) {
+            candidate = format!("manual-{now_unix_secs}-{suffix}");
+            suffix += 1;
+        }
+        self.save_persisted(candidate, acl_epoch, now_unix_secs, snapshot_bytes, false)
     }
 
     /// Saves an automatic checkpoint with a deterministic timestamped name and enforces
@@ -1048,8 +1110,50 @@ impl CheckpointStore {
         Ok(true)
     }
 
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.entries.get(name).map(|c| c.snapshot_bytes.as_slice())
+    /// Loads snapshot bytes for `name`, reading from disk on demand for disk-backed stores.
+    ///
+    /// Returns `Ok(None)` if no checkpoint with `name` exists in the store, or `Err(WorldError::Io)`
+    /// if the backing `.loro` blob was deleted or cannot be read from disk.
+    pub fn load(&self, name: &str) -> Result<Option<Vec<u8>>, WorldError> {
+        let Some(entry) = self.entries.get(name) else {
+            return Ok(None);
+        };
+        if let Some(bytes) = &entry.snapshot_bytes {
+            return Ok(Some(bytes.clone()));
+        }
+        let Some(dir) = &self.storage_dir else {
+            return Ok(None);
+        };
+        let blob_path = dir.join(&entry.meta.file_name);
+        let bytes = std::fs::read(&blob_path).map_err(|e| {
+            WorldError::Io(format!(
+                "failed to read checkpoint '{name}' blob {}: {e}",
+                blob_path.display()
+            ))
+        })?;
+        Ok(Some(bytes))
+    }
+
+    /// Retrieves snapshot bytes for `name`, borrowing from memory for in-memory stores or
+    /// reading from disk on demand for disk-backed stores.
+    pub fn get(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        let entry = self.entries.get(name)?;
+        if let Some(bytes) = &entry.snapshot_bytes {
+            return Some(Cow::Borrowed(bytes.as_slice()));
+        }
+        let dir = self.storage_dir.as_ref()?;
+        std::fs::read(dir.join(&entry.meta.file_name))
+            .ok()
+            .map(Cow::Owned)
+    }
+
+    /// Total snapshot blob bytes currently retained in RAM across all entries.
+    pub fn resident_blob_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter_map(|c| c.snapshot_bytes.as_ref())
+            .map(Vec::len)
+            .sum()
     }
 
     pub fn get_meta(&self, name: &str) -> Option<&CheckpointMeta> {
@@ -1058,6 +1162,17 @@ impl CheckpointStore {
 
     pub fn latest_name(&self) -> Option<&str> {
         self.latest_name.as_deref()
+    }
+
+    /// Returns `(name, snapshot_bytes)` for the latest saved checkpoint, reading from disk
+    /// on demand for disk-backed stores.
+    pub fn latest_checkpoint(&self) -> Option<(String, Vec<u8>)> {
+        let name = self
+            .latest_name
+            .clone()
+            .or_else(|| self.newest_entry_name())?;
+        let bytes = self.get(&name)?.into_owned();
+        Some((name, bytes))
     }
 
     pub fn list(&self) -> Vec<CheckpointMeta> {
@@ -1201,6 +1316,10 @@ impl AuthorizedWorldCrdt {
 
     pub fn local_id(&self) -> EndpointId {
         self.local_id
+    }
+
+    pub(crate) fn local_secret(&self) -> SecretKey {
+        self.local_secret.clone()
     }
 
     pub fn host_id(&self) -> EndpointId {
@@ -1436,6 +1555,47 @@ impl AuthorizedWorldCrdt {
         ))
     }
 
+    /// Host-only: export a host-signed authoritative delta (`ExportMode::updates(vv)`) in
+    /// response to a peer's `MSG_SYNC_REQ`.
+    pub fn export_authoritative_delta(
+        &self,
+        vv: &loro::VersionVector,
+    ) -> Result<SignedDiffEnvelope, WorldError> {
+        self.ensure_host()?;
+        let delta = self
+            .doc
+            .export(ExportMode::updates(vv))
+            .map_err(|e| WorldError::Loro(e.to_string()))?;
+        Ok(SignedDiffEnvelope::sign(
+            &self.local_secret,
+            DiffKind::AuthoritativeSnapshot,
+            self.acl.acl_epoch,
+            None,
+            delta,
+        ))
+    }
+
+    /// Export only operations authored by this peer's bound Loro `PeerID` in incremental update
+    /// format (never a snapshot and never containing foreign peer operations). Returns `Ok(None)`
+    /// when this peer has not authored any local operations yet.
+    pub fn export_local_updates(&self) -> Result<Option<Vec<u8>>, WorldError> {
+        let local_peer = peer_id_for_endpoint(&self.local_id);
+        let mut vv = self.doc.oplog_vv();
+        if vv.get(&local_peer).copied().unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        vv.remove(&local_peer);
+        let delta = self
+            .doc
+            .export(ExportMode::updates(&vv))
+            .map_err(|e| WorldError::Loro(e.to_string()))?;
+        if delta.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(delta))
+        }
+    }
+
     /// Host-only: save a named `ExportMode::Snapshot` checkpoint for one-step rollback.
     pub fn save_checkpoint(
         &mut self,
@@ -1469,9 +1629,8 @@ impl AuthorizedWorldCrdt {
         self.ensure_host()?;
         let snap_bytes = self
             .checkpoints
-            .get(name)
-            .ok_or_else(|| WorldError::CheckpointNotFound(name.to_string()))?
-            .to_vec();
+            .load(name)?
+            .ok_or_else(|| WorldError::CheckpointNotFound(name.to_string()))?;
 
         let restored = LoroDoc::new();
         restored

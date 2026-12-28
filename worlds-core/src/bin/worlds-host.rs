@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 use worlds_core::acl::current_unix_secs;
-use worlds_core::crdt::{CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 use worlds_core::identity::{
     default_state_dir, load_guest_world, load_hosted_world, save_guest_world, save_hosted_world,
     HostedWorldPersister, Identity,
@@ -27,6 +26,7 @@ use worlds_core::net::{
 };
 use worlds_core::terrain::PlanetParams;
 use worlds_core::world_doc::WorldDoc;
+use worlds_core::{CheckpointStore, DEFAULT_MAX_AUTO_CHECKPOINTS};
 
 fn seeded_world(owner: &str) -> WorldDoc {
     let world = WorldDoc::new(PlanetParams::default(), Manifold::Sphere, "My World", owner);
@@ -199,11 +199,11 @@ async fn main() {
                             .ok_or("usage: worlds-host checkpoint restore <name> [--state <dir>]")?;
                         let store = CheckpointStore::open(&state_dir, max_auto)?;
                         let snapshot = store
-                            .get(name)
+                            .load(name)?
                             .ok_or_else(|| format!("checkpoint '{name}' not found"))?;
                         let mut world = load_hosted_world(&state_dir)?
                             .unwrap_or_else(|| WorldDoc::from_doc(loro::LoroDoc::new()));
-                        world.replace_from_checkpoint_snapshot(snapshot)?;
+                        world.replace_from_checkpoint_snapshot(&snapshot)?;
                         save_hosted_world(&state_dir, &world)?;
                         println!(
                             "restored checkpoint '{}' ({} entities; {} editor grant(s) preserved)",

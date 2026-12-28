@@ -91,6 +91,31 @@
       border: 1px solid var(--border);
       color: var(--muted);
     }
+    button.pill,
+    button.pill-btn {
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      line-height: inherit;
+      background: var(--panel-alt);
+      border: 1px solid var(--border-control);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button.pill:hover,
+    button.pill-btn:hover { border-color: var(--accent); }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
     .pill.live {
       color: var(--teal);
       border-color: rgba(45, 212, 191, 0.4);
@@ -159,11 +184,25 @@
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      margin: 12px 0 16px;
+      margin: 8px 0 8px;
     }
     .friend-add-row input[type="text"] {
       flex: 1;
       min-width: 220px;
+    }
+    .field-hint {
+      margin: 0 0 14px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .password-row {
+      display: flex;
+      gap: 8px;
+      align-items: stretch;
+    }
+    .password-row input {
+      flex: 1;
+      min-width: 0;
     }
     .friend-row-title {
       display: flex;
@@ -348,7 +387,7 @@
       text-transform: uppercase;
       letter-spacing: 0.04em;
     }
-    input[type="text"], textarea {
+    input[type="text"], input[type="password"], textarea {
       width: 100%;
       background: #0c1224;
       border: 1px solid var(--border-control);
@@ -358,7 +397,7 @@
       font-size: 14px;
       font-family: inherit;
     }
-    input[type="text"]:focus, textarea:focus {
+    input[type="text"]:focus, input[type="password"]:focus, textarea:focus {
       border-color: var(--accent);
     }
     textarea {
@@ -399,6 +438,11 @@
       transition: background 0.15s, border-color 0.15s, transform 0.05s;
     }
     button:active { transform: translateY(1px); }
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+      transform: none;
+    }
     button:focus-visible,
     input:focus-visible,
     textarea:focus-visible {
@@ -563,6 +607,269 @@
       color: #fecaca;
     }
     .toast.visible { opacity: 1; transform: translateY(0); }
+    .discover-section {
+      margin-bottom: 22px;
+    }
+    .discover-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .discover-controls input[type="text"] {
+      flex: 1 1 200px;
+      min-width: 0;
+    }
+    .discover-select {
+      background: #0c1224;
+      border: 1px solid var(--border-control);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13px;
+      font-family: inherit;
+      max-width: 100%;
+    }
+    .discover-filter-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .tag-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      min-width: 0;
+    }
+    .tag-pill {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tag-pill:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .tag-pill.active {
+      background: rgba(79, 140, 255, 0.22);
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .maturity-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .maturity-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .maturity-toggle input {
+      accent-color: var(--accent);
+      margin: 0;
+    }
+    .feed-warnings {
+      display: grid;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .feed-warning-item {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    .discover-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+      gap: 16px;
+    }
+    .world-card {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      overflow: hidden;
+      min-width: 0;
+      transition: border-color 0.15s, transform 0.12s;
+    }
+    .world-card:hover {
+      border-color: rgba(79, 140, 255, 0.65);
+    }
+    .world-card.invalid-sig {
+      border-color: rgba(248, 113, 113, 0.6);
+    }
+    .world-thumb {
+      position: relative;
+      height: 144px;
+      background: linear-gradient(135deg, #1b2a4e, #0f1b33);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .world-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .world-thumb-media {
+      width: 100%;
+      height: 100%;
+    }
+    .world-thumb-art {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .world-thumb-badges {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      right: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 6px;
+      pointer-events: none;
+    }
+    .badge-verified {
+      color: #99f6e4;
+      background: rgba(13, 42, 46, 0.88);
+      border: 1px solid rgba(45, 212, 191, 0.55);
+    }
+    .badge-unsigned {
+      color: #fde68a;
+      background: rgba(51, 34, 8, 0.9);
+      border: 1px solid rgba(245, 158, 11, 0.6);
+    }
+    .badge-invalid {
+      color: #fecaca;
+      background: rgba(63, 16, 22, 0.92);
+      border: 1px solid rgba(248, 113, 113, 0.7);
+    }
+    .badge-maturity-g {
+      color: #bae6fd;
+      background: rgba(12, 34, 58, 0.88);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+    }
+    .badge-maturity-m {
+      color: #fde68a;
+      background: rgba(51, 34, 8, 0.9);
+      border: 1px solid rgba(245, 158, 11, 0.55);
+    }
+    .badge-maturity-a {
+      color: #fecaca;
+      background: rgba(63, 16, 22, 0.92);
+      border: 1px solid rgba(248, 113, 113, 0.65);
+    }
+    .world-card-body {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex: 1;
+      min-width: 0;
+    }
+    .world-card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      overflow-wrap: anywhere;
+    }
+    .world-card-meta {
+      font-size: 12px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+    .world-card-desc {
+      margin: 0;
+      font-size: 13px;
+      color: #cbd5e1;
+      flex: 1;
+      overflow-wrap: anywhere;
+    }
+    .world-card-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .world-card-tag {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(11, 16, 32, 0.65);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .world-card-tag:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .world-card-warning {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--danger-bg);
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+      font-size: 12px;
+    }
+    .world-card-footer {
+      padding: 0 14px 14px;
+    }
+    .world-card-footer button:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+    .feeds-drawer {
+      display: none;
+      margin-top: 8px;
+    }
+    .feeds-drawer.visible {
+      display: block;
+    }
+    .discover-panel.hidden {
+      display: none;
+    }
+    .feed-add-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 8px 0 14px;
+    }
+    .feed-add-row input[type="text"] {
+      flex: 1 1 200px;
+      min-width: 0;
+    }
     a:focus-visible,
     button:focus-visible,
     input:focus-visible,
@@ -596,7 +903,7 @@
         </div>
       </div>
       <div class="header-meta">
-        <span class="pill" id="profile-pill" style="cursor:pointer;" onclick="copyText(currentState && currentState.did ? currentState.did : (currentState && currentState.identity_fingerprint ? currentState.identity_fingerprint : ''), 'Player ID copied!')" title="Click to copy your player ID">Profile: loading…</span>
+        <button type="button" class="pill pill-btn" id="profile-pill" onclick="copyProfileId()" title="Copy your player ID">Profile: loading…</button>
         <span class="pill" id="presence-pill">
           <span class="status-dot online" id="local-status-dot"></span>
           <select class="status-select" id="presence-select" aria-label="Presence Status" onchange="setPresenceStatus(this.value)" style="border:none;background:transparent;padding:0 4px;">
@@ -612,7 +919,8 @@
     </header>
 
     <main>
-      <div class="banner-stack" id="social-banners" aria-live="polite"></div>
+      <div id="social-live-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <div class="banner-stack" id="social-banners"></div>
 
       <section class="card active-banner" id="active-banner">
         <div class="active-top">
@@ -620,7 +928,13 @@
             <div class="active-title" id="active-name">World Name</div>
             <div class="meta-grid" id="active-meta"></div>
           </div>
-          <div class="actions-row" style="margin-top:0;">
+          <div class="actions-row" style="margin-top:0; align-items:center;">
+            <select id="active-privacy-select" class="status-select" aria-label="Instance Privacy" onchange="updateActivePrivacy(this.value)" style="display:none; max-width:100%; padding:8px 10px; border-radius:10px; border:1px solid var(--border-control); background:var(--panel-alt); color:var(--text); font-size:13px;">
+              <option value="public">Public</option>
+              <option value="friends_plus">Friends+</option>
+              <option value="friends">Friends</option>
+              <option value="invite_only">Invite Only</option>
+            </select>
             <button type="button" class="btn-secondary" id="btn-reset-invite" onclick="rotateTopic()">Reset Invite Link</button>
             <button type="button" class="btn-warn" id="btn-toggle-lock" onclick="toggleLock()">Lock World</button>
             <button type="button" class="btn-danger" onclick="leaveWorld()">Leave World</button>
@@ -634,6 +948,20 @@
         <div class="clipboard-fallback" id="clipboard-fallback">
           <div>Automatic copy was blocked. Select and press Ctrl+C (or Cmd+C) to copy your invite link:</div>
           <input type="text" id="clipboard-fallback-input" readonly />
+        </div>
+        <div id="roster-panel" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;">
+            <div>
+              <strong style="font-size:14px;">Connected Visitors</strong>
+              <div style="font-size:12px; color:var(--muted);">Manage active guests or ban disruptive visitors without resetting your invite link.</div>
+            </div>
+            <span class="pill" id="roster-count-pill">0 / 16</span>
+          </div>
+          <div id="roster-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+          <div id="banned-peers-panel" style="display:none; margin-top:10px;">
+            <div style="font-size:12px; font-weight:600; color:var(--muted); margin-bottom:6px;">Session Bans</div>
+            <div id="banned-peers-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+          </div>
         </div>
         <div id="checkpoints-panel" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">
           <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
@@ -657,6 +985,65 @@
             </div>
           </div>
         </details>
+      </section>
+
+      <section class="card discover-section" id="discover-section" aria-label="Discover Public Worlds">
+        <div class="history-header">
+          <div>
+            <h2 style="margin-bottom:2px;">Discover Public Worlds</h2>
+            <p class="sub" style="margin:0;">Browse curated starter worlds and federated community directories. Join verified public worlds in one click.</p>
+          </div>
+          <div class="tabs" id="discover-tablist" role="tablist" aria-label="Discover views">
+            <button type="button" class="tab-btn active" id="tab-discover" role="tab" aria-selected="true" aria-controls="discover-browse-panel" tabindex="0" onclick="setDiscoverTab('browse')">Discover</button>
+            <button type="button" class="tab-btn" id="tab-discover-feeds" role="tab" aria-selected="false" aria-controls="discover-feeds-panel" tabindex="-1" onclick="setDiscoverTab('feeds')">Feeds &amp; Settings</button>
+          </div>
+        </div>
+
+        <div id="discover-browse-panel" class="discover-panel" role="tabpanel" aria-labelledby="tab-discover">
+          <div class="discover-controls">
+            <input type="text" id="discover-search" aria-label="Search public worlds" placeholder="Search worlds by title, description, owner, or tag…" oninput="scheduleDirectorySearch()" onkeydown="if(event.key==='Enter'){fetchDirectory();}" />
+            <select class="discover-select" id="discover-kind" aria-label="Filter by world kind" onchange="fetchDirectory()">
+              <option value="">All Kinds</option>
+              <option value="manifold">Manifold Worlds</option>
+              <option value="classic">Classic Packages</option>
+              <option value="live_grid">Live Grids</option>
+            </select>
+            <button type="button" class="btn-secondary" id="btn-discover-refresh" onclick="fetchDirectory()">Refresh</button>
+          </div>
+
+          <div class="discover-filter-row">
+            <div class="tag-pills" id="discover-tags-bar" aria-label="Filter by tag">
+              <button type="button" class="tag-pill active" onclick="selectDiscoverTag('')">All Tags</button>
+            </div>
+            <div class="maturity-group" role="group" aria-label="Maturity filter">
+              <span>Maturity:</span>
+              <label class="maturity-toggle"><input type="checkbox" id="mat-g" checked onchange="fetchDirectory()" /> G</label>
+              <label class="maturity-toggle"><input type="checkbox" id="mat-m" onchange="fetchDirectory()" /> M</label>
+              <label class="maturity-toggle"><input type="checkbox" id="mat-a" onchange="fetchDirectory()" /> A (Opt-in)</label>
+            </div>
+          </div>
+
+          <div class="feed-warnings" id="discover-feed-warnings" aria-live="polite"></div>
+
+          <div class="discover-grid" id="discover-grid">
+            <div class="empty-state">Loading public worlds…</div>
+          </div>
+        </div>
+
+        <div id="discover-feeds-panel" class="feeds-drawer" role="tabpanel" aria-labelledby="tab-discover-feeds">
+          <p class="sub" style="margin-bottom:10px;">Subscribe to community HTTP(S) directory feeds (<code>GET /v1/worlds/index.json</code>). Feed and entry Ed25519 signatures are verified automatically, and blocked authors/curators are hidden.</p>
+          <label class="field-label" for="feed-url-input">Add Community Directory Feed URL</label>
+          <div class="feed-add-row">
+            <input type="text" id="feed-url-input" placeholder="https://directory.example.org/v1/worlds/index.json" />
+            <input type="text" id="feed-name-input" placeholder="Optional feed label" style="flex:0 1 180px;" />
+            <button type="button" class="btn-primary" id="btn-add-feed" onclick="subscribeDirectoryFeed()">Subscribe Feed</button>
+          </div>
+          <div class="alert" id="feeds-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
+          <div class="field-label" style="margin-top:12px;">Active Directory Sources</div>
+          <div class="history-list" id="discover-feeds-list">
+            <div class="empty-state">Bundled Starter Catalog active. Add a community feed URL above to expand discovery.</div>
+          </div>
+        </div>
       </section>
 
       <div class="grid-2">
@@ -694,7 +1081,21 @@
             <div class="radius-badge" id="radius-value">64 m</div>
           </div>
 
-          <button type="button" class="btn-primary full-width" id="btn-host-world" onclick="hostWorld()">
+          <label class="field-label" for="world-privacy" style="margin-top:14px;">Instance Privacy</label>
+          <select id="world-privacy" style="width:100%; max-width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--border-control); background:var(--panel-alt); color:var(--text); font-size:14px;">
+            <option value="invite_only" selected>Invite Only — only invited guests</option>
+            <option value="friends">Friends — mutual friends only</option>
+            <option value="friends_plus">Friends+ — friends &amp; their guests</option>
+            <option value="public">Public — anyone with the link</option>
+          </select>
+
+          <label class="field-label" for="world-max-peers" style="margin-top:14px;">Max Visitors</label>
+          <div class="slider-row">
+            <input type="range" id="world-max-peers" min="1" max="64" step="1" value="16" oninput="updateCapacityLabel()" />
+            <div class="radius-badge" id="max-peers-value">16</div>
+          </div>
+
+          <button type="button" class="btn-primary full-width" id="btn-host-world" onclick="hostWorld()" style="margin-top:14px;">
             Create World &amp; Copy Invite Link
           </button>
           <div class="alert" id="host-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
@@ -721,7 +1122,7 @@
         <div class="history-header">
           <div>
             <h2 style="margin-bottom:2px;">Friends &amp; Live Presence</h2>
-            <p class="sub" style="margin:0;">Serverless DID-signed mutual friends over <code>iroh</code> (<code>linkpoint-worlds/social/1</code>). Join friends in one click or request an invite.</p>
+            <p class="sub" style="margin:0;">Connect directly with friends, see who is online, and join their worlds in one click or request an invite.</p>
           </div>
           <span class="pill" id="friends-count-pill">0 Friends</span>
         </div>
@@ -729,15 +1130,15 @@
         <div class="field-label">Your Shareable Friend Code</div>
         <div class="invite-box" style="margin-top:4px;">
           <code id="my-friend-code">lpfriend1_...</code>
-          <button type="button" class="btn-primary" onclick="copyText(currentState ? currentState.friend_code : '', 'Friend code copied!')">Copy Friend Code</button>
-          <button type="button" class="btn-secondary" onclick="copyText(currentState ? currentState.did : '', 'DID copied!')">Copy DID</button>
+          <button type="button" class="btn-primary" id="btn-copy-friend-code" onclick="copyText(currentState ? currentState.friend_code : '', 'Friend code copied!')">Copy Friend Code</button>
         </div>
 
-        <label class="field-label" for="friend-code-input" style="margin-top:14px;">Add Friend by Code or DID</label>
+        <label class="field-label" for="friend-code-input" style="margin-top:14px;">Add Friend by Friend Code</label>
         <div class="friend-add-row">
-          <input type="text" id="friend-code-input" placeholder="Paste lpfriend1_... friend code or did:key:z..." />
+          <input type="text" id="friend-code-input" aria-describedby="friend-code-hint" placeholder="Paste a Friend Code (starts with lpfriend1_)" />
           <button type="button" class="btn-primary" id="btn-send-friend-req" onclick="sendFriendRequest()">Send Friend Request</button>
         </div>
+        <p class="field-hint" id="friend-code-hint">Ask your friend to copy and share their Friend Code. A bare Player ID only works for friends you have already connected with.</p>
         <div class="alert" id="social-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
         <div class="history-list" id="friends-list">
@@ -745,19 +1146,22 @@
         </div>
 
         <details class="vault-details">
-          <summary>Encrypted Friends Backup &amp; Restore (lpvault/v1)</summary>
+          <summary>Encrypted Friends Backup &amp; Restore</summary>
           <div class="vault-grid">
             <div>
-              <label class="field-label" for="vault-passphrase">Vault Passphrase</label>
-              <input type="text" id="vault-passphrase" placeholder="Enter passphrase to seal or unlock lpvault/v1" />
+              <label class="field-label" for="vault-passphrase">Backup Passphrase</label>
+              <div class="password-row">
+                <input type="password" id="vault-passphrase" autocomplete="new-password" placeholder="Enter passphrase to lock or unlock your backup" />
+                <button type="button" class="btn-secondary" id="btn-toggle-vault-passphrase" aria-pressed="false" aria-controls="vault-passphrase" aria-label="Show backup passphrase" onclick="toggleVaultPassphraseVisibility()">Show</button>
+              </div>
               <div class="actions-row">
-                <button type="button" class="btn-secondary" onclick="exportFriendsVault()">Export Encrypted Vault</button>
-                <button type="button" class="btn-primary" onclick="importFriendsVault()">Restore Friends from Vault</button>
+                <button type="button" class="btn-secondary" onclick="exportFriendsVault()">Export Encrypted Backup</button>
+                <button type="button" class="btn-primary" onclick="importFriendsVault()">Restore Friends Backup</button>
               </div>
             </div>
             <div>
-              <label class="field-label" for="vault-b64">Encrypted Vault Blob (base64url)</label>
-              <textarea id="vault-b64" placeholder="Exported lpvault/v1 blob appears here, or paste a backup blob to restore…"></textarea>
+              <label class="field-label" for="vault-b64">Encrypted Backup Code</label>
+              <textarea id="vault-b64" placeholder="Your exported backup code appears here, or paste a saved backup to restore…"></textarea>
             </div>
           </div>
         </details>
@@ -769,7 +1173,7 @@
             <h2 style="margin-bottom:2px;">Recent &amp; Bookmarked Worlds</h2>
             <p class="sub" style="margin:0;">Rejoin saved worlds in one click, even after restarting your computer.</p>
           </div>
-          <div class="tabs" role="tablist" aria-label="Filter saved worlds">
+          <div class="tabs" id="history-tablist" role="tablist" aria-label="Filter saved worlds">
             <button type="button" class="tab-btn active" id="tab-all" role="tab" aria-selected="true" aria-controls="history-list" tabindex="0" onclick="setHistoryFilter('all')">All</button>
             <button type="button" class="tab-btn" id="tab-bookmarked" role="tab" aria-selected="false" aria-controls="history-list" tabindex="-1" onclick="setHistoryFilter('bookmarked')">Bookmarked</button>
           </div>
@@ -790,6 +1194,18 @@
     </main>
   </div>
 
+  <dialog class="modal-dialog" id="unsigned-join-modal" aria-labelledby="unsigned-modal-title" aria-describedby="unsigned-modal-desc">
+    <div class="modal">
+      <h3 id="unsigned-modal-title" tabindex="-1">Join Unsigned World?</h3>
+      <p id="unsigned-modal-desc">This directory entry is unsigned and could not be cryptographically verified. Only continue if you trust the community feed.</p>
+      <div class="preview-box visible" id="unsigned-modal-preview" style="margin-bottom:14px;"></div>
+      <div class="actions-row" style="justify-content:flex-end;">
+        <button type="button" class="btn-secondary" id="btn-unsigned-cancel" onclick="closeUnsignedModal()">Cancel</button>
+        <button type="button" class="btn-warn" id="btn-unsigned-confirm" onclick="confirmUnsignedJoin()">Continue &amp; Join</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog class="modal-dialog" id="ipc-modal" aria-labelledby="ipc-modal-title" aria-describedby="ipc-modal-desc">
     <div class="modal">
       <h3 id="ipc-modal-title" tabindex="-1">Incoming World Invite</h3>
@@ -802,14 +1218,49 @@
     </div>
   </dialog>
 
+  <dialog class="modal-dialog" id="social-confirm-modal" aria-labelledby="social-confirm-title" aria-describedby="social-confirm-desc">
+    <div class="modal">
+      <h3 id="social-confirm-title" tabindex="-1">Confirm Action</h3>
+      <p id="social-confirm-desc"></p>
+      <div class="actions-row" style="justify-content:flex-end;">
+        <button type="button" class="btn-secondary" id="btn-social-confirm-cancel" onclick="closeSocialConfirmModal()">Cancel</button>
+        <button type="button" class="btn-danger" id="btn-social-confirm-ok" onclick="confirmSocialAction()">Confirm</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal-dialog" id="restore-checkpoint-modal" aria-labelledby="restore-modal-title" aria-describedby="restore-modal-desc">
+    <div class="modal">
+      <h3 id="restore-modal-title" tabindex="-1">Restore Checkpoint?</h3>
+      <p id="restore-modal-desc">Restoring <strong id="restore-modal-name"></strong> will replace the live world state for everyone currently in the session. Current editor permissions will be preserved.</p>
+      <div class="actions-row" style="justify-content:flex-end;">
+        <button type="button" class="btn-secondary" id="btn-restore-cancel" onclick="closeRestoreCheckpointModal()">Cancel</button>
+        <button type="button" class="btn-danger" id="btn-restore-confirm" onclick="confirmRestoreCheckpoint()">Restore Checkpoint</button>
+      </div>
+    </div>
+  </dialog>
+
   <script>
     let selectedManifold = 'sphere';
     let historyFilter = 'all';
+    let discoverTab = 'browse';
+    let selectedDiscoverTag = '';
+    let discoverSearchTimer = null;
+    let lastDirectoryData = null;
+    let pendingUnsignedEntry = null;
     let currentState = null;
-    let lastHistorySnapshotKey = null;
+    const reconcileSnapshots = new WeakMap();
+    const reconcilePendingFocus = new WeakMap();
     let lastActiveMetaKey = null;
     let lastIpcModalKey = null;
+    let lastCheckpointsKey = null;
     let ipcModalReturnFocusEl = null;
+    let socialConfirmReturnFocusEl = null;
+    let pendingSocialConfirm = null;
+    const seenSocialBannerKeys = new Set();
+    const inFlightSocialActions = new Set();
+    let pendingRestoreCheckpointName = null;
+    let restoreModalReturnFocusEl = null;
     let toastTimer = null;
 
     function formatShape(kind) {
@@ -840,6 +1291,34 @@
       document.getElementById('radius-value').textContent = `${r} m`;
       const circ = Math.round(2 * Math.PI * r);
       document.getElementById('circumference-label').textContent = `(~${circ} m around)`;
+    }
+
+    function updateCapacityLabel() {
+      const cap = Number(document.getElementById('world-max-peers').value);
+      document.getElementById('max-peers-value').textContent = `${cap}`;
+    }
+
+    function formatPrivacyLabel(privacy) {
+      switch (privacy) {
+        case 'public': return 'Public';
+        case 'friends_plus': return 'Friends+';
+        case 'friends': return 'Friends';
+        case 'invite_only': return 'Invite Only';
+        default: return 'Invite Only';
+      }
+    }
+
+    function formatRoleLabel(role) {
+      switch (role) {
+        case 'owner': return 'Owner';
+        case 'editor': return 'Editor';
+        default: return 'Visitor';
+      }
+    }
+
+    function shortEndpointId(id) {
+      if (!id) return '';
+      return id.length > 18 ? `${id.slice(0, 8)}…${id.slice(-6)}` : id;
     }
 
     function showToast(msg, isError = false) {
@@ -906,11 +1385,362 @@
       return await res.json();
     }
 
+    function setDiscoverTab(tab) {
+      discoverTab = tab;
+      const browseBtn = document.getElementById('tab-discover');
+      const feedsBtn = document.getElementById('tab-discover-feeds');
+      const browsePanel = document.getElementById('discover-browse-panel');
+      const feedsPanel = document.getElementById('discover-feeds-panel');
+      const isBrowse = tab === 'browse';
+      browseBtn.classList.toggle('active', isBrowse);
+      browseBtn.setAttribute('aria-selected', String(isBrowse));
+      browseBtn.setAttribute('tabindex', isBrowse ? '0' : '-1');
+      feedsBtn.classList.toggle('active', !isBrowse);
+      feedsBtn.setAttribute('aria-selected', String(!isBrowse));
+      feedsBtn.setAttribute('tabindex', !isBrowse ? '0' : '-1');
+      browsePanel.classList.toggle('hidden', !isBrowse);
+      feedsPanel.classList.toggle('visible', !isBrowse);
+    }
+
+    function scheduleDirectorySearch() {
+      if (discoverSearchTimer) clearTimeout(discoverSearchTimer);
+      discoverSearchTimer = setTimeout(() => {
+        fetchDirectory();
+      }, 250);
+    }
+
+    function selectDiscoverTag(tag) {
+      selectedDiscoverTag = selectedDiscoverTag === tag ? '' : tag;
+      fetchDirectory();
+    }
+
+    function getSelectedMaturities() {
+      const mats = [];
+      if (document.getElementById('mat-g')?.checked) mats.push('G');
+      if (document.getElementById('mat-m')?.checked) mats.push('M');
+      if (document.getElementById('mat-a')?.checked) mats.push('A');
+      if (mats.length === 0) {
+        const gEl = document.getElementById('mat-g');
+        if (gEl) gEl.checked = true;
+        mats.push('G');
+      }
+      return mats;
+    }
+
+    function buildDiscoverQueryString() {
+      const params = new URLSearchParams();
+      const q = (document.getElementById('discover-search')?.value || '').trim();
+      const kind = (document.getElementById('discover-kind')?.value || '').trim();
+      const mats = getSelectedMaturities();
+      if (q) params.set('q', q);
+      if (kind) params.set('kind', kind);
+      if (selectedDiscoverTag) params.set('tag', selectedDiscoverTag);
+      params.set('maturity', mats.join(','));
+      params.set('page', '1');
+      params.set('limit', '24');
+      return params.toString();
+    }
+
+    async function fetchDirectory() {
+      const grid = document.getElementById('discover-grid');
+      try {
+        const qs = buildDiscoverQueryString();
+        const res = await fetch(`/api/directory?${qs}`);
+        if (!res.ok) {
+          if (grid) {
+            grid.innerHTML = '<div class="empty-state">Directory service unavailable in this preview.</div>';
+          }
+          return;
+        }
+        const data = await res.json();
+        if (!data || !data.ok) {
+          if (grid) {
+            grid.innerHTML = `<div class="empty-state">${escapeHtml((data && data.error) || 'Could not load public worlds.')}</div>`;
+          }
+          return;
+        }
+        lastDirectoryData = data;
+        renderDirectory(data);
+      } catch (_) {
+        if (grid) {
+          grid.innerHTML = '<div class="empty-state">Directory service unavailable. Starter worlds will appear once connected.</div>';
+        }
+      }
+    }
+
+    function fallbackArtworkSvg(entry) {
+      const shape = (entry.manifold && entry.manifold.shape) || entry.entryKind || 'sphere';
+      let hash = 0;
+      const key = String(entry.entryId || entry.title || 'world');
+      for (let i = 0; i < key.length; i++) {
+        hash = ((hash << 5) - hash + key.charCodeAt(i)) | 0;
+      }
+      const palettes = [
+        ['#1e3a8a', '#0f766e', '#38bdf8'],
+        ['#312e81', '#0e7490', '#2dd4bf'],
+        ['#1e293b', '#3b0764', '#a78bfa'],
+        ['#14532d', '#1e3a8a', '#34d399'],
+        ['#431407', '#1e1b4b', '#fbbf24'],
+      ];
+      const [c1, c2, accent] = palettes[Math.abs(hash) % palettes.length];
+      let glyph = `<circle cx="160" cy="74" r="36" fill="none" stroke="${accent}" stroke-width="2.5" opacity="0.9"/><ellipse cx="160" cy="74" rx="36" ry="14" fill="none" stroke="${accent}" stroke-width="1.6" opacity="0.65"/><ellipse cx="160" cy="74" rx="14" ry="36" fill="none" stroke="${accent}" stroke-width="1.6" opacity="0.65"/>`;
+      if (shape === 'ring') {
+        glyph = `<ellipse cx="160" cy="76" rx="54" ry="22" fill="none" stroke="${accent}" stroke-width="3" opacity="0.9"/><ellipse cx="160" cy="76" rx="32" ry="11" fill="none" stroke="${accent}" stroke-width="1.8" opacity="0.65"/>`;
+      } else if (shape === 'flat' || shape === 'live_grid') {
+        glyph = `<polygon points="160,40 220,74 160,108 100,74" fill="none" stroke="${accent}" stroke-width="2.5" opacity="0.9"/><line x1="130" y1="57" x2="190" y2="91" stroke="${accent}" stroke-width="1.4" opacity="0.5"/><line x1="190" y1="57" x2="130" y2="91" stroke="${accent}" stroke-width="1.4" opacity="0.5"/>`;
+      }
+      return `<div class="world-thumb-art" style="background:linear-gradient(135deg, ${c1}, ${c2});"><svg aria-hidden="true" viewBox="0 0 320 144" width="100%" height="100%" preserveAspectRatio="xMidYMid slice">${glyph}</svg></div>`;
+    }
+
+    function formatEntryKindBadge(entry) {
+      if (entry.entryKind === 'manifold_ticket' && entry.manifold) {
+        return `${formatShape(entry.manifold.shape)} · ${Math.round(entry.manifold.radius || 64)} m`;
+      }
+      if (entry.entryKind === 'live_grid') return 'Live Grid';
+      if (entry.entryKind === 'lpworld_package') return 'Classic Package';
+      if (entry.entryKind === 'lan_invite') return 'LAN World';
+      return 'World';
+    }
+
+    function verificationBadgeHtml(entry) {
+      const state = entry.verification_state || 'unsigned';
+      if (state === 'verified') {
+        return '<span class="pill badge-verified" title="Ed25519 feed and entry signatures verified">✓ Verified</span>';
+      }
+      if (state === 'invalid_signature') {
+        return '<span class="pill badge-invalid" title="Ed25519 signature verification failed">✕ Invalid Signature</span>';
+      }
+      return '<span class="pill badge-unsigned" title="This listing is unsigned">⚠ Unsigned</span>';
+    }
+
+    function maturityBadgeHtml(maturity) {
+      const m = String(maturity || 'G').toUpperCase();
+      const cls = m === 'A' ? 'badge-maturity-a' : m === 'M' ? 'badge-maturity-m' : 'badge-maturity-g';
+      return `<span class="pill ${cls}">${escapeHtml(m)}</span>`;
+    }
+
+    function renderDirectory(data) {
+      // 1. Tag pills
+      const tagsBar = document.getElementById('discover-tags-bar');
+      if (tagsBar) {
+        const tags = Array.isArray(data.available_tags) ? data.available_tags : [];
+        const pills = [
+          `<button type="button" class="tag-pill ${selectedDiscoverTag === '' ? 'active' : ''}" onclick="selectDiscoverTag('')">All Tags</button>`,
+        ];
+        for (const tag of tags.slice(0, 14)) {
+          const isActive = selectedDiscoverTag.toLowerCase() === tag.toLowerCase();
+          pills.push(`<button type="button" class="tag-pill ${isActive ? 'active' : ''}" onclick="selectDiscoverTag('${escapeHtml(tag)}')">#${escapeHtml(tag)}</button>`);
+        }
+        tagsBar.innerHTML = pills.join('');
+      }
+
+      // 2. Non-blocking feed warnings
+      const warningsEl = document.getElementById('discover-feed-warnings');
+      const statuses = Array.isArray(data.feed_statuses) ? data.feed_statuses : [];
+      if (warningsEl) {
+        const failed = statuses.filter(s => !s.ok);
+        warningsEl.innerHTML = failed.map(s => `
+          <div class="feed-warning-item" role="status">
+            <strong>Feed unavailable (${escapeHtml(s.name || s.url)}):</strong> ${escapeHtml(s.error || 'Could not reach remote directory')}. Showing bundled starter catalog${s.using_cache ? ' and cached entries' : ''}.
+          </div>
+        `).join('');
+      }
+
+      // 3. Feeds drawer list
+      const feedsListEl = document.getElementById('discover-feeds-list');
+      if (feedsListEl) {
+        const rows = statuses.map(s => `
+          <div class="history-item">
+            <div class="history-info" style="min-width:0;">
+              <strong>
+                ${escapeHtml(s.name || s.url)}
+                <span class="pill ${s.ok ? 'live' : 'locked'}" style="margin-left:6px;">${s.ok ? 'Online' : (s.using_cache ? 'Cached' : 'Offline')}</span>
+                ${s.is_starter ? '<span class="pill" style="margin-left:6px;">Bundled</span>' : ''}
+              </strong>
+              <small style="overflow-wrap:anywhere;">${escapeHtml(s.url)} · ${s.entry_count} world(s)${s.error ? ` · ${escapeHtml(s.error)}` : ''}</small>
+            </div>
+            ${!s.is_starter ? `<div class="actions-row" style="margin-top:0;"><button type="button" class="btn-danger" onclick="unsubscribeDirectoryFeed('${escapeHtml(s.url)}')">Remove</button></div>` : ''}
+          </div>
+        `);
+        feedsListEl.innerHTML = rows.length > 0
+          ? rows.join('')
+          : '<div class="empty-state">No directory feeds configured.</div>';
+      }
+
+      // 4. World preview cards
+      const grid = document.getElementById('discover-grid');
+      if (!grid) return;
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      if (entries.length === 0) {
+        grid.innerHTML = '<div class="empty-state">No public worlds match your current search or filter settings.</div>';
+        return;
+      }
+
+      grid.innerHTML = entries.map((entry, idx) => {
+        const isInvalid = entry.verification_state === 'invalid_signature';
+        const isUnsigned = entry.verification_state === 'unsigned';
+        const hasTile = Boolean(entry.mapTileUrl && (entry.mapTileUrl.startsWith('http://') || entry.mapTileUrl.startsWith('https://')));
+        const thumbContent = hasTile
+          ? `<img src="/api/directory/tile?url=${encodeURIComponent(entry.mapTileUrl)}" loading="lazy" alt="${escapeHtml(entry.title)} preview" onerror="this.parentElement.innerHTML = fallbackArtworkSvg(lastDirectoryData.entries[${idx}])" />`
+          : fallbackArtworkSvg(entry);
+
+        const tagsHtml = (entry.tags || []).slice(0, 5).map(t =>
+          `<button type="button" class="world-card-tag" onclick="selectDiscoverTag('${escapeHtml(t)}')">#${escapeHtml(t)}</button>`
+        ).join('');
+
+        let actionHtml = '';
+        if (isInvalid) {
+          actionHtml = '<button type="button" class="btn-danger full-width" disabled>Join Blocked — Invalid Signature</button>';
+        } else if (entry.entryKind === 'manifold_ticket' && entry.manifold && entry.manifold.ticket) {
+          if (isUnsigned) {
+            actionHtml = `<button type="button" class="btn-warn full-width" onclick="handleDiscoverJoinClick(${idx})">Join World (Unsigned)</button>`;
+          } else {
+            actionHtml = `<button type="button" class="btn-primary full-width" onclick="handleDiscoverJoinClick(${idx})">Join World</button>`;
+          }
+        } else if (entry.entryKind === 'live_grid' && entry.grid && (entry.grid.slurl || entry.grid.loginUri)) {
+          const dest = entry.grid.slurl || entry.grid.loginUri;
+          actionHtml = `<button type="button" class="btn-secondary full-width" onclick="copyText('${escapeHtml(dest)}', 'Grid address copied!')">Copy Grid Address</button>`;
+        } else {
+          actionHtml = '<button type="button" class="btn-secondary full-width" disabled>Requires Classic Viewer</button>';
+        }
+
+        return `
+          <article class="world-card ${isInvalid ? 'invalid-sig' : ''}" data-entry-id="${escapeHtml(entry.entryId)}">
+            <div class="world-thumb">
+              <div class="world-thumb-media">${thumbContent}</div>
+              <div class="world-thumb-badges">
+                ${verificationBadgeHtml(entry)}
+                ${maturityBadgeHtml(entry.maturity)}
+              </div>
+            </div>
+            <div class="world-card-body">
+              <h3 class="world-card-title">${escapeHtml(entry.title)}</h3>
+              <div class="world-card-meta">
+                ${escapeHtml(formatEntryKindBadge(entry))}${entry.owner ? ` · by ${escapeHtml(entry.owner)}` : ''} · ${escapeHtml(entry.feed_name || 'Directory')}
+              </div>
+              <p class="world-card-desc">${escapeHtml(entry.description || 'Public Linkpoint world.')}</p>
+              ${tagsHtml ? `<div class="world-card-tags">${tagsHtml}</div>` : ''}
+              ${isInvalid ? '<div class="world-card-warning">Security warning: Cryptographic signature verification failed. Joining this world is blocked.</div>' : ''}
+            </div>
+            <div class="world-card-footer">
+              ${actionHtml}
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
+    function handleDiscoverJoinClick(index) {
+      if (!lastDirectoryData || !Array.isArray(lastDirectoryData.entries)) return;
+      const entry = lastDirectoryData.entries[index];
+      if (!entry || !entry.join_allowed) {
+        showToast('Joining blocked: invalid cryptographic signature.', true);
+        return;
+      }
+      if (entry.requires_unsigned_confirmation) {
+        pendingUnsignedEntry = entry;
+        const preview = document.getElementById('unsigned-modal-preview');
+        if (preview) {
+          preview.innerHTML = `
+            <strong>${escapeHtml(entry.title)}</strong>
+            <div class="meta-grid" style="margin-top:6px;">
+              <span class="pill badge-unsigned">⚠ Unsigned</span>
+              <span class="pill">${escapeHtml(formatEntryKindBadge(entry))}</span>
+              <span class="pill">${escapeHtml(entry.feed_name || 'Community Feed')}</span>
+            </div>`;
+        }
+        const modal = document.getElementById('unsigned-join-modal');
+        if (modal && !modal.open) {
+          modal.showModal();
+        }
+        return;
+      }
+      joinDiscoverWorld(entry);
+    }
+
+    function closeUnsignedModal() {
+      pendingUnsignedEntry = null;
+      const modal = document.getElementById('unsigned-join-modal');
+      if (modal && modal.open) {
+        modal.close();
+      }
+    }
+
+    async function confirmUnsignedJoin() {
+      const entry = pendingUnsignedEntry;
+      closeUnsignedModal();
+      if (entry) {
+        await joinDiscoverWorld(entry);
+      }
+    }
+
+    async function joinDiscoverWorld(entry) {
+      if (!entry || !entry.manifold || !entry.manifold.ticket) {
+        showToast('This world entry does not contain a joinable manifold ticket.', true);
+        return;
+      }
+      const res = await api('/api/join', {
+        input: entry.manifold.ticket,
+        guest_name: (currentState && currentState.display_name) || 'Explorer',
+        world_name: entry.title,
+        manifold: entry.manifold.shape || 'sphere',
+        radius: Number(entry.manifold.radius || 64),
+        world_seed: entry.manifold.seed || '0',
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Could not join world.', true);
+        return;
+      }
+      showToast(`Joined "${res.world.world_name}"!`);
+      await refreshState();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    async function subscribeDirectoryFeed() {
+      setAlert('feeds-alert', '', '');
+      const urlInput = document.getElementById('feed-url-input');
+      const nameInput = document.getElementById('feed-name-input');
+      const url = (urlInput?.value || '').trim();
+      const name = (nameInput?.value || '').trim();
+      if (!url) {
+        setAlert('feeds-alert', 'error', 'Enter an http:// or https:// directory feed URL.');
+        return;
+      }
+      const res = await api('/api/directory/feeds', { action: 'add', url, name });
+      if (!res.ok) {
+        setAlert('feeds-alert', 'error', res.error || 'Could not add directory feed.');
+        return;
+      }
+      if (urlInput) urlInput.value = '';
+      if (nameInput) nameInput.value = '';
+      setAlert('feeds-alert', 'ok', 'Subscribed to community directory feed.');
+      await fetchDirectory();
+    }
+
+    async function unsubscribeDirectoryFeed(url) {
+      setAlert('feeds-alert', '', '');
+      const res = await api('/api/directory/feeds', { action: 'remove', url });
+      if (!res.ok) {
+        setAlert('feeds-alert', 'error', res.error || 'Could not remove directory feed.');
+        return;
+      }
+      showToast('Directory feed removed.');
+      await fetchDirectory();
+    }
+
     async function hostWorld() {
       setAlert('host-alert', '', '');
       const world_name = document.getElementById('world-title').value.trim();
       const radius = Number(document.getElementById('world-radius').value);
-      const res = await api('/api/host', { world_name, manifold: selectedManifold, radius });
+      const privacy = document.getElementById('world-privacy').value;
+      const max_peers = Number(document.getElementById('world-max-peers').value);
+      const res = await api('/api/host', {
+        world_name,
+        manifold: selectedManifold,
+        radius,
+        privacy,
+        max_peers,
+      });
       if (!res.ok) {
         setAlert('host-alert', 'error', res.error || 'Could not create world.');
         return;
@@ -976,20 +1806,56 @@
 
     async function rotateTopic() {
       const res = await api('/api/rotate-topic', {});
-      if (res.ok) {
-        showToast('Invite link reset — older invite links will no longer work.');
-        await refreshState();
+      if (!res.ok) {
+        showToast(res.error || 'Could not reset invite link.', true);
+        return;
       }
+      showToast('Invite link reset — older invite links will no longer work.');
+      await refreshState();
     }
 
     async function toggleLock() {
       if (!currentState || !currentState.session) return;
       const next = !currentState.session.world.locked;
       const res = await api('/api/lock', { locked: next });
-      if (res.ok) {
-        showToast(next ? 'World locked — new visitors cannot join.' : 'World unlocked.');
-        await refreshState();
+      if (!res.ok) {
+        showToast(res.error || 'Could not update world lock.', true);
+        return;
       }
+      showToast(next ? 'World locked — new visitors cannot join.' : 'World unlocked.');
+      await refreshState();
+    }
+
+    async function updateActivePrivacy(privacy) {
+      const res = await api('/api/privacy', { privacy });
+      if (!res.ok) {
+        showToast(res.error || 'Could not update instance privacy.', true);
+        return;
+      }
+      showToast(`Instance privacy set to ${formatPrivacyLabel(privacy)}.`);
+      await refreshState();
+    }
+
+    async function kickPeer(endpointId, label) {
+      const res = await api('/api/moderation/kick', { endpoint_id: endpointId });
+      if (!res.ok) {
+        showToast(res.error || 'Could not kick visitor.', true);
+        return;
+      }
+      showToast(`Kicked ${label || shortEndpointId(endpointId)}.`);
+      await refreshState();
+    }
+
+    async function banPeer(endpointId, banned, label) {
+      const res = await api('/api/moderation/ban', { endpoint_id: endpointId, banned });
+      if (!res.ok) {
+        showToast(res.error || 'Could not update session ban.', true);
+        return;
+      }
+      showToast(banned
+        ? `Banned ${label || shortEndpointId(endpointId)} for this session.`
+        : `Unbanned ${shortEndpointId(endpointId)}.`);
+      await refreshState();
     }
 
     async function leaveWorld() {
@@ -1003,7 +1869,7 @@
       const name = input ? input.value.trim() : '';
       const res = await api('/api/checkpoints/save', name ? { name } : {});
       if (!res.ok) {
-        showToast(res.error || 'Could not save checkpoint.');
+        showToast(res.error || 'Could not save checkpoint.', true);
         return;
       }
       if (input) input.value = '';
@@ -1011,10 +1877,51 @@
       await refreshState();
     }
 
-    async function restoreCheckpoint(name) {
+    function openRestoreCheckpointModal(name, triggerEl) {
+      const modal = document.getElementById('restore-checkpoint-modal');
+      const nameEl = document.getElementById('restore-modal-name');
+      if (!modal || !nameEl) return;
+      pendingRestoreCheckpointName = name;
+      restoreModalReturnFocusEl = triggerEl instanceof HTMLElement
+        ? triggerEl
+        : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      nameEl.textContent = `"${name}"`;
+      if (!modal.open) {
+        modal.showModal();
+      }
+      const cancelBtn = document.getElementById('btn-restore-cancel');
+      if (cancelBtn) cancelBtn.focus();
+    }
+
+    function closeRestoreCheckpointModal() {
+      const modal = document.getElementById('restore-checkpoint-modal');
+      pendingRestoreCheckpointName = null;
+      if (modal && modal.open) {
+        modal.close();
+      }
+      const target = restoreModalReturnFocusEl;
+      restoreModalReturnFocusEl = null;
+      if (target && target.isConnected) {
+        target.focus();
+      }
+    }
+
+    async function confirmRestoreCheckpoint() {
+      const name = pendingRestoreCheckpointName;
+      closeRestoreCheckpointModal();
+      if (!name) return;
+      await executeRestoreCheckpoint(name);
+    }
+
+    function restoreCheckpoint(name, triggerEl) {
+      if (!name) return;
+      openRestoreCheckpointModal(name, triggerEl);
+    }
+
+    async function executeRestoreCheckpoint(name) {
       const res = await api('/api/checkpoints/restore', { name });
       if (!res.ok) {
-        showToast(res.error || 'Could not restore checkpoint.');
+        showToast(res.error || 'Could not restore checkpoint.', true);
         return;
       }
       showToast(`Restored checkpoint "${name}".`);
@@ -1085,6 +1992,82 @@
       await refreshState();
     }
 
+    function copyProfileId() {
+      const id = currentState && currentState.did
+        ? currentState.did
+        : (currentState && currentState.identity_fingerprint ? currentState.identity_fingerprint : '');
+      copyText(id, 'Player ID copied!');
+    }
+
+    function toggleVaultPassphraseVisibility() {
+      const input = document.getElementById('vault-passphrase');
+      const btn = document.getElementById('btn-toggle-vault-passphrase');
+      if (!input || !btn) return;
+      const reveal = input.type === 'password';
+      input.type = reveal ? 'text' : 'password';
+      btn.setAttribute('aria-pressed', String(reveal));
+      btn.setAttribute('aria-label', reveal ? 'Hide backup passphrase' : 'Show backup passphrase');
+      btn.textContent = reveal ? 'Hide' : 'Show';
+    }
+
+    function openSocialConfirmModal(config) {
+      const modal = document.getElementById('social-confirm-modal');
+      if (!modal) return;
+      pendingSocialConfirm = config;
+      socialConfirmReturnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      document.getElementById('social-confirm-title').textContent = config.title;
+      document.getElementById('social-confirm-desc').textContent = config.description;
+      const okBtn = document.getElementById('btn-social-confirm-ok');
+      okBtn.textContent = config.confirmLabel || 'Confirm';
+      if (!modal.open) {
+        modal.showModal();
+      }
+      const cancelBtn = document.getElementById('btn-social-confirm-cancel');
+      if (cancelBtn) cancelBtn.focus();
+    }
+
+    function closeSocialConfirmModal(restoreFocus = true) {
+      const modal = document.getElementById('social-confirm-modal');
+      pendingSocialConfirm = null;
+      if (modal && modal.open) {
+        modal.close();
+      }
+      const target = socialConfirmReturnFocusEl;
+      socialConfirmReturnFocusEl = null;
+      if (restoreFocus && target && target.isConnected) {
+        target.focus();
+      }
+    }
+
+    async function confirmSocialAction() {
+      const action = pendingSocialConfirm;
+      closeSocialConfirmModal(false);
+      if (action && typeof action.onConfirm === 'function') {
+        await action.onConfirm();
+      }
+    }
+
+    async function runSocialAction(actionKey, fn) {
+      if (inFlightSocialActions.has(actionKey)) {
+        return;
+      }
+      inFlightSocialActions.add(actionKey);
+      renderSocial();
+      try {
+        await fn();
+      } finally {
+        inFlightSocialActions.delete(actionKey);
+        renderSocial();
+      }
+    }
+
+    function announceSocialEvents(messages) {
+      if (!messages || messages.length === 0) return;
+      const announcer = document.getElementById('social-live-announcer');
+      if (!announcer) return;
+      announcer.textContent = messages.join(' ');
+    }
+
     async function setPresenceStatus(status) {
       const res = await api('/api/social/status', { status });
       if (!res.ok) {
@@ -1098,109 +2081,168 @@
     async function sendFriendRequest() {
       setAlert('social-alert', '', '');
       const inputEl = document.getElementById('friend-code-input');
+      const sendBtn = document.getElementById('btn-send-friend-req');
       const input = inputEl.value.trim();
       if (!input) {
-        setAlert('social-alert', 'error', 'Paste a friend code (lpfriend1_...) or DID first.');
+        setAlert('social-alert', 'error', 'Paste a Friend Code first.');
         return;
       }
-      const res = await api('/api/social/friend-request', { input });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not send friend request.');
+      const knownFriend = Boolean(
+        currentState &&
+        Array.isArray(currentState.friends) &&
+        currentState.friends.some(f => f.peer_did === input)
+      );
+      if (!input.startsWith('lpfriend1_') && !knownFriend) {
+        setAlert(
+          'social-alert',
+          'error',
+          'New friends need a full Friend Code (starts with lpfriend1_). Ask your friend to copy and share their Friend Code.'
+        );
         return;
       }
-      inputEl.value = '';
-      setAlert('social-alert', 'ok', 'Signed friend request sent over iroh.');
-      await refreshState();
+      if (sendBtn && sendBtn.disabled) return;
+      if (sendBtn) sendBtn.disabled = true;
+      try {
+        const res = await api('/api/social/friend-request', { input });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not send friend request.');
+          return;
+        }
+        inputEl.value = '';
+        setAlert('social-alert', 'ok', 'Friend request sent!');
+        await refreshState();
+      } finally {
+        if (sendBtn) sendBtn.disabled = false;
+      }
     }
 
     async function acceptFriendRequest(peerDid, trustPeer) {
-      const res = await api('/api/social/friend-accept', { peer_did: peerDid, trust_peer: trustPeer });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not accept friend request.');
-        return;
-      }
-      showToast(trustPeer ? 'Friend added & marked trusted!' : 'Friend added!');
-      await refreshState();
+      await runSocialAction(`friend-req:${peerDid}`, async () => {
+        const res = await api('/api/social/friend-accept', { peer_did: peerDid, trust_peer: trustPeer });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not accept friend request.');
+          return;
+        }
+        showToast(trustPeer ? 'Friend added and marked trusted!' : 'Friend added!');
+        await refreshState();
+      });
     }
 
     async function rejectFriendRequest(peerDid) {
-      await api('/api/social/friend-reject', { peer_did: peerDid });
-      showToast('Friend request declined.');
-      await refreshState();
+      await runSocialAction(`friend-req:${peerDid}`, async () => {
+        await api('/api/social/friend-reject', { peer_did: peerDid });
+        showToast('Friend request declined.');
+        await refreshState();
+      });
+    }
+
+    function requestRemoveFriend(peerDid, displayName) {
+      openSocialConfirmModal({
+        title: `Remove ${displayName}?`,
+        description: `Removing ${displayName} removes them from your friends list. You can reconnect later using a Friend Code.`,
+        confirmLabel: 'Remove Friend',
+        onConfirm: () => removeFriend(peerDid),
+      });
     }
 
     async function removeFriend(peerDid) {
-      await api('/api/social/friend-remove', { peer_did: peerDid });
-      showToast('Friend removed.');
-      await refreshState();
+      await runSocialAction(`friend-manage:${peerDid}`, async () => {
+        await api('/api/social/friend-remove', { peer_did: peerDid });
+        showToast('Friend removed.');
+        await refreshState();
+      });
     }
 
     async function joinFriend(peerDid) {
-      setAlert('social-alert', '', '');
-      const res = await api('/api/social/join-friend', { peer_did: peerDid });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not join friend.');
-        return;
-      }
-      showToast(`Joined "${res.world.world_name}"!`);
-      await refreshState();
+      await runSocialAction(`friend-join:${peerDid}`, async () => {
+        setAlert('social-alert', '', '');
+        const res = await api('/api/social/join-friend', { peer_did: peerDid });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not join friend.');
+          return;
+        }
+        showToast(`Joined "${res.world.world_name}"!`);
+        await refreshState();
+      });
     }
 
     async function requestInvite(peerDid) {
-      setAlert('social-alert', '', '');
-      const res = await api('/api/social/request-invite', { peer_did: peerDid, message: 'Can I join your world?' });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not send invite request.');
-        return;
-      }
-      setAlert('social-alert', 'ok', 'Invite request sent! Waiting for host approval.');
-      await refreshState();
+      await runSocialAction(`friend-join:${peerDid}`, async () => {
+        setAlert('social-alert', '', '');
+        const res = await api('/api/social/request-invite', { peer_did: peerDid, message: 'Can I join your world?' });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not send invite request.');
+          return;
+        }
+        setAlert('social-alert', 'ok', 'Invite request sent! Waiting for host approval.');
+        await refreshState();
+      });
     }
 
     async function respondInviteRequest(requestId, approve) {
-      const res = await api('/api/social/invite-respond', { request_id: requestId, approve });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not respond to invite request.');
-        return;
-      }
-      showToast(approve ? 'Scoped invite sent to friend!' : 'Invite request declined.');
-      await refreshState();
+      await runSocialAction(`invite-req:${requestId}`, async () => {
+        setAlert('social-alert', '', '');
+        const res = await api('/api/social/invite-respond', { request_id: requestId, approve });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not respond to invite request.');
+          return;
+        }
+        showToast(approve ? 'Invite approved and sent!' : 'Invite request declined.');
+        await refreshState();
+      });
     }
 
     async function acceptReceivedInvite(requestId) {
-      setAlert('social-alert', '', '');
-      const res = await api('/api/social/accept-received-invite', { request_id: requestId });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not join approved world.');
-        return;
-      }
-      showToast(`Joined "${res.world.world_name}"!`);
-      await refreshState();
+      await runSocialAction(`received-inv:${requestId}`, async () => {
+        setAlert('social-alert', '', '');
+        const res = await api('/api/social/accept-received-invite', { request_id: requestId });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not join approved world.');
+          return;
+        }
+        showToast(`Joined "${res.world.world_name}"!`);
+        await refreshState();
+      });
     }
 
     async function dismissReceivedInvite(requestId) {
-      await api('/api/social/dismiss-received-invite', { request_id: requestId });
-      await refreshState();
+      await runSocialAction(`received-inv:${requestId}`, async () => {
+        await api('/api/social/dismiss-received-invite', { request_id: requestId });
+        await refreshState();
+      });
+    }
+
+    function requestBlockPeer(peerDid, displayName) {
+      openSocialConfirmModal({
+        title: `Block ${displayName}?`,
+        description: `Blocking ${displayName} hides your online status from them and ignores their requests until you unblock them.`,
+        confirmLabel: 'Block Friend',
+        onConfirm: () => toggleBlockPeer(peerDid, true),
+      });
     }
 
     async function toggleBlockPeer(peerDid, blocked) {
-      const res = await api('/api/social/block', { peer_did: peerDid, blocked });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not update block status.');
-        return;
-      }
-      showToast(blocked ? 'Peer blocked in PeerSafetyStore.' : 'Peer unblocked.');
-      await refreshState();
+      await runSocialAction(`friend-manage:${peerDid}`, async () => {
+        const res = await api('/api/social/block', { peer_did: peerDid, blocked });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not update block status.');
+          return;
+        }
+        showToast(blocked ? 'Friend blocked.' : 'Friend unblocked.');
+        await refreshState();
+      });
     }
 
     async function toggleTrustPeer(peerDid, trusted) {
-      const res = await api('/api/social/trust', { peer_did: peerDid, trusted });
-      if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not update trust status.');
-        return;
-      }
-      showToast(trusted ? 'Peer marked trusted in PeerSafetyStore.' : 'Peer trust removed.');
-      await refreshState();
+      await runSocialAction(`friend-manage:${peerDid}`, async () => {
+        const res = await api('/api/social/trust', { peer_did: peerDid, trusted });
+        if (!res.ok) {
+          setAlert('social-alert', 'error', res.error || 'Could not update trust status.');
+          return;
+        }
+        showToast(trusted ? 'Marked as a trusted friend.' : 'Removed from trusted friends.');
+        await refreshState();
+      });
     }
 
     async function exportFriendsVault() {
@@ -1208,11 +2250,11 @@
       const passphrase = document.getElementById('vault-passphrase').value;
       const res = await api('/api/social/vault/export', { passphrase });
       if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not export encrypted vault.');
+        setAlert('social-alert', 'error', res.error || 'Could not export encrypted backup.');
         return;
       }
       document.getElementById('vault-b64').value = res.vault_b64;
-      await copyText(res.vault_b64, 'Encrypted lpvault/v1 backup exported & copied!');
+      await copyText(res.vault_b64, 'Encrypted friends backup exported and copied!');
     }
 
     async function importFriendsVault() {
@@ -1221,10 +2263,10 @@
       const vault_b64 = document.getElementById('vault-b64').value.trim();
       const res = await api('/api/social/vault/import', { vault_b64, passphrase });
       if (!res.ok) {
-        setAlert('social-alert', 'error', res.error || 'Could not unlock encrypted vault.');
+        setAlert('social-alert', 'error', res.error || 'Could not unlock encrypted backup.');
         return;
       }
-      setAlert('social-alert', 'ok', `Restored ${res.restored_count} friend(s) from lpvault/v1 backup.`);
+      setAlert('social-alert', 'ok', `Restored ${res.restored_count} friend(s) from your backup.`);
       await refreshState();
     }
 
@@ -1238,140 +2280,701 @@
       }
     }
 
-    function shortDid(did) {
-      if (!did) return '';
-      return did.length > 22 ? `${did.slice(0, 14)}…${did.slice(-6)}` : did;
+    function shortPlayerId(id) {
+      if (!id) return '';
+      const clean = id.startsWith('did:key:') ? id.slice('did:key:'.length) : id;
+      return clean.length > 16 ? `${clean.slice(0, 8)}…${clean.slice(-6)}` : clean;
+    }
+
+    function createSocialBannerRow(item) {
+      const row = document.createElement('div');
+      row.dataset.bannerKey = item.key;
+
+      const textWrap = document.createElement('div');
+      const strong = document.createElement('strong');
+      const detail = document.createElement('div');
+      detail.style.fontSize = '12px';
+      detail.style.color = 'var(--muted)';
+      detail.style.marginTop = '2px';
+
+      const idCode = document.createElement('code');
+      const detailText = document.createTextNode('');
+      textWrap.appendChild(strong);
+      textWrap.appendChild(detail);
+
+      const actions = document.createElement('div');
+      actions.className = 'actions-row';
+      actions.style.marginTop = '0';
+
+      row.appendChild(textWrap);
+      row.appendChild(actions);
+
+      row._strongEl = strong;
+      row._detailEl = detail;
+      row._idCodeEl = idCode;
+      row._detailTextNode = detailText;
+      row._actionsEl = actions;
+      row._buttons = {};
+
+      if (item.kind === 'friend_request') {
+        row.className = 'request-banner';
+        detail.appendChild(idCode);
+        detail.appendChild(detailText);
+
+        const acceptTrustBtn = document.createElement('button');
+        acceptTrustBtn.type = 'button';
+        acceptTrustBtn.className = 'btn-primary';
+        acceptTrustBtn.dataset.action = 'accept-trust';
+        acceptTrustBtn.textContent = 'Accept & Trust';
+        acceptTrustBtn.addEventListener('click', () => {
+          if (row._item) acceptFriendRequest(row._item.data.peer_did, true);
+        });
+
+        const acceptBtn = document.createElement('button');
+        acceptBtn.type = 'button';
+        acceptBtn.className = 'btn-secondary';
+        acceptBtn.dataset.action = 'accept';
+        acceptBtn.textContent = 'Accept';
+        acceptBtn.addEventListener('click', () => {
+          if (row._item) acceptFriendRequest(row._item.data.peer_did, false);
+        });
+
+        const declineBtn = document.createElement('button');
+        declineBtn.type = 'button';
+        declineBtn.className = 'btn-danger';
+        declineBtn.dataset.action = 'decline';
+        declineBtn.textContent = 'Decline';
+        declineBtn.addEventListener('click', () => {
+          if (row._item) rejectFriendRequest(row._item.data.peer_did);
+        });
+
+        actions.appendChild(acceptTrustBtn);
+        actions.appendChild(acceptBtn);
+        actions.appendChild(declineBtn);
+        row._buttons = { acceptTrustBtn, acceptBtn, declineBtn };
+      } else if (item.kind === 'invite_request') {
+        row.className = 'request-banner invite-req';
+        detail.appendChild(idCode);
+        detail.appendChild(detailText);
+
+        const approveBtn = document.createElement('button');
+        approveBtn.type = 'button';
+        approveBtn.className = 'btn-primary';
+        approveBtn.dataset.action = 'approve';
+        approveBtn.textContent = 'Approve Invite';
+        approveBtn.addEventListener('click', () => {
+          if (row._item) respondInviteRequest(row._item.data.request_id, true);
+        });
+
+        const declineBtn = document.createElement('button');
+        declineBtn.type = 'button';
+        declineBtn.className = 'btn-danger';
+        declineBtn.dataset.action = 'decline';
+        declineBtn.textContent = 'Decline';
+        declineBtn.addEventListener('click', () => {
+          if (row._item) respondInviteRequest(row._item.data.request_id, false);
+        });
+
+        actions.appendChild(approveBtn);
+        actions.appendChild(declineBtn);
+        row._buttons = { approveBtn, declineBtn };
+      } else {
+        row.className = 'request-banner approved-inv';
+        detail.textContent = 'Your invite is ready to join.';
+
+        const joinBtn = document.createElement('button');
+        joinBtn.type = 'button';
+        joinBtn.className = 'btn-primary';
+        joinBtn.dataset.action = 'join';
+        joinBtn.textContent = 'Join World';
+        joinBtn.addEventListener('click', () => {
+          if (row._item) acceptReceivedInvite(row._item.data.request_id);
+        });
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'btn-secondary';
+        dismissBtn.dataset.action = 'dismiss';
+        dismissBtn.textContent = 'Dismiss';
+        dismissBtn.addEventListener('click', () => {
+          if (row._item) dismissReceivedInvite(row._item.data.request_id);
+        });
+
+        actions.appendChild(joinBtn);
+        actions.appendChild(dismissBtn);
+        row._buttons = { joinBtn, dismissBtn };
+      }
+
+      updateSocialBannerRow(row, item);
+      return row;
+    }
+
+    function updateSocialBannerRow(row, item) {
+      row._item = item;
+      const busy = inFlightSocialActions.has(item.actionKey);
+
+      if (item.kind === 'friend_request') {
+        const req = item.data;
+        const heading = `Friend Request from ${req.display_name}`;
+        if (row._strongEl.textContent !== heading) row._strongEl.textContent = heading;
+        const shortId = shortPlayerId(req.peer_did);
+        if (row._idCodeEl.textContent !== shortId) row._idCodeEl.textContent = shortId;
+        const noteText = req.note ? ` · "${req.note}"` : '';
+        if (row._detailTextNode.textContent !== noteText) row._detailTextNode.textContent = noteText;
+
+        const { acceptTrustBtn, acceptBtn, declineBtn } = row._buttons;
+        acceptTrustBtn.disabled = busy;
+        acceptBtn.disabled = busy;
+        declineBtn.disabled = busy;
+        acceptTrustBtn.setAttribute('aria-label', `Accept & Trust ${req.display_name}`);
+        acceptBtn.setAttribute('aria-label', `Accept friend request from ${req.display_name}`);
+        declineBtn.setAttribute('aria-label', `Decline friend request from ${req.display_name}`);
+      } else if (item.kind === 'invite_request') {
+        const req = item.data;
+        const heading = `Invite Request from ${req.requester_name}`;
+        if (row._strongEl.textContent !== heading) row._strongEl.textContent = heading;
+        const shortId = shortPlayerId(req.peer_did);
+        if (row._idCodeEl.textContent !== shortId) row._idCodeEl.textContent = shortId;
+        const msgText = req.message ? ` · "${req.message}"` : '';
+        if (row._detailTextNode.textContent !== msgText) row._detailTextNode.textContent = msgText;
+
+        const { approveBtn, declineBtn } = row._buttons;
+        approveBtn.disabled = busy;
+        declineBtn.disabled = busy;
+        approveBtn.setAttribute('aria-label', `Approve invite request from ${req.requester_name}`);
+        declineBtn.setAttribute('aria-label', `Decline invite request from ${req.requester_name}`);
+      } else {
+        const inv = item.data;
+        const heading = `${inv.host_name} approved your invite to "${inv.world_name}"`;
+        if (row._strongEl.textContent !== heading) row._strongEl.textContent = heading;
+
+        const { joinBtn, dismissBtn } = row._buttons;
+        joinBtn.disabled = busy;
+        dismissBtn.disabled = busy;
+        joinBtn.setAttribute('aria-label', `Join World ${inv.world_name}`);
+        dismissBtn.setAttribute('aria-label', `Dismiss invite to ${inv.world_name}`);
+      }
+    }
+
+    function renderSocialBanners(bannerItems, inFlightList) {
+      const container = document.getElementById('social-banners');
+      if (!container) return;
+
+      const snapshotKey = JSON.stringify({ bannerItems, inFlightList });
+      const changed = reconcileKeyedList(container, bannerItems, {
+        snapshotKey,
+        getKey: item => item.key,
+        createItem: createSocialBannerRow,
+        updateItem: updateSocialBannerRow,
+        emptyMessage: null,
+        getFallbackFocus: () => document.querySelector('#friends-list button:not([disabled])')
+          || document.getElementById('friend-code-input'),
+      });
+      if (!changed) return;
+
+      // Announce only newly arrived banners once per arrival.
+      const nextKeys = new Set(bannerItems.map(item => item.key));
+      const newAnnouncements = [];
+      for (const item of bannerItems) {
+        if (!seenSocialBannerKeys.has(item.key)) {
+          seenSocialBannerKeys.add(item.key);
+          newAnnouncements.push(item.announcement);
+        }
+      }
+      for (const key of Array.from(seenSocialBannerKeys)) {
+        if (!nextKeys.has(key)) {
+          seenSocialBannerKeys.delete(key);
+        }
+      }
+      announceSocialEvents(newAnnouncements);
+    }
+
+    function createFriendRow(item) {
+      const row = document.createElement('div');
+      row.className = 'history-item';
+      row.dataset.friendKey = item.key;
+
+      const info = document.createElement('div');
+      info.className = 'history-info';
+
+      const titleRow = document.createElement('div');
+      titleRow.className = 'friend-row-title';
+
+      const statusDot = document.createElement('span');
+      const nameEl = document.createElement('strong');
+      const statusPill = document.createElement('span');
+      const worldPill = document.createElement('span');
+      worldPill.className = 'pill';
+      const trustedPill = document.createElement('span');
+      trustedPill.className = 'pill live';
+      trustedPill.textContent = 'Trusted';
+
+      titleRow.appendChild(statusDot);
+      titleRow.appendChild(nameEl);
+      titleRow.appendChild(statusPill);
+
+      const small = document.createElement('small');
+      const idCode = document.createElement('code');
+      small.appendChild(idCode);
+
+      info.appendChild(titleRow);
+      info.appendChild(small);
+      row.appendChild(info);
+
+      row._titleRow = titleRow;
+      row._statusDot = statusDot;
+      row._nameEl = nameEl;
+      row._statusPill = statusPill;
+      row._worldPill = worldPill;
+      row._trustedPill = trustedPill;
+      row._idCode = idCode;
+
+      if (item.kind === 'friend') {
+        const actions = document.createElement('div');
+        actions.className = 'actions-row';
+        actions.style.marginTop = '0';
+
+        const blockedPill = document.createElement('span');
+        blockedPill.className = 'pill locked';
+        blockedPill.textContent = 'Blocked';
+
+        const joinBtn = document.createElement('button');
+        joinBtn.type = 'button';
+        joinBtn.dataset.action = 'join';
+        joinBtn.addEventListener('click', () => {
+          if (!row._item) return;
+          const f = row._item.data;
+          if (f.joinability === 'open') {
+            joinFriend(f.peer_did);
+          } else if (f.joinability === 'request_invite') {
+            requestInvite(f.peer_did);
+          }
+        });
+
+        const trustBtn = document.createElement('button');
+        trustBtn.type = 'button';
+        trustBtn.className = 'btn-secondary';
+        trustBtn.dataset.action = 'trust';
+        trustBtn.addEventListener('click', () => {
+          if (row._item) {
+            const f = row._item.data;
+            toggleTrustPeer(f.peer_did, !f.trusted);
+          }
+        });
+
+        const blockBtn = document.createElement('button');
+        blockBtn.type = 'button';
+        blockBtn.dataset.action = 'block';
+        blockBtn.addEventListener('click', () => {
+          if (!row._item) return;
+          const f = row._item.data;
+          if (f.blocked) {
+            toggleBlockPeer(f.peer_did, false);
+          } else {
+            requestBlockPeer(f.peer_did, f.display_name);
+          }
+        });
+
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'btn-secondary';
+        removeBtn.dataset.action = 'remove';
+        removeBtn.textContent = 'Remove';
+        removeBtn.addEventListener('click', () => {
+          if (row._item) {
+            const f = row._item.data;
+            requestRemoveFriend(f.peer_did, f.display_name);
+          }
+        });
+
+        row.appendChild(actions);
+        row._actionsEl = actions;
+        row._blockedPill = blockedPill;
+        row._joinBtn = joinBtn;
+        row._trustBtn = trustBtn;
+        row._blockBtn = blockBtn;
+        row._removeBtn = removeBtn;
+      } else {
+        row.style.opacity = '0.8';
+        statusDot.className = 'status-dot offline';
+        statusPill.className = 'pill';
+        statusPill.textContent = 'Pending Acceptance';
+      }
+
+      updateFriendRow(row, item);
+      return row;
+    }
+
+    function syncChildOrder(parent, desiredChildren) {
+      const desiredSet = new Set(desiredChildren);
+      for (const child of Array.from(parent.children)) {
+        if (!desiredSet.has(child)) {
+          child.remove();
+        }
+      }
+      desiredChildren.forEach((child, idx) => {
+        const currentAtIdx = parent.children[idx] || null;
+        if (currentAtIdx !== child) {
+          parent.insertBefore(child, currentAtIdx);
+        }
+      });
+    }
+
+    function updateFriendRow(row, item) {
+      row._item = item;
+      const data = item.data;
+
+      if (row._nameEl.textContent !== data.display_name) {
+        row._nameEl.textContent = data.display_name;
+      }
+      const shortId = shortPlayerId(data.peer_did);
+      if (row._idCode.textContent !== shortId) {
+        row._idCode.textContent = shortId;
+      }
+
+      if (item.kind !== 'friend') {
+        return;
+      }
+
+      const st = data.blocked ? 'offline' : normalizePresenceStatus(data.status || 'offline');
+      const dotClass = `status-dot ${st}`;
+      if (row._statusDot.className !== dotClass) row._statusDot.className = dotClass;
+
+      const statusClass = `pill status-${st}`;
+      if (row._statusPill.className !== statusClass) row._statusPill.className = statusClass;
+      const statusLabel = formatStatusLabel(st);
+      if (row._statusPill.textContent !== statusLabel) row._statusPill.textContent = statusLabel;
+
+      const titleChildren = [row._statusDot, row._nameEl, row._statusPill];
+      if (data.world_title && !data.blocked) {
+        const worldText = `In: ${data.world_title}`;
+        if (row._worldPill.textContent !== worldText) row._worldPill.textContent = worldText;
+        titleChildren.push(row._worldPill);
+      }
+      if (data.trusted && !data.blocked) {
+        titleChildren.push(row._trustedPill);
+      }
+      syncChildOrder(row._titleRow, titleChildren);
+
+      const joinBusy = inFlightSocialActions.has(`friend-join:${data.peer_did}`);
+      const manageBusy = inFlightSocialActions.has(`friend-manage:${data.peer_did}`);
+      const actionChildren = [];
+
+      if (data.blocked) {
+        actionChildren.push(row._blockedPill);
+      } else if (data.joinability === 'open') {
+        if (row._joinBtn.className !== 'btn-primary') row._joinBtn.className = 'btn-primary';
+        if (row._joinBtn.textContent !== 'Join Friend') row._joinBtn.textContent = 'Join Friend';
+        row._joinBtn.setAttribute('aria-label', `Join Friend ${data.display_name}`);
+        row._joinBtn.disabled = joinBusy;
+        actionChildren.push(row._joinBtn);
+      } else if (data.joinability === 'request_invite') {
+        if (row._joinBtn.className !== 'btn-warn') row._joinBtn.className = 'btn-warn';
+        if (row._joinBtn.textContent !== 'Request Invite') row._joinBtn.textContent = 'Request Invite';
+        row._joinBtn.setAttribute('aria-label', `Request invite from ${data.display_name}`);
+        row._joinBtn.disabled = joinBusy;
+        actionChildren.push(row._joinBtn);
+      }
+
+      if (!data.blocked) {
+        const trustText = data.trusted ? 'Untrust' : 'Trust';
+        if (row._trustBtn.textContent !== trustText) row._trustBtn.textContent = trustText;
+        row._trustBtn.setAttribute('aria-label', `${trustText} ${data.display_name}`);
+        row._trustBtn.disabled = manageBusy;
+        actionChildren.push(row._trustBtn);
+      }
+
+      const blockClass = data.blocked ? 'btn-secondary' : 'btn-danger';
+      if (row._blockBtn.className !== blockClass) row._blockBtn.className = blockClass;
+      const blockText = data.blocked ? 'Unblock' : 'Block';
+      if (row._blockBtn.textContent !== blockText) row._blockBtn.textContent = blockText;
+      row._blockBtn.setAttribute('aria-label', `${blockText} ${data.display_name}`);
+      row._blockBtn.disabled = manageBusy;
+      actionChildren.push(row._blockBtn);
+
+      row._removeBtn.setAttribute('aria-label', `Remove ${data.display_name}`);
+      row._removeBtn.disabled = manageBusy;
+      actionChildren.push(row._removeBtn);
+
+      syncChildOrder(row._actionsEl, actionChildren);
+    }
+
+    function renderFriendsList(friends, outgoing, inFlightList) {
+      const list = document.getElementById('friends-list');
+      if (!list) return;
+
+      const items = [
+        ...friends.map(f => ({ key: `friend:${f.peer_did}`, kind: 'friend', data: f })),
+        ...outgoing.map(out => ({ key: `outgoing:${out.peer_did}`, kind: 'outgoing', data: out })),
+      ];
+
+      reconcileKeyedList(list, items, {
+        snapshotKey: JSON.stringify({ friends, outgoing, inFlightList }),
+        getKey: item => item.key,
+        createItem: createFriendRow,
+        updateItem: updateFriendRow,
+        emptyMessage: 'No friends yet. Copy your Friend Code above and share it with a friend to connect.',
+        getFallbackFocus: () => document.getElementById('friend-code-input'),
+      });
+    }
+
+    function normalizePresenceStatus(status) {
+      switch (status) {
+        case 'join_me':
+        case 'online':
+        case 'ask_me':
+        case 'busy':
+        case 'offline':
+          return status;
+        default:
+          return 'offline';
+      }
+    }
+
+    function findActionButton(row, action) {
+      if (!row) return null;
+      const buttons = Array.from(row.querySelectorAll('button:not([disabled])'));
+      if (action) {
+        const match = buttons.find(btn => btn.dataset && btn.dataset.action === action);
+        if (match) return match;
+      }
+      return buttons[0] || null;
+    }
+
+    function resolveFallbackElement(fallbackOption) {
+      const target = typeof fallbackOption === 'function' ? fallbackOption() : fallbackOption;
+      return (target && target.isConnected && typeof target.focus === 'function') ? target : null;
+    }
+
+    function reconcileKeyedList(container, items, options) {
+      if (!container) return false;
+      const {
+        getKey,
+        createItem,
+        updateItem,
+        emptyMessage = null,
+        getFallbackFocus = null,
+      } = options;
+      const snapshotKey = options.snapshotKey !== undefined
+        ? options.snapshotKey
+        : JSON.stringify({ items, emptyMessage: items.length === 0 ? emptyMessage : null });
+      if (reconcileSnapshots.get(container) === snapshotKey) {
+        return false;
+      }
+      reconcileSnapshots.set(container, snapshotKey);
+
+      const activeEl = document.activeElement;
+      const hadFocusInside = Boolean(activeEl && container.contains(activeEl));
+      const pendingFocus = reconcilePendingFocus.get(container) || null;
+      const bodyHasFocus = !activeEl || activeEl === document.body || activeEl === document.documentElement;
+      const shouldRestoreFocus = hadFocusInside || Boolean(pendingFocus && bodyHasFocus);
+      if (!hadFocusInside && !bodyHasFocus && pendingFocus) {
+        reconcilePendingFocus.delete(container);
+      }
+
+      let focusedRow = null;
+      if (hadFocusInside) {
+        let node = activeEl;
+        while (node && node !== container) {
+          if (node.parentElement === container && node.dataset && node.dataset.key !== undefined) {
+            focusedRow = node;
+            break;
+          }
+          node = node.parentElement;
+        }
+      }
+      const existingRows = Array.from(container.children).filter(
+        child => child.dataset && child.dataset.key !== undefined
+      );
+      const focusedKey = hadFocusInside
+        ? (focusedRow ? focusedRow.dataset.key : null)
+        : (shouldRestoreFocus && pendingFocus ? pendingFocus.focusedKey : null);
+      const focusedAction = hadFocusInside
+        ? ((focusedRow && activeEl && activeEl.dataset) ? (activeEl.dataset.action || null) : null)
+        : (shouldRestoreFocus && pendingFocus ? pendingFocus.focusedAction : null);
+      const focusedIndex = hadFocusInside
+        ? (focusedRow ? existingRows.indexOf(focusedRow) : -1)
+        : (shouldRestoreFocus && pendingFocus ? pendingFocus.focusedIndex : -1);
+
+      if (items.length === 0) {
+        if (emptyMessage) {
+          let emptyEl = container.querySelector(':scope > .empty-state');
+          for (const child of Array.from(container.children)) {
+            if (child !== emptyEl) {
+              child.remove();
+            }
+          }
+          if (!emptyEl) {
+            emptyEl = document.createElement('div');
+            emptyEl.className = 'empty-state';
+            container.appendChild(emptyEl);
+          }
+          if (emptyEl.textContent !== emptyMessage) {
+            emptyEl.textContent = emptyMessage;
+          }
+        } else {
+          for (const child of Array.from(container.children)) {
+            child.remove();
+          }
+        }
+        if (shouldRestoreFocus) {
+          reconcilePendingFocus.delete(container);
+          const fallback = resolveFallbackElement(getFallbackFocus);
+          if (fallback) {
+            fallback.focus({ preventScroll: true });
+          }
+        }
+        return true;
+      }
+
+      for (const child of Array.from(container.children)) {
+        if (!child.dataset || child.dataset.key === undefined) {
+          child.remove();
+        }
+      }
+
+      const existingByKey = new Map();
+      for (const row of existingRows) {
+        existingByKey.set(row.dataset.key, row);
+      }
+
+      const nextKeys = new Set(items.map(item => String(getKey(item))));
+      for (const [key, row] of existingByKey.entries()) {
+        if (!nextKeys.has(key)) {
+          row.remove();
+          existingByKey.delete(key);
+        }
+      }
+
+      items.forEach((item, index) => {
+        const key = String(getKey(item));
+        let row = existingByKey.get(key);
+        if (row) {
+          updateItem(row, item);
+        } else {
+          row = createItem(item);
+          row.dataset.key = key;
+          existingByKey.set(key, row);
+        }
+        const currentAtIdx = container.children[index] || null;
+        if (currentAtIdx !== row) {
+          container.insertBefore(row, currentAtIdx);
+        }
+      });
+
+      if (shouldRestoreFocus) {
+        if (focusedKey !== null && nextKeys.has(focusedKey)) {
+          if (hadFocusInside && activeEl && activeEl.isConnected && container.contains(activeEl)) {
+            if (activeEl.disabled) {
+              reconcilePendingFocus.set(container, { focusedKey, focusedAction, focusedIndex });
+            } else {
+              reconcilePendingFocus.delete(container);
+              if (document.activeElement !== activeEl) {
+                activeEl.focus({ preventScroll: true });
+              }
+            }
+          } else {
+            const survivingRow = existingByKey.get(focusedKey);
+            const targetBtn = findActionButton(survivingRow, focusedAction);
+            if (targetBtn) {
+              reconcilePendingFocus.delete(container);
+              targetBtn.focus({ preventScroll: true });
+            } else if (survivingRow && survivingRow.querySelector('button[disabled]')) {
+              reconcilePendingFocus.set(container, { focusedKey, focusedAction, focusedIndex });
+            } else {
+              reconcilePendingFocus.delete(container);
+              const fallback = resolveFallbackElement(getFallbackFocus);
+              if (fallback) fallback.focus({ preventScroll: true });
+            }
+          }
+        } else {
+          reconcilePendingFocus.delete(container);
+          const remainingRows = Array.from(container.children).filter(
+            child => child.dataset && child.dataset.key !== undefined
+          );
+          let targetBtn = null;
+          if (remainingRows.length > 0) {
+            const clampedIdx = Math.min(Math.max(focusedIndex, 0), remainingRows.length - 1);
+            targetBtn = findActionButton(remainingRows[clampedIdx], focusedAction);
+            if (!targetBtn) {
+              for (let offset = 1; offset < remainingRows.length && !targetBtn; offset++) {
+                if (clampedIdx + offset < remainingRows.length) {
+                  targetBtn = findActionButton(remainingRows[clampedIdx + offset], focusedAction);
+                }
+                if (!targetBtn && clampedIdx - offset >= 0) {
+                  targetBtn = findActionButton(remainingRows[clampedIdx - offset], focusedAction);
+                }
+              }
+            }
+          }
+          if (targetBtn) {
+            targetBtn.focus({ preventScroll: true });
+          } else {
+            const fallback = resolveFallbackElement(getFallbackFocus);
+            if (fallback) fallback.focus({ preventScroll: true });
+          }
+        }
+      }
+      return true;
     }
 
     function renderSocial() {
       if (!currentState) return;
-      const status = currentState.presence_status || 'online';
+      const status = normalizePresenceStatus(currentState.presence_status || 'online');
       const selectEl = document.getElementById('presence-select');
-      if (selectEl && document.activeElement !== selectEl) {
+      if (selectEl && document.activeElement !== selectEl && selectEl.value !== status) {
         selectEl.value = status;
       }
       const dotEl = document.getElementById('local-status-dot');
-      if (dotEl) {
-        dotEl.className = `status-dot ${status}`;
+      const dotClass = `status-dot ${status}`;
+      if (dotEl && dotEl.className !== dotClass) {
+        dotEl.className = dotClass;
       }
       const codeEl = document.getElementById('my-friend-code');
-      if (codeEl && currentState.friend_code) {
+      if (codeEl && currentState.friend_code && codeEl.textContent !== currentState.friend_code) {
         codeEl.textContent = currentState.friend_code;
       }
 
-      // Render pending friend requests, incoming invite requests, and approved invites.
-      const banners = [];
       const pendingFriends = (currentState.pending_friend_requests || []).filter(r => !r.outgoing);
-      for (const req of pendingFriends) {
-        banners.push(`
-          <div class="request-banner">
-            <div>
-              <strong>Friend Request from ${escapeHtml(req.display_name)}</strong>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">
-                <code>${escapeHtml(shortDid(req.peer_did))}</code>${req.note ? ` · "${escapeHtml(req.note)}"` : ''}
-              </div>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              <button class="btn-primary" onclick="acceptFriendRequest('${escapeHtml(req.peer_did)}', true)">Accept &amp; Trust</button>
-              <button class="btn-secondary" onclick="acceptFriendRequest('${escapeHtml(req.peer_did)}', false)">Accept</button>
-              <button class="btn-danger" onclick="rejectFriendRequest('${escapeHtml(req.peer_did)}')">Decline</button>
-            </div>
-          </div>
-        `);
-      }
-
       const inviteReqs = currentState.pending_invite_requests || [];
-      for (const req of inviteReqs) {
-        banners.push(`
-          <div class="request-banner invite-req">
-            <div>
-              <strong>Invite Request from ${escapeHtml(req.requester_name)}</strong>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">
-                <code>${escapeHtml(shortDid(req.peer_did))}</code>${req.message ? ` · "${escapeHtml(req.message)}"` : ''}
-              </div>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              <button class="btn-primary" onclick="respondInviteRequest('${escapeHtml(req.request_id)}', true)">Approve Invite</button>
-              <button class="btn-danger" onclick="respondInviteRequest('${escapeHtml(req.request_id)}', false)">Decline</button>
-            </div>
-          </div>
-        `);
-      }
-
       const receivedInvs = currentState.received_invites || [];
-      for (const inv of receivedInvs) {
-        banners.push(`
-          <div class="request-banner approved-inv">
-            <div>
-              <strong>${escapeHtml(inv.host_name)} approved your invite to "${escapeHtml(inv.world_name)}"</strong>
-              <div style="font-size:12px;color:var(--muted);margin-top:2px;">Scoped Ed25519-signed invite ready to join.</div>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              <button class="btn-primary" onclick="acceptReceivedInvite('${escapeHtml(inv.request_id)}')">Join World</button>
-              <button class="btn-secondary" onclick="dismissReceivedInvite('${escapeHtml(inv.request_id)}')">Dismiss</button>
-            </div>
-          </div>
-        `);
-      }
-      document.getElementById('social-banners').innerHTML = banners.join('');
 
-      // Render Friends Roster
+      const bannerItems = [
+        ...pendingFriends.map(req => ({
+          key: `friend-req:${req.peer_did}`,
+          actionKey: `friend-req:${req.peer_did}`,
+          kind: 'friend_request',
+          data: req,
+          announcement: `Friend request from ${req.display_name}.`,
+        })),
+        ...inviteReqs.map(req => ({
+          key: `invite-req:${req.request_id}`,
+          actionKey: `invite-req:${req.request_id}`,
+          kind: 'invite_request',
+          data: req,
+          announcement: `Invite request from ${req.requester_name}.`,
+        })),
+        ...receivedInvs.map(inv => ({
+          key: `received-inv:${inv.request_id}`,
+          actionKey: `received-inv:${inv.request_id}`,
+          kind: 'received_invite',
+          data: inv,
+          announcement: `${inv.host_name} approved your invite to ${inv.world_name}.`,
+        })),
+      ];
+
+      const inFlightList = Array.from(inFlightSocialActions).sort();
+      renderSocialBanners(bannerItems, inFlightList);
+
       const friends = currentState.friends || [];
       const outgoing = (currentState.pending_friend_requests || []).filter(r => r.outgoing);
-      document.getElementById('friends-count-pill').textContent = `${friends.length} Friend${friends.length === 1 ? '' : 's'}`;
-
-      const listEl = document.getElementById('friends-list');
-      if (friends.length === 0 && outgoing.length === 0) {
-        listEl.innerHTML = '<div class="empty-state">No friends yet. Copy your Friend Code above and share it with a friend to connect.</div>';
-        return;
+      const countPill = document.getElementById('friends-count-pill');
+      const countText = `${friends.length} Friend${friends.length === 1 ? '' : 's'}`;
+      if (countPill && countPill.textContent !== countText) {
+        countPill.textContent = countText;
       }
 
-      const rows = friends.map(f => {
-        const st = f.blocked ? 'offline' : (f.status || 'offline');
-        const joinBtn = f.blocked
-          ? '<span class="pill locked">Blocked</span>'
-          : f.joinability === 'open'
-            ? `<button class="btn-primary" onclick="joinFriend('${escapeHtml(f.peer_did)}')">Join Friend</button>`
-            : f.joinability === 'request_invite'
-              ? `<button class="btn-warn" onclick="requestInvite('${escapeHtml(f.peer_did)}')">Request Invite</button>`
-              : '';
-        return `
-          <div class="history-item">
-            <div class="history-info">
-              <div class="friend-row-title">
-                <span class="status-dot ${st}"></span>
-                <strong>${escapeHtml(f.display_name)}</strong>
-                <span class="pill status-${st}">${formatStatusLabel(st)}</span>
-                ${f.world_title && !f.blocked ? `<span class="pill">In: ${escapeHtml(f.world_title)}</span>` : ''}
-                ${f.trusted && !f.blocked ? '<span class="pill live">Trusted</span>' : ''}
-              </div>
-              <small><code>${escapeHtml(shortDid(f.peer_did))}</code></small>
-            </div>
-            <div class="actions-row" style="margin-top:0;">
-              ${joinBtn}
-              ${!f.blocked ? `<button class="btn-secondary" onclick="toggleTrustPeer('${escapeHtml(f.peer_did)}', ${!f.trusted})">${f.trusted ? 'Untrust' : 'Trust'}</button>` : ''}
-              <button class="${f.blocked ? 'btn-secondary' : 'btn-danger'}" onclick="toggleBlockPeer('${escapeHtml(f.peer_did)}', ${!f.blocked})">${f.blocked ? 'Unblock' : 'Block'}</button>
-              <button class="btn-secondary" onclick="removeFriend('${escapeHtml(f.peer_did)}')">Remove</button>
-            </div>
-          </div>
-        `;
-      });
-
-      for (const out of outgoing) {
-        rows.push(`
-          <div class="history-item" style="opacity:0.8;">
-            <div class="history-info">
-              <div class="friend-row-title">
-                <span class="status-dot offline"></span>
-                <strong>${escapeHtml(out.display_name)}</strong>
-                <span class="pill">Pending Acceptance</span>
-              </div>
-              <small><code>${escapeHtml(shortDid(out.peer_did))}</code></small>
-            </div>
-          </div>
-        `);
-      }
-      listEl.innerHTML = rows.join('');
+      renderFriendsList(friends, outgoing, inFlightList);
     }
 
     function escapeHtml(str) {
@@ -1471,7 +3074,7 @@
       if (row._bookmarkBtn.getAttribute('aria-pressed') !== bookmarkPressed) {
         row._bookmarkBtn.setAttribute('aria-pressed', bookmarkPressed);
       }
-      const bookmarkLabel = `Bookmark ${worldName}`;
+      const bookmarkLabel = bookmarked ? `Bookmarked ${worldName}` : `Bookmark ${worldName}`;
       if (row._bookmarkBtn.getAttribute('aria-label') !== bookmarkLabel) {
         row._bookmarkBtn.setAttribute('aria-label', bookmarkLabel);
       }
@@ -1482,116 +3085,28 @@
       }
     }
 
-    function renderHistoryEmptyState(list, message, hadFocusedRow) {
-      let emptyEl = list.querySelector(':scope > .empty-state');
-      for (const child of Array.from(list.children)) {
-        if (child !== emptyEl) {
-          child.remove();
-        }
-      }
-      if (!emptyEl) {
-        emptyEl = document.createElement('div');
-        emptyEl.className = 'empty-state';
-        list.appendChild(emptyEl);
-      }
-      if (emptyEl.textContent !== message) {
-        emptyEl.textContent = message;
-      }
-      if (hadFocusedRow) {
-        const activeTab = getActiveHistoryTab();
-        if (activeTab) activeTab.focus();
-      }
-    }
-
     function renderHistory() {
       const list = document.getElementById('history-list');
       const history = (currentState && Array.isArray(currentState.history)) ? currentState.history : [];
-      const snapshotKey = JSON.stringify({ filter: historyFilter, history });
-      if (snapshotKey === lastHistorySnapshotKey) {
-        return;
-      }
-      lastHistorySnapshotKey = snapshotKey;
-
-      const activeEl = document.activeElement;
-      const focusedRow = (activeEl && list.contains(activeEl)) ? activeEl.closest('.history-item') : null;
-      const focusedId = focusedRow ? focusedRow.dataset.worldId : null;
-      const focusedAction = (focusedRow && activeEl && activeEl.dataset) ? activeEl.dataset.action : null;
-      const existingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
-      const focusedIndex = focusedRow ? existingRows.indexOf(focusedRow) : -1;
-
-      if (history.length === 0) {
-        renderHistoryEmptyState(
-          list,
-          'No worlds visited yet. Create or join a world above to save it here.',
-          focusedId !== null
-        );
-        return;
-      }
-
       const items = historyFilter === 'bookmarked'
         ? history.filter(h => h.bookmarked)
         : history;
+      const emptyMessage = history.length === 0
+        ? 'No worlds visited yet. Create or join a world above to save it here.'
+        : 'No bookmarked worlds yet. Click ☆ on any recent world to bookmark it.';
 
-      if (items.length === 0) {
-        renderHistoryEmptyState(
-          list,
-          'No bookmarked worlds yet. Click ☆ on any recent world to bookmark it.',
-          focusedId !== null
-        );
-        return;
-      }
-
-      for (const emptyEl of Array.from(list.querySelectorAll(':scope > .empty-state'))) {
-        emptyEl.remove();
-      }
-
-      const existingById = new Map();
-      for (const row of existingRows) {
-        existingById.set(row.dataset.worldId, row);
-      }
-
-      const nextIds = new Set(items.map(item => String(item.id)));
-      for (const [id, row] of existingById.entries()) {
-        if (!nextIds.has(id)) {
-          row.remove();
-          existingById.delete(id);
-        }
-      }
-
-      items.forEach((item, index) => {
-        const id = String(item.id);
-        let row = existingById.get(id);
-        if (row) {
-          updateHistoryRow(row, item);
-        } else {
-          row = createHistoryRow(item);
-        }
-        const currentAtIdx = list.children[index] || null;
-        if (currentAtIdx !== row) {
-          list.insertBefore(row, currentAtIdx);
-        }
+      reconcileKeyedList(list, items, {
+        snapshotKey: JSON.stringify({
+          filter: historyFilter,
+          emptyMessage: items.length === 0 ? emptyMessage : null,
+          items,
+        }),
+        getKey: item => String(item.id),
+        createItem: createHistoryRow,
+        updateItem: updateHistoryRow,
+        emptyMessage,
+        getFallbackFocus: getActiveHistoryTab,
       });
-
-      if (focusedId !== null) {
-        if (nextIds.has(focusedId)) {
-          if (activeEl && activeEl.isConnected && document.activeElement !== activeEl) {
-            activeEl.focus({ preventScroll: true });
-          }
-        } else {
-          const remainingRows = Array.from(list.querySelectorAll(':scope > .history-item'));
-          if (remainingRows.length > 0) {
-            const targetRow = remainingRows[Math.min(Math.max(focusedIndex, 0), remainingRows.length - 1)];
-            const targetBtn = (focusedAction && targetRow.querySelector(`button[data-action="${focusedAction}"]`))
-              || targetRow.querySelector('button');
-            if (targetBtn) {
-              targetBtn.focus();
-            }
-          } else {
-            const activeTab = getActiveHistoryTab();
-            if (activeTab) activeTab.focus();
-          }
-        }
-      }
     }
 
     function renderState() {
@@ -1600,6 +3115,10 @@
       const profileText = currentState.display_name || 'Player';
       if (profileEl.textContent !== profileText) {
         profileEl.textContent = profileText;
+      }
+      const profileAriaLabel = `${profileText} — Copy your player ID`;
+      if (profileEl.getAttribute('aria-label') !== profileAriaLabel) {
+        profileEl.setAttribute('aria-label', profileAriaLabel);
       }
       const diagIdentityEl = document.getElementById('diag-identity');
       const diagIdentityText = currentState.did || currentState.identity_fingerprint || 'unknown';
@@ -1622,6 +3141,9 @@
           manifold: w.manifold,
           radius: w.radius,
           locked: Boolean(w.locked),
+          privacy: w.privacy || 'invite_only',
+          peer_count: s.peer_count || 0,
+          max_peers: w.max_peers || 16,
         });
         if (activeMetaKey !== lastActiveMetaKey) {
           lastActiveMetaKey = activeMetaKey;
@@ -1630,6 +3152,10 @@
             `<span class="pill">${escapeHtml(formatShape(w.manifold))}</span>`,
             `<span class="pill">${w.radius} m radius</span>`,
           ];
+          if (s.role === 'host') {
+            meta.push(`<span class="pill">${escapeHtml(formatPrivacyLabel(w.privacy || 'invite_only'))}</span>`);
+            meta.push(`<span class="pill">${s.peer_count || 0} / ${w.max_peers || 16} visitors</span>`);
+          }
           if (w.locked) {
             meta.push('<span class="pill locked">Locked</span>');
           }
@@ -1637,12 +3163,71 @@
         }
 
         const isHost = s.role === 'host';
+        const privacySel = document.getElementById('active-privacy-select');
+        if (privacySel) {
+          privacySel.style.display = isHost ? 'inline-block' : 'none';
+          if (isHost && document.activeElement !== privacySel) {
+            privacySel.value = w.privacy || 'invite_only';
+          }
+        }
         document.getElementById('btn-reset-invite').style.display = isHost ? 'inline-block' : 'none';
         const lockBtn = document.getElementById('btn-toggle-lock');
         lockBtn.style.display = isHost ? 'inline-block' : 'none';
         const lockLabel = w.locked ? 'Unlock World' : 'Lock World';
         if (lockBtn.textContent !== lockLabel) {
           lockBtn.textContent = lockLabel;
+        }
+
+        const rosterPanel = document.getElementById('roster-panel');
+        const rosterList = document.getElementById('roster-list');
+        const rosterCountPill = document.getElementById('roster-count-pill');
+        const bannedPanel = document.getElementById('banned-peers-panel');
+        const bannedList = document.getElementById('banned-peers-list');
+        if (isHost) {
+          rosterPanel.style.display = 'block';
+          const peers = Array.isArray(s.peers) ? s.peers : [];
+          const maxPeers = w.max_peers || 16;
+          rosterCountPill.textContent = `${peers.length} / ${maxPeers}`;
+          if (peers.length === 0) {
+            rosterList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No visitors connected yet. Share your invite link above.</div>';
+          } else {
+            rosterList.innerHTML = peers.map(p => {
+              const displayName = p.display_name || shortEndpointId(p.endpoint_id);
+              const safeId = escapeHtml(p.endpoint_id);
+              const safeName = escapeHtml(displayName);
+              return `
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
+                  <div style="min-width:0; overflow-wrap:anywhere;">
+                    <strong style="font-size:13px;">${safeName}</strong>
+                    <span class="pill" style="margin-left:6px;">${escapeHtml(formatRoleLabel(p.role))}</span>
+                    <div style="font-size:11px; color:var(--muted); margin-top:2px;"><code>${escapeHtml(shortEndpointId(p.endpoint_id))}</code></div>
+                  </div>
+                  <div class="actions-row" style="margin-top:0;">
+                    <button type="button" class="btn-warn" onclick="kickPeer('${safeId}', '${safeName}')">Kick</button>
+                    <button type="button" class="btn-danger" onclick="banPeer('${safeId}', true, '${safeName}')">Ban</button>
+                  </div>
+                </div>
+              `;
+            }).join('');
+          }
+          const bannedPeers = Array.isArray(s.banned_peers) ? s.banned_peers : [];
+          if (bannedPeers.length > 0) {
+            bannedPanel.style.display = 'block';
+            bannedList.innerHTML = bannedPeers.map(ep => {
+              const safeEp = escapeHtml(ep);
+              return `
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; background:rgba(7,11,24,0.4); border:1px solid var(--border); border-radius:8px;">
+                  <code style="font-size:12px; min-width:0; overflow-wrap:anywhere;">${escapeHtml(shortEndpointId(ep))}</code>
+                  <button type="button" class="btn-secondary" onclick="banPeer('${safeEp}', false)">Unban</button>
+                </div>
+              `;
+            }).join('');
+          } else {
+            bannedPanel.style.display = 'none';
+            bannedList.innerHTML = '';
+          }
+        } else {
+          rosterPanel.style.display = 'none';
         }
 
         const linkRow = document.getElementById('invite-link-row');
@@ -1661,22 +3246,27 @@
         if (isHost) {
           cpPanel.style.display = 'block';
           const cps = s.checkpoints || [];
-          if (cps.length === 0) {
-            cpList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No checkpoints saved yet. Save a named snapshot before major edits.</div>';
-          } else {
-            cpList.innerHTML = cps.slice().reverse().map(cp => `
-              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
-                <div style="min-width:0; overflow-wrap:anywhere;">
-                  <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
-                  <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
-                  <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
+          const checkpointsKey = JSON.stringify(cps);
+          if (checkpointsKey !== lastCheckpointsKey) {
+            lastCheckpointsKey = checkpointsKey;
+            if (cps.length === 0) {
+              cpList.innerHTML = '<div style="font-size:12px; color:var(--muted);">No checkpoints saved yet. Save a named snapshot before major edits.</div>';
+            } else {
+              cpList.innerHTML = cps.slice().reverse().map(cp => `
+                <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:rgba(7,11,24,0.55); border:1px solid var(--border); border-radius:10px;">
+                  <div style="min-width:0; overflow-wrap:anywhere;">
+                    <strong style="font-size:13px;">${escapeHtml(cp.name)}</strong>
+                    <span class="pill" style="margin-left:6px;">${cp.automatic ? 'auto' : 'manual'}</span>
+                    <span style="font-size:12px; color:var(--muted); margin-left:8px;">${cp.snapshot_bytes_len} B · rev ${cp.acl_epoch}</span>
+                  </div>
+                  <button type="button" class="btn-secondary" data-checkpoint-name="${escapeHtml(cp.name)}">Restore</button>
                 </div>
-                <button class="btn-secondary" onclick="restoreCheckpoint('${escapeHtml(cp.name)}')">Restore</button>
-              </div>
-            `).join('');
+              `).join('');
+            }
           }
         } else {
           cpPanel.style.display = 'none';
+          lastCheckpointsKey = null;
         }
 
         const diagEl = document.getElementById('diag-summary');
@@ -1688,6 +3278,7 @@
       } else {
         banner.classList.remove('visible');
         lastActiveMetaKey = null;
+        lastCheckpointsKey = null;
       }
 
       if (currentState.pending_deep_link) {
@@ -1758,7 +3349,27 @@
         });
       }
 
-      const tabList = document.querySelector('.tabs[role="tablist"]');
+      const discoverTabList = document.getElementById('discover-tablist');
+      if (discoverTabList) {
+        discoverTabList.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            e.preventDefault();
+            const next = discoverTab === 'browse' ? 'feeds' : 'browse';
+            setDiscoverTab(next);
+            document.getElementById(next === 'browse' ? 'tab-discover' : 'tab-discover-feeds')?.focus();
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            setDiscoverTab('browse');
+            document.getElementById('tab-discover')?.focus();
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            setDiscoverTab('feeds');
+            document.getElementById('tab-discover-feeds')?.focus();
+          }
+        });
+      }
+
+      const tabList = document.getElementById('history-tablist');
       if (tabList) {
         tabList.addEventListener('keydown', (e) => {
           if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -1775,11 +3386,23 @@
         });
       }
 
-      const modal = document.getElementById('ipc-modal');
-      if (modal) {
+      const cpList = document.getElementById('checkpoints-list');
+      if (cpList) {
+        cpList.addEventListener('click', (e) => {
+          const btn = e.target instanceof Element ? e.target.closest('button[data-checkpoint-name]') : null;
+          if (!btn) return;
+          const name = btn.getAttribute('data-checkpoint-name');
+          if (name) {
+            restoreCheckpoint(name, btn);
+          }
+        });
+      }
+
+      function attachDialogFocusTrap(modal, onCancel) {
+        if (!modal) return;
         modal.addEventListener('cancel', (e) => {
           e.preventDefault();
-          dismissIpcLink();
+          onCancel();
         });
         modal.addEventListener('keydown', (e) => {
           if (e.key !== 'Tab' || !modal.open) return;
@@ -1798,6 +3421,10 @@
           }
         });
       }
+
+      attachDialogFocusTrap(document.getElementById('ipc-modal'), dismissIpcLink);
+      attachDialogFocusTrap(document.getElementById('social-confirm-modal'), closeSocialConfirmModal);
+      attachDialogFocusTrap(document.getElementById('restore-checkpoint-modal'), closeRestoreCheckpointModal);
     }
 
     async function refreshState() {
@@ -1807,7 +3434,9 @@
 
     initKeyboardAndDialogHandlers();
     updateRadiusLabel();
+    updateCapacityLabel();
     refreshState();
+    fetchDirectory();
     setInterval(refreshState, 1500);
   </script>
 </body>
