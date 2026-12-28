@@ -49,6 +49,7 @@
 uniffi::setup_scaffolding!();
 
 // Core canonical modules (always enabled, even with `default-features = false`).
+pub mod build_tools;
 pub mod chat;
 pub mod compat;
 pub mod controller;
@@ -64,7 +65,14 @@ pub use iroh;
 pub use iroh_tickets;
 pub use loro;
 
-// Canonical networking, packet, chat, compat, and world-doc re-exports.
+// Canonical networking, packet, chat, compat, build-tools, and world-doc re-exports.
+pub use build_tools::{
+    apply_rotate_drag, apply_scale_drag, apply_translate_drag, compute_duplicate_position,
+    euler_deg_to_quat, gizmo_axes_for_mode, pick_gizmo_axis, quat_to_euler_deg, ray_axis_param,
+    ray_plane_hit, snap_scalar, surface_tangent_frame, BuildToolsState, GizmoAxis, GizmoDragState,
+    GizmoMode, InspectorField, InspectorUiState, PickRay, COLOR_PALETTE, DEFAULT_SNAP_ANGLE_DEG,
+    DEFAULT_SNAP_GRID_M, DEFAULT_SNAP_SCALE_STEP,
+};
 pub use chat::{
     decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
     sanitize_chat_body, within_chat_range, ChatChannel, ChatError, ChatMessage, ChatRateLimiter,
@@ -76,12 +84,20 @@ pub use compat::{
     AvatarManifest, AvatarRigProfile, CompatError, IdentityMapping, InventoryReceipt,
     LicensePermissions, LinkpointIdentityClaim, WorldInviteLink, DEEP_LINK_PREFIX, SCHEMA_VERSION,
 };
-pub use net::ALPN;
+pub use net::{
+    HostAdmissionPolicy, HostSession, InstancePrivacy, ModerationError, PeerInfo, ALPN,
+    CLOSE_CODE_BANNED, CLOSE_CODE_BLOCKED, CLOSE_CODE_KICKED, CLOSE_CODE_LOCKED,
+    CLOSE_CODE_PRIVACY_DENIED, CLOSE_CODE_WORLD_FULL, DEFAULT_MAX_PEERS, MAX_MAX_PEERS, MAX_PEERS,
+    MIN_MAX_PEERS,
+};
 pub use packet::{AvatarPacket, AVATAR_PACKET_LEN};
 pub use safety::{
     format_ed25519_key, parse_ed25519_key, AvatarOverride, AvatarRenderMode, PeerSafetyStore,
 };
-pub use world_doc::{AdmissionError, Landmark, PeerProfile, SceneProp, WorldDoc, MAX_LANDMARKS};
+pub use world_doc::{
+    clamp_prop_scale, AdmissionError, Landmark, PeerProfile, SceneProp, WorldDoc,
+    DEFAULT_PROP_COLOR, MAX_LANDMARKS, MAX_PROP_SCALE, MIN_PROP_SCALE,
+};
 
 // Optional feature-gated subsystems.
 #[cfg(feature = "extras")]
@@ -172,6 +188,8 @@ pub mod session;
 pub mod session_core;
 #[cfg(feature = "extras")]
 pub mod session_keys;
+#[cfg(feature = "extras")]
+pub mod settings;
 #[cfg(feature = "extras")]
 pub mod signed_invite;
 #[cfg(feature = "gossip")]
@@ -320,6 +338,17 @@ pub use session::{
     BlockingSessionError, BlockingWorldSession, ChatFrame, DatagramChannel, InMemorySwarmHub,
     PeerRole, RenderedAvatar, SessionCreatorRpcTransport, SessionStats, SwarmMessage, VoiceFrame,
     WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
+};
+#[cfg(feature = "extras")]
+pub use settings::{
+    compute_look_delta, default_screenshots_dir, default_settings_path, gameplay_input_allowed,
+    next_screenshot_path, resolve_escape_press, ClientSettings, UiOverlayState,
+    CAMERA_BOOM_DISTANCE_STEP, DEFAULT_CAMERA_BOOM_DISTANCE, DEFAULT_FOV_DEGREES,
+    DEFAULT_KEYBOARD_LOOK_SCALE, DEFAULT_MOUSE_SENSITIVITY, FOV_DEGREES_STEP,
+    KEYBOARD_LOOK_SCALE_STEP, LOD0_TRIANGLE_PRESETS, MAX_CAMERA_BOOM_DISTANCE, MAX_FOV_DEGREES,
+    MAX_KEYBOARD_LOOK_SCALE, MAX_MAX_LOD0_TRIANGLES, MAX_MOUSE_SENSITIVITY,
+    MIN_CAMERA_BOOM_DISTANCE, MIN_FOV_DEGREES, MIN_KEYBOARD_LOOK_SCALE, MIN_MAX_LOD0_TRIANGLES,
+    MIN_MOUSE_SENSITIVITY, MOUSE_SENSITIVITY_STEP,
 };
 #[cfg(feature = "extras")]
 pub use social::{

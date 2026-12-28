@@ -244,7 +244,13 @@ export class CheckoutService {
       if (listing.status === 'unlisted') {
         throw codedError(
           'LISTING_UNLISTED',
-          `Listing "${listing.title}" (${listing.listingId}) is unlisted and cannot be purchased`,
+          `"${listing.title}" is currently unlisted and cannot be purchased. Remove it from your cart to continue.`,
+          undefined,
+          {
+            listingId: listing.listingId,
+            listingTitle: listing.title,
+            cartItemId: item.cartItemId,
+          },
         );
       }
     }
@@ -254,11 +260,25 @@ export class CheckoutService {
       for (const item of cart.items) {
         if (item.priceCents === 0) {
           const claimKey = `${item.recipientDid}::${item.listingId}`;
-          if (seenFreebieKeys.has(claimKey) || this.hasActiveLicenseForRecipient(item.recipientDid, item.listingId)) {
-            throw codedError(
-              'FREEBIE_ALREADY_CLAIMED',
-              `Freebie listing ${item.listingId} already has an active unrevoked license for recipient ${item.recipientDid}`,
-            );
+          const duplicateInCart = seenFreebieKeys.has(claimKey);
+          if (duplicateInCart || this.hasActiveLicenseForRecipient(item.recipientDid, item.listingId)) {
+            const isGift = Boolean(item.giftToDid && item.giftToDid !== buyerDid);
+            let message;
+            if (duplicateInCart) {
+              message = isGift
+                ? `"${item.title}" is a free item and is already in your cart for this recipient. Remove the duplicate copy to continue.`
+                : `"${item.title}" is a free item and is already in your cart. Remove the duplicate copy to continue.`;
+            } else {
+              message = isGift
+                ? `The selected recipient has already claimed "${item.title}". Remove it from your cart or choose another recipient.`
+                : `You have already claimed "${item.title}". Remove it from your cart to continue.`;
+            }
+            throw codedError('FREEBIE_ALREADY_CLAIMED', message, undefined, {
+              listingId: item.listingId,
+              listingTitle: item.title,
+              cartItemId: item.cartItemId,
+              isGift,
+            });
           }
           seenFreebieKeys.add(claimKey);
         }

@@ -194,10 +194,10 @@
         </div>
         <div class="card">
           <h2>Checkout</h2>
-          <div class="security-banner">
+          <div class="security-banner hidden" id="paymentSecurityBanner">
             <strong>Secure Payments:</strong> Payments are processed by our certified payment partner. Card numbers are never stored by Linkpoint Worlds.
           </div>
-          <label class="field" id="paymentMethodField">
+          <label class="field hidden" id="paymentMethodField">
             <span>Payment Method</span>
             <select id="paymentMethodSelect">
               <option value="visa_4242">Visa ending in 4242</option>
@@ -205,7 +205,7 @@
             </select>
           </label>
           <div id="checkoutTotals" class="totals-box"></div>
-          <button id="checkoutBtn" class="btn primary full">Complete Purchase</button>
+          <button id="checkoutBtn" class="btn primary full" disabled>Complete Purchase</button>
           <div id="checkoutResult" class="result-box hidden"></div>
         </div>
       </div>
@@ -437,6 +437,60 @@
         <span class="muted">Like how it looks? Add it to your cart to keep it in your inventory.</span>
         <button id="demoBuyNowBtn" type="button" class="btn primary">Add to Cart</button>
       </div>
+    </div>
+  </dialog>
+
+  <!-- LISTING REVIEWS MODAL -->
+  <dialog id="reviewsModal" class="modal" aria-labelledby="reviewsModalTitle" aria-describedby="reviewsModalSummary">
+    <div class="modal-card reviews-modal-card">
+      <div class="row-between">
+        <div>
+          <h2 id="reviewsModalTitle">Listing Reviews</h2>
+          <p class="muted" id="reviewsModalSummary">Loading listing reviews...</p>
+        </div>
+        <div class="modal-header-actions">
+          <button id="reviewsAddToCartBtn" type="button" class="btn primary">Add to Cart</button>
+          <button id="closeReviewsBtn" type="button" class="btn ghost">Close</button>
+        </div>
+      </div>
+
+      <div id="reviewsSummaryBar" class="reviews-summary-bar"></div>
+
+      <section class="reviews-form-section" aria-labelledby="reviewFormHeading">
+        <h3 id="reviewFormHeading">Write a Review</h3>
+        <form id="reviewForm" class="form-stack" novalidate>
+          <label class="field" for="reviewRating">
+            <span>Star Rating (required)</span>
+            <select id="reviewRating" name="rating" required>
+              <option value="">Select a rating (1 to 5 stars)</option>
+              <option value="5">★★★★★ — 5 Stars (Excellent)</option>
+              <option value="4">★★★★☆ — 4 Stars (Good)</option>
+              <option value="3">★★★☆☆ — 3 Stars (Average)</option>
+              <option value="2">★★☆☆☆ — 2 Stars (Fair)</option>
+              <option value="1">★☆☆☆☆ — 1 Star (Poor)</option>
+            </select>
+          </label>
+          <label class="field" for="reviewComment">
+            <span>Your Review</span>
+            <textarea
+              id="reviewComment"
+              name="comment"
+              rows="3"
+              placeholder="Share details about mesh fit, textures, or script performance..."
+            ></textarea>
+          </label>
+          <p id="reviewFormError" class="review-form-error hidden"></p>
+          <div class="row-between">
+            <span class="muted" id="reviewVerifiedHint">Verified Purchase badges are automatically applied when you own an active license.</span>
+            <button type="submit" id="reviewSubmitBtn" class="btn primary">Submit Review</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="reviews-list-section" aria-labelledby="reviewsListHeading">
+        <h3 id="reviewsListHeading">Buyer Reviews</h3>
+        <div id="reviewsList" class="stack-sm"></div>
+      </section>
     </div>
   </dialog>
 
