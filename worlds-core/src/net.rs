@@ -15,7 +15,7 @@ use iroh::{Endpoint, EndpointId, SecretKey, Signature};
 use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
 use crate::chat::{
     decode_chat_delivery, decode_chat_request, encode_chat_delivery, encode_chat_request,
@@ -1715,6 +1715,40 @@ async fn handle_peer(conn: Connection, state: Arc<HostState>) {
     conn.close(0u32.into(), b"bye");
 }
 
+/// Configuration for bounded exponential-backoff reconnects on joined peer sessions.
+///
+/// Defaults match `DirectConfig`: `250ms` initial backoff, `8s` maximum backoff,
+/// `6` automatic attempts, and a `5s` per-attempt connect timeout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectConfig {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub max_reconnect_attempts: u32,
+    pub connect_timeout: Duration,
+}
+
+impl Default for ReconnectConfig {
+    fn default() -> Self {
+        Self {
+            initial_backoff: Duration::from_millis(250),
+            max_backoff: Duration::from_secs(8),
+            max_reconnect_attempts: 6,
+            connect_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl ReconnectConfig {
+    /// Computes bounded exponential backoff delay for a 1-indexed retry attempt.
+    pub fn backoff_for_attempt(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(16);
+        let mult = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.initial_backoff
+            .saturating_mul(mult)
+            .min(self.max_backoff)
+    }
+}
+
 /// Long-lived joiner session (B2): holds the (possibly persisted) world
 /// document, applies host-fanned diffs as they arrive, and exchanges
 /// avatar datagrams. Rejoining with a persisted document syncs by
@@ -1744,6 +1778,9 @@ pub struct PeerSession {
     voice_tx: broadcast::Sender<(String, u32, Vec<u8>)>,
     #[cfg(feature = "extras")]
     voice_rx: Mutex<broadcast::Receiver<(String, u32, Vec<u8>)>>,
+    disconnect_rx: watch::Receiver<Option<String>>,
+    reader_task: tokio::task::JoinHandle<()>,
+    dgram_task: tokio::task::JoinHandle<()>,
 }
 
 impl PeerSession {
@@ -1821,6 +1858,7 @@ impl PeerSession {
         let (diff_tx, _) = broadcast::channel::<()>(64);
         let (restore_tx, _) = broadcast::channel::<loro::LoroDoc>(16);
         let (chat_tx, chat_rx) = broadcast::channel::<ChatMessage>(CHAT_INBOX_CAPACITY);
+        let (disconnect_tx, disconnect_rx) = watch::channel::<Option<String>>(None);
         let reader_doc = doc.clone();
         let reader_diff_tx = diff_tx.clone();
         let reader_restore_tx = restore_tx.clone();
@@ -1832,84 +1870,96 @@ impl PeerSession {
         #[cfg(not(feature = "gossip"))]
         let reader_safety = safety_store.clone();
         let reader_chat_tx = chat_tx.clone();
-        tokio::spawn(async move {
-            while let Ok((tag, payload)) = read_frame(&mut recv).await {
-                match tag {
-                    // Host already ran admission on the sender; guests
-                    // apply admitted state, they do not re-adjudicate it.
-                    TAG_DIFF => {
-                        let d = reader_doc.lock().await;
-                        if d.import_snapshot_as_guest(&payload).is_ok() {
-                            let _ = reader_diff_tx.send(());
+        let reader_disconnect_tx = disconnect_tx.clone();
+        let reader_task = tokio::spawn(async move {
+            let reason = loop {
+                match read_frame(&mut recv).await {
+                    Ok((tag, payload)) => match tag {
+                        // Host already ran admission on the sender; guests
+                        // apply admitted state, they do not re-adjudicate it.
+                        TAG_DIFF => {
+                            let d = reader_doc.lock().await;
+                            if d.import_snapshot_as_guest(&payload).is_ok() {
+                                let _ = reader_diff_tx.send(());
+                            }
                         }
-                    }
-                    #[cfg(feature = "extras")]
-                    TAG_CHECKPOINT_RESTORE => {
-                        if let Ok(envelope) = SignedDiffEnvelope::decode(&payload) {
-                            if envelope.kind == DiffKind::CheckpointRestore
-                                && envelope.author_id.to_string() == expected_host
-                                && envelope.verify_signature().is_ok()
+                        #[cfg(feature = "extras")]
+                        TAG_CHECKPOINT_RESTORE => {
+                            if let Ok(envelope) = SignedDiffEnvelope::decode(&payload) {
+                                if envelope.kind == DiffKind::CheckpointRestore
+                                    && envelope.author_id.to_string() == expected_host
+                                    && envelope.verify_signature().is_ok()
+                                {
+                                    let mut d = reader_doc.lock().await;
+                                    if d.replace_from_checkpoint_snapshot(&envelope.diff_bytes)
+                                        .is_ok()
+                                    {
+                                        let _ = reader_restore_tx.send(d.doc().clone());
+                                    }
+                                }
+                            }
+                        }
+                        TAG_RAW_CHECKPOINT_RESTORE => {
+                            if let Some(snapshot) =
+                                verify_raw_checkpoint_restore(&expected_host, &payload)
                             {
                                 let mut d = reader_doc.lock().await;
-                                if d.replace_from_checkpoint_snapshot(&envelope.diff_bytes)
-                                    .is_ok()
-                                {
+                                if d.replace_from_checkpoint_snapshot(snapshot).is_ok() {
                                     let _ = reader_restore_tx.send(d.doc().clone());
                                 }
                             }
                         }
-                    }
-                    TAG_RAW_CHECKPOINT_RESTORE => {
-                        if let Some(snapshot) =
-                            verify_raw_checkpoint_restore(&expected_host, &payload)
-                        {
-                            let mut d = reader_doc.lock().await;
-                            if d.replace_from_checkpoint_snapshot(snapshot).is_ok() {
-                                let _ = reader_restore_tx.send(d.doc().clone());
-                            }
+                        TAG_STATUS => {
+                            let _ = status_tx
+                                .send(String::from_utf8_lossy(&payload).to_string())
+                                .await;
                         }
-                    }
-                    TAG_STATUS => {
-                        let _ = status_tx
-                            .send(String::from_utf8_lossy(&payload).to_string())
-                            .await;
-                    }
-                    TAG_PROFILE => {
-                        if let Ok(text) = std::str::from_utf8(&payload) {
-                            if let Some((origin, name)) = text.split_once('\n') {
-                                let d = reader_doc.lock().await;
-                                d.set_profile_name(origin, name);
-                            }
-                        }
-                    }
-                    TAG_CHAT => {
-                        if let Ok(msg) = decode_chat_delivery(&payload) {
-                            #[cfg(feature = "gossip")]
-                            let accepted = reader_session.ingest_chat_message(msg.clone());
-                            #[cfg(not(feature = "gossip"))]
-                            let accepted = {
-                                if reader_safety.is_blocked(msg.sender)
-                                    || reader_safety.is_muted(msg.sender)
-                                {
-                                    false
-                                } else {
-                                    if let Ok(mut inbox) = reader_chat_inbox.lock() {
-                                        if inbox.len() >= CHAT_INBOX_CAPACITY {
-                                            inbox.pop_front();
-                                        }
-                                        inbox.push_back(msg.clone());
-                                    }
-                                    true
+                        TAG_PROFILE => {
+                            if let Ok(text) = std::str::from_utf8(&payload) {
+                                if let Some((origin, name)) = text.split_once('\n') {
+                                    let d = reader_doc.lock().await;
+                                    d.set_profile_name(origin, name);
                                 }
-                            };
-                            if accepted {
-                                let _ = reader_chat_tx.send(msg);
                             }
                         }
-                    }
-                    _ => break,
+                        TAG_CHAT => {
+                            if let Ok(msg) = decode_chat_delivery(&payload) {
+                                #[cfg(feature = "gossip")]
+                                let accepted = reader_session.ingest_chat_message(msg.clone());
+                                #[cfg(not(feature = "gossip"))]
+                                let accepted = {
+                                    if reader_safety.is_blocked(msg.sender)
+                                        || reader_safety.is_muted(msg.sender)
+                                    {
+                                        false
+                                    } else {
+                                        if let Ok(mut inbox) = reader_chat_inbox.lock() {
+                                            if inbox.len() >= CHAT_INBOX_CAPACITY {
+                                                inbox.pop_front();
+                                            }
+                                            inbox.push_back(msg.clone());
+                                        }
+                                        true
+                                    }
+                                };
+                                if accepted {
+                                    let _ = reader_chat_tx.send(msg);
+                                }
+                            }
+                        }
+                        _ => break format!("unexpected frame tag 0x{tag:02x} from host"),
+                    },
+                    Err(e) => break format!("host stream closed: {e}"),
                 }
-            }
+            };
+            let _ = reader_disconnect_tx.send_if_modified(|slot| {
+                if slot.is_none() {
+                    *slot = Some(reason);
+                    true
+                } else {
+                    false
+                }
+            });
         });
 
         let (avatar_tx, avatar_rx) =
@@ -1924,47 +1974,62 @@ impl PeerSession {
         #[cfg(feature = "extras")]
         let voice_dgram_tx = voice_tx.clone();
         let dgram_conn = conn.clone();
-        tokio::spawn(async move {
+        let dgram_disconnect_tx = disconnect_tx;
+        let dgram_task = tokio::spawn(async move {
             let mut last_ticks: HashMap<String, u32> = HashMap::new();
-            while let Ok(bytes) = dgram_conn.read_datagram().await {
-                #[cfg(feature = "extras")]
-                if VoiceDatagram::is_voice_datagram(&bytes) {
-                    if let Some(VoiceDatagram::Relayed {
-                        origin,
-                        sequence,
-                        opus_frame,
-                    }) = VoiceDatagram::decode(&bytes)
-                    {
-                        if let Some(store) = &safety {
-                            if store.is_chat_or_voice_suppressed(origin) {
-                                continue;
+            let reason = loop {
+                match dgram_conn.read_datagram().await {
+                    Ok(bytes) => {
+                        #[cfg(feature = "extras")]
+                        if VoiceDatagram::is_voice_datagram(&bytes) {
+                            if let Some(VoiceDatagram::Relayed {
+                                origin,
+                                sequence,
+                                opus_frame,
+                            }) = VoiceDatagram::decode(&bytes)
+                            {
+                                if let Some(store) = &safety {
+                                    if store.is_chat_or_voice_suppressed(origin) {
+                                        continue;
+                                    }
+                                }
+                                let _ =
+                                    voice_dgram_tx.send((origin.to_string(), sequence, opus_frame));
                             }
-                        }
-                        let _ = voice_dgram_tx.send((origin.to_string(), sequence, opus_frame));
-                    }
-                    continue;
-                }
-                if let Some((origin, pkt)) = decode_relayed(&bytes) {
-                    if let Some(store) = &safety {
-                        if store.is_blocked_key_str(&origin) {
                             continue;
                         }
-                    }
-                    let prev = last_ticks.get(&origin).copied();
-                    if is_newer_tick(prev, pkt.tick) {
-                        last_ticks.insert(origin.clone(), pkt.tick);
-                        // Bounded broadcast never blocks; slow consumers lag and drop oldest poses.
-                        let _ = dgram_tx.send((origin, pkt));
-                    }
-                } else if let Some((origin, payload)) = decode_relayed_emote(&bytes) {
-                    if let Some(store) = &safety {
-                        if store.is_blocked_key_str(&origin) {
-                            continue;
+                        if let Some((origin, pkt)) = decode_relayed(&bytes) {
+                            if let Some(store) = &safety {
+                                if store.is_blocked_key_str(&origin) {
+                                    continue;
+                                }
+                            }
+                            let prev = last_ticks.get(&origin).copied();
+                            if is_newer_tick(prev, pkt.tick) {
+                                last_ticks.insert(origin.clone(), pkt.tick);
+                                // Bounded broadcast never blocks; slow consumers lag and drop oldest poses.
+                                let _ = dgram_tx.send((origin, pkt));
+                            }
+                        } else if let Some((origin, payload)) = decode_relayed_emote(&bytes) {
+                            if let Some(store) = &safety {
+                                if store.is_blocked_key_str(&origin) {
+                                    continue;
+                                }
+                            }
+                            let _ = dgram_emote_tx.send((origin, payload));
                         }
                     }
-                    let _ = dgram_emote_tx.send((origin, payload));
+                    Err(e) => break format!("host datagram channel closed: {e}"),
                 }
-            }
+            };
+            let _ = dgram_disconnect_tx.send_if_modified(|slot| {
+                if slot.is_none() {
+                    *slot = Some(reason);
+                    true
+                } else {
+                    false
+                }
+            });
         });
 
         Ok(Self {
@@ -1991,6 +2056,9 @@ impl PeerSession {
             voice_tx,
             #[cfg(feature = "extras")]
             voice_rx: Mutex::new(voice_rx),
+            disconnect_rx,
+            reader_task,
+            dgram_task,
         })
     }
 
@@ -2161,12 +2229,44 @@ impl PeerSession {
         }
     }
 
+    /// Waits until the underlying host stream, datagram channel, or QUIC connection closes,
+    /// returning a human-readable reason for the disconnect.
+    pub async fn wait_disconnected(&self) -> String {
+        let mut rx = self.disconnect_rx.clone();
+        if let Some(reason) = rx.borrow().clone() {
+            return reason;
+        }
+        tokio::select! {
+            changed = rx.changed() => {
+                match changed {
+                    Ok(()) => rx
+                        .borrow()
+                        .clone()
+                        .unwrap_or_else(|| "host connection closed".to_string()),
+                    Err(_) => "host connection closed".to_string(),
+                }
+            }
+            err = self.conn.closed() => {
+                format!("host connection closed: {err}")
+            }
+        }
+    }
+
     pub async fn close(self) {
+        self.reader_task.abort();
+        self.dgram_task.abort();
         {
             let mut send = self.send.lock().await;
             let _ = send.finish();
         }
         self.conn.close(0u32.into(), b"done");
+    }
+}
+
+impl Drop for PeerSession {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        self.dgram_task.abort();
     }
 }
 

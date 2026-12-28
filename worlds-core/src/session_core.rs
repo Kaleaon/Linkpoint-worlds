@@ -42,7 +42,7 @@ use crate::identity::{
 use crate::manifold::{Manifold, Quatd, Vec3d};
 use crate::net::{
     bind_host_with_key, bind_local_join_with_key, bind_local_with_key, bind_relay_with_key,
-    HostSession, PeerSession, AVATAR_CHANNEL_CAPACITY, MAX_PEERS,
+    HostSession, PeerSession, ReconnectConfig, AVATAR_CHANNEL_CAPACITY, MAX_PEERS,
 };
 use crate::packet::{flags, AvatarPacket};
 use crate::procedural::ProceduralEngine;
@@ -239,6 +239,71 @@ pub struct ChatMessage {
     pub local_echo: bool,
 }
 
+/// Connection lifecycle state for joined peer sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ConnectionState {
+    #[default]
+    Connected,
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+        reason: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+}
+
+/// UI-agnostic recovery banner state derived from [`ConnectionState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryBannerState {
+    pub visible: bool,
+    pub title: String,
+    pub detail: String,
+    pub can_rejoin: bool,
+    pub can_quit: bool,
+}
+
+impl ConnectionState {
+    /// Returns the recovery banner model for the current connection state.
+    pub fn recovery_banner(&self) -> RecoveryBannerState {
+        match self {
+            ConnectionState::Connected => RecoveryBannerState {
+                visible: false,
+                title: String::new(),
+                detail: String::new(),
+                can_rejoin: false,
+                can_quit: false,
+            },
+            ConnectionState::Reconnecting {
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            } => RecoveryBannerState {
+                visible: true,
+                title: "Reconnecting to host...".to_string(),
+                detail: format!(
+                    "Attempt {attempt}/{max_attempts} in {delay_ms}ms ({reason}). Press Rejoin to retry now or Quit to leave."
+                ),
+                can_rejoin: true,
+                can_quit: true,
+            },
+            ConnectionState::Disconnected { reason } => RecoveryBannerState {
+                visible: true,
+                title: "Disconnected from host".to_string(),
+                detail: format!(
+                    "Connection lost ({reason}). Select Rejoin to reconnect or Quit to leave."
+                ),
+                can_rejoin: true,
+                can_quit: true,
+            },
+        }
+    }
+}
+
 /// Bounded session event pushed to listeners and `drain_events`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -330,6 +395,7 @@ enum NetworkHandle {
     },
     Peer {
         shutdown_tx: Option<oneshot::Sender<()>>,
+        reconnect_tx: mpsc::UnboundedSender<()>,
         world_doc: Arc<AsyncMutex<WorldDoc>>,
         diff_tx: mpsc::Sender<Vec<u8>>,
         chat_tx: mpsc::Sender<String>,
@@ -365,6 +431,7 @@ struct HotState {
     event_listener: Option<EventCallback>,
     avatar_tx: Option<mpsc::Sender<AvatarPacket>>,
     offline_doc: Option<WorldDoc>,
+    connection_state: ConnectionState,
     net_handle: NetworkHandle,
 }
 
@@ -398,6 +465,7 @@ impl HotState {
             event_listener: None,
             avatar_tx: None,
             offline_doc: None,
+            connection_state: ConnectionState::Connected,
             net_handle: NetworkHandle::None,
         }
     }
@@ -601,6 +669,7 @@ impl SessionCore {
         hot.sync_entities_from_doc(&doc, &self.safety);
         hot.offline_doc = Some(doc);
         hot.net_handle = NetworkHandle::None;
+        hot.connection_state = ConnectionState::Connected;
         hot.push_event(CoreSessionEvent::ConnectionStateChanged {
             state: "offline".to_string(),
         });
@@ -724,6 +793,7 @@ impl SessionCore {
             shutdown_tx: Some(shutdown_tx),
             world_doc,
         };
+        hot.connection_state = ConnectionState::Connected;
         hot.push_event(CoreSessionEvent::ConnectionStateChanged {
             state: "hosting".to_string(),
         });
@@ -742,6 +812,16 @@ impl SessionCore {
 
     /// Join an existing hosted world via `EndpointTicket` on the dedicated Tokio runtime.
     pub fn join_world(&self, config: JoinWorldConfig) -> Result<SessionInfo, SessionCoreError> {
+        self.join_world_with_reconnect_config(config, ReconnectConfig::default())
+    }
+
+    /// Join an existing hosted world with an explicit [`ReconnectConfig`] for bounded
+    /// exponential-backoff retries on disconnect.
+    pub fn join_world_with_reconnect_config(
+        &self,
+        config: JoinWorldConfig,
+        reconnect_config: ReconnectConfig,
+    ) -> Result<SessionInfo, SessionCoreError> {
         self.leave();
         let state_dir = validate_tpv_isolated_state_dir(&config.state_dir)?;
         let display_opt = if config.display_name.trim().is_empty() {
@@ -831,94 +911,249 @@ impl SessionCore {
         let (diff_tx, mut diff_rx) = mpsc::channel::<Vec<u8>>(64);
         let (chat_tx, mut chat_rx) = mpsc::channel::<String>(64);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (reconnect_tx, mut reconnect_rx) = mpsc::unbounded_channel::<()>();
 
         let hot_bg = Arc::clone(&self.hot);
         let safety_bg = Arc::clone(&self.safety);
         let bg_doc = Arc::clone(&world_doc);
         let persist_dir = state_dir.clone();
 
-        let mut incoming_avatars = peer_session.subscribe_avatars();
-        let mut incoming_chat = peer_session.subscribe_chat();
-
         rt.spawn(async move {
             let mut sync_tick = tokio::time::interval(Duration::from_millis(200));
+            let mut active_session = Some(peer_session);
+            let mut pending_reason = String::new();
+
             loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
-                        peer_session.close().await;
-                        endpoint.close().await;
-                        break;
-                    }
-                    Some(pkt) = avatar_rx.recv() => {
-                        let _ = peer_session.send_avatar(&pkt);
-                    }
-                    Some(diff) = diff_rx.recv() => {
-                        match peer_session.send_diff(&diff).await {
-                            Ok(status) => {
-                                let accepted = status == "accepted";
-                                hot_bg.write().push_event(CoreSessionEvent::EditVerdict {
-                                    op_id: "diff".to_string(),
-                                    accepted,
-                                    reason: status,
-                                });
+                if let Some(session) = active_session.take() {
+                    let mut incoming_avatars = session.subscribe_avatars();
+                    let mut incoming_chat = session.subscribe_chat();
+                    let disconnect_reason = loop {
+                        tokio::select! {
+                            _ = &mut shutdown_rx => {
+                                session.close().await;
+                                endpoint.close().await;
+                                return;
                             }
-                            Err(e) => {
-                                hot_bg.write().push_event(CoreSessionEvent::Error {
-                                    code: -2,
-                                    message: e.to_string(),
+                            reason = session.wait_disconnected() => {
+                                break reason;
+                            }
+                            req = reconnect_rx.recv() => {
+                                if req.is_none() {
+                                    session.close().await;
+                                    endpoint.close().await;
+                                    return;
+                                }
+                                while reconnect_rx.try_recv().is_ok() {}
+                                break "manual rejoin requested".to_string();
+                            }
+                            Some(pkt) = avatar_rx.recv() => {
+                                let _ = session.send_avatar(&pkt);
+                            }
+                            Some(diff) = diff_rx.recv() => {
+                                match session.send_diff(&diff).await {
+                                    Ok(status) => {
+                                        let accepted = status == "accepted";
+                                        hot_bg.write().push_event(CoreSessionEvent::EditVerdict {
+                                            op_id: "diff".to_string(),
+                                            accepted,
+                                            reason: status,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        hot_bg.write().push_event(CoreSessionEvent::Error {
+                                            code: -2,
+                                            message: msg.clone(),
+                                        });
+                                        break format!("host diff stream failed: {msg}");
+                                    }
+                                }
+                            }
+                            Some(body) = chat_rx.recv() => {
+                                if let Err(e) = session.send_chat(ChatChannel::Say, None, &body).await {
+                                    let msg = e.to_string();
+                                    hot_bg.write().push_event(CoreSessionEvent::Error {
+                                        code: -3,
+                                        message: msg.clone(),
+                                    });
+                                    break format!("host chat stream failed: {msg}");
+                                }
+                            }
+                            Ok((origin, pkt)) = incoming_avatars.recv() => {
+                                let mut hot = hot_bg.write();
+                                let is_new = !hot.peers.contains_key(&origin);
+                                let display = hot.peers.get(&origin)
+                                    .map(|p| p.display_name.clone())
+                                    .unwrap_or_else(|| origin.chars().take(8).collect());
+                                hot.peers.insert(origin.clone(), RemotePeerState {
+                                    display_name: display.clone(),
+                                    world_pos: [pkt.pos[0] as f64, pkt.pos[1] as f64, pkt.pos[2] as f64],
+                                    rot: pkt.rot,
+                                    vel: pkt.vel,
+                                    tick: pkt.tick,
+                                    flags: pkt.flags,
+                                    last_seen: Instant::now(),
                                 });
+                                if is_new {
+                                    hot.push_event(CoreSessionEvent::PeerJoined {
+                                        peer_id: origin,
+                                        display_name: display,
+                                    });
+                                }
+                            }
+                            Ok(incoming) = incoming_chat.recv() => {
+                                let sender_id = incoming.sender.to_string();
+                                let mut hot = hot_bg.write();
+                                let display_name = hot.peers.get(&sender_id)
+                                    .map(|p| p.display_name.clone())
+                                    .unwrap_or_else(|| sender_id.chars().take(8).collect());
+                                hot.push_event(CoreSessionEvent::ChatReceived(ChatMessage {
+                                    sender_id,
+                                    display_name,
+                                    body: incoming.text,
+                                    timestamp_ms: incoming.timestamp_ms,
+                                    local_echo: false,
+                                }));
+                            }
+                            _ = sync_tick.tick() => {
+                                if let Ok(d) = bg_doc.try_lock() {
+                                    let _ = save_guest_world(&persist_dir, &d);
+                                    hot_bg.write().sync_entities_from_doc(&d, &safety_bg);
+                                }
                             }
                         }
-                    }
-                    Some(body) = chat_rx.recv() => {
-                        if let Err(e) = peer_session.send_chat(ChatChannel::Say, None, &body).await {
-                            hot_bg.write().push_event(CoreSessionEvent::Error {
-                                code: -3,
-                                message: e.to_string(),
-                            });
-                        }
-                    }
-                    Ok((origin, pkt)) = incoming_avatars.recv() => {
+                    };
+
+                    session.close().await;
+                    {
                         let mut hot = hot_bg.write();
-                        let is_new = !hot.peers.contains_key(&origin);
-                        let display = hot.peers.get(&origin)
-                            .map(|p| p.display_name.clone())
-                            .unwrap_or_else(|| origin.chars().take(8).collect());
-                        hot.peers.insert(origin.clone(), RemotePeerState {
-                            display_name: display.clone(),
-                            world_pos: [pkt.pos[0] as f64, pkt.pos[1] as f64, pkt.pos[2] as f64],
-                            rot: pkt.rot,
-                            vel: pkt.vel,
-                            tick: pkt.tick,
-                            flags: pkt.flags,
-                            last_seen: Instant::now(),
+                        let stale_peers: Vec<String> = hot.peers.keys().cloned().collect();
+                        hot.peers.clear();
+                        for stale_id in stale_peers {
+                            hot.push_event(CoreSessionEvent::PeerLeft { peer_id: stale_id });
+                        }
+                    }
+                    pending_reason = disconnect_reason;
+                }
+
+                let mut last_reason = pending_reason.clone();
+                let mut reconnected = None;
+                for attempt in 1..=reconnect_config.max_reconnect_attempts {
+                    let delay = reconnect_config.backoff_for_attempt(attempt);
+                    {
+                        let mut hot = hot_bg.write();
+                        hot.connection_state = ConnectionState::Reconnecting {
+                            attempt,
+                            max_attempts: reconnect_config.max_reconnect_attempts,
+                            delay_ms: delay.as_millis() as u64,
+                            reason: last_reason.clone(),
+                        };
+                        hot.push_event(CoreSessionEvent::ConnectionStateChanged {
+                            state: "reconnecting".to_string(),
                         });
-                        if is_new {
-                            hot.push_event(CoreSessionEvent::PeerJoined {
-                                peer_id: origin,
-                                display_name: display,
-                            });
+                    }
+
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            endpoint.close().await;
+                            return;
+                        }
+                        req = reconnect_rx.recv() => {
+                            if req.is_none() {
+                                endpoint.close().await;
+                                return;
+                            }
+                            while reconnect_rx.try_recv().is_ok() {}
+                        }
+                        _ = &mut sleep => {}
+                    }
+
+                    let doc_handle = {
+                        let d = bg_doc.lock().await;
+                        WorldDoc::from_doc(d.doc().clone())
+                    };
+                    let join_fut = tokio::time::timeout(
+                        reconnect_config.connect_timeout,
+                        PeerSession::join_with_safety(
+                            &endpoint,
+                            &ticket_str,
+                            doc_handle,
+                            Some(&display_name_str),
+                            Some(Arc::clone(&safety_bg)),
+                        ),
+                    );
+                    tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            endpoint.close().await;
+                            return;
+                        }
+                        res = join_fut => {
+                            match res {
+                                Ok(Ok(new_session)) => {
+                                    reconnected = Some(new_session);
+                                    break;
+                                }
+                                Ok(Err(e)) => {
+                                    last_reason = e.to_string();
+                                }
+                                Err(_) => {
+                                    last_reason = format!(
+                                        "reconnect attempt {attempt} timed out after {}ms",
+                                        reconnect_config.connect_timeout.as_millis()
+                                    );
+                                }
+                            }
                         }
                     }
-                    Ok(incoming) = incoming_chat.recv() => {
-                        let sender_id = incoming.sender.to_string();
+                }
+
+                if let Some(new_session) = reconnected {
+                    {
+                        let d = bg_doc.lock().await;
+                        let _ = save_guest_world(&persist_dir, &d);
+                        hot_bg.write().sync_entities_from_doc(&d, &safety_bg);
+                    }
+                    {
                         let mut hot = hot_bg.write();
-                        let display_name = hot.peers.get(&sender_id)
-                            .map(|p| p.display_name.clone())
-                            .unwrap_or_else(|| sender_id.chars().take(8).collect());
-                        hot.push_event(CoreSessionEvent::ChatReceived(ChatMessage {
-                            sender_id,
-                            display_name,
-                            body: incoming.text,
-                            timestamp_ms: incoming.timestamp_ms,
-                            local_echo: false,
-                        }));
+                        hot.connection_state = ConnectionState::Connected;
+                        hot.push_event(CoreSessionEvent::ConnectionStateChanged {
+                            state: "connected".to_string(),
+                        });
                     }
-                    _ = sync_tick.tick() => {
-                        if let Ok(d) = bg_doc.try_lock() {
-                            let _ = save_guest_world(&persist_dir, &d);
-                            hot_bg.write().sync_entities_from_doc(&d, &safety_bg);
+                    active_session = Some(new_session);
+                    continue;
+                }
+
+                {
+                    let mut hot = hot_bg.write();
+                    hot.connection_state = ConnectionState::Disconnected {
+                        reason: last_reason.clone(),
+                    };
+                    hot.push_event(CoreSessionEvent::ConnectionStateChanged {
+                        state: "disconnected".to_string(),
+                    });
+                }
+
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            endpoint.close().await;
+                            return;
                         }
+                        req = reconnect_rx.recv() => {
+                            if req.is_none() {
+                                endpoint.close().await;
+                                return;
+                            }
+                            while reconnect_rx.try_recv().is_ok() {}
+                            pending_reason = "manual rejoin requested".to_string();
+                            break;
+                        }
+                        Some(_) = avatar_rx.recv() => {}
+                        Some(_) = diff_rx.recv() => {}
+                        Some(_) = chat_rx.recv() => {}
                     }
                 }
             }
@@ -948,8 +1183,10 @@ impl SessionCore {
             hot.sync_entities_from_doc(&d, &self.safety);
         }
         hot.offline_doc = None;
+        hot.connection_state = ConnectionState::Connected;
         hot.net_handle = NetworkHandle::Peer {
             shutdown_tx: Some(shutdown_tx),
+            reconnect_tx,
             world_doc,
             diff_tx,
             chat_tx,
@@ -968,6 +1205,29 @@ impl SessionCore {
             is_host: false,
             can_edit: false,
         })
+    }
+
+    /// Returns the current connection lifecycle state of the session.
+    pub fn connection_state(&self) -> ConnectionState {
+        self.hot.read().connection_state.clone()
+    }
+
+    /// Returns the derived recovery banner UI state for the current connection state.
+    pub fn recovery_banner(&self) -> RecoveryBannerState {
+        self.hot.read().connection_state.recovery_banner()
+    }
+
+    /// Triggers an immediate manual reconnect attempt on an active joined peer session.
+    ///
+    /// Returns `true` if a joined peer session received the signal, or `false` if no
+    /// joined peer session is active.
+    pub fn request_reconnect(&self) -> bool {
+        let hot = self.hot.read();
+        if let NetworkHandle::Peer { reconnect_tx, .. } = &hot.net_handle {
+            reconnect_tx.send(()).is_ok()
+        } else {
+            false
+        }
     }
 
     /// Cleanly shut down any active session and release network resources.
@@ -993,6 +1253,9 @@ impl SessionCore {
         hot.entities.clear();
         if hot.active {
             hot.active = false;
+            hot.connection_state = ConnectionState::Disconnected {
+                reason: "left world".to_string(),
+            };
             hot.push_event(CoreSessionEvent::ConnectionStateChanged {
                 state: "disconnected".to_string(),
             });
@@ -2017,4 +2280,64 @@ fn write_owner_only_key(path: &Path, bytes: &[u8]) -> Result<(), SessionCoreErro
             .map_err(|e| SessionCoreError::Storage(e.to_string()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_config_backoff_matches_direct_config_bounds() {
+        let cfg = ReconnectConfig::default();
+        assert_eq!(cfg.initial_backoff, Duration::from_millis(250));
+        assert_eq!(cfg.max_backoff, Duration::from_secs(8));
+        assert_eq!(cfg.max_reconnect_attempts, 6);
+        assert_eq!(cfg.backoff_for_attempt(1), Duration::from_millis(250));
+        assert_eq!(cfg.backoff_for_attempt(2), Duration::from_millis(500));
+        assert_eq!(cfg.backoff_for_attempt(3), Duration::from_millis(1000));
+        assert_eq!(cfg.backoff_for_attempt(4), Duration::from_millis(2000));
+        assert_eq!(cfg.backoff_for_attempt(5), Duration::from_millis(4000));
+        assert_eq!(cfg.backoff_for_attempt(6), Duration::from_secs(8));
+        assert_eq!(cfg.backoff_for_attempt(10), Duration::from_secs(8));
+    }
+
+    #[test]
+    fn recovery_banner_transitions_across_connection_states() {
+        let connected = ConnectionState::Connected.recovery_banner();
+        assert!(!connected.visible);
+        assert!(!connected.can_rejoin);
+        assert!(!connected.can_quit);
+
+        let reconnecting = ConnectionState::Reconnecting {
+            attempt: 2,
+            max_attempts: 6,
+            delay_ms: 500,
+            reason: "host stream closed".to_string(),
+        }
+        .recovery_banner();
+        assert!(reconnecting.visible);
+        assert!(reconnecting.can_rejoin);
+        assert!(reconnecting.can_quit);
+        assert!(reconnecting.title.contains("Reconnecting"));
+        assert!(reconnecting.detail.contains("2/6"));
+        assert!(reconnecting.detail.contains("500ms"));
+
+        let disconnected = ConnectionState::Disconnected {
+            reason: "timed out".to_string(),
+        }
+        .recovery_banner();
+        assert!(disconnected.visible);
+        assert!(disconnected.can_rejoin);
+        assert!(disconnected.can_quit);
+        assert!(disconnected.title.contains("Disconnected"));
+        assert!(disconnected.detail.contains("timed out"));
+    }
+
+    #[test]
+    fn request_reconnect_returns_false_when_not_joined() {
+        let session = SessionCore::new();
+        assert!(!session.request_reconnect());
+        assert_eq!(session.connection_state(), ConnectionState::Connected);
+        assert!(!session.recovery_banner().visible);
+    }
 }

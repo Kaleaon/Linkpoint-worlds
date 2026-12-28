@@ -899,6 +899,7 @@ pub struct SocialSnapshot {
 }
 
 struct SocialRuntimeState {
+    display_name: String,
     friends: FriendsStore,
     local_status: PresenceStatus,
     peer_presence: HashMap<String, PeerPresence>,
@@ -914,7 +915,6 @@ pub struct SocialNode {
     endpoint: Endpoint,
     secret_bytes: [u8; 32],
     local_did: String,
-    display_name: String,
     state: Arc<RwLock<SocialRuntimeState>>,
     safety: Arc<PeerSafetyStore>,
     safety_path: PathBuf,
@@ -993,6 +993,7 @@ impl SocialNode {
         }
 
         let state = Arc::new(RwLock::new(SocialRuntimeState {
+            display_name,
             friends,
             local_status: PresenceStatus::Online,
             peer_presence: HashMap::new(),
@@ -1010,7 +1011,6 @@ impl SocialNode {
             let hw = Arc::clone(&hosted_world);
             let sd = Arc::clone(&shutdown);
             let my_did = local_did.clone();
-            let my_name = display_name.clone();
             tokio::spawn(async move {
                 while !sd.load(Ordering::Relaxed) {
                     let Some(incoming) = ep.accept().await else {
@@ -1021,7 +1021,6 @@ impl SocialNode {
                     let sf_inner = Arc::clone(&sf);
                     let hw_inner = Arc::clone(&hw);
                     let my_did_inner = my_did.clone();
-                    let my_name_inner = my_name.clone();
                     tokio::spawn(async move {
                         if let Ok(conn) = incoming.await {
                             handle_social_connection(
@@ -1029,7 +1028,6 @@ impl SocialNode {
                                 ep_inner,
                                 secret_bytes,
                                 my_did_inner,
-                                my_name_inner,
                                 st_inner,
                                 sf_inner,
                                 hw_inner,
@@ -1047,7 +1045,6 @@ impl SocialNode {
             let sf = Arc::clone(&safety);
             let hw = Arc::clone(&hosted_world);
             let sd = Arc::clone(&shutdown);
-            let my_name = display_name.clone();
             tokio::spawn(async move {
                 let mut interval =
                     tokio::time::interval(Duration::from_secs(PRESENCE_REFRESH_INTERVAL_SECS));
@@ -1061,8 +1058,7 @@ impl SocialNode {
                     if status == PresenceStatus::Offline {
                         continue;
                     }
-                    let _ =
-                        broadcast_presence_inner(&ep, &secret_bytes, &my_name, &st, &sf, &hw).await;
+                    let _ = broadcast_presence_inner(&ep, &secret_bytes, &st, &sf, &hw).await;
                 }
             })
         };
@@ -1071,7 +1067,6 @@ impl SocialNode {
             endpoint,
             secret_bytes,
             local_did,
-            display_name,
             state,
             safety,
             safety_path,
@@ -1086,8 +1081,27 @@ impl SocialNode {
         &self.local_did
     }
 
-    pub fn display_name(&self) -> &str {
-        &self.display_name
+    pub fn display_name(&self) -> String {
+        self.state.read().unwrap().display_name.clone()
+    }
+
+    /// Update the local display name used for subsequent presence beacons,
+    /// friend codes, and friend handshakes, then immediately broadcast a
+    /// presence beacon if online.
+    pub async fn update_profile(&self, display_name: &str) -> usize {
+        let clean = sanitize_short_text(display_name, MAX_SOCIAL_NAME_LEN);
+        if clean.is_empty() {
+            return 0;
+        }
+        let offline = {
+            let mut guard = self.state.write().unwrap();
+            guard.display_name = clean;
+            guard.local_status == PresenceStatus::Offline
+        };
+        if offline {
+            return 0;
+        }
+        self.broadcast_presence().await
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -1101,7 +1115,7 @@ impl SocialNode {
     pub fn friend_code(&self) -> FriendCode {
         FriendCode::new(
             self.local_did.clone(),
-            self.display_name.clone(),
+            self.display_name(),
             self.endpoint_ticket(),
         )
     }
@@ -1141,7 +1155,6 @@ impl SocialNode {
         broadcast_presence_inner(
             &self.endpoint,
             &self.secret_bytes,
-            &self.display_name,
             &self.state,
             &self.safety,
             &self.hosted_world,
@@ -1197,12 +1210,16 @@ impl SocialNode {
             .map(|n| sanitize_short_text(&n, MAX_SOCIAL_NOTE_LEN))
             .filter(|n| !n.is_empty());
 
-        let seq = self.state.write().unwrap().friends.allocate_seq()?;
+        let (seq, display_name) = {
+            let mut guard = self.state.write().unwrap();
+            let seq = guard.friends.allocate_seq()?;
+            (seq, guard.display_name.clone())
+        };
         let env = SignedSocialEnvelope::sign(
             &self.secret_bytes,
             seq,
             SocialMessage::FriendRequest {
-                display_name: self.display_name.clone(),
+                display_name,
                 endpoint_ticket: self.endpoint_ticket(),
                 note: clean_note.clone(),
             },
@@ -1264,12 +1281,16 @@ impl SocialNode {
         }
         .ok_or_else(|| SocialError::RequestNotFound(peer_did.to_string()))?;
 
-        let seq = self.state.write().unwrap().friends.allocate_seq()?;
+        let (seq, display_name) = {
+            let mut guard = self.state.write().unwrap();
+            let seq = guard.friends.allocate_seq()?;
+            (seq, guard.display_name.clone())
+        };
         let env = SignedSocialEnvelope::sign(
             &self.secret_bytes,
             seq,
             SocialMessage::FriendAccept {
-                display_name: self.display_name.clone(),
+                display_name,
                 endpoint_ticket: self.endpoint_ticket(),
             },
         );
@@ -1381,13 +1402,15 @@ impl SocialNode {
                 .clone()
                 .ok_or(SocialError::NoEndpointTicket)?
         };
-        let seq = self.state.write().unwrap().friends.allocate_seq()?;
+        let (seq, requester_name) = {
+            let mut guard = self.state.write().unwrap();
+            let seq = guard.friends.allocate_seq()?;
+            (seq, guard.display_name.clone())
+        };
         let env = SignedSocialEnvelope::sign(
             &self.secret_bytes,
             seq,
-            SocialMessage::JoinFriendRequest {
-                requester_name: self.display_name.clone(),
-            },
+            SocialMessage::JoinFriendRequest { requester_name },
         );
         let reply = send_social_rpc(&self.endpoint, &ticket, peer_ep, &env).await?;
         match reply.payload {
@@ -1451,13 +1474,17 @@ impl SocialNode {
         let clean_msg = message
             .map(|m| sanitize_short_text(&m, MAX_SOCIAL_NOTE_LEN))
             .filter(|m| !m.is_empty());
-        let seq = self.state.write().unwrap().friends.allocate_seq()?;
+        let (seq, requester_name) = {
+            let mut guard = self.state.write().unwrap();
+            let seq = guard.friends.allocate_seq()?;
+            (seq, guard.display_name.clone())
+        };
         let env = SignedSocialEnvelope::sign(
             &self.secret_bytes,
             seq,
             SocialMessage::InviteRequest {
                 request_id: request_id.clone(),
-                requester_name: self.display_name.clone(),
+                requester_name,
                 message: clean_msg,
             },
         );
@@ -1616,7 +1643,7 @@ impl SocialNode {
         let guard = self.state.read().unwrap();
         let vault = guard.friends.export_encrypted_vault(
             self.secret_bytes,
-            &self.display_name,
+            &guard.display_name,
             passphrase,
             Argon2idParams::TEST_FAST,
         )?;
@@ -1661,6 +1688,10 @@ impl SocialNode {
                         .get(&f.peer_did)
                         .filter(|p| p.is_live(now))
                 };
+                let display_name = live_presence
+                    .filter(|p| !p.display_name.is_empty())
+                    .map(|p| p.display_name.clone())
+                    .unwrap_or_else(|| f.display_name.clone());
                 let (status, online, world_title, joinability) = match live_presence {
                     Some(p) => (p.status, true, p.world_title.clone(), p.joinability),
                     None => (
@@ -1672,7 +1703,7 @@ impl SocialNode {
                 };
                 FriendView {
                     peer_did: f.peer_did.clone(),
-                    display_name: f.display_name.clone(),
+                    display_name,
                     status,
                     online,
                     world_title,
@@ -1692,10 +1723,18 @@ impl SocialNode {
             .map(endpoint_id_to_did)
             .collect();
 
+        let display_name = guard.display_name.clone();
+        let friend_code = FriendCode::new(
+            self.local_did.clone(),
+            display_name.clone(),
+            self.endpoint_ticket(),
+        )
+        .encode();
+
         SocialSnapshot {
             did: self.local_did.clone(),
-            display_name: self.display_name.clone(),
-            friend_code: self.friend_code().encode(),
+            display_name,
+            friend_code,
             presence_status: guard.local_status,
             friends,
             pending_friend_requests: guard.friends.pending_requests().to_vec(),
@@ -1732,13 +1771,13 @@ impl Drop for SocialNode {
 async fn broadcast_presence_inner(
     endpoint: &Endpoint,
     secret_bytes: &[u8; 32],
-    display_name: &str,
     state: &Arc<RwLock<SocialRuntimeState>>,
     safety: &Arc<PeerSafetyStore>,
     hosted_world: &Arc<RwLock<Option<Arc<WorldHost>>>>,
 ) -> usize {
-    let (status, world_title, joinability, targets, seq) = {
+    let (display_name, status, world_title, joinability, targets, seq) = {
         let mut guard = state.write().unwrap();
+        let display_name = guard.display_name.clone();
         let status = guard.local_status;
         let host_opt = hosted_world.read().unwrap().clone();
         let (hosting_active, world_locked, privacy, raw_title) = match host_opt {
@@ -1774,14 +1813,14 @@ async fn broadcast_presence_inner(
         let Ok(seq) = guard.friends.allocate_seq() else {
             return 0;
         };
-        (status, world_title, joinability, targets, seq)
+        (display_name, status, world_title, joinability, targets, seq)
     };
 
     let env = SignedSocialEnvelope::sign(
         secret_bytes,
         seq,
         SocialMessage::PresenceBeacon {
-            display_name: display_name.to_string(),
+            display_name,
             status,
             world_title,
             joinability,
@@ -1801,13 +1840,11 @@ async fn broadcast_presence_inner(
     delivered
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_social_connection(
     conn: Connection,
     endpoint: Endpoint,
     secret_bytes: [u8; 32],
     local_did: String,
-    local_display_name: String,
     state: Arc<RwLock<SocialRuntimeState>>,
     safety: Arc<PeerSafetyStore>,
     hosted_world: Arc<RwLock<Option<Arc<WorldHost>>>>,
@@ -1846,15 +1883,8 @@ async fn handle_social_connection(
         return;
     }
 
-    let reply_payload = process_incoming_envelope(
-        &env,
-        verified_ep,
-        &endpoint,
-        &local_display_name,
-        &state,
-        &safety,
-        &hosted_world,
-    );
+    let reply_payload =
+        process_incoming_envelope(&env, verified_ep, &endpoint, &state, &safety, &hosted_world);
 
     if let Some(payload) = reply_payload {
         let seq_res = state.write().unwrap().friends.allocate_seq();
@@ -1872,7 +1902,6 @@ fn process_incoming_envelope(
     env: &SignedSocialEnvelope,
     sender_ep: EndpointId,
     _endpoint: &Endpoint,
-    _local_display_name: &str,
     state: &Arc<RwLock<SocialRuntimeState>>,
     safety: &Arc<PeerSafetyStore>,
     hosted_world: &Arc<RwLock<Option<Arc<WorldHost>>>>,
@@ -2516,6 +2545,7 @@ mod tests {
             .unwrap();
 
         let state = Arc::new(RwLock::new(SocialRuntimeState {
+            display_name: "Owner".to_string(),
             friends: store,
             local_status: PresenceStatus::Online,
             peer_presence: HashMap::new(),
@@ -2571,7 +2601,6 @@ mod tests {
                 &env,
                 friend_ep,
                 &endpoint,
-                "Owner",
                 &state,
                 &safety,
                 &hosted_world,
@@ -2602,7 +2631,6 @@ mod tests {
             &valid_req_env,
             friend_ep,
             &endpoint,
-            "Owner",
             &state,
             &safety,
             &hosted_world,
@@ -2650,7 +2678,6 @@ mod tests {
                 &env,
                 friend_ep,
                 &endpoint,
-                "Owner",
                 &state,
                 &safety,
                 &hosted_world,
@@ -2681,7 +2708,6 @@ mod tests {
             &valid_inv_env,
             friend_ep,
             &endpoint,
-            "Owner",
             &state,
             &safety,
             &hosted_world,

@@ -85,8 +85,8 @@ pub use compat::{
     LicensePermissions, LinkpointIdentityClaim, WorldInviteLink, DEEP_LINK_PREFIX, SCHEMA_VERSION,
 };
 pub use net::{
-    HostAdmissionPolicy, HostSession, InstancePrivacy, ModerationError, PeerInfo, ALPN,
-    CLOSE_CODE_BANNED, CLOSE_CODE_BLOCKED, CLOSE_CODE_KICKED, CLOSE_CODE_LOCKED,
+    HostAdmissionPolicy, HostSession, InstancePrivacy, ModerationError, PeerInfo, ReconnectConfig,
+    ALPN, CLOSE_CODE_BANNED, CLOSE_CODE_BLOCKED, CLOSE_CODE_KICKED, CLOSE_CODE_LOCKED,
     CLOSE_CODE_PRIVACY_DENIED, CLOSE_CODE_WORLD_FULL, DEFAULT_MAX_PEERS, MAX_MAX_PEERS, MAX_PEERS,
     MIN_MAX_PEERS,
 };
@@ -277,8 +277,10 @@ pub use health::{
 };
 #[cfg(feature = "extras")]
 pub use identity::{
-    decode_did_key, did_to_verifying_key, encode_did_key, verify_did_signature, verify_domain,
-    verifying_key_to_did, BuyerReceipt, IdentityError, IdentityKeypair, ViewerSessionKeypair,
+    decode_did_key, did_to_verifying_key, encode_did_key, sanitize_profile_text,
+    verify_did_signature, verify_domain, verifying_key_to_did, BuyerReceipt, IdentityError,
+    IdentityKeypair, PlayerProfile, ViewerSessionKeypair, MAX_PROFILE_BIO_LEN,
+    MAX_PROFILE_NAME_LEN, PLAYER_PROFILE_VERSION, PROFILE_JSON_FILE,
 };
 #[cfg(feature = "extras")]
 pub use inverse_compiler::{
@@ -339,6 +341,8 @@ pub use session::{
     PeerRole, RenderedAvatar, SessionCreatorRpcTransport, SessionStats, SwarmMessage, VoiceFrame,
     WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
 };
+#[cfg(feature = "full")]
+pub use session_core::{ConnectionState, RecoveryBannerState};
 #[cfg(feature = "extras")]
 pub use settings::{
     compute_look_delta, default_screenshots_dir, default_settings_path, gameplay_input_allowed,
