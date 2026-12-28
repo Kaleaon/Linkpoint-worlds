@@ -85,8 +85,8 @@ pub use compat::{
     LicensePermissions, LinkpointIdentityClaim, WorldInviteLink, DEEP_LINK_PREFIX, SCHEMA_VERSION,
 };
 pub use net::{
-    HostAdmissionPolicy, HostSession, InstancePrivacy, ModerationError, PeerInfo, ALPN,
-    CLOSE_CODE_BANNED, CLOSE_CODE_BLOCKED, CLOSE_CODE_KICKED, CLOSE_CODE_LOCKED,
+    HostAdmissionPolicy, HostSession, InstancePrivacy, ModerationError, PeerInfo, ReconnectConfig,
+    ALPN, CLOSE_CODE_BANNED, CLOSE_CODE_BLOCKED, CLOSE_CODE_KICKED, CLOSE_CODE_LOCKED,
     CLOSE_CODE_PRIVACY_DENIED, CLOSE_CODE_WORLD_FULL, DEFAULT_MAX_PEERS, MAX_MAX_PEERS, MAX_PEERS,
     MIN_MAX_PEERS,
 };
@@ -339,6 +339,8 @@ pub use session::{
     PeerRole, RenderedAvatar, SessionCreatorRpcTransport, SessionStats, SwarmMessage, VoiceFrame,
     WorldSession, DEFAULT_REPORT_ENDPOINT_URL,
 };
+#[cfg(feature = "full")]
+pub use session_core::{ConnectionState, RecoveryBannerState};
 #[cfg(feature = "extras")]
 pub use settings::{
     compute_look_delta, default_screenshots_dir, default_settings_path, gameplay_input_allowed,
